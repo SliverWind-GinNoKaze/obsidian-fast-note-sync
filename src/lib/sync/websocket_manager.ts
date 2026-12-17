@@ -459,6 +459,7 @@ export class WebSocketManager {
         }
 
         dump("Service authorization success");
+        void this.plugin.healthManager?.refresh(true);
         this.client.notifyStatusChange(true);
 
         this.sendClientInfo();

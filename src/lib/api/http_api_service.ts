@@ -106,6 +106,31 @@ export interface VaultStatsDTO {
     updatedAt?: string;
 }
 
+export interface ServerHealthEventDTO {
+    id: string;
+    type: string;
+    severity: string;
+    createdAt: string;
+    message: string;
+    details?: Record<string, string>;
+}
+
+export interface ServerHealthIntegrityDTO {
+    status: string;
+    available: boolean;
+    runningSince?: string;
+    lastCleanShutdownAt?: string;
+    events: ServerHealthEventDTO[];
+}
+
+export interface ServerHealthDTO {
+    status: string;
+    version: string;
+    uptime: number;
+    database: string;
+    integrity?: ServerHealthIntegrityDTO;
+}
+
 export interface WSClient {
     uid: number | string;
     username?: string;
@@ -403,6 +428,22 @@ export class HttpApiService {
         } catch (e) {
             dumpError("checkAdmin error:", e);
             return false;
+        }
+    }
+
+    /**
+     * 获取服务健康状态与完整性风险信息
+     * Fetch server health and integrity risk information
+     */
+    async getServerHealth(signal?: AbortSignal): Promise<ServerHealthDTO | null> {
+        try {
+            const { status, json } = await this.request("/api/health", { method: "GET", signal, noAuth: true });
+            if (status !== 200) return null;
+            const res = json as ApiResponse<ServerHealthDTO>;
+            if (!this.isSuccess(res) || !res.data || typeof res.data !== "object") return null;
+            return res.data;
+        } catch {
+            return null;
         }
     }
 

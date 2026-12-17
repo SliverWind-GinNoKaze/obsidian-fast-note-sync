@@ -2,7 +2,7 @@ import { ItemView, WorkspaceLeaf, setIcon, Platform } from "obsidian";
 import type FastSync from "../main";
 import { $ } from "../i18n/lang";
 import { mountStatusControls, type SyncDisplay } from "../lib/ui/floating";
-import { cancelSync, startupSync } from "../lib/sync/operator";
+import { cancelSync, startupFullSync, startupSync } from "../lib/sync/operator";
 import { SyncLogManager } from "../lib/sync/sync_log_manager";
 import type { AppWithInternal } from "../lib/utils/types";
 import { formatFileSize, isPathExcluded, showSyncNotice } from "../lib/utils/helpers";
@@ -13,6 +13,7 @@ import { ConflictListModal } from "./conflict-list-modal";
 import { ShareManageModal } from "./share-manage-modal";
 import { RecycleBinModal } from "./recycle-bin-modal";
 import { mountSyncLog } from "./sync-log-view";
+import { IntegrityRiskModal } from "./integrity-risk-modal";
 
 export const DASHBOARD = "fns-dashboard";
 
@@ -381,6 +382,24 @@ function renderPanel(el: HTMLElement, plugin: FastSync, close?: () => void) {
     button($("ui.tools.viewFailures"), "circle-alert", open(() => { void plugin.activateLogView(true); }));
   }
 
+  const riskBanner = el.createDiv({ cls: "fns-integrity-banner", attr: { role: "alert" } });
+  riskBanner.hidden = true;
+  const riskIcon = riskBanner.createSpan({ cls: "fns-integrity-banner-icon", attr: { "aria-hidden": "true" } });
+  setIcon(riskIcon, "shield-alert");
+  const riskContent = riskBanner.createDiv("fns-integrity-banner-content");
+  riskContent.createDiv({ cls: "fns-integrity-banner-title", text: $("ui.integrity.bannerTitle") });
+  riskContent.createDiv({ cls: "fns-integrity-banner-body", text: $("ui.integrity.bannerBody") });
+  const riskActions = riskBanner.createDiv("fns-integrity-banner-actions");
+  const riskButton = (label: string, run: (event: MouseEvent) => void, primary = false) => {
+    const btn = riskActions.createEl("button", {
+      cls: "fns-integrity-banner-btn" + (primary ? " is-primary" : ""),
+      attr: { type: "button" },
+      text: label,
+    });
+    btn.onclick = (event) => { event.stopPropagation(); run(event); };
+    return btn;
+  };
+
   const overview = el.createDiv("fns-overview");
   const track = overview.createDiv("fns-track");
   const progress = track.createEl("progress", { attr: { max: "100", "aria-label": $("ui.tools.progress") } });
@@ -535,9 +554,37 @@ function renderPanel(el: HTMLElement, plugin: FastSync, close?: () => void) {
   const state = row("vault", plugin.app.vault.getName());
   const conflicts = actionRow("git-merge", $("ui.menu.conflicts"), open(() => new ConflictListModal(plugin.app, plugin).open()));
   const failures = actionRow("circle-alert", $("ui.tools.failed"), open(() => { void plugin.activateLogView(true); }));
+  const integrityLine = summary.createEl("button", {
+    cls: "fns-tool-row fns-tool-row-action",
+    attr: { type: "button", "aria-label": $("ui.tools.integrity") },
+  });
+  const integrityIcon = integrityLine.createSpan();
+  integrityLine.createSpan({ text: $("ui.tools.integrity") });
+  const integrityValue = integrityLine.createSpan();
+  let refreshPanel: () => void = () => {};
+  const openIntegrity = () => {
+    plugin.healthManager?.markAllRead();
+    refreshPanel();
+    new IntegrityRiskModal(plugin.app, plugin).open();
+  };
+  integrityLine.onclick = openIntegrity;
+  riskButton($("ui.integrity.details"), openIntegrity, true);
+  riskButton($("ui.integrity.fullSync"), () => {
+    plugin.healthManager?.markAllRead();
+    refreshPanel();
+    void startupFullSync(plugin);
+  });
+  const oneWayBannerBtn = riskButton($("ui.integrity.oneWaySync"), () => {});
+  oneWayBannerBtn.onclick = (event) => {
+    event.stopPropagation();
+    plugin.healthManager?.markAllRead();
+    refreshPanel();
+    plugin.menuManager?.showOneWayMenu(oneWayBannerBtn);
+  };
+  riskButton($("ui.integrity.later"), () => { plugin.healthManager?.markAllRead(); refreshPanel(); });
   if (close) button($("ui.tools.openPanel"), "panel-top", open(() => { void plugin.openDashboard(); }), el.createDiv("fns-popup-footer"));
   const text = (node: HTMLElement, value: string) => { if (node.textContent !== value) node.setText(value); };
-  return () => {
+  const refresh = () => {
     const status = display(plugin);
     const busy = plugin.isSyncing || plugin.websocket.oneWayPending;
     sync.disabled = modes.disabled = busy;
@@ -612,7 +659,30 @@ function renderPanel(el: HTMLElement, plugin: FastSync, close?: () => void) {
     text(last.value, time ? new Date(time).toLocaleString() : "—");
     text(conflicts, String(plugin.syncState.conflictedPaths.size));
     text(failures, String(SyncLogManager.getInstance().getUnreadFailedCount()));
+
+    const integrity = plugin.healthManager?.getSnapshot();
+    const integrityState = integrity?.state ?? "unavailable";
+    const integrityLabel = integrityState === "healthy" ? $("ui.tools.integrityHealthy")
+      : integrityState === "risk" ? $("ui.tools.integrityRisk")
+      : integrityState === "checking" ? $("ui.tools.integrityChecking")
+      : $("ui.tools.integrityUnavailable");
+    text(integrityValue, integrityLabel);
+    integrityValue.dataset.tone = integrityState === "healthy" ? "success"
+      : integrityState === "risk" ? "warning"
+      : integrityState === "checking" ? "idle"
+      : "error";
+    const integrityIconName = integrityState === "healthy" ? "shield-check"
+      : integrityState === "risk" ? "shield-alert"
+      : integrityState === "checking" ? "refresh-cw"
+      : "help-circle";
+    if (integrityLine.dataset.icon !== integrityIconName) {
+      integrityLine.dataset.icon = integrityIconName;
+      setIcon(integrityIcon, integrityIconName);
+    }
+    riskBanner.hidden = !(integrityState === "risk" && (integrity?.unreadEvents.length ?? 0) > 0);
   };
+  refreshPanel = refresh;
+  return refresh;
 }
 
 export class Dashboard extends ItemView {
@@ -622,6 +692,7 @@ export class Dashboard extends ItemView {
   getDisplayText() { return $("ui.tools.panel"); }
   getIcon() { return "activity"; }
   async onOpen() {
+    void this.plugin.healthManager?.refreshIfStale();
     this.contentEl.empty();
     this.logRoot?.unmount();
     this.logRoot = null;
@@ -656,7 +727,8 @@ export function installDashboard(plugin: FastSync) {
       }
     },
     clickOpensPopup: () => !plugin.settings.floatingCustomActionEnabled,
-    renderPopup: (el, close) => renderPanel(el, plugin, close)
+    renderPopup: (el, close) => renderPanel(el, plugin, close),
+    onOpen: () => { void plugin.healthManager?.refreshIfStale(); }
   });
   const refresh = () => {
     const label = plugin.settings.floatingCustomActionEnabled

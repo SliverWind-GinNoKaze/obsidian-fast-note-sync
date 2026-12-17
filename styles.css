@@ -6774,3 +6774,320 @@ button.fns-tool-row-action:hover {
 .menu-item.fns-category-color-receive .svg-icon {
   color: var(--color-blue);
 }
+
+/* ===== 通知左侧图标 / Leading icon in notices ===== */
+.fns-notice-content {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.fns-notice-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  margin-top: 1px;
+  color: var(--text-muted);
+}
+
+.fns-notice-icon svg {
+  width: 16px;
+  height: 16px;
+}
+
+.fns-notice-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+
+.fns-mobile-toast .fns-notice-content {
+  flex: 1;
+  min-width: 0;
+}
+
+/* ===== 完整性验证风险提示 / Integrity risk banner & modal ===== */
+.fns-tool-row [data-tone=warning]:last-child {
+  color: var(--text-warning, var(--color-orange));
+}
+
+.fns-tool-row [data-tone=idle]:last-child {
+  color: var(--text-muted);
+}
+
+.fns-integrity-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--size-4-2);
+  margin: var(--size-4-3) var(--size-4-3) 0;
+  padding: var(--size-4-2) var(--size-4-3);
+  border: 1px solid color-mix(in srgb, var(--callout-warning, var(--color-orange)) 30%, transparent);
+  border-inline-start: 3px solid var(--callout-warning, var(--color-orange));
+  border-radius: var(--radius-s);
+  background: color-mix(in srgb, var(--callout-warning, var(--color-orange)) 10%, transparent);
+  color: var(--text-normal);
+}
+
+.fns-integrity-banner[hidden] {
+  display: none;
+}
+
+.fns-integrity-banner-icon {
+  display: inline-flex;
+  flex: none;
+  margin-top: 1px;
+  color: var(--callout-warning, var(--color-orange));
+}
+
+.fns-integrity-banner-icon svg {
+  width: 18px;
+  height: 18px;
+}
+
+.fns-integrity-banner-content {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.fns-integrity-banner-title {
+  font-size: var(--font-ui-small);
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.fns-integrity-banner-body {
+  margin-top: 2px;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.fns-integrity-banner-actions {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-self: center;
+  justify-content: flex-end;
+  gap: var(--size-4-1);
+}
+
+.fns-integrity-banner-btn {
+  width: auto;
+  height: auto;
+  min-height: 22px;
+  padding: 2px 7px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-s);
+  background: var(--background-modifier-hover);
+  box-shadow: none;
+  color: var(--text-normal);
+  font-size: 10px;
+  line-height: 1.2;
+}
+
+.fns-integrity-banner-btn:hover {
+  background: var(--background-modifier-active-hover, var(--background-modifier-hover));
+}
+
+.fns-integrity-banner-btn.is-primary {
+  border-color: transparent;
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+}
+
+.fns-dashboard .fns-integrity-banner {
+  margin: 0 0 var(--size-4-4);
+}
+
+.fns-floating-popup .fns-integrity-banner {
+  gap: 6px;
+  margin: var(--size-4-2) var(--size-4-3) 0;
+  padding: 6px 8px;
+}
+
+.fns-floating-popup .fns-integrity-banner-content {
+  flex-basis: 150px;
+}
+
+.fns-floating-popup .fns-integrity-banner-title {
+  font-size: 11px;
+}
+
+.fns-floating-popup .fns-integrity-banner-body {
+  font-size: 9.5px;
+}
+
+.fns-floating-popup .fns-integrity-banner-actions {
+  width: 100%;
+  justify-content: flex-start;
+}
+
+.fns-floating-popup .fns-integrity-banner-btn {
+  min-height: 20px;
+  padding: 1px 6px;
+  font-size: 9.5px;
+}
+
+.fns-integrity-modal {
+  width: min(560px, 92vw);
+}
+
+.fns-integrity-status {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--size-4-3);
+  margin-bottom: var(--size-4-3);
+  padding: var(--size-4-3);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  background: var(--background-secondary);
+}
+
+.fns-integrity-status.is-risk {
+  border-color: color-mix(in srgb, var(--callout-warning, var(--color-orange)) 35%, transparent);
+  background: color-mix(in srgb, var(--callout-warning, var(--color-orange)) 10%, transparent);
+}
+
+.fns-integrity-status.is-healthy {
+  border-color: color-mix(in srgb, var(--color-green) 35%, transparent);
+  background: color-mix(in srgb, var(--color-green) 10%, transparent);
+}
+
+.fns-integrity-status-icon {
+  display: inline-flex;
+  flex: none;
+  color: var(--text-muted);
+}
+
+.fns-integrity-status.is-risk .fns-integrity-status-icon {
+  color: var(--callout-warning, var(--color-orange));
+}
+
+.fns-integrity-status.is-healthy .fns-integrity-status-icon {
+  color: var(--color-green);
+}
+
+.fns-integrity-status-icon svg {
+  width: 22px;
+  height: 22px;
+}
+
+.fns-integrity-status-text {
+  min-width: 0;
+}
+
+.fns-integrity-status-title {
+  font-size: var(--font-ui-small);
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.fns-integrity-status-sub {
+  margin-top: 2px;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+}
+
+.fns-integrity-advice {
+  margin-bottom: var(--size-4-3);
+  color: var(--text-normal);
+  font-size: var(--font-ui-small);
+  line-height: 1.45;
+}
+
+.fns-integrity-advice ul {
+  margin: 6px 0 0;
+  padding-inline-start: 1.25em;
+}
+
+.fns-integrity-advice li {
+  margin: 4px 0;
+}
+
+.fns-integrity-section-title {
+  margin: var(--size-4-3) 0 var(--size-2-2);
+  font-size: var(--font-ui-small);
+  font-weight: 600;
+}
+
+.fns-integrity-events {
+  display: flex;
+  flex-direction: column;
+  gap: var(--size-2-2);
+}
+
+.fns-integrity-event {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--size-4-2);
+  padding: var(--size-4-2) var(--size-4-3);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-s);
+  background: var(--background-primary);
+}
+
+.fns-integrity-event-icon {
+  display: inline-flex;
+  flex: none;
+  margin-top: 1px;
+  color: var(--text-warning, var(--color-orange));
+}
+
+.fns-integrity-event-icon svg {
+  width: 16px;
+  height: 16px;
+}
+
+.fns-integrity-event-body {
+  min-width: 0;
+}
+
+.fns-integrity-event-title {
+  font-size: var(--font-ui-small);
+  font-weight: 600;
+}
+
+.fns-integrity-event-meta {
+  margin-top: 2px;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.fns-integrity-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--size-4-2);
+  margin-top: var(--size-4-4);
+}
+
+.fns-integrity-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: auto;
+  height: auto;
+  min-height: 30px;
+  padding: 5px 10px;
+  font-size: var(--font-ui-small);
+}
+
+.fns-integrity-action-btn.is-primary {
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+}
+
+.fns-integrity-action-icon {
+  display: inline-flex;
+  align-items: center;
+}
+
+.fns-integrity-action-icon svg {
+  width: 15px;
+  height: 15px;
+}

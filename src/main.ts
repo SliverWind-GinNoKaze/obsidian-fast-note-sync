@@ -40,6 +40,7 @@ import {
 import { SsoImportModal } from "./views/sso-import-modal";
 import { StatusBarManager } from "./lib/ui/status_bar_manager";
 import { SyncProgressTracker } from "./lib/sync/sync_progress_tracker";
+import { HealthManager } from "./lib/sync/health_manager";
 
 
 
@@ -75,6 +76,7 @@ export default class FastSync extends Plugin {
   fileCloudPreview: FileCloudPreview              // 云端文件预览管理器
   folderSnapshotManager: FolderSnapshotManager    // 文件夹快照管理器
   statusBarManager: StatusBarManager              // 状态栏管理器
+  healthManager: HealthManager                    // 服务健康与完整性管理器 / Server health & integrity manager
   readonly progressTracker = new SyncProgressTracker() // 进度追踪器
   private menuManagerInitialized = false          // 防止 onLayoutReady 重复初始化 / Guard against duplicate onLayoutReady init
   get unloaded() { return this.isUnloaded }
@@ -438,6 +440,8 @@ export default class FastSync extends Plugin {
     this.localStorageManager = new LocalStorageManager(this)
     this.api = new HttpApiService(this)
     this.websocket = new WebSocketManager(this)
+    this.healthManager = new HealthManager(this)
+    this.register(() => this.healthManager?.dispose())
     if (window.sessionStorage.getItem("fast-note-sync:paused:" + this.app.vault.getName())) this.websocket.isRegister = false
 
     await this.loadSettings()
@@ -697,6 +701,7 @@ export default class FastSync extends Plugin {
 
       // 7. 刷新运行时设置 (包含网络探测，不阻塞主流程)
       this.reloadServices()
+      if (this.settings.api) void this.healthManager?.refresh(true);
 
       // 8. 监听外观变更 (Listen for CSS/Theme changes)
       this.registerEvent(
@@ -751,6 +756,7 @@ export default class FastSync extends Plugin {
     this.configHashManager?.flush()
     this.folderSnapshotManager?.stop()
     // 永久注销 WebSocket，阻断在途 preConnectProbe / 重连定时器复活连接
+    this.healthManager?.dispose()
     this.websocket?.unRegister(true)
     this.clearIgnoredTracking()
     this.lastSyncMtime.clear()

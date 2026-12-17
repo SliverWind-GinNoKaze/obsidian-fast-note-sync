@@ -505,6 +505,16 @@ export class MenuManager {
     menu.showAtPosition({x: rect.left, y: rect.bottom});
   }
 
+  /** Combined one-way recovery menu for both directions. // 面向恢复入口的合并单向同步菜单 */
+  showOneWayMenu(anchor: HTMLElement) {
+    const menu = new Menu();
+    this.addOneWayModes(menu, "pull");
+    menu.addSeparator();
+    this.addOneWayModes(menu, "push");
+    const rect = anchor.getBoundingClientRect();
+    menu.showAtPosition({ x: rect.left, y: rect.bottom + 4 });
+  }
+
   /** Combined menu for full/deep-full and one-way sync modes (floating ball mode button). */
   showSyncModeMenu(anchor: HTMLElement, event?: MouseEvent) {
     if (this.syncModeMenu) {

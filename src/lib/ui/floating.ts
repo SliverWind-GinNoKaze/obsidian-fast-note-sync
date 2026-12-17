@@ -15,6 +15,7 @@ export function mountStatusControls(app: App, options: {
   activate: () => void;
   clickOpensPopup: () => boolean;
   renderPopup: (element: HTMLElement, close: () => void) => () => void;
+  onOpen?: () => void;
 }) {
   const document = app.workspace.containerEl.doc;
   const win = app.workspace.containerEl.win;
@@ -80,6 +81,7 @@ export function mountStatusControls(app: App, options: {
 
   function openPopup(focus = false) {
     if (popup.hidden) {
+      options.onOpen?.();
       refreshPopup();
       popup.hidden = false;
       ball.setAttribute("aria-expanded", "true");
