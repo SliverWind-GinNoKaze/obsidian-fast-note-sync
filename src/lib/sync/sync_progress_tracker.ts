@@ -4,6 +4,17 @@ import { dump } from "../utils/helpers";
 export type SyncType = 'note' | 'file' | 'setting' | 'folder';
 export type SyncPhase = 'hash' | 'upload' | 'download' | 'idle';
 
+interface DownloadPage {
+  totalCount: number;
+  completedCount: number;
+  acked: boolean;
+  isLast: boolean;
+  dispatched: number;
+  // Keys are retained only until the last detail has been dispatched.
+  occurrences?: Map<string, number>;
+  replay?: Map<string, number>;
+}
+
 /**
  * Tracks progress state for a single sync type.
  * 追踪单个同步类型的进度状态。
@@ -15,7 +26,11 @@ interface TypeProgress {
   // Overall page-driven tasks progress
   pageTaskTotal: number;       // Accumulated total items from all SyncPages / 从所有分页消息中累加的总项数
   pageTaskCompleted: number;   // Processed items (completed, error, skipped) / 已处理的项数
-  allPagesReceived: boolean;   // Has the last SyncPage (isLast: true) been received / 是否已收到最后一页
+  allPagesReceived: boolean;   // Every page from zero through the terminal page is registered.
+  declaredTaskTotal: number;   // Original SyncEnd count, independent of UI corrections.
+  finalPageIndex?: number;
+  nextMissingPage: number;
+  indexedDetails: boolean;
 
   // New field: precise received total from server for completion check / 实际收到的精准任务总数，仅用于完成判定，防卡死
   receivedTaskTotal: number;
@@ -43,7 +58,7 @@ interface TypeProgress {
   // (no envelope pageIndex) keep using the single-page fields above — this map still gets
   // registered (Page metadata always had its own pageIndex field, independent of protocol version)
   // but simply sits unused, which is harmless.
-  pages: Map<number, { totalCount: number; completedCount: number; acked: boolean; isLast: boolean }>;
+  pages: Map<number, DownloadPage>;
   // 下一个待判定 ack 的页索引（水位线）：watermark 及其之前的页全部 completedCount>=totalCount 时才可能推进
   // Next page index awaiting ack determination (watermark); can only advance past pages that are
   // already fully completed (completedCount>=totalCount)
@@ -122,6 +137,12 @@ export class SyncProgressTracker {
     const prog = this.progressMap.get(type);
     if (prog) {
       prog.initialAckSent = sent;
+      if (sent && !this.isTypeFullyDone(type)) {
+        this.lastAckedPage.set(type, prog.ackWatermark - 1);
+        this.scheduleStagnationRecheck(type);
+      } else {
+        this.clearStagnationTimer(type);
+      }
     }
   }
 
@@ -178,6 +199,9 @@ export class SyncProgressTracker {
         pageTaskTotal: 0,
         pageTaskCompleted: 0,
         allPagesReceived: false,
+        declaredTaskTotal: 0,
+        nextMissingPage: 0,
+        indexedDetails: false,
         receivedTaskTotal: 0,
         downloadPageIndex: -1,
         downloadPageCount: 0,
@@ -283,6 +307,7 @@ export class SyncProgressTracker {
 
     prog.uploadComplete = true;
     prog.uploadTasksBase = completedUploadsBase;
+    prog.pageTaskCompleted = Math.max(prog.pageTaskCompleted, completedUploadsBase);
     // If no pages were received, then we have all pages (0 total tasks)
     if (prog.pageTaskTotal === 0) {
       prog.allPagesReceived = true;
@@ -334,7 +359,9 @@ export class SyncProgressTracker {
     this.lastActivityTime = Date.now();
 
     if (pageIndex === undefined) {
-      // --- 旧路径：单页全局计数，逐字保留 ---
+      // Legacy details are unindexed, but still require an open page. Once
+      // indexed details arrive, live messages cannot fill their page slots.
+      if (prog.indexedDetails || prog.downloadPageIndex < 0) return;
       prog.pageTaskCompleted++;
       prog.downloadPageDone++;
 
@@ -343,6 +370,7 @@ export class SyncProgressTracker {
       // Check if the current page has finished processing / 检查当前页是否处理完成
       if (prog.downloadPageDone >= prog.downloadPageCount && prog.downloadPageIndex !== -1) {
         const completedPage = prog.downloadPageIndex;
+        this.lastAckedPage.set(type, completedPage);
         prog.downloadPageIndex = -1; // Reset to avoid double triggering / 重置以防重复触发
 
         // 如果最后一页已收到，无需发送最终确认 ACK (已由服务端主动销毁缓存)
@@ -366,17 +394,10 @@ export class SyncProgressTracker {
     // --- 新路径：多页在途，按 pageIndex 归账 ---
     const bucket = prog.pages.get(pageIndex);
     if (!bucket) {
-      // 理论上 Page 元数据必然先于其明细到达；防御性地只推进全局计数，不做页归属
-      // Page metadata should always precede its details; defensively bump the global
-      // counter only, without page attribution
-      dump(`[SyncProgressTracker] [recordCompleted] page bucket missing for pageIndex ${pageIndex}, type: ${type} — counting globally only`);
-      prog.pageTaskCompleted++;
-      if (this.isTypeFullyDone(type)) {
-        this.clearStagnationTimer(type);
-      }
-      this.notify();
+      dump(`[SyncProgressTracker] Ignoring detail for unknown page ${pageIndex}, type: ${type}`);
       return;
     }
+    prog.indexedDetails = true;
 
     if (bucket.completedCount >= bucket.totalCount) {
       // 幂等丢弃：服务端窗口回退整页重发的重复明细（completed 不重复累加，设计稿 §4.5）
@@ -467,13 +488,13 @@ export class SyncProgressTracker {
     if (!prog) return;
     // PR #287: 如果下一待确认页（ackWatermark）已到达且正在处理中，说明并未丢包，
     // 跳过重发上一页 ACK 以避免触发服务端重复下发整页，仅顺延下一次停滞检查
-    if (prog.pages.has(prog.ackWatermark)) {
-      dump(`[SyncProgressTracker] [Stagnation] Page ${prog.ackWatermark} for type ${type} already received and still processing; skipping redundant ACK resend`);
+    const highest = this.lastAckedPage.get(type);
+    if (highest === undefined) return;
+    if (prog.pages.has(highest + 1)) {
+      dump(`[SyncProgressTracker] [Stagnation] Page ${highest + 1} for type ${type} already received and still processing; skipping redundant ACK resend`);
       this.scheduleStagnationRecheck(type);
       return;
     }
-    const highest = this.lastAckedPage.get(type);
-    if (highest === undefined) return;
     dump(`[SyncProgressTracker] [Stagnation] 15s with no new detail for type ${type}, resending ack for highest confirmed pageIndex ${highest}`);
     this.onPageComplete?.(type, highest);
     // 继续排下一次检查，连续多次丢包场景下每 15s 补发一次，直到有新明细到达或同步结束
@@ -488,10 +509,34 @@ export class SyncProgressTracker {
   setDownloadTotal(type: SyncType, total: number, syncDownChunkNum = 200): void {
     const prog = this.progressMap.get(type);
     if (!prog) return;
+    prog.declaredTaskTotal = total;
     prog.pageTaskTotal = total;
     prog.expectedPages = total === 0 ? 0 : Math.ceil(total / syncDownChunkNum);
     this.lastActivityTime = Date.now();
     this.notify();
+  }
+
+  // A retransmitted page starts with the same header. Skip the occurrences
+  // already dispatched, including tasks still waiting on disk or upload ACKs.
+  // Within a single delivery a repeated action/path remains a distinct task.
+  claimPageItem(type: SyncType, pageIndex: number, action: string, path: string): boolean {
+    const page = this.progressMap.get(type)?.pages.get(pageIndex);
+    if (!page || page.dispatched >= page.totalCount || page.completedCount >= page.totalCount) return false;
+    const key = action + "\0" + path;
+    const repeats = page.replay?.get(key) ?? 0;
+    if (repeats > 0) {
+      page.replay?.set(key, repeats - 1);
+      return false;
+    }
+    page.dispatched++;
+    if (page.dispatched === page.totalCount) {
+      page.occurrences = undefined;
+      page.replay = undefined;
+    } else {
+      page.occurrences ??= new Map();
+      page.occurrences.set(key, (page.occurrences.get(key) ?? 0) + 1);
+    }
+    return true;
   }
 
   /**
@@ -506,7 +551,11 @@ export class SyncProgressTracker {
 
     // 分页幂等：同一 pageIndex 重复到达（重传/乱序）时直接忽略，防止 receivedTaskTotal
     // 盲累加、allPagesReceived 被旧包覆盖，导致完成判定永远达不到，卡在 300s 超时分支
+    if (!Number.isSafeInteger(pageIndex) || pageIndex < 0 ||
+        (prog.finalPageIndex !== undefined && pageIndex > prog.finalPageIndex)) return;
     if (prog.receivedPageIndexes.has(pageIndex)) {
+      const page = prog.pages.get(pageIndex);
+      if (page?.occurrences) page.replay = new Map(page.occurrences);
       dump(`[SyncProgressTracker] [recordPageProgress] duplicate pageIndex ${pageIndex} for type: ${type}, ignoring`);
       return;
     }
@@ -517,7 +566,7 @@ export class SyncProgressTracker {
     // Per-page bucket registration (design §4.3, C3): registered unconditionally regardless of
     // protocol version — Page metadata always carried its own pageIndex field. On old servers this
     // bucket simply never gets advanced by recordCompleted(type, pageIndex); harmless no-op.
-    prog.pages.set(pageIndex, { totalCount, completedCount: 0, acked: false, isLast });
+    prog.pages.set(pageIndex, { totalCount, completedCount: 0, acked: false, isLast, dispatched: 0 });
 
     prog.downloadPageIndex = totalCount === 0 ? -1 : pageIndex;
     prog.downloadPageCount = totalCount;
@@ -528,11 +577,11 @@ export class SyncProgressTracker {
     // Accumulate precisely received total task count from server / 累加绝对精准的已收到任务总数
     prog.receivedTaskTotal += totalCount;
 
-    // 如果收到最后一页标志，则标记所有页均已收到；isLast 只能置 true 不可回退，
-    // 防止晚到的非末页（isLast: false）把已经确认的 allPagesReceived 覆盖回 false
-    if (isLast) {
-      prog.allPagesReceived = true;
-    }
+    // A terminal frame may arrive before earlier pages. Walk each page once,
+    // even when an entire window is redelivered in reverse order.
+    if (isLast) prog.finalPageIndex = pageIndex;
+    while (prog.receivedPageIndexes.has(prog.nextMissingPage)) prog.nextMissingPage++;
+    prog.allPagesReceived = prog.finalPageIndex !== undefined && prog.nextMissingPage > prog.finalPageIndex;
 
     // Correct UI total if received count exceeds it / 如果实际收到的数量超过了估算值，调大估算分母
     if (prog.pageTaskTotal < prog.receivedTaskTotal) {
@@ -540,7 +589,7 @@ export class SyncProgressTracker {
     }
 
     // Sync UI total with precise received total on final page / 如果是最后一页，使 UI 估算分母与实际接收总数对齐
-    if (isLast) {
+    if (prog.allPagesReceived) {
       prog.pageTaskTotal = prog.receivedTaskTotal;
     }
 
@@ -588,6 +637,13 @@ export class SyncProgressTracker {
     this.onPageComplete = undefined;
     this.onChange = undefined;
     this.onProgressChange = undefined;
+  }
+
+  // Completion means no more detail is pending. A short delivery must still
+  // fail the round so a later incremental sync can retry the omitted items.
+  hasIncompleteDownload(type: SyncType): boolean {
+    const prog = this.progressMap.get(type);
+    return !!prog && prog.allPagesReceived && prog.receivedTaskTotal < prog.declaredTaskTotal;
   }
 
   /**

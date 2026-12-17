@@ -891,9 +891,11 @@ export class MenuManager {
         data.localContent,
         data.serverContent,
         data.baseContent,
-        data.serverHash
+        data.serverHash,
+        data.scope
       ).open();
     } catch (e) {
+      new Notice($("ui.conflict.action_failed"));
       console.error("Failed to open conflict resolver for path:", e);
     }
   }

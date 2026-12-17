@@ -1,16 +1,10 @@
 import { TFile, TAbstractFile, normalizePath } from "obsidian";
 
 import { ReceiveMessage, ReceiveMtimeMessage, ReceivePathMessage, SyncEndData } from "../utils/types";
-import { hashContent, hashContentAsync, dump, dumpError, isPathExcluded, getSafeCtime, vaultDelete, checkAndNotifyCaseConflict, getPluginDir, ensureParentFolder, showSyncNotice } from "../utils/helpers";
+import { hashContent, hashContentAsync, dump, dumpError, isPathExcluded, getSafeCtime, vaultDelete, checkAndNotifyCaseConflict, conflictDirectory, ensureConflictDirectory, conflictBackupStem, ensureParentFolder, showSyncNotice } from "../utils/helpers";
 import { SyncLogManager } from "./sync_log_manager";
 import type FastSync from "../../main";
 import { $ } from "../../i18n/lang";
-
-function advanceLastNoteSyncTime(plugin: FastSync, lastTime?: number): void {
-  if (lastTime && lastTime > Number(plugin.localStorageManager.getMetadata("lastNoteSyncTime"))) {
-    plugin.localStorageManager.setMetadata("lastNoteSyncTime", lastTime);
-  }
-}
 
 /**
  * 笔记修改事件处理
@@ -34,6 +28,14 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
     if (!(latestFile instanceof TFile)) return;
     if (plugin.syncState.conflictedPaths.has(normalizedPath)) return;
 
+    if (latestFile.stat.size > (plugin.settings.noteSyncLimit ?? 20) * 1048576) return;
+    // The wire ACK identifies a path, not a version. Keep exactly one version in flight.
+    const inFlight = plugin.syncState.pendingNoteSendSnapshots.get(normalizedPath);
+    if (inFlight) {
+      inFlight.dirty = true;
+      return;
+    }
+
     const baseHash = plugin.fileHashManager.getPathHash(normalizedPath);
     const lastSyncMtime = plugin.lastSyncMtime.get(normalizedPath);
 
@@ -49,8 +51,9 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
       content = await plugin.app.vault.read(latestFile);
     }
     const contentHash = await hashContentAsync(content);
-    const finalMtime = latestFile.stat.mtime;
-    const finalSize = latestFile.stat.size;
+    const finalMtime = sendMtime;
+    const finalSize = sendSize;
+    if (finalSize > (plugin.settings.noteSyncLimit ?? 20) * 1048576) return;
 
     if (contentHash === baseHash && (lastSyncMtime !== undefined && lastSyncMtime === finalMtime)) {
       dump(`Note modify intercepted (content hash & mtime match): ${normalizedPath}`);
@@ -76,6 +79,11 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
       return;
     }
 
+    const earlier = plugin.syncState.pendingNoteSendSnapshots.get(normalizedPath);
+    if (earlier) {
+      earlier.dirty = true;
+      return;
+    }
     if (contentHash !== baseHash) {
       // 新建操作覆盖删除意图，清除 pending 防止晚到的 Ack 错误删除新文件 hash
       plugin.pendingNoteDeleteAcks.delete(normalizedPath);
@@ -250,7 +258,7 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
   if (plugin.settings.syncEnabled == false) return;
   const normalizedPath = normalizePath(data.path);
   if (isPathExcluded(normalizedPath, plugin)) {
-    plugin.recordSyncCompleted('note', data.pageIndex);
+    plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
     return;
   }
   dump(`Receive note modify:`, normalizedPath, data.contentHash, data.mtime, data.pathHash);
@@ -281,7 +289,7 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
           if (!hasPendingLocalEdit) {
             const knownSyncMtime = plugin.lastSyncMtime.get(normalizedPath);
             const localMtimeIsNewer = knownSyncMtime !== undefined && file.stat.mtime > knownSyncMtime;
-            if (localMtimeIsNewer) {
+            if (localMtimeIsNewer || plugin.settings.offlineSyncStrategy === "manualMerge") {
               const knownBaseHash = plugin.fileHashManager.getPathHash(normalizedPath);
               const localContentHash = await getLocalHash();
               hasDivergedSinceLastSync = localContentHash !== knownBaseHash;
@@ -304,7 +312,6 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
                 () => plugin.localStorageManager.setConflictedPaths(plugin.syncState.conflictedPaths),
                 () => plugin.statusBarManager.updateConflictBadge()
               );
-              advanceLastNoteSyncTime(plugin, data.lastTime);
               return;
             }
 
@@ -313,16 +320,13 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
             // 将服务端最新推送的内容写入/更新到远端备份文件 xxx.remote.md，并持久化 .meta.json 保存 serverHash
             try {
               const adapter = plugin.app.vault.adapter;
-              const conflictDir = `${getPluginDir(plugin)}/conflict-notes`;
-              const safeName = normalizedPath.replace(/\.md$/, "").replace(/[/\\]/g, "_");
-              const pathHash = hashContent(normalizedPath);
-              const baseBackupPath = `${conflictDir}/${safeName}_${pathHash}.base.md`;
-              const remoteBackupPath = `${conflictDir}/${safeName}_${pathHash}.remote.md`;
-              const metaBackupPath = `${conflictDir}/${safeName}_${pathHash}.meta.json`;
+              const conflictDir = conflictDirectory(plugin);
+              const stem = conflictBackupStem(normalizedPath);
+              const baseBackupPath = `${conflictDir}/${stem}.base.md`;
+              const remoteBackupPath = `${conflictDir}/${stem}.remote.md`;
+              const metaBackupPath = `${conflictDir}/${stem}.meta.json`;
 
-              if (!(await adapter.exists(conflictDir))) {
-                await adapter.mkdir(conflictDir);
-              }
+              await ensureConflictDirectory(plugin, conflictDir);
 
               await adapter.write(remoteBackupPath, data.content || "");
               await adapter.write(metaBackupPath, JSON.stringify({
@@ -361,7 +365,6 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
           await plugin.app.vault.create(normalizedPath, data.content, { ...(data.ctime > 0 && { ctime: data.ctime }), ...(data.mtime > 0 && { mtime: data.mtime }) });
         }
 
-        advanceLastNoteSyncTime(plugin, data.lastTime);
 
         // 服务端推送笔记更新，更新哈希表(使用内容哈希)
         const updatedFile = plugin.app.vault.getFileByPath(normalizedPath);
@@ -387,7 +390,7 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
     }
     plugin.noteSyncTasks.failed++;
   } finally {
-    plugin.recordSyncCompleted('note', data.pageIndex);
+    plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
   }
 };
 
@@ -399,21 +402,21 @@ export const receiveNoteUpload = async function (data: ReceivePathMessage, plugi
   const normalizedPath = normalizePath(data.path);
   if (plugin.settings.readonlySyncEnabled) {
     dump(`Read-only mode: Intercepted note upload request for ${normalizedPath}`);
-    plugin.recordSyncCompleted('note', data.pageIndex);
+    plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
     return;
   }
   if (isPathExcluded(normalizedPath, plugin)) {
-    plugin.recordSyncCompleted('note', data.pageIndex);
+    plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
     return;
   }
   dump(`Receive note need push:`, normalizedPath);
   if (!normalizedPath.toLowerCase().endsWith(".md")) {
-    plugin.recordSyncCompleted('note', data.pageIndex);
+    plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
     return;
   }
   const file = plugin.app.vault.getFileByPath(normalizedPath);
-  if (!file) {
-    plugin.recordSyncCompleted('note', data.pageIndex);
+  if (!file || file.stat.size > (plugin.settings.noteSyncLimit ?? 20) * 1048576) {
+    plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
     return;
   }
 
@@ -422,16 +425,15 @@ export const receiveNoteUpload = async function (data: ReceivePathMessage, plugi
     const baseHash = plugin.fileHashManager.getPathHash(normalizedPath);
     const readMtime = file.stat.mtime;
     const readSize = file.stat.size;
-    let contentHash = plugin.syncState.direction === "push" ? null : plugin.fileHashManager.getValidHash(normalizedPath, readMtime, readSize);
     const content = await plugin.app.vault.read(file);
-    if (contentHash === null) contentHash = await hashContentAsync(content);
+    const contentHash = await hashContentAsync(content);
 
     if (content.length === 0) {
       dump(`Empty note upload: ${normalizedPath}`);
     }
 
-    const sendMtime = file.stat.mtime;
-    const sendSize = file.stat.size;
+    const sendMtime = readMtime;
+    const sendSize = readSize;
 
     const sendData = {
       vault: plugin.settings.vault,
@@ -450,6 +452,20 @@ export const receiveNoteUpload = async function (data: ReceivePathMessage, plugi
       dump(`Note upload aborted (concurrency slot cancelled): ${normalizedPath}`);
       return;
     }
+    if (data.context && data.context !== plugin.syncState.activeSyncContext) {
+      plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+      return;
+    }
+    const inFlight = plugin.syncState.pendingNoteSendSnapshots.get(normalizedPath);
+    if (inFlight) {
+      // An overlapping live write already owns the ACK. Keep the page retryable.
+      if (inFlight.context !== data.context || inFlight.hash !== contentHash) {
+        inFlight.dirty = true;
+        plugin.noteSyncTasks.failed++;
+        plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
+      }
+      return;
+    }
     slotAcquired = true;
 
     // 登记 NeedPush 驱动的上传状态，便于 ACK 到达时区分同步轮次与用户 live-edit
@@ -463,6 +479,7 @@ export const receiveNoteUpload = async function (data: ReceivePathMessage, plugi
       hash: contentHash,
       mtime: sendMtime,
       size: sendSize,
+      context: data.context,
     });
 
     const pushContext = (data as ReceivePathMessage & { context?: string }).context || plugin.syncState.activeSyncContext || undefined;
@@ -474,7 +491,7 @@ export const receiveNoteUpload = async function (data: ReceivePathMessage, plugi
       plugin.syncState.pendingNotePushPageIndex.delete(normalizedPath);
       plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
       plugin.noteSyncTasks.failed++;
-      plugin.recordSyncCompleted('note', data.pageIndex);
+      plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
       dump(`Note upload failed to send: ${normalizedPath}`);
       return;
     }
@@ -489,7 +506,7 @@ export const receiveNoteUpload = async function (data: ReceivePathMessage, plugi
     plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
     SyncLogManager.getInstance().addLog('send', 'NoteModify', e instanceof Error ? e.message : String(e), 'error', normalizedPath);
     plugin.noteSyncTasks.failed++;
-    plugin.recordSyncCompleted('note', data.pageIndex);
+    plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
   }
 };
 
@@ -501,7 +518,7 @@ export const receiveNoteSyncMtime = async function (data: ReceiveMtimeMessage & 
   const normalizedPath = normalizePath(data.path);
   if (isPathExcluded(normalizedPath, plugin)) {
     plugin.concurrencyLimiter.releaseSlot(normalizedPath);
-    plugin.recordSyncCompleted('note', data.pageIndex);
+    plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
     return;
   }
   dump(`Receive note sync mtime:`, normalizedPath, data.mtime);
@@ -510,6 +527,14 @@ export const receiveNoteSyncMtime = async function (data: ReceiveMtimeMessage & 
     await plugin.lockManager.withLock(normalizedPath, async () => {
       const file = plugin.app.vault.getFileByPath(normalizedPath);
       if (file) {
+        const snapshot = plugin.syncState.pendingNoteSendSnapshots.get(normalizedPath);
+        if (!data.context && data.pageIndex === undefined) snapshot?.onAccepted?.();
+        if (snapshot && (snapshot.dirty || file.stat.mtime !== snapshot.mtime || file.stat.size !== snapshot.size)) {
+          plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
+          plugin.fileHashManager.setFileHash(normalizedPath, snapshot.hash, -1, snapshot.size);
+          void noteModify(file, plugin, false);
+          return;
+        }
         const content: string = await plugin.app.vault.read(file);
         plugin.addIgnoredFile(normalizedPath);
         try {
@@ -529,7 +554,6 @@ export const receiveNoteSyncMtime = async function (data: ReceiveMtimeMessage & 
             }
           }
           plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
-          advanceLastNoteSyncTime(plugin, data.lastTime);
         } finally {
           window.setTimeout(() => {
             plugin.removeIgnoredFile(normalizedPath);
@@ -569,7 +593,7 @@ export const receiveNoteSyncDelete = async function (data: ReceiveMessage, plugi
   if (plugin.settings.syncEnabled == false) return;
   const normalizedPath = normalizePath(data.path);
   if (isPathExcluded(normalizedPath, plugin)) {
-    plugin.recordSyncCompleted('note', data.pageIndex);
+    plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
     return;
   }
   dump(`Receive note delete:`, normalizedPath, data.mtime, data.pathHash);
@@ -616,7 +640,6 @@ export const receiveNoteSyncDelete = async function (data: ReceiveMessage, plugi
           plugin.pendingNoteModifies.delete(normalizedPath);
           plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
           plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
-          advanceLastNoteSyncTime(plugin, data.lastTime);
         } finally {
           // 延时 500ms 清理拦截集合，确保本地事件已被处理
           window.setTimeout(() => {
@@ -630,7 +653,6 @@ export const receiveNoteSyncDelete = async function (data: ReceiveMessage, plugi
         plugin.pendingNoteModifies.delete(normalizedPath);
         plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
         plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
-        advanceLastNoteSyncTime(plugin, data.lastTime);
       }
     }, { maxRetries: 5, retryInterval: 100 });
   } catch (e) {
@@ -638,7 +660,7 @@ export const receiveNoteSyncDelete = async function (data: ReceiveMessage, plugi
     SyncLogManager.getInstance().addLog('receive', 'NoteDelete', e instanceof Error ? e.message : String(e), 'error', normalizedPath);
     plugin.noteSyncTasks.failed++;
   } finally {
-    plugin.recordSyncCompleted('note', data.pageIndex);
+    plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
   }
 };
 
@@ -656,30 +678,24 @@ export const receiveNoteSyncEnd = async function (data: unknown, plugin: FastSyn
   plugin.noteSyncTasks.needSyncMtime = syncData.needSyncMtimeCount || 0;
   plugin.noteSyncTasks.needDelete = syncData.needDeleteCount || 0;
 
-  const totalTasks = plugin.noteSyncTasks.needUpload + plugin.noteSyncTasks.needModify + plugin.noteSyncTasks.needSyncMtime + plugin.noteSyncTasks.needDelete;
-  // 仅当本轮无待执行任务时立即推进 lastNoteSyncTime；有任务时由 checkSyncCompletion 在无失败完成后统一推进
-  if (totalTasks === 0 && syncData.lastTime) {
-    advanceLastNoteSyncTime(plugin, syncData.lastTime);
-  }
   plugin.syncTypeCompleteCount++;
 };
 
 /**
  * 接收服务端笔记重命名通知
  */
-export const receiveNoteSyncRename = async function (data: { path: string, oldPath: string, contentHash: string, mtime?: number, ctime?: number, lastTime?: number, pathHash?: string, pageIndex?: number }, plugin: FastSync) {
+export const receiveNoteSyncRename = async function (data: { path: string, oldPath: string, contentHash: string, mtime?: number, ctime?: number, lastTime?: number, pathHash?: string, pageIndex?: number; context?: string }, plugin: FastSync) {
   if (plugin.settings.syncEnabled == false) return;
   const normalizedOldPath = normalizePath(data.oldPath);
   const normalizedNewPath = normalizePath(data.path);
   if (isPathExcluded(normalizedNewPath, plugin) || isPathExcluded(normalizedOldPath, plugin)) {
-    plugin.recordSyncCompleted('note', data.pageIndex);
+    plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
     return;
   }
 
   if (normalizedOldPath === normalizedNewPath) {
     dump(`Receive note rename skipped (same path): ${normalizedNewPath}`);
-    advanceLastNoteSyncTime(plugin, data.lastTime);
-    plugin.recordSyncCompleted('note', data.pageIndex);
+    plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
     return;
   }
 
@@ -751,7 +767,6 @@ export const receiveNoteSyncRename = async function (data: { path: string, oldPa
             renamedFile instanceof TFile ? renamedFile.stat.size : 0
           );
 
-          advanceLastNoteSyncTime(plugin, data.lastTime);
         } finally {
           window.setTimeout(() => {
             plugin.removeIgnoredFile(normalizedNewPath);
@@ -769,7 +784,6 @@ export const receiveNoteSyncRename = async function (data: { path: string, oldPa
             dump(`Target file already exists and matches hash, skipping rename: ${normalizedNewPath}`);
             plugin.fileHashManager.removeFileHash(normalizedOldPath);
             plugin.fileHashManager.setFileHash(normalizedNewPath, data.contentHash, targetFile.stat.mtime, targetFile.stat.size);
-            advanceLastNoteSyncTime(plugin, data.lastTime);
             return;
           }
         }
@@ -792,11 +806,11 @@ export const receiveNoteSyncRename = async function (data: { path: string, oldPa
     }
     plugin.noteSyncTasks.failed++;
   } finally {
-    plugin.recordSyncCompleted('note', data.pageIndex);
+    plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
   }
 };
 
-// 收到 NoteModifyAck，将 pending hash 转移到正式 hashManager 并更新 lastNoteSyncTime
+// 收到 NoteModifyAck，将 pending hash 转移到正式 hashManager
 export const receiveNoteModifyAck = function (data: { lastTime?: number; path?: string }, plugin: FastSync) {
   const normalizedPath = data.path ? normalizePath(data.path) : "";
 
@@ -812,14 +826,15 @@ export const receiveNoteModifyAck = function (data: { lastTime?: number; path?: 
 
   let needSameMsVerifyExpectedHash: string | null = null;
   if (normalizedPath) {
-    const contentHash = plugin.pendingNoteModifies.get(normalizedPath);
     const snapshot = plugin.syncState.pendingNoteSendSnapshots.get(normalizedPath);
+    const contentHash = snapshot?.hash;
+    snapshot?.onAccepted?.();
     plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
 
     if (contentHash !== undefined) {
       const file = plugin.app.vault.getFileByPath(normalizedPath);
       // Issue #304: 比对发送前快照与当前文件 mtime/size，防止在途期间二次编辑被 v1 的 ACK 掩盖
-      const matchesSnapshot = !snapshot || (file !== null && file.stat.mtime === snapshot.mtime && file.stat.size === snapshot.size);
+      const matchesSnapshot = !snapshot || (!snapshot.dirty && file !== null && file.stat.mtime === snapshot.mtime && file.stat.size === snapshot.size);
       if (matchesSnapshot) {
         plugin.fileHashManager.setFileHash(normalizedPath, contentHash, file?.stat.mtime || 0, file?.stat.size || 0);
         plugin.pendingNoteModifies.delete(normalizedPath);
@@ -831,7 +846,7 @@ export const receiveNoteModifyAck = function (data: { lastTime?: number; path?: 
         }
       } else {
         // 文件在上传在途期间又被编辑：将 syncHashMap 推进到 v1（作为 v2 的 baseHash），保留 v1 快照时间戳使 v2 不命中缓存，并重触发 noteModify 上传 v2
-        plugin.fileHashManager.setFileHash(normalizedPath, contentHash, snapshot.mtime, snapshot.size);
+        plugin.fileHashManager.setFileHash(normalizedPath, contentHash, snapshot.dirty ? -1 : snapshot.mtime, snapshot.size);
         dump(`[FastSync] Note edited while v1 upload was in-flight, re-queueing v2 upload: ${normalizedPath}`);
         if (file instanceof TFile) {
           void noteModify(file, plugin, false);
@@ -842,7 +857,6 @@ export const receiveNoteModifyAck = function (data: { lastTime?: number; path?: 
     }
   }
 
-  advanceLastNoteSyncTime(plugin, data.lastTime);
 
   if (normalizedPath) {
     plugin.concurrencyLimiter.releaseSlot(normalizedPath);
@@ -891,7 +905,6 @@ export const receiveNoteRenameAck = function (data: { lastTime?: number; path?: 
     const file = plugin.app.vault.getFileByPath(normalizePath(pending.newPath));
     plugin.fileHashManager.setFileHash(pending.newPath, pending.contentHash, file?.stat.mtime || 0, file?.stat.size || 0);
   }
-  advanceLastNoteSyncTime(plugin, data.lastTime);
   plugin.concurrencyLimiter.releaseSlot(normalizedPath || undefined, "note");
 };
 
@@ -905,5 +918,4 @@ export const receiveNoteDeleteAck = function (data: { lastTime?: number; path?: 
   if (normalizedPath) {
     plugin.concurrencyLimiter.releaseSlot(normalizedPath);
   }
-  advanceLastNoteSyncTime(plugin, data.lastTime);
 };

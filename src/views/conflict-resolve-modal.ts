@@ -40,7 +40,8 @@ export class ConflictResolveModal extends Modal {
     localContent: string,
     serverContent: string,
     baseContent: string,
-    serverHash: string
+    serverHash: string,
+    private readonly conflictScope: number
   ) {
     super(app);
     this.plugin = plugin;
@@ -352,6 +353,7 @@ export class ConflictResolveModal extends Modal {
 
         const lockResult = await resolveConflictWithContent(this.plugin, {
           path: filePath,
+          scope: this.conflictScope,
           file: this.file,
           localContent: this.localContent,
           serverContent: this.serverContent,

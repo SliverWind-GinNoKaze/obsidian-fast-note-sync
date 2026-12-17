@@ -14,6 +14,16 @@ export interface SyncTaskStats {
   failed: number;       // 其中处理失败的数量，仅用于统计展示，不参与完成判定 / Subset that failed; stats-only, does not affect completion detection
 }
 
+interface UploadSnapshot {
+  sessionId?: string;
+  hash: string;
+  mtime: number;
+  size: number;
+  dirty?: boolean;
+  onAccepted?: () => void;
+  context?: string;
+}
+
 /**
  * Centralised container for all runtime sync-session state.
  * Eliminates the need to scatter 30+ fields across the FastSync plugin class.
@@ -74,8 +84,9 @@ export class SyncState {
   public pendingFilePushPaths: Set<string> = new Set();
   public pendingConfigPushPaths: Set<string> = new Set();
   /** 发送 NoteModify 前捕获的本地文件快照，用于 NoteModifyAck 时检测在途编辑（Issue #304） */
-  public pendingNoteSendSnapshots: Map<string, { hash: string; mtime: number; size: number }> = new Map();
-  /** 当 SyncEnd 仍有待处理任务（trueTotal > 0）时暂存各类型时间戳，待该类型无失败完成后再推进 last*SyncTime */
+  public pendingNoteSendSnapshots = new Map<string, UploadSnapshot>();
+  public pendingFileSendSnapshots = new Map<string, UploadSnapshot>();
+  /** SyncEnd 暂存各类型时间戳，待该类型无失败完成后再推进 last*SyncTime */
   public pendingSyncEndTimestamps: Partial<Record<"note" | "file" | "folder" | "setting", number>> = {};
 
   // ─── Sync-session control flags ──────────────────────────────────────────────
@@ -263,7 +274,10 @@ export class SyncState {
     this.configSyncEnd = false;
     this.folderSyncEnd = false;
     this.offlineGuardSkippedThisRound = false;
-    this.pendingNoteSendSnapshots.clear();
+    // A live edit may still be in flight when an inventory starts or finishes.
+    for (const snapshots of [this.pendingNoteSendSnapshots, this.pendingFileSendSnapshots]) {
+      for (const [path, snapshot] of snapshots) if (snapshot.context) snapshots.delete(path);
+    }
     this.pendingSyncEndTimestamps = {};
     this.pendingNotePushPaths.clear();
     this.pendingFilePushPaths.clear();

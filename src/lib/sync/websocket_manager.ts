@@ -1,9 +1,9 @@
 import { moment, Platform, normalizePath } from "obsidian";
 
 import { handleFileChunkDownload, BINARY_PREFIX_FILE_SYNC, clearUploadQueue, receiveFileUploadSessionNotFound, resetFileDownloadSessions } from "./operator_file";
-import { dump, addRandomParam, showSyncNotice, safeStringify, getPluginDir, hashContent } from "../utils/helpers";
+import { dump, addRandomParam, showSyncNotice, safeStringify, conflictDirectory, conflictScope, ensureConflictDirectory, conflictBackupStem } from "../utils/helpers";
 import { enSendDTOToProtobuf, deReceivePacket } from "../../pb/protobuf_mapper";
-import { handleSync, receiveOperators, startupSync, startupFullSync, startupInventorySync, settleAllBatchSendSessionsOnClose } from "./operator";
+import { cancelSync, handleSync, receiveOperators, startupSync, startupFullSync, startupInventorySync, settleAllBatchSendSessionsOnClose } from "./operator";
 import { SyncLogManager } from "./sync_log_manager";
 import * as WSAction from "./websocket_action";
 import { WebSocketClient } from "./websocket_client";
@@ -266,6 +266,7 @@ export class WebSocketManager {
     this.plugin.syncState.pendingFilePushPageIndex.clear();
     this.plugin.syncState.pendingConfigPushPageIndex.clear();
     this.plugin.syncState.pendingNoteSendSnapshots.clear();
+    this.plugin.syncState.pendingFileSendSnapshots.clear();
     this.plugin.syncPageStateMap.clear();
     if (this.plugin.syncState.progressCheckIntervalId !== null) {
       window.clearInterval(this.plugin.syncState.progressCheckIntervalId);
@@ -497,6 +498,15 @@ export class WebSocketManager {
     }
 
     if (data.code <= 0 || data.code >= 300) {
+      // A failed inventory or page has no successful SyncEnd to wait for.
+      // Stop only this round. Keep the local changes and previous checkpoints.
+      if (incomingContext && /^(Note|File|Folder|Setting)Sync(Page|PageAck)?$/.test(msgAction)) {
+        cancelSync(this.plugin, true, true);
+        this.plugin.updateStatusBar($("ui.status.failed"));
+        SyncLogManager.getInstance().addLog("receive", msgAction, normalizeNoticeValue(data.message), "error");
+        showSyncNotice($("ui.status.failed") + " · " + normalizeNoticeValue(data.message), 10000);
+        return;
+      }
       this.handleErrorMessage(msgAction, data);
       return;
     }
@@ -511,14 +521,16 @@ export class WebSocketManager {
 
       const direction = this.plugin.syncState.direction;
       const path = (data.data as {path?:string} | undefined)?.path;
+      const kind = msgAction.startsWith("Note") ? "note" : msgAction.startsWith("File") ? "file" :
+        msgAction.startsWith("Folder") ? "folder" : "setting";
+      if (incomingContext && pageIndex !== undefined && path &&
+          !this.plugin.progressTracker.claimPageItem(kind, pageIndex, msgAction, path)) return;
       const outsideMirror = direction && path && (!this.plugin.syncState.mirror?.allowed.has(path)) &&
         /^(NoteSyncModify|NoteSyncMtime|FileSyncUpdate|FileSyncMtime|FolderSyncModify|NoteSyncNeedPush|FileUpload)$/.test(msgAction) &&
         this.plugin.syncState.activeSyncContext?.startsWith("mirror-v1-");
       if (direction && (outsideMirror || skipDirectionalAction(direction, msgAction))) {
         // Skipped page entries still count towards the ACK watermark. Live broadcasts do not.
         if (incomingContext || pageIndex !== undefined) {
-          const kind = msgAction.startsWith("Note") ? "note" : msgAction.startsWith("File") ? "file" :
-            msgAction.startsWith("Folder") ? "folder" : "setting";
           this.plugin.recordSyncCompleted(kind, pageIndex);
         }
         return;
@@ -666,6 +678,7 @@ export class WebSocketManager {
     }
 
     if (msgAction.startsWith("File")) {
+      this.plugin.syncState.pendingFileSendSnapshots.delete(normalizedPath);
       this.plugin.concurrencyLimiter.releaseSlot(normalizedPath);
       this.plugin.concurrencyLimiter.releaseSlot(`download_${normalizedPath}`);
       if (rawPathStr && rawPathStr !== normalizedPath) {
@@ -852,6 +865,7 @@ export class WebSocketManager {
         path !== "" && hasServerContent && serverHash !== "") {
 
       const conflictData = {
+        scope: conflictScope(this.plugin),
         serverContent,
         baseContent: baseContent || "",
         serverHash,
@@ -870,16 +884,13 @@ export class WebSocketManager {
       // 写入 Base、Remote 和 Meta 物理冲突文件到 conflict-notes (位于插件目录下，文件名附加路径哈希以防碰撞)
       try {
         const adapter = this.plugin.app.vault.adapter;
-        const conflictDir = `${getPluginDir(this.plugin)}/conflict-notes`;
-        if (!(await adapter.exists(conflictDir))) {
-          await adapter.mkdir(conflictDir);
-        }
+        const conflictDir = conflictDirectory(this.plugin);
+        await ensureConflictDirectory(this.plugin, conflictDir);
 
-        const safeName = path.replace(/\.md$/, "").replace(/[/\\]/g, "_");
-        const pathHash = hashContent(path);
-        const baseBackupPath = `${conflictDir}/${safeName}_${pathHash}.base.md`;
-        const remoteBackupPath = `${conflictDir}/${safeName}_${pathHash}.remote.md`;
-        const metaBackupPath = `${conflictDir}/${safeName}_${pathHash}.meta.json`;
+        const stem = conflictBackupStem(path);
+        const baseBackupPath = `${conflictDir}/${stem}.base.md`;
+        const remoteBackupPath = `${conflictDir}/${stem}.remote.md`;
+        const metaBackupPath = `${conflictDir}/${stem}.meta.json`;
 
         await adapter.write(baseBackupPath, baseContent);
         await adapter.write(remoteBackupPath, serverContent);
@@ -892,6 +903,7 @@ export class WebSocketManager {
         dump("Failed to create conflict-notes backup files:", e);
       }
 
+      if (conflictData.scope !== conflictScope(this.plugin)) return;
       this.plugin.syncState.conflictedPaths.add(path);
       this.plugin.syncState.newConflictedPathsThisRound.add(path);
       this.plugin.localStorageManager.setConflictedPaths(this.plugin.syncState.conflictedPaths);

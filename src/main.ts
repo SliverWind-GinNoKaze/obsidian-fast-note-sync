@@ -27,6 +27,7 @@ import { handleSync, cancelSync } from "./lib/sync/operator";
 import { cleanupConfigReloadTimer } from "./lib/sync/operator_config";
 import { HttpApiService } from "./lib/api/http_api_service";
 import { SyncState } from "./lib/sync/sync_state";
+import { resetRemoteSyncState } from "./lib/settings/vault_name";
 import { RuntimeConfig } from "./lib/sync/runtime_config";
 import { $ } from "./i18n/lang";
 import {
@@ -132,7 +133,10 @@ export default class FastSync extends Plugin {
    * it's attributed to that download page (multi-page-in-flight case, drives the ack watermark);
    * undefined falls back to progressTracker's legacy path (single-page global count), unchanged.
    */
-  recordSyncCompleted(type: "note" | "file" | "setting" | "folder", pageIndex?: number): void {
+  recordSyncCompleted(type: "note" | "file" | "setting" | "folder", pageIndex?: number, context?: string): void {
+    // A live broadcast has no page or context. It must never finish an unrelated page.
+    // ACK handlers that already matched a pending upload omit the third argument.
+    if (context !== undefined && (!context ? pageIndex === undefined : context !== this.syncState.activeSyncContext)) return;
     this.syncState.pendingCompletionPageIndex = pageIndex;
     const tasks = type === "note" ? this.noteSyncTasks : type === "file" ? this.fileSyncTasks : type === "setting" ? this.configSyncTasks : this.folderSyncTasks;
     tasks.completed++;
@@ -500,7 +504,7 @@ export default class FastSync extends Plugin {
                 const nextApi = (data.pushApi || "").trim().replace(/\/+$/, "");
                 const nextToken = (data.pushApiToken || "").trim();
                 const nextVault = data?.pushVault ? data.pushVault.trim() : this.settings.vault;
-                const endpointChanged = nextApi !== currentApi || nextVault !== this.settings.vault;
+                const endpointChanged = nextApi !== currentApi || nextVault !== this.settings.vault || (!!nextToken && nextToken !== currentToken);
 
                 // 切换目标服务器或库时，禁止沿用旧服务器的 token，并清理旧库哈希快照防跨库误删
                 // Never carry over an old server's token across host switches, and clear stale sync baselines
@@ -516,18 +520,7 @@ export default class FastSync extends Plugin {
                 }
 
                 this.wsSettingChange = true;
-                this.localStorageManager.clearSyncTime();
-                if (endpointChanged) {
-                  this.fileHashManager?.clearAll();
-                  this.configHashManager?.clearAll();
-                  this.folderSnapshotManager?.clearAll();
-                  this.pendingNoteModifies.clear();
-                  this.pendingUploadHashes.clear();
-                  this.pendingConfigModifies.clear();
-                  this.localStorageManager.clearPending("pendingNoteModifies");
-                  this.localStorageManager.clearPending("pendingUploadHashes");
-                  this.localStorageManager.clearPending("pendingConfigModifies");
-                }
+                if (endpointChanged) resetRemoteSyncState(this);
                 await this.saveSettings();
                 showSyncNotice($("ui.status.config_imported"), 5000);
                 this.reloadServices(true, "api");

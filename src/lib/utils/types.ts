@@ -55,6 +55,7 @@ export interface SyncMessage {
 }
 
 export interface ReceiveFileSyncUpdateMessage {
+    context?: string;
     path: string;
     vault: string;
     pathHash: string;
@@ -68,6 +69,7 @@ export interface ReceiveFileSyncUpdateMessage {
 }
 
 export interface FileUploadMessage {
+    context?: string;
     path: string;
     pathHash: string;
     ctime: number;
@@ -90,6 +92,7 @@ export interface FileSyncChunkDownloadMessage {
 }
 
 export interface FileDownloadSession {
+    context?: string;
     path: string;
     contentHash?: string;
     ctime: number;
@@ -107,6 +110,7 @@ export interface FileDownloadSession {
 }
 
 export interface ReceiveMtimeMessage {
+    context?: string;
     path: string;
     ctime: number;
     mtime: number;
@@ -116,6 +120,7 @@ export interface ReceiveMtimeMessage {
 }
 
 export interface ReceivePathMessage {
+    context?: string;
     path: string;
     lastTime?: number;
     /** 所属下载页（0-based），见 ReceiveMessage.pageIndex 注释 / owning download page, see ReceiveMessage.pageIndex */
@@ -167,6 +172,7 @@ export interface FolderSyncRequest {
 }
 
 export interface FolderSyncRenameMessage {
+    context?: string;
     path: string;
     pathHash: string;
     ctime: number;

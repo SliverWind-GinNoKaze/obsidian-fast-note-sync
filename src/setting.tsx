@@ -14,7 +14,7 @@ import { AppWithInternal } from "./lib/utils/types";
 import { RuleEditor } from "./views/rule-editor";
 import { $ } from "./i18n/lang";
 import FastSync from "./main";
-import { updateVaultName } from "./lib/settings/vault_name";
+import { updateVaultName, resetRemoteSyncState } from "./lib/settings/vault_name";
 import { FLOATING_ACTIONS, isFloatingActionId } from "./lib/ui/floating_actions";
 
 
@@ -252,6 +252,8 @@ export class SettingTab extends PluginSettingTab {
   }
 
   private scheduleRemoteSave(setItem: string): void {
+    // Stop sending to the previous destination during the debounce interval.
+    if (this.remoteSaveTimer === null) this.plugin.websocket?.unRegister()
     // 若待保存队列已包含 "api"，保留 "api" 以确保 runApi 同步刷新
     if (this.pendingRemoteSaveType !== "api") {
       this.pendingRemoteSaveType = setItem
@@ -263,7 +265,7 @@ export class SettingTab extends PluginSettingTab {
       this.remoteSaveTimer = null
       const saveType = this.pendingRemoteSaveType ?? ""
       this.pendingRemoteSaveType = null
-      this.plugin.localStorageManager.clearSyncTime()
+      resetRemoteSyncState(this.plugin)
       void this.plugin.saveAndReloadServices(saveType)
     }, 500)
   }
@@ -274,7 +276,7 @@ export class SettingTab extends PluginSettingTab {
       this.remoteSaveTimer = null
       const saveType = this.pendingRemoteSaveType ?? ""
       this.pendingRemoteSaveType = null
-      this.plugin.localStorageManager.clearSyncTime()
+      resetRemoteSyncState(this.plugin)
       void this.plugin.saveAndReloadServices(saveType)
     }
   }

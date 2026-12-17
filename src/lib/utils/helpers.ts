@@ -568,6 +568,39 @@ export const hashContent = function (content: string): string {
   return String(hash)
 }
 
+export function conflictScope(plugin: FastSync): number {
+  const scope = Number(plugin.localStorageManager.getMetadata("conflictScopeTime"))
+  return Number.isSafeInteger(scope) && scope > 0 ? scope : 0
+}
+
+// Keep legacy files readable until the first remote/account switch.
+export function conflictDirectory(plugin: FastSync): string {
+  const scope = conflictScope(plugin)
+  const root = getPluginDir(plugin) + "/conflict-notes"
+  return scope ? root + "/" + scope : root
+}
+
+export async function ensureConflictDirectory(plugin: FastSync, directory: string): Promise<void> {
+  const adapter = plugin.app.vault.adapter
+  const root = getPluginDir(plugin) + "/conflict-notes"
+  for (const path of new Set([root, directory])) {
+    if (!await adapter.exists(path)) {
+      try {
+        await adapter.mkdir(path)
+      } catch (error) {
+        if (!await adapter.exists(path)) throw error
+      }
+    }
+  }
+}
+
+/** Shared by conflict writers, the resolver and orphan cleanup. */
+export function conflictBackupStem(path: string): string {
+  const normalized = normalizePath(path)
+  const name = normalized.replace(/\.md$/, "").replace(/[/\\]/g, "_")
+  return name + "_" + hashContent(normalized)
+}
+
 /**
  * 对字符串内容进行异步哈希 (支持大字符串分段处理，防止 UI 挂起)
  * Async version of hashContent that yields the thread for large strings
@@ -609,7 +642,7 @@ function computeMidSliceStart(size: number): number {
  * 对于超过 10MB 的数据，仅计算前 5MB、中间 5MB (以文件中点为中心) 和后 5MB 的哈希值。
  * 分段计算并适时让出主线程，防止大文件导致 UI 卡顿 (Processed in chunks to yield main thread)
  */
-export const hashArrayBuffer = async function (buffer: ArrayBuffer): Promise<string> {
+export const hashArrayBuffer = async function (buffer: ArrayBuffer, expectedHash?: string): Promise<string> {
   const size = buffer.byteLength
   let view: Uint8Array | null
 
@@ -632,7 +665,20 @@ export const hashArrayBuffer = async function (buffer: ArrayBuffer): Promise<str
     view.set(fullView.subarray(tailStart, size), FILE_HASH_SLICE_SIZE * 2)
   }
 
-  return await computeRollingHash(view)
+  return await computeAttachmentHash(view, expectedHash)
+}
+
+// Older API/MCP uploads stored a head + tail hash. Only use it while verifying
+// an existing, same-size object. Scanning and new uploads always use three slices.
+async function computeAttachmentHash(view: Uint8Array, expectedHash?: string): Promise<string> {
+  const hash = await computeRollingHash(view)
+  if (expectedHash && hash !== expectedHash && view.length === FILE_HASH_SLICE_SIZE * 3) {
+    // This is our private three-slice copy, never the input file.
+    view.copyWithin(FILE_HASH_SLICE_SIZE, FILE_HASH_SLICE_SIZE * 2)
+    const legacyHash = await computeRollingHash(view.subarray(0, FILE_HASH_SLICE_SIZE * 2))
+    if (legacyHash === expectedHash) return legacyHash
+  }
+  return hash
 }
 
 /**
@@ -654,10 +700,7 @@ async function readRange(app: App, path: string, offset: number, length: number)
 
     if (response.status === 206) {
       const buffer = await response.arrayBuffer()
-      // 若返回的字节数超出预期长度，截取到预期长度以保持一致性
-      if (buffer.byteLength > length) {
-        return buffer.slice(0, length)
-      }
+      if (buffer.byteLength !== length) throw new Error("Unexpected Range response length")
       return buffer
     }
     // 200 表示服务端/WebView 忽略了 Range 请求并返回了全量文件；主动抛错让调用方回退单次 readBinary，避免 3 倍全量读取导致 OOM 与哈希错误
@@ -676,7 +719,7 @@ async function readRange(app: App, path: string, offset: number, length: number)
  * 直接通过文件路径计算哈希 (优化：大文件仅读取头/中/尾，避免 OOM)
  * Calculate hash directly from file path (Optimization: read only head/tail for large files to avoid OOM)
  */
-export const hashFileAsync = async function (app: App, path: string): Promise<string> {
+export const hashFileAsync = async function (app: App, path: string, expectedHash?: string): Promise<string> {
   const stat = await app.vault.adapter.stat(path)
   if (!stat) return "0"
 
@@ -728,7 +771,7 @@ export const hashFileAsync = async function (app: App, path: string): Promise<st
     }
   }
 
-  const hash = await computeRollingHash(view)
+  const hash = await computeAttachmentHash(view, expectedHash)
   dump(`[HashFile] [Calc] path=${path} size=${formatFileSize(size)} hash=${hash}`)
   return hash
 }

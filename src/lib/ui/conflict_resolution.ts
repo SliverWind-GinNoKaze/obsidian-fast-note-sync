@@ -1,9 +1,10 @@
 import { normalizePath, type TFile } from "obsidian";
 import type FastSync from "../../main";
-import { getPluginDir, hashContent, hashContentAsync } from "../utils/helpers";
+import { conflictDirectory, conflictScope, conflictBackupStem, hashContent, hashContentAsync } from "../utils/helpers";
 import { SyncLogManager } from "../sync/sync_log_manager";
 
 export interface ConflictData {
+  scope: number;
   path: string;
   file: TFile;
   localContent: string;
@@ -16,6 +17,7 @@ export type ConflictResolveOutcome = "sent" | "offline" | "locked";
 export type ConflictBatchMode = "local" | "remote" | "larger" | "smaller";
 
 interface SyncLogItem {
+  vault?: string;
   path?: string;
   action?: string;
   message?: string;
@@ -24,19 +26,19 @@ interface SyncLogItem {
 /** Load local/remote/base content and server hash for a conflicted note. */
 export async function loadConflictData(plugin: FastSync, path: string): Promise<ConflictData | null> {
   const normalizedPath = normalizePath(path);
+  const scope = conflictScope(plugin);
   const file = plugin.app.vault.getFileByPath(normalizedPath);
   if (!file) return null;
 
   const adapter = plugin.app.vault.adapter;
-  const safeName = normalizedPath.replace(/\.md$/, "").replace(/[/\\]/g, "_");
-  const pathHash = hashContent(normalizedPath);
-  const conflictDir = `${getPluginDir(plugin)}/conflict-notes`;
-  const baseBackupPath = `${conflictDir}/${safeName}_${pathHash}.base.md`;
-  const remoteBackupPath = `${conflictDir}/${safeName}_${pathHash}.remote.md`;
-  const metaBackupPath = `${conflictDir}/${safeName}_${pathHash}.meta.json`;
+  const stem = conflictBackupStem(normalizedPath);
+  const conflictDir = conflictDirectory(plugin);
+  const baseBackupPath = `${conflictDir}/${stem}.base.md`;
+  const remoteBackupPath = `${conflictDir}/${stem}.remote.md`;
+  const metaBackupPath = `${conflictDir}/${stem}.meta.json`;
 
-  let baseContent = "";
-  let serverContent = "";
+  let baseContent: string | undefined;
+  let serverContent: string | undefined;
   let serverHash = "";
   if (await adapter.exists(baseBackupPath)) {
     baseContent = await adapter.read(baseBackupPath);
@@ -62,11 +64,12 @@ export async function loadConflictData(plugin: FastSync, path: string): Promise<
 
   const logs = SyncLogManager.getInstance().getLogs();
   const targetLog = (logs as SyncLogItem[]).find(
-    (log) => log.path && normalizePath(log.path) === normalizedPath && log.action === "NoteManualMergeConflict"
+    (log) => (!log.vault || log.vault === plugin.settings.vault) && log.path && normalizePath(log.path) === normalizedPath && log.action === "NoteManualMergeConflict"
   );
   if (targetLog && targetLog.message) {
     try {
       const conflictData = JSON.parse(targetLog.message) as Record<string, unknown>;
+      if ((conflictData.scope ?? 0) !== scope) throw new Error("Different remote");
       if (!serverHash) {
         if (typeof conflictData.serverHash === "string") {
           serverHash = conflictData.serverHash;
@@ -74,10 +77,10 @@ export async function loadConflictData(plugin: FastSync, path: string): Promise<
           serverHash = String(conflictData.serverHash);
         }
       }
-      if (!serverContent && typeof conflictData.serverContent === "string") {
+      if (serverContent === undefined && typeof conflictData.serverContent === "string") {
         serverContent = conflictData.serverContent;
       }
-      if (!baseContent && typeof conflictData.baseContent === "string") {
+      if (baseContent === undefined && typeof conflictData.baseContent === "string") {
         baseContent = conflictData.baseContent;
       }
     } catch {
@@ -85,7 +88,12 @@ export async function loadConflictData(plugin: FastSync, path: string): Promise<
     }
   }
 
-  return { path: normalizedPath, file, localContent, serverContent, baseContent, serverHash };
+  // Missing backup data must never be treated as an intentionally empty note.
+  if (serverContent === undefined || !serverHash || await hashContentAsync(serverContent) !== serverHash) {
+    throw new Error("Missing or inconsistent conflict snapshot: " + normalizedPath);
+  }
+  if (scope !== conflictScope(plugin)) throw new Error("Remote changed");
+  return { scope, path: normalizedPath, file, localContent, serverContent, baseContent: baseContent ?? "", serverHash };
 }
 
 /** Pick the final content for a conflicted note according to the batch scheme. */
@@ -105,13 +113,11 @@ export async function cleanupConflictBackups(plugin: FastSync, path: string): Pr
   try {
     const adapter = plugin.app.vault.adapter;
     const normalizedPath = normalizePath(path);
-    const filePath = normalizedPath;
-    const safeName = filePath.replace(/\.md$/, "").replace(/[/\\]/g, "_");
-    const pathHash = hashContent(filePath);
-    const conflictDir = `${getPluginDir(plugin)}/conflict-notes`;
-    const baseBackupPath = `${conflictDir}/${safeName}_${pathHash}.base.md`;
-    const remoteBackupPath = `${conflictDir}/${safeName}_${pathHash}.remote.md`;
-    const metaBackupPath = `${conflictDir}/${safeName}_${pathHash}.meta.json`;
+    const stem = conflictBackupStem(normalizedPath);
+    const conflictDir = conflictDirectory(plugin);
+    const baseBackupPath = `${conflictDir}/${stem}.base.md`;
+    const remoteBackupPath = `${conflictDir}/${stem}.remote.md`;
+    const metaBackupPath = `${conflictDir}/${stem}.meta.json`;
 
     const deletePromises: Promise<void>[] = [];
     if (await adapter.exists(baseBackupPath)) {
@@ -129,7 +135,7 @@ export async function cleanupConflictBackups(plugin: FastSync, path: string): Pr
       const files = await adapter.list(conflictDir);
       if (files && files.files.length === 0 && files.folders.length === 0) {
         try {
-          await adapter.rmdir(conflictDir, true);
+          await adapter.rmdir(conflictDir, false);
         } catch {
           // Ignore EBUSY/locked folder error, keeping empty folder is harmless
         }
@@ -151,14 +157,28 @@ export async function resolveConflictWithContent(
 ): Promise<ConflictResolveOutcome> {
   const contentHash = await hashContentAsync(finalContent);
   const filePath = data.file.path;
+  const canResolve = () => plugin.settings.syncEnabled && !plugin.settings.readonlySyncEnabled &&
+    !plugin.syncState.direction && conflictScope(plugin) === data.scope &&
+    plugin.syncState.conflictedPaths.has(filePath) && data.path === filePath && data.file.path === filePath &&
+    !plugin.syncState.pendingNoteSendSnapshots.has(filePath);
+  if (!canResolve()) return "locked";
+  if (!plugin.websocket.isAuth) return "offline";
 
   const lockResult = await plugin.lockManager.withLock<ConflictResolveOutcome>(
     filePath,
     async () => {
-      plugin.addIgnoredFile(filePath);
+      if (!canResolve()) return "locked";
+      if (!await plugin.concurrencyLimiter.waitForSlot(filePath)) return "offline";
+      let sent = false;
+      let ignored = false;
       try {
+        if (await plugin.app.vault.read(data.file) !== data.localContent || !canResolve()) return "locked";
+        if (!plugin.websocket.isAuth) return "offline";
+        plugin.addIgnoredFile(filePath);
+        ignored = true;
         await plugin.app.vault.modify(data.file, finalContent);
 
+        if (!canResolve()) return "locked";
         const payload = {
           vault: plugin.settings.vault,
           path: filePath,
@@ -174,36 +194,29 @@ export async function resolveConflictWithContent(
         plugin.pendingNoteModifies.set(filePath, contentHash);
         plugin.localStorageManager.savePending("pendingNoteModifies", plugin.pendingNoteModifies);
 
-        const acquired = await plugin.concurrencyLimiter.waitForSlot(filePath);
-        if (!acquired) return "offline";
-
-        const sent = await plugin.websocket.SendMessage("NoteModify", payload);
-        if (!sent) {
-          plugin.concurrencyLimiter.releaseSlot(filePath);
-          return "offline";
-        }
-
-        return "sent";
+        // Keep all conflict data until this version is acknowledged.
+        plugin.syncState.pendingNoteSendSnapshots.set(filePath, {
+          hash: contentHash, mtime: data.file.stat.mtime, size: data.file.stat.size,
+          onAccepted: () => {
+            if (data.scope !== conflictScope(plugin)) return;
+            plugin.syncState.dropConflict(filePath,
+              () => plugin.localStorageManager.setConflictedPaths(plugin.syncState.conflictedPaths),
+              () => plugin.statusBarManager?.updateConflictBadge());
+            void cleanupConflictBackups(plugin, filePath);
+          },
+        });
+        sent = await plugin.websocket.SendMessage("NoteModify", payload);
+        return sent ? "sent" : "offline";
       } finally {
-        window.setTimeout(() => {
-          plugin.removeIgnoredFile(filePath);
-        }, 500);
+        if (!sent && data.scope === conflictScope(plugin)) {
+          if (ignored) plugin.syncState.pendingNoteSendSnapshots.delete(filePath);
+          plugin.concurrencyLimiter.releaseSlot(filePath);
+        }
+        if (ignored) window.setTimeout(() => plugin.removeIgnoredFile(filePath), 500);
       }
     },
     { maxRetries: 5, retryInterval: 50 }
   );
 
-  if (lockResult !== "sent") return lockResult ?? "locked";
-
-  plugin.syncState.dropConflict(
-    filePath,
-    () => plugin.localStorageManager.setConflictedPaths(plugin.syncState.conflictedPaths),
-    () => plugin.statusBarManager?.updateConflictBadge()
-  );
-  await cleanupConflictBackups(plugin, pathOf(data, filePath));
-  return "sent";
-}
-
-function pathOf(data: ConflictData, fallback: string): string {
-  return data.path || fallback;
+  return lockResult ?? "locked";
 }

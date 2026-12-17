@@ -211,7 +211,7 @@ export class FileHashManager {
           continue;
         }
 
-        if (file.extension !== "md" && isLargeBinarySyncRisk(file.stat.size, this.plugin)) {
+        if (file.extension.toLowerCase() !== "md" && isLargeBinarySyncRisk(file.stat.size, this.plugin)) {
           dump(`FileHashManager: skip large binary hash (${describeBinarySyncLimit(this.plugin)} limit): ${file.path}`, file.stat.size);
           processedFiles++;
           continue;
@@ -222,7 +222,7 @@ export class FileHashManager {
             let contentHash: string;
 
             // 根据文件类型选择不同的哈希计算方式
-            if (file.extension === "md") {
+            if (file.extension.toLowerCase() === "md") {
               // md 文件使用文本内容计算哈希
               let content: string | null = await this.plugin.app.vault.read(file);
               contentHash = await hashContentAsync(content);

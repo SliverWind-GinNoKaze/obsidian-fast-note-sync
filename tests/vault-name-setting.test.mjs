@@ -58,3 +58,38 @@ await updateVaultName(plugin, "New Vault");
 
 assert.equal(clearCount, 1);
 assert.equal(saveCount, 1);
+// Destination changes through account, host and clipboard use the same reset.
+{
+  const events = [];
+  const meta = { lastSyncSuccessTime: 100 };
+  const switched = {
+    ...plugin,
+    syncState: { conflictedPaths: new Set(["old.md"]), newConflictedPathsThisRound: new Set(["old.md"]) },
+    websocket: { unRegister: () => events.push("disconnect") },
+    eventManager: { clearPendingEvents: () => events.push("events") },
+    configManager: { clearPendingChanges: () => events.push("pending-config") },
+    fileHashManager: { clearAll: () => events.push("files") },
+    configHashManager: { clearAll: () => events.push("configs") },
+    folderSnapshotManager: { clearAll: () => events.push("folders") },
+    localStorageManager: {
+      getMetadata: key => meta[key],
+      setMetadata: (key, value) => meta[key] = value,
+      clearSyncTime: () => events.push("timestamps"),
+      clearPending: field => events.push(field),
+    },
+    pendingDeleteNotePaths: new Set(["old.md"]),
+    pendingUploadHashes: new Map([["old.bin", "hash"]]),
+  };
+  module.exports.resetRemoteSyncState(switched);
+  assert.equal(switched.syncState.conflictedPaths.size, 0);
+  assert.equal(switched.syncState.newConflictedPathsThisRound.size, 0);
+  assert.equal(meta.lastSyncSuccessTime, 0);
+  assert.ok(meta.conflictScopeTime > 0);
+  assert.equal(switched.pendingDeleteNotePaths.size, 0);
+  assert.equal(switched.pendingUploadHashes.size, 0);
+  assert.deepEqual(events, ["disconnect", "events", "pending-config", "files", "configs", "folders", "timestamps",
+    "pendingNoteModifies", "pendingUploadHashes", "pendingConfigModifies"]);
+  const before = meta.conflictScopeTime;
+  module.exports.resetRemoteSyncState(switched);
+  assert.ok(meta.conflictScopeTime > before);
+}
