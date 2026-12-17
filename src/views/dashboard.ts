@@ -357,7 +357,7 @@ function renderPanel(el: HTMLElement, plugin: FastSync, close?: () => void) {
       message = error instanceof Error ? error.message : String(error);
     }
     setTestVisual();
-    if (message) showSyncNotice(message, 8000);
+    if (message) showSyncNotice(message, 8000, { tone: testState === "success" ? "success" : "error" });
   };
 
   const open = (fn: () => void) => () => { close?.(); fn(); };

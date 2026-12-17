@@ -1,4 +1,4 @@
-import { App, Modal, Notice } from "obsidian";
+import { App, Modal } from "obsidian";
 import { createPortal } from "react-dom";
 import { createRoot, Root } from "react-dom/client";
 import * as React from "react";
@@ -13,7 +13,7 @@ import {
     PluginTokenUpdatePayload
 } from "../lib/api/http_api_service";
 import { ConfirmModal } from "./confirm-modal";
-import { dumpError } from "../lib/utils/helpers";
+import { dumpError, showSyncNotice } from "../lib/utils/helpers";
 
 export class WSClientsModal extends Modal {
     private root: Root | null = null;
@@ -274,7 +274,7 @@ const TokenEditForm = ({ plugin, token, onCancel, onSaved }: {
             setError($("ui.system.tokenUpdateFailed", { message: err }));
             return;
         }
-        new Notice($("ui.system.tokenUpdateSuccess"));
+        showSyncNotice($("ui.system.tokenUpdateSuccess"), 4000, { tone: "success" });
         onSaved();
     };
 
@@ -435,10 +435,10 @@ const WSClientsView = ({ plugin, titleEl }: { plugin: FastSync; titleEl: HTMLEle
                 void (async () => {
                     const err = await plugin.api.revokePluginToken(token.id);
                     if (err) {
-                        new Notice($("ui.system.tokenRevokeFailed", { message: err }));
+                        showSyncNotice($("ui.system.tokenRevokeFailed", { message: err }), 4000, { tone: "error" });
                         return;
                     }
-                    new Notice($("ui.system.tokenRevokeSuccess"));
+                    showSyncNotice($("ui.system.tokenRevokeSuccess"), 4000, { tone: "success" });
                     await loadClients();
                 })();
             },

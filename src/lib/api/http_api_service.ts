@@ -677,7 +677,7 @@ export class HttpApiService {
         if (status !== 200 || !this.isSuccess(json)) {
             const res = json as ApiResponse<unknown>;
             const msg = res?.message || "Failed to fetch setting history detail";
-            showSyncNotice(msg);
+            showSyncNotice(msg, 2500, { tone: "error" });
             throw new Error(msg);
         }
 
@@ -703,14 +703,14 @@ export class HttpApiService {
             if (status !== 200 || !this.isSuccess(json)) {
                 const res = json as ApiResponse<unknown>;
                 const msg = res?.message || "Failed to restore setting version";
-                showSyncNotice(msg);
+                showSyncNotice(msg, 2500, { tone: "error" });
                 return false;
             }
 
             return true;
         } catch (e) {
             dumpError("restoreSettingVersion error:", e);
-            showSyncNotice("恢复配置版本请求失败");
+            showSyncNotice("恢复配置版本请求失败", 2500, { tone: "error" });
             return false;
         }
     }
@@ -728,7 +728,7 @@ export class HttpApiService {
         if (status !== 200 || !this.isSuccess(json)) {
             const res = json as ApiResponse<unknown>;
             const msg = res?.message || "Failed to fetch history detail";
-            showSyncNotice(msg);
+            showSyncNotice(msg, 2500, { tone: "error" });
             throw new Error(msg);
         }
 
@@ -754,14 +754,14 @@ export class HttpApiService {
             if (status !== 200 || !this.isSuccess(json)) {
                 const res = json as ApiResponse<unknown>;
                 const msg = res?.message || "Failed to restore note version";
-                showSyncNotice(msg);
+                showSyncNotice(msg, 2500, { tone: "error" });
                 return false;
             }
 
             return true;
         } catch (e) {
             dumpError("restoreNoteVersion error:", e);
-            showSyncNotice("恢复版本请求失败");
+            showSyncNotice("恢复版本请求失败", 2500, { tone: "error" });
             return false;
         }
     }
@@ -1007,13 +1007,13 @@ export class HttpApiService {
             if (status !== 200 || !this.isSuccess(json)) {
                 const res = json as ApiResponse<unknown>;
                 const msg = res?.message || "Failed to restore note";
-                showSyncNotice(msg);
+                showSyncNotice(msg, 2500, { tone: "error" });
                 return false;
             }
             return true;
         } catch (e) {
             dumpError("restoreNote error:", e);
-            showSyncNotice("恢复笔记失败");
+            showSyncNotice("恢复笔记失败", 2500, { tone: "error" });
             return false;
         }
     }
@@ -1037,13 +1037,13 @@ export class HttpApiService {
             if (status !== 200 || !this.isSuccess(json)) {
                 const res = json as ApiResponse<unknown>;
                 const msg = res?.message || "Failed to restore file";
-                showSyncNotice(msg);
+                showSyncNotice(msg, 2500, { tone: "error" });
                 return false;
             }
             return true;
         } catch (e) {
             dumpError("restoreFile error:", e);
-            showSyncNotice("恢复文件失败");
+            showSyncNotice("恢复文件失败", 2500, { tone: "error" });
             return false;
         }
     }
@@ -1066,13 +1066,13 @@ export class HttpApiService {
             if (status !== 200 || !this.isSuccess(json)) {
                 const res = json as ApiResponse<unknown>;
                 const msg = res?.message || "Failed to delete file";
-                showSyncNotice(msg);
+                showSyncNotice(msg, 2500, { tone: "error" });
                 return false;
             }
             return true;
         } catch (e) {
             dumpError("deleteFile error:", e);
-            showSyncNotice("删除文件失败");
+            showSyncNotice("删除文件失败", 2500, { tone: "error" });
             return false;
         }
     }
@@ -1097,13 +1097,13 @@ export class HttpApiService {
             if (status !== 200 || !this.isSuccess(json)) {
                 const res = json as ApiResponse<unknown>;
                 const msg = res?.message || (path ? "永久删除失败" : "清空回收站失败");
-                showSyncNotice(msg);
+                showSyncNotice(msg, 2500, { tone: "error" });
                 return false;
             }
             return true;
         } catch (e) {
             dumpError("clearRecycleBin error:", e);
-            showSyncNotice("请求失败，请检查网络");
+            showSyncNotice("请求失败，请检查网络", 2500, { tone: "error" });
             return false;
         }
     }
@@ -1127,14 +1127,14 @@ export class HttpApiService {
             if (status !== 200 || !this.isSuccess(json)) {
                 const res = json as ApiResponse<unknown>;
                 const msg = res?.message || "Failed to create share";
-                showSyncNotice(msg);
+                showSyncNotice(msg, 2500, { tone: "error" });
                 return null;
             }
             const res = json as ApiResponse<{ id: number, token: string, isPassword?: boolean, shortLink?: string, baseUrl?: string, expiresAt?: string }>;
             return res.data;
         } catch (e) {
             dumpError("createShare error:", e);
-            showSyncNotice("创建分享失败");
+            showSyncNotice("创建分享失败", 2500, { tone: "error" });
             return null;
         }
     }
@@ -1185,13 +1185,13 @@ export class HttpApiService {
             if (status !== 200 || !this.isSuccess(json)) {
                 const res = json as ApiResponse<unknown>;
                 const msg = res?.message || "Failed to update password";
-                showSyncNotice(msg);
+                showSyncNotice(msg, 2500, { tone: "error" });
                 return false;
             }
             return true;
         } catch (e) {
             dumpError("updateSharePassword error:", e);
-            showSyncNotice("设置密码失败");
+            showSyncNotice("设置密码失败", 2500, { tone: "error" });
             return false;
         }
     }
@@ -1217,7 +1217,7 @@ export class HttpApiService {
             if (status !== 200 || !this.isSuccess(json)) {
                 const res = json as ApiResponse<unknown>;
                 const msg = res?.message || "Failed to create short link";
-                showSyncNotice(msg);
+                showSyncNotice(msg, 2500, { tone: "error" });
                 return null;
             }
             // 根据 Web GUI 逻辑，res.data 直接就是短链接字符串
@@ -1225,7 +1225,7 @@ export class HttpApiService {
             return res.data || null;
         } catch (e) {
             dumpError("createShortLink error:", e);
-            showSyncNotice("生成短链接失败");
+            showSyncNotice("生成短链接失败", 2500, { tone: "error" });
             return null;
         }
     }
@@ -1248,13 +1248,13 @@ export class HttpApiService {
             if (status !== 200 || !this.isSuccess(json)) {
                 const res = json as ApiResponse<unknown>;
                 const msg = res?.message || "Failed to cancel share";
-                showSyncNotice(msg);
+                showSyncNotice(msg, 2500, { tone: "error" });
                 return false;
             }
             return true;
         } catch (e) {
             dumpError("cancelShare error:", e);
-            showSyncNotice("取消分享失败");
+            showSyncNotice("取消分享失败", 2500, { tone: "error" });
             return false;
         }
     }

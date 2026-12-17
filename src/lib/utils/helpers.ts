@@ -1075,7 +1075,7 @@ export function generateUUID(): string {
  * 显示错误消息通知
  */
 export const showErrorDialog = function (message: string): void {
-  showSyncNotice(message)
+  showSyncNotice(message, 2500, { tone: "error" })
 }
 
 /**
@@ -1145,13 +1145,24 @@ export interface SyncNotice {
   hide(): void
 }
 
+export type NoticeTone = "info" | "success" | "error" | "warning"
+
+const NOTICE_TONE_ICONS: Record<NoticeTone, string> = {
+  info: "info",
+  success: "circle-check",
+  error: "circle-x",
+  warning: "alert-triangle",
+}
+
 export interface SyncNoticeOptions {
-  /** Leading icon name; pass null to hide. Defaults to "info". // 左侧图标名；传 null 可隐藏，默认 "info" */
+  /** Semantic tone: controls the default icon and color. // 语义类型：决定默认图标与颜色 */
+  tone?: NoticeTone
+  /** Leading icon name; pass null to hide. Defaults to the tone icon. // 左侧图标名；传 null 可隐藏，默认按语义类型取图标 */
   icon?: string | null
 }
 
-function createNoticeContent(message: string | DocumentFragment, icon: string | null): { root: HTMLElement; text: HTMLElement } {
-  const root = createDiv({ cls: "fns-notice-content" })
+function createNoticeContent(message: string | DocumentFragment, icon: string | null, tone: NoticeTone): { root: HTMLElement; text: HTMLElement } {
+  const root = createDiv({ cls: `fns-notice-content is-${tone}` })
   if (icon) {
     const iconEl = createSpan({ cls: "fns-notice-icon", attr: { "aria-hidden": "true" } })
     setIcon(iconEl, icon)
@@ -1173,7 +1184,8 @@ export function showSyncNotice(
   duration: number = 2500,
   options?: SyncNoticeOptions
 ): SyncNotice {
-  const icon = options?.icon === null ? null : (options?.icon ?? "info")
+  const tone = options?.tone ?? "info"
+  const icon = options?.icon === null ? null : (options?.icon ?? NOTICE_TONE_ICONS[tone])
   if (!Platform.isMobile) {
     if (typeof activeDocument === "undefined" || !activeDocument) {
       const notice = new Notice(message, duration)
@@ -1182,7 +1194,7 @@ export function showSyncNotice(
         hide: () => notice.hide(),
       }
     }
-    const { root, text } = createNoticeContent(message, icon)
+    const { root, text } = createNoticeContent(message, icon, tone)
     const fragment = createFragment()
     fragment.appendChild(root)
     const notice = new Notice(fragment, duration)
@@ -1191,7 +1203,7 @@ export function showSyncNotice(
       hide: () => notice.hide(),
     }
   }
-  const { root, text } = createNoticeContent(message, icon)
+  const { root, text } = createNoticeContent(message, icon, tone)
   // 移除已有 toast 避免堆叠 / Remove existing toast to avoid stacking
   const existing = activeDocument.querySelector(".fns-mobile-toast")
   if (existing) existing.remove()
@@ -1563,10 +1575,7 @@ export const checkAndNotifyCaseConflict = function (
     if (matchedFile && matchedFile.path !== normalizedPath) {
       const typeLabel = typeSync.startsWith('File') ? $('ui.log.category_attachment') : typeSync.startsWith('Config') ? $('ui.log.category_config') : typeSync.startsWith('Folder') ? $('ui.log.category_folder') : $('ui.log.category_note');
       const noticeMsg = $('ui.status.case_conflict.title', { type: typeLabel, expectedPath: normalizedPath, actualPath: matchedFile.path });
-      const warning = createFragment();
-      setIcon(warning.createSpan({ cls: "fns-inline-icon" }), "alert-triangle");
-      warning.append(noticeMsg);
-      showSyncNotice(warning, 15000); // 提示持续 15 秒 / Duration of 15 seconds
+      showSyncNotice(noticeMsg, 15000, { tone: "warning" }); // 提示持续 15 秒 / Duration of 15 seconds
       SyncLogManager.getInstance().addLog('receive', typeSync, $('ui.status.case_conflict.log', { actualPath: matchedFile.path }), 'error', relativePath);
       return true;
     }

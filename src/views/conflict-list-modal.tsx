@@ -1,10 +1,11 @@
-import { App, Menu, Modal, Notice, normalizePath } from "obsidian";
+import { App, Menu, Modal, normalizePath } from "obsidian";
 import { createPortal } from "react-dom";
 import { createRoot, Root } from "react-dom/client";
 import * as React from "react";
 
 import type FastSync from "../main";
 import { $ } from "../i18n/lang";
+import { showSyncNotice } from "../lib/utils/helpers";
 import { LucideIcon } from "./note-history/lucide-icon";
 import {
     loadConflictData,
@@ -90,7 +91,7 @@ const ConflictListView = ({ plugin, titleEl }: { plugin: FastSync; titleEl: HTML
     const handleBatchResolve = async () => {
         if (processing || conflicts.length === 0) return;
         if (!plugin.websocket?.isAuth || !plugin.websocket?.isConnected()) {
-            new Notice($("ui.conflict.offline_error"));
+            showSyncNotice($("ui.conflict.offline_error"), 4000, { tone: "error" });
             return;
         }
         const targets = Array.from(plugin.syncState.conflictedPaths);
@@ -124,7 +125,7 @@ const ConflictListView = ({ plugin, titleEl }: { plugin: FastSync; titleEl: HTML
                     } else {
                         failed++;
                         if (result === "offline") {
-                            new Notice($("ui.conflict.offline_error"));
+                            showSyncNotice($("ui.conflict.offline_error"), 4000, { tone: "error" });
                             break;
                         }
                     }
@@ -138,9 +139,9 @@ const ConflictListView = ({ plugin, titleEl }: { plugin: FastSync; titleEl: HTML
             setProgress(null);
         }
         if (success > 0 || failed > 0) {
-            new Notice(failed > 0
+            showSyncNotice(failed > 0
                 ? $("ui.conflict.batch_result_partial", { success: String(success), failed: String(failed) })
-                : $("ui.conflict.batch_result_success", { success: String(success) }));
+                : $("ui.conflict.batch_result_success", { success: String(success) }), 4000, { tone: failed > 0 ? "warning" : "success" });
         }
     };
 

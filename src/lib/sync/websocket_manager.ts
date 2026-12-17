@@ -110,28 +110,28 @@ export class WebSocketManager {
     if (p.unloaded || this.temporary || p.isSyncing || p.syncState.activeSyncContext ||
         !p.settings.syncEnabled || (direction === "push" && p.settings.readonlySyncEnabled) ||
         !p.settings.api || !p.settings.apiToken || !p.settings.vault) {
-      showSyncNotice($("ui.tools.unavailable"));
+      showSyncNotice($("ui.tools.unavailable"), 2500, { tone: "warning" });
       return;
     }
     if (this.isRegister) {
-      if (!this.isAuth) return showSyncNotice($("ui.tools.waitConnection"));
+      if (!this.isAuth) return showSyncNotice($("ui.tools.waitConnection"), 2500, { tone: "warning" });
       return handleSync(p, incremental, "note", direction);
     }
     p.syncState.pendingSyncType = null;
     const request = { direction, incremental, timer: window.setTimeout(() => {
       if (this.temporary === request) {
         this.unRegister(true);
-        showSyncNotice($("ui.status.failed"));
+        showSyncNotice($("ui.status.failed"), 2500, { tone: "error" });
       }
     }, 30000) };
     this.temporary = request;
-    showSyncNotice($("ui.menu.reconnecting"));
+    showSyncNotice($("ui.menu.reconnecting"), 2500, { tone: "warning" });
     try {
       await this.client.register();
     } catch {
       if (this.temporary === request) {
         this.unRegister(true);
-        showSyncNotice($("ui.status.failed"));
+        showSyncNotice($("ui.status.failed"), 2500, { tone: "error" });
       }
     }
   }
@@ -413,7 +413,7 @@ export class WebSocketManager {
     if (msgAction === WSAction.ClientReceiveAuth) {
       if (data.code <= 0 || data.code >= 300) {
         if (this.temporary) this.unRegister(true);
-        showSyncNotice(formatAuthorizationError(data), 6000);
+        showSyncNotice(formatAuthorizationError(data), 6000, { tone: "error" });
         return;
       } else {
         this.client.isAuth = true;
@@ -505,7 +505,7 @@ export class WebSocketManager {
         cancelSync(this.plugin, true, true);
         this.plugin.updateStatusBar($("ui.status.failed"));
         SyncLogManager.getInstance().addLog("receive", msgAction, normalizeNoticeValue(data.message), "error");
-        showSyncNotice($("ui.status.failed") + " · " + normalizeNoticeValue(data.message), 10000);
+        showSyncNotice($("ui.status.failed") + " · " + normalizeNoticeValue(data.message), 10000, { tone: "error" });
         return;
       }
       this.handleErrorMessage(msgAction, data);
@@ -593,7 +593,7 @@ export class WebSocketManager {
 
     const errorMsg = normalizeNoticeValue(data.message);
     const errorDetails = data.details ? " Details=" + normalizeNoticeValue(data.details) : "";
-    showSyncNotice("Service Error: Code=" + data.code + " Message=" + errorMsg + errorDetails);
+    showSyncNotice("Service Error: Code=" + data.code + " Message=" + errorMsg + errorDetails, 2500, { tone: "error" });
 
     // 含有 sessionID 时先按上传会话清理
     if (sessionId) {
@@ -776,7 +776,7 @@ export class WebSocketManager {
         }
         if (Date.now() - startTime > maxWaitTime) {
           dump(`FileHashManager initialization timeout after ${maxWaitTime}ms`);
-          showSyncNotice("文件哈希管理器初始化超时,同步可能不稳定");
+          showSyncNotice("文件哈希管理器初始化超时,同步可能不稳定", 2500, { tone: "warning" });
           break;
         }
         await new Promise((resolve) => window.setTimeout(resolve, 100));
@@ -912,7 +912,7 @@ export class WebSocketManager {
     } else {
       if (path !== "") {
         dump("Conflict detected:", { code: data.code, Path: path, message: data.message });
-        showSyncNotice($("ui.status.conflict", { path: path }), 10000);
+        showSyncNotice($("ui.status.conflict", { path: path }), 10000, { tone: "warning" });
       }
     }
   }

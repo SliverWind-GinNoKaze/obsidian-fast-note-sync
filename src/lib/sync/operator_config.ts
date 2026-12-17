@@ -266,7 +266,7 @@ export const receiveConfigSyncModify = async function (data: ReceiveMessage, plu
             }
 
             dump(`[FastSync] Skip config overwrite, local unsynced edit detected: ${normalizedPath}`);
-            showSyncNotice($("ui.status.config_conflict_protected", { path: normalizedPath }), 8000);
+            showSyncNotice($("ui.status.config_conflict_protected", { path: normalizedPath }), 8000, { tone: "warning" });
             SyncLogManager.getInstance().addLog('receive', 'ConfigModifyConflict', `本地配置存在未同步的改动，跳过服务端覆盖，等待下一轮同步处理冲突: ${normalizedPath}`, 'cancelled', normalizedPath);
             return;
         }
@@ -542,7 +542,7 @@ export const receiveConfigSyncEnd = async function (data: unknown, plugin: FastS
 
 export const receiveConfigSyncClear = async function (_data: unknown, plugin: FastSync) {
     plugin.localStorageManager.setMetadata("lastConfigSyncTime", 0);
-    showSyncNotice($("ui.status.clear_success"));
+    showSyncNotice($("ui.status.clear_success"), 2500, { tone: "success" });
     plugin.configSyncTasks.completed++;
 
     if (plugin.isWaitClearSync) {

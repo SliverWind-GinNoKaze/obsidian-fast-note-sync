@@ -1,6 +1,7 @@
-import { App, Modal, setIcon, TFile, Platform, Notice } from "obsidian";
+import { App, Modal, setIcon, TFile, Platform } from "obsidian";
 import type FastSync from "../main";
 import { $ } from "../i18n/lang";
+import { showSyncNotice } from "../lib/utils/helpers";
 import { resolveConflictWithContent } from "../lib/ui/conflict_resolution";
 
 /**
@@ -333,7 +334,7 @@ export class ConflictResolveModal extends Modal {
     const handleResolve = async () => {
       if (this.resolved) return;
       if (!this.plugin.websocket?.isAuth || !this.plugin.websocket?.isConnected()) {
-        new Notice($("ui.conflict.offline_error"));
+        showSyncNotice($("ui.conflict.offline_error"), 4000, { tone: "error" });
         return;
       }
 
@@ -362,7 +363,7 @@ export class ConflictResolveModal extends Modal {
         }, finalContent);
 
         if (lockResult !== "sent") {
-          new Notice(lockResult === "offline" ? $("ui.conflict.offline_error") : $("ui.conflict.action_failed"));
+          showSyncNotice(lockResult === "offline" ? $("ui.conflict.offline_error") : $("ui.conflict.action_failed"), 4000, { tone: "error" });
           this.resolved = false;
           loaderSpan.remove();
           resolveBtn.disabled = false;
@@ -372,7 +373,7 @@ export class ConflictResolveModal extends Modal {
         this.close();
       } catch (err) {
         console.error("Failed to resolve conflict:", err);
-        new Notice($("ui.conflict.action_failed"));
+        showSyncNotice($("ui.conflict.action_failed"), 4000, { tone: "error" });
         this.resolved = false;
         loaderSpan.remove();
         resolveBtn.disabled = false;
@@ -517,7 +518,7 @@ export class ConflictResolveModal extends Modal {
     this.triggerFlashEffect();
 
     if (Platform.isMobile) {
-      new Notice($("ui.conflict.applied_line_notice"));
+      showSyncNotice($("ui.conflict.applied_line_notice"), 4000, { tone: "success" });
     }
   }
 

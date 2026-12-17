@@ -117,7 +117,7 @@ export const SettingsView = ({ plugin }: { plugin: FastSync }) => {
           plugin.settings.vault = record.vault;
 
           await plugin.saveAndReloadServices("api");
-          showSyncNotice($("setting.remote.paste_success"));
+          showSyncNotice($("setting.remote.paste_success"), 2500, { tone: "success" });
           showClipboardTip($("setting.remote.paste_success"));
           plugin.settingTab.refresh();
           return;

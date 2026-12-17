@@ -75,7 +75,7 @@ export const startupFullSync = (plugin: FastSync) => handleSync(plugin, false, "
 export const resetSettingSyncTime = async (plugin: FastSync, silent = false) => {
   plugin.localStorageManager.clearSyncTime();
   if (!silent) {
-    showSyncNotice($("setting.debug.clear_time_success"));
+    showSyncNotice($("setting.debug.clear_time_success"), 2500, { tone: "success" });
   }
 };
 
@@ -246,7 +246,7 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
         cancelSync(plugin, true);
         const reason = e instanceof Error ? e.message : String(e);
         SyncLogManager.getInstance().addLog("info", "MirrorFailed", reason, "error");
-        showSyncNotice($("ui.status.failed") + " · " + reason, 10000);
+        showSyncNotice($("ui.status.failed") + " · " + reason, 10000, { tone: "error" });
         return;
       }
       for (const stats of [noteStats, fileStats]) {
@@ -332,7 +332,7 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
       ? $("ui.status.completed_with_failures", { count: String(totalFailed) })
       : offlineGuardSkippedThisRound ? $("ui.status.cancelled") : $("ui.status.completed");
     if (plugin.settings.isShowNotice) {
-      showSyncNotice(completionText);
+      showSyncNotice(completionText, 2500, { tone: totalFailed > 0 ? "warning" : offlineGuardSkippedThisRound ? "warning" : "success" });
     }
     plugin.updateStatusBar(completionText);
 
@@ -705,20 +705,20 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     if (direction && (!plugin.websocket.isAuth || !plugin.menuManager.ribbonIconStatus ||
         !plugin.settings.syncEnabled || (direction === "push" && plugin.settings.readonlySyncEnabled))) {
       plugin.syncState.activeSyncContext = null;
-      showSyncNotice($("ui.tools.unavailable"));
+      showSyncNotice($("ui.tools.unavailable"), 2500, { tone: "warning" });
       return;
     }
     if (!plugin.menuManager.ribbonIconStatus) {
       if (plugin.websocket.isRegister === false) {
         plugin.syncState.activeSyncContext = null;
-        showSyncNotice($("ui.menu.disable_sync_desc"));
+        showSyncNotice($("ui.menu.disable_sync_desc"), 2500, { tone: "info" });
         return;
       }
       // WebSocket 处于断开/退避状态，立即触发重连，连接成功后自动执行同步
       // WebSocket is disconnected/in backoff, trigger immediate reconnect and auto-sync on connect
       plugin.syncState.pendingSyncType = isLoadLastTime ? 'quick' : deepScan ? 'full' : 'inventory';
       plugin.websocket.triggerReconnect();
-      showSyncNotice($("ui.menu.reconnecting"));
+      showSyncNotice($("ui.menu.reconnecting"), 2500, { tone: "warning" });
       plugin.syncState.activeSyncContext = null; // 早期退出，清空上下文 / Early return, reset the context
       return;
     }
@@ -799,7 +799,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     }
 
     if (plugin.settings.isShowNotice && (plugin.settings.syncEnabled || plugin.settings.configSyncEnabled)) {
-      showSyncNotice($("ui.status.starting"));
+      showSyncNotice($("ui.status.starting"), 2500, { tone: "info" });
     }
     plugin.updateStatusBar($("ui.status.syncing"), 0, 1);
 
@@ -1397,7 +1397,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
       settleAllBatchSendSessionsOnClose();
       plugin.concurrencyLimiter.clear();
       plugin.progressTracker.forceComplete();
-      if (direction) showSyncNotice($("ui.status.failed") + " · " + String(error), 10000);
+      if (direction) showSyncNotice($("ui.status.failed") + " · " + String(error), 10000, { tone: "error" });
       plugin.updateStatusBar($("ui.status.failed") || "Sync Failed");
     } else {
       dump(`[SyncContext] Stale sync session (context=${context}) failed after being superseded; skip clobbering active state.`);

@@ -1,5 +1,5 @@
 import { oneWayLabel } from "./sync_labels";
-import { Menu, MenuItem, setIcon, Platform, WorkspaceLeaf, normalizePath, Notice } from 'obsidian';
+import { Menu, MenuItem, setIcon, Platform, WorkspaceLeaf, normalizePath } from 'obsidian';
 
 import { ConfirmModal } from "../../views/confirm-modal";
 import { startupSync, startupFullSync, startupInventorySync, resetSettingSyncTime, rebuildAllHashes, clearAllHashes, cancelSync } from '../sync/operator';
@@ -113,7 +113,7 @@ export class MenuManager {
       if (activeFile && activeFile.extension === "md") {
         new NoteHistoryModal(this.plugin.app, this.plugin, activeFile.path).open();
       } else {
-        showSyncNotice($("ui.history.md_only"));
+        showSyncNotice($("ui.history.md_only"), 2500, { tone: "info" });
       }
     });
 
@@ -127,7 +127,7 @@ export class MenuManager {
       if (activeFile && activeFile.extension === "md") {
         new ShareModal(this.plugin.app, this.plugin, activeFile.path).open();
       } else {
-        showSyncNotice($("ui.history.md_only"));
+        showSyncNotice($("ui.history.md_only"), 2500, { tone: "info" });
       }
     });
 
@@ -193,7 +193,7 @@ export class MenuManager {
         void (async () => {
           await resetSettingSyncTime(this.plugin, true);
           await clearAllHashes(this.plugin);
-          showSyncNotice($("setting.debug.clear_cache_success"));
+          showSyncNotice($("setting.debug.clear_cache_success"), 2500, { tone: "success" });
         })();
       },
     });
@@ -570,7 +570,7 @@ export class MenuManager {
     const plugin = this.plugin;
     if (plugin.isSyncing || plugin.syncState.activeSyncContext || plugin.websocket.oneWayPending ||
         !plugin.settings.syncEnabled || (direction === "push" && plugin.settings.readonlySyncEnabled)) {
-      showSyncNotice($("ui.tools.unavailable"));
+      showSyncNotice($("ui.tools.unavailable"), 2500, { tone: "warning" });
       return;
     }
     const label = oneWayLabel(direction, incremental);
@@ -606,7 +606,7 @@ export class MenuManager {
           .onClick(async () => {
             cancelSync(this.plugin);
             void this.plugin.websocket.pause();
-            showSyncNotice($("ui.menu.disable_sync_desc"));
+            showSyncNotice($("ui.menu.disable_sync_desc"), 2500, { tone: "info" });
           });
         (item as unknown as MenuItemWithDom).dom.setAttribute("aria-label", $("ui.menu.disable_sync_desc"));
       });
@@ -617,7 +617,7 @@ export class MenuManager {
           .setTitle($("ui.menu.enable_sync"))
           .onClick(async () => {
             void this.plugin.websocket.resume();
-            showSyncNotice($("ui.menu.enable_sync_desc"));
+            showSyncNotice($("ui.menu.enable_sync_desc"), 2500, { tone: "info" });
           });
         (item as unknown as MenuItemWithDom).dom.setAttribute("aria-label", $("ui.menu.enable_sync_desc"));
       });
@@ -880,7 +880,7 @@ export class MenuManager {
       return;
     }
     if (!this.plugin.syncState.conflictedPaths.has(normalizedPath)) {
-      new Notice($("ui.conflict.resolved_notice"));
+      showSyncNotice($("ui.conflict.resolved_notice"), 2500, { tone: "success" });
       return;
     }
     try {
@@ -891,7 +891,7 @@ export class MenuManager {
           () => this.plugin.localStorageManager.setConflictedPaths(this.plugin.syncState.conflictedPaths),
           () => this.plugin.statusBarManager?.updateConflictBadge()
         );
-        new Notice($("ui.conflict.file_missing"));
+        showSyncNotice($("ui.conflict.file_missing"), 2500, { tone: "warning" });
         return;
       }
       new ConflictResolveModal(
@@ -905,7 +905,7 @@ export class MenuManager {
         data.scope
       ).open();
     } catch (e) {
-      new Notice($("ui.conflict.action_failed"));
+      showSyncNotice($("ui.conflict.action_failed"), 2500, { tone: "error" });
       console.error("Failed to open conflict resolver for path:", e);
     }
   }

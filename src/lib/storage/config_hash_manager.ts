@@ -99,7 +99,7 @@ export class ConfigHashManager {
     }
 
     private async buildConfigHashMap(): Promise<void> {
-        const notice = showSyncNotice("正在初始化配置哈希映射...", 0);
+        const notice = showSyncNotice("正在初始化配置哈希映射...", 0, { tone: "info" });
         const nextHashMap = new Map<string, HashCache>();
 
         try {
@@ -193,7 +193,7 @@ export class ConfigHashManager {
         } catch (error) {
             notice.hide();
             const errorMsg = error instanceof Error ? error.message : String(error);
-            showSyncNotice(`配置哈希映射初始化失败: ${errorMsg}`);
+            showSyncNotice(`配置哈希映射初始化失败: ${errorMsg}`, 2500, { tone: "error" });
             dump("ConfigHashManager: 构建失败", error);
             throw error;
         }
@@ -385,7 +385,7 @@ export class ConfigHashManager {
         } catch (error) {
             dump("ConfigHashManager: 保存到 localStorage 失败", error);
             const errorMsg = error instanceof Error ? error.message : String(error);
-            showSyncNotice(`保存配置哈希映射失败: ${errorMsg}`);
+            showSyncNotice(`保存配置哈希映射失败: ${errorMsg}`, 2500, { tone: "error" });
         }
 
         // 即使 localStorage 写入失败 (如配额)，镜像写入也照常进行

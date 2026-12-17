@@ -105,9 +105,9 @@ export async function runFloatingAction(plugin: FastSync, id: string | undefined
     case "testConnection": {
       try {
         const result = await plugin.api.testServerConnection();
-        showSyncNotice(formatConnectionTestMessage(result), 8000);
+        showSyncNotice(formatConnectionTestMessage(result), 8000, { tone: result.ok ? "success" : "error" });
       } catch (error) {
-        showSyncNotice(error instanceof Error ? error.message : String(error), 8000);
+        showSyncNotice(error instanceof Error ? error.message : String(error), 8000, { tone: "error" });
       }
       return;
     }

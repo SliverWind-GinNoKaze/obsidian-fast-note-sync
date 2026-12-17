@@ -108,7 +108,7 @@ export class HealthManager {
     if (fresh.length === 0) return;
     for (const event of fresh) notified.add(event.id);
     this.writeIds(NOTIFIED_EVENTS_KEY, notified);
-    showSyncNotice($("ui.integrity.notice", { count: String(fresh.length) }), 12000, { icon: "shield-alert" });
+    showSyncNotice($("ui.integrity.notice", { count: String(fresh.length) }), 12000, { tone: "warning", icon: "shield-alert" });
   }
 
   async refresh(force = false): Promise<void> {

@@ -150,7 +150,7 @@ const LogFileFooter = ({ log, plugin }: { log: SyncLog; plugin: FastSync }) => {
             return;
         }
         if (!isMarkdown) {
-            showSyncNotice($("ui.history.md_only"));
+            showSyncNotice($("ui.history.md_only"), 2500, { tone: "info" });
             return;
         }
         new NoteHistoryModal(plugin.app, plugin, path).open();
@@ -160,7 +160,7 @@ const LogFileFooter = ({ log, plugin }: { log: SyncLog; plugin: FastSync }) => {
         event.stopPropagation();
         const file = plugin.app.vault.getFileByPath(path);
         if (!(file instanceof TFile)) {
-            showSyncNotice($("ui.log.file_not_found"));
+            showSyncNotice($("ui.log.file_not_found"), 2500, { tone: "warning" });
             return;
         }
         new ConfirmModal(
@@ -171,10 +171,10 @@ const LogFileFooter = ({ log, plugin }: { log: SyncLog; plugin: FastSync }) => {
                 void (async () => {
                     try {
                         await plugin.app.fileManager.trashFile(file);
-                        showSyncNotice($("ui.log.trash_success"));
+                        showSyncNotice($("ui.log.trash_success"), 2500, { tone: "success" });
                     } catch (error) {
                         dumpError("Failed to move file to trash from sync log:", error);
-                        showSyncNotice($("ui.log.trash_failed"));
+                        showSyncNotice($("ui.log.trash_failed"), 2500, { tone: "error" });
                     }
                 })();
             },
@@ -516,7 +516,7 @@ export const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
                 await leaf.openFile(file);
             }
         } else {
-            showSyncNotice($("ui.log.file_not_found"));
+            showSyncNotice($("ui.log.file_not_found"), 2500, { tone: "warning" });
         }
     };
 
@@ -1115,7 +1115,7 @@ export const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
                             if (isCopyable) {
                                 void navigator.clipboard.writeText(log.path)
                                     .then(() => {
-                                        showSyncNotice($("ui.log.path_copied"));
+                                        showSyncNotice($("ui.log.path_copied"), 2500, { tone: "success" });
                                     })
                                     .catch((err) => {
                                         console.error("Failed to copy log path:", err);

@@ -389,7 +389,7 @@ export class RecycleBinModal extends Modal {
             if (signal.aborted || (e instanceof Error && e.name === 'AbortError')) {
                 return;
             }
-            showSyncNotice($("ui.history.load_failed"));
+            showSyncNotice($("ui.history.load_failed"), 2500, { tone: "error" });
             dumpError("Failed to load recycle bin data", e);
         } finally {
             if (!signal.aborted) {
@@ -409,7 +409,7 @@ export class RecycleBinModal extends Modal {
         }
 
         if (success) {
-            showSyncNotice($("ui.recycle_bin.restore_success").replace("{count}", "1"));
+            showSyncNotice($("ui.recycle_bin.restore_success").replace("{count}", "1"), 2500, { tone: "success" });
             this.items = this.items.filter(i => i.path !== item.path);
             this.totalRows--;
             this.selectedPaths.delete(item.path);
@@ -421,13 +421,13 @@ export class RecycleBinModal extends Modal {
     private async deleteItemPermanently(item: RecycleItem) {
         // 确保有 pathHash 才执行删除，避免与 clearAll 行为混淆
         if (!item.pathHash) {
-            showSyncNotice($("ui.history.load_failed"));
+            showSyncNotice($("ui.history.load_failed"), 2500, { tone: "error" });
             return;
         }
         const signal = this.abortController?.signal;
         const success = await this.api.clearRecycleBin(this.activeTab, item.path, item.pathHash, signal);
         if (success) {
-            showSyncNotice($("ui.recycle_bin.delete_success"));
+            showSyncNotice($("ui.recycle_bin.delete_success"), 2500, { tone: "success" });
             this.items = this.items.filter(i => i.path !== item.path);
             this.totalRows--;
             this.selectedPaths.delete(item.path);
@@ -453,7 +453,7 @@ export class RecycleBinModal extends Modal {
         }
 
         if (successCount > 0) {
-            showSyncNotice($("ui.recycle_bin.restore_success").replace("{count}", String(successCount)));
+            showSyncNotice($("ui.recycle_bin.restore_success").replace("{count}", String(successCount)), 2500, { tone: "success" });
             this.page = 1;
             this.selectedPaths.clear();
             this.selectedPathHashes.clear();
@@ -468,7 +468,7 @@ export class RecycleBinModal extends Modal {
         const signal = this.abortController?.signal;
 
         if (paths.length === 0) {
-            showSyncNotice($("ui.history.load_failed"));
+            showSyncNotice($("ui.history.load_failed"), 2500, { tone: "error" });
             return;
         }
 
@@ -480,7 +480,7 @@ export class RecycleBinModal extends Modal {
         }
 
         if (successCount > 0) {
-            showSyncNotice($("ui.recycle_bin.delete_success"));
+            showSyncNotice($("ui.recycle_bin.delete_success"), 2500, { tone: "success" });
             this.page = 1;
             this.selectedPaths.clear();
             this.selectedPathHashes.clear();
@@ -492,7 +492,7 @@ export class RecycleBinModal extends Modal {
         const signal = this.abortController?.signal;
         const success = await this.api.clearRecycleBin(this.activeTab, undefined, undefined, signal);
         if (success) {
-            showSyncNotice($("ui.recycle_bin.clear_success"));
+            showSyncNotice($("ui.recycle_bin.clear_success"), 2500, { tone: "success" });
             this.items = [];
             this.totalRows = 0;
             this.selectedPaths.clear();
