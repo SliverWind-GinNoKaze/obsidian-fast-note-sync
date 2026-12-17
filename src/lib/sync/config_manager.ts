@@ -120,6 +120,12 @@ export class ConfigManager {
     await this.flushPendingChanges();
   }
 
+  public clearPendingChanges(): void {
+    this.pendingChanges.clear();
+    this.fileStates.clear();
+    this.initialized = false;
+  }
+
   public async flushPendingChanges(): Promise<void> {
     if (this.flushing || this.plugin.isSyncing || !this.plugin.settings.configSyncEnabled
       || this.plugin.settings.manualSyncEnabled || this.plugin.settings.readonlySyncEnabled

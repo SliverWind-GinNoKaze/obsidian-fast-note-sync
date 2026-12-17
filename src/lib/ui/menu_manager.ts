@@ -1,25 +1,28 @@
 import { oneWayLabel } from "./sync_labels";
-import { Menu, MenuItem, setIcon, Platform, WorkspaceLeaf, normalizePath, Notice } from 'obsidian';
+import { Menu, MenuItem, setIcon, Platform, WorkspaceLeaf, normalizePath } from 'obsidian';
 
 import { ConfirmModal } from "../../views/confirm-modal";
 import { startupSync, startupFullSync, startupInventorySync, resetSettingSyncTime, rebuildAllHashes, clearAllHashes, cancelSync } from '../sync/operator';
 import { AppWithInternal, MenuItemWithDom, MenuWithHide, MenuItemWithInternal } from "../utils/types";
 import { NoteHistoryModal } from '../../views/note-history/history-modal';
 import { RecycleBinModal } from '../../views/recycle-bin-modal';
-import { showSyncNotice, getPluginDir, hashContent, dumpError } from '../utils/helpers';
+import { showSyncNotice, dumpError } from '../utils/helpers';
 import { ShareModal } from '../../views/share-modal';
 import { AboutModal } from '../../views/about-modal';
 import { ConflictResolveModal } from '../../views/conflict-resolve-modal';
 import { $ } from "../../i18n/lang";
 import FastSync from "../../main";
 import { StatusBarManager } from './status_bar_manager';
-import { SyncLogManager } from '../sync/sync_log_manager';
+import { loadConflictData } from './conflict_resolution';
 
 
 
 export class MenuManager {
   private plugin: FastSync;
   private activeMenu: Menu | null = null;
+  private syncModeMenu: Menu | null = null;
+  private syncModeMenuAnchor: HTMLElement | null = null;
+  private syncModeMenuHideAt = 0;
 
   public ribbonIcon: HTMLElement;
   public ribbonIconStatus: boolean = false;
@@ -110,7 +113,7 @@ export class MenuManager {
       if (activeFile && activeFile.extension === "md") {
         new NoteHistoryModal(this.plugin.app, this.plugin, activeFile.path).open();
       } else {
-        showSyncNotice($("ui.history.md_only"));
+        showSyncNotice($("ui.history.md_only"), 2500, { tone: "info" });
       }
     });
 
@@ -124,7 +127,7 @@ export class MenuManager {
       if (activeFile && activeFile.extension === "md") {
         new ShareModal(this.plugin.app, this.plugin, activeFile.path).open();
       } else {
-        showSyncNotice($("ui.history.md_only"));
+        showSyncNotice($("ui.history.md_only"), 2500, { tone: "info" });
       }
     });
 
@@ -190,7 +193,7 @@ export class MenuManager {
         void (async () => {
           await resetSettingSyncTime(this.plugin, true);
           await clearAllHashes(this.plugin);
-          showSyncNotice($("setting.debug.clear_cache_success"));
+          showSyncNotice($("setting.debug.clear_cache_success"), 2500, { tone: "success" });
         })();
       },
     });
@@ -502,11 +505,72 @@ export class MenuManager {
     menu.showAtPosition({x: rect.left, y: rect.bottom});
   }
 
+  /** Combined one-way recovery menu for both directions. // 面向恢复入口的合并单向同步菜单 */
+  showOneWayMenu(anchor: HTMLElement) {
+    const menu = new Menu();
+    this.addOneWayModes(menu, "pull");
+    menu.addSeparator();
+    this.addOneWayModes(menu, "push");
+    const rect = anchor.getBoundingClientRect();
+    menu.showAtPosition({ x: rect.left, y: rect.bottom + 4 });
+  }
+
+  /** Combined menu for full/deep-full and one-way sync modes (floating ball mode button). */
+  showSyncModeMenu(anchor: HTMLElement, event?: MouseEvent) {
+    if (this.syncModeMenu) {
+      const openMenu = this.syncModeMenu;
+      this.syncModeMenu = null;
+      this.syncModeMenuAnchor = anchor;
+      this.syncModeMenuHideAt = Date.now();
+      openMenu.hide();
+      return;
+    }
+    if (this.syncModeMenuAnchor === anchor && Date.now() - this.syncModeMenuHideAt < 250) {
+      this.syncModeMenuAnchor = null;
+      this.syncModeMenuHideAt = 0;
+      return;
+    }
+    const menu = new Menu();
+    this.syncModeMenu = menu;
+    this.syncModeMenuAnchor = anchor;
+    this.syncModeMenuHideAt = 0;
+    menu.onHide(() => {
+      if (this.syncModeMenu === menu) {
+        this.syncModeMenu = null;
+        this.syncModeMenuHideAt = Date.now();
+      }
+    });
+    const busy = this.plugin.isSyncing || !!this.plugin.syncState.activeSyncContext || this.plugin.websocket.oneWayPending;
+    menu.addItem(item => item.setTitle($("ui.menu.inventory_sync"))
+      .setIcon("list-checks")
+      .setDisabled(busy)
+      .onClick(() => { void startupInventorySync(this.plugin); }));
+    menu.addItem(item => item.setTitle($("ui.menu.full_sync"))
+      .setIcon("layers")
+      .setDisabled(busy)
+      .onClick(() => { void startupFullSync(this.plugin); }));
+    menu.addSeparator();
+    for (const direction of ["pull", "push"] as const) {
+      for (const incremental of [true, false]) {
+        menu.addItem(item => item.setTitle(oneWayLabel(direction, incremental))
+          .setIcon(direction === "pull" ? "cloud-download" : "cloud-upload")
+          .setDisabled(busy || (direction === "push" && this.plugin.settings.readonlySyncEnabled))
+          .onClick(() => this.oneWay(direction, incremental)));
+      }
+    }
+    if (event && (event.clientX || event.clientY)) {
+      menu.showAtMouseEvent(event);
+      return;
+    }
+    const rect = anchor.getBoundingClientRect();
+    menu.showAtPosition({ x: rect.left, y: rect.bottom + 4 });
+  }
+
   oneWay(direction: "pull" | "push", incremental = false) {
     const plugin = this.plugin;
     if (plugin.isSyncing || plugin.syncState.activeSyncContext || plugin.websocket.oneWayPending ||
         !plugin.settings.syncEnabled || (direction === "push" && plugin.settings.readonlySyncEnabled)) {
-      showSyncNotice($("ui.tools.unavailable"));
+      showSyncNotice($("ui.tools.unavailable"), 2500, { tone: "warning" });
       return;
     }
     const label = oneWayLabel(direction, incremental);
@@ -542,7 +606,7 @@ export class MenuManager {
           .onClick(async () => {
             cancelSync(this.plugin);
             void this.plugin.websocket.pause();
-            showSyncNotice($("ui.menu.disable_sync_desc"));
+            showSyncNotice($("ui.menu.disable_sync_desc"), 2500, { tone: "info" });
           });
         (item as unknown as MenuItemWithDom).dom.setAttribute("aria-label", $("ui.menu.disable_sync_desc"));
       });
@@ -553,7 +617,7 @@ export class MenuManager {
           .setTitle($("ui.menu.enable_sync"))
           .onClick(async () => {
             void this.plugin.websocket.resume();
-            showSyncNotice($("ui.menu.enable_sync_desc"));
+            showSyncNotice($("ui.menu.enable_sync_desc"), 2500, { tone: "info" });
           });
         (item as unknown as MenuItemWithDom).dom.setAttribute("aria-label", $("ui.menu.enable_sync_desc"));
       });
@@ -816,84 +880,32 @@ export class MenuManager {
       return;
     }
     if (!this.plugin.syncState.conflictedPaths.has(normalizedPath)) {
-      new Notice($("ui.conflict.resolved_notice"));
+      showSyncNotice($("ui.conflict.resolved_notice"), 2500, { tone: "success" });
       return;
     }
-    const file = this.plugin.app.vault.getFileByPath(normalizedPath);
-    if (!file) {
-      this.plugin.syncState.dropConflict(
-        normalizedPath,
-        () => this.plugin.localStorageManager.setConflictedPaths(this.plugin.syncState.conflictedPaths),
-        () => this.plugin.statusBarManager?.updateConflictBadge()
-      );
-      new Notice($("ui.conflict.file_missing"));
-      return;
-    }
-
     try {
-      const adapter = this.plugin.app.vault.adapter;
-      const safeName = normalizedPath.replace(/\.md$/, "").replace(/[/\\]/g, "_");
-      const pathHash = hashContent(normalizedPath);
-      const conflictDir = `${getPluginDir(this.plugin)}/conflict-notes`;
-      const baseBackupPath = `${conflictDir}/${safeName}_${pathHash}.base.md`;
-      const remoteBackupPath = `${conflictDir}/${safeName}_${pathHash}.remote.md`;
-      const metaBackupPath = `${conflictDir}/${safeName}_${pathHash}.meta.json`;
-
-      let baseContent = "";
-      let serverContent = "";
-      let serverHash = "";
-      if (await adapter.exists(baseBackupPath)) {
-        baseContent = await adapter.read(baseBackupPath);
+      const data = await loadConflictData(this.plugin, normalizedPath);
+      if (!data) {
+        this.plugin.syncState.dropConflict(
+          normalizedPath,
+          () => this.plugin.localStorageManager.setConflictedPaths(this.plugin.syncState.conflictedPaths),
+          () => this.plugin.statusBarManager?.updateConflictBadge()
+        );
+        showSyncNotice($("ui.conflict.file_missing"), 2500, { tone: "warning" });
+        return;
       }
-      if (await adapter.exists(remoteBackupPath)) {
-        serverContent = await adapter.read(remoteBackupPath);
-      }
-      if (await adapter.exists(metaBackupPath)) {
-        try {
-          const metaRaw = await adapter.read(metaBackupPath);
-          const meta = JSON.parse(metaRaw) as Record<string, unknown>;
-          if (typeof meta.serverHash === "string") {
-            serverHash = meta.serverHash;
-          } else if (typeof meta.serverHash === "number") {
-            serverHash = String(meta.serverHash);
-          }
-        } catch {
-          // Ignore corrupt meta JSON and fall back to SyncLogManager
-        }
-      }
-
-      const localContent = await this.plugin.app.vault.read(file);
-
-      interface SyncLogItem {
-        path?: string;
-        action?: string;
-        message?: string;
-      }
-      const logs = SyncLogManager.getInstance().getLogs();
-      const targetLog = (logs as SyncLogItem[]).find((l) => l.path && normalizePath(l.path) === normalizedPath && l.action === "NoteManualMergeConflict");
-      if (targetLog && targetLog.message) {
-        try {
-          const conflictData = JSON.parse(targetLog.message) as Record<string, unknown>;
-          if (!serverHash) {
-            if (typeof conflictData.serverHash === "string") {
-              serverHash = conflictData.serverHash;
-            } else if (typeof conflictData.serverHash === "number") {
-              serverHash = String(conflictData.serverHash);
-            }
-          }
-          if (!serverContent && typeof conflictData.serverContent === "string") {
-            serverContent = conflictData.serverContent;
-          }
-          if (!baseContent && typeof conflictData.baseContent === "string") {
-            baseContent = conflictData.baseContent;
-          }
-        } catch {
-          // Ignore JSON parse error // 忽略 JSON 解析错误
-        }
-      }
-
-      new ConflictResolveModal(this.plugin.app, this.plugin, file, localContent, serverContent, baseContent, serverHash).open();
+      new ConflictResolveModal(
+        this.plugin.app,
+        this.plugin,
+        data.file,
+        data.localContent,
+        data.serverContent,
+        data.baseContent,
+        data.serverHash,
+        data.scope
+      ).open();
     } catch (e) {
+      showSyncNotice($("ui.conflict.action_failed"), 2500, { tone: "error" });
       console.error("Failed to open conflict resolver for path:", e);
     }
   }

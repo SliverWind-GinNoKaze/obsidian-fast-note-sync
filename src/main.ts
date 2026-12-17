@@ -15,7 +15,7 @@ import { FileCloudPreview } from "./lib/storage/file_cloud_preview";
 import { FileHashManager } from "./lib/storage/file_hash_manager";
 import { DebugLogManager } from "./lib/utils/debug_log_manager";
 import { installDashboard, Dashboard, DASHBOARD } from "./views/dashboard";
-import { SyncLogManager } from "./lib/sync/sync_log_manager";
+import { SyncLogManager, type LogFilterRequest } from "./lib/sync/sync_log_manager";
 import { DebugLogModal } from "./views/debug-log-modal";
 import { VersionManager } from "./lib/utils/version_manager";
 import { ConfigManager } from "./lib/sync/config_manager";
@@ -27,6 +27,7 @@ import { handleSync, cancelSync } from "./lib/sync/operator";
 import { cleanupConfigReloadTimer } from "./lib/sync/operator_config";
 import { HttpApiService } from "./lib/api/http_api_service";
 import { SyncState } from "./lib/sync/sync_state";
+import { resetRemoteSyncState } from "./lib/settings/vault_name";
 import { RuntimeConfig } from "./lib/sync/runtime_config";
 import { $ } from "./i18n/lang";
 import {
@@ -39,6 +40,7 @@ import {
 import { SsoImportModal } from "./views/sso-import-modal";
 import { StatusBarManager } from "./lib/ui/status_bar_manager";
 import { SyncProgressTracker } from "./lib/sync/sync_progress_tracker";
+import { HealthManager } from "./lib/sync/health_manager";
 
 
 
@@ -74,6 +76,7 @@ export default class FastSync extends Plugin {
   fileCloudPreview: FileCloudPreview              // 云端文件预览管理器
   folderSnapshotManager: FolderSnapshotManager    // 文件夹快照管理器
   statusBarManager: StatusBarManager              // 状态栏管理器
+  healthManager: HealthManager                    // 服务健康与完整性管理器 / Server health & integrity manager
   readonly progressTracker = new SyncProgressTracker() // 进度追踪器
   private menuManagerInitialized = false          // 防止 onLayoutReady 重复初始化 / Guard against duplicate onLayoutReady init
   get unloaded() { return this.isUnloaded }
@@ -132,7 +135,10 @@ export default class FastSync extends Plugin {
    * it's attributed to that download page (multi-page-in-flight case, drives the ack watermark);
    * undefined falls back to progressTracker's legacy path (single-page global count), unchanged.
    */
-  recordSyncCompleted(type: "note" | "file" | "setting" | "folder", pageIndex?: number): void {
+  recordSyncCompleted(type: "note" | "file" | "setting" | "folder", pageIndex?: number, context?: string): void {
+    // A live broadcast has no page or context. It must never finish an unrelated page.
+    // ACK handlers that already matched a pending upload omit the third argument.
+    if (context !== undefined && (!context ? pageIndex === undefined : context !== this.syncState.activeSyncContext)) return;
     this.syncState.pendingCompletionPageIndex = pageIndex;
     const tasks = type === "note" ? this.noteSyncTasks : type === "file" ? this.fileSyncTasks : type === "setting" ? this.configSyncTasks : this.folderSyncTasks;
     tasks.completed++;
@@ -434,6 +440,8 @@ export default class FastSync extends Plugin {
     this.localStorageManager = new LocalStorageManager(this)
     this.api = new HttpApiService(this)
     this.websocket = new WebSocketManager(this)
+    this.healthManager = new HealthManager(this)
+    this.register(() => this.healthManager?.dispose())
     if (window.sessionStorage.getItem("fast-note-sync:paused:" + this.app.vault.getName())) this.websocket.isRegister = false
 
     await this.loadSettings()
@@ -500,7 +508,7 @@ export default class FastSync extends Plugin {
                 const nextApi = (data.pushApi || "").trim().replace(/\/+$/, "");
                 const nextToken = (data.pushApiToken || "").trim();
                 const nextVault = data?.pushVault ? data.pushVault.trim() : this.settings.vault;
-                const endpointChanged = nextApi !== currentApi || nextVault !== this.settings.vault;
+                const endpointChanged = nextApi !== currentApi || nextVault !== this.settings.vault || (!!nextToken && nextToken !== currentToken);
 
                 // 切换目标服务器或库时，禁止沿用旧服务器的 token，并清理旧库哈希快照防跨库误删
                 // Never carry over an old server's token across host switches, and clear stale sync baselines
@@ -516,20 +524,9 @@ export default class FastSync extends Plugin {
                 }
 
                 this.wsSettingChange = true;
-                this.localStorageManager.clearSyncTime();
-                if (endpointChanged) {
-                  this.fileHashManager?.clearAll();
-                  this.configHashManager?.clearAll();
-                  this.folderSnapshotManager?.clearAll();
-                  this.pendingNoteModifies.clear();
-                  this.pendingUploadHashes.clear();
-                  this.pendingConfigModifies.clear();
-                  this.localStorageManager.clearPending("pendingNoteModifies");
-                  this.localStorageManager.clearPending("pendingUploadHashes");
-                  this.localStorageManager.clearPending("pendingConfigModifies");
-                }
+                if (endpointChanged) resetRemoteSyncState(this);
                 await this.saveSettings();
-                showSyncNotice($("ui.status.config_imported"), 5000);
+                showSyncNotice($("ui.status.config_imported"), 5000, { tone: "success" });
                 this.reloadServices(true, "api");
               })();
             },
@@ -704,6 +701,7 @@ export default class FastSync extends Plugin {
 
       // 7. 刷新运行时设置 (包含网络探测，不阻塞主流程)
       this.reloadServices()
+      if (this.settings.api) void this.healthManager?.refresh(true);
 
       // 8. 监听外观变更 (Listen for CSS/Theme changes)
       this.registerEvent(
@@ -758,6 +756,7 @@ export default class FastSync extends Plugin {
     this.configHashManager?.flush()
     this.folderSnapshotManager?.stop()
     // 永久注销 WebSocket，阻断在途 preConnectProbe / 重连定时器复活连接
+    this.healthManager?.dispose()
     this.websocket?.unRegister(true)
     this.clearIgnoredTracking()
     this.lastSyncMtime.clear()
@@ -1302,10 +1301,11 @@ export default class FastSync extends Plugin {
     }
   }
 
-  async activateLogView(onlyFailed?: boolean) {
+  async activateLogView(onlyFailed?: boolean, filters?: LogFilterRequest) {
     const { workspace } = this.app;
     const rightSplit = workspace.rightSplit;
     const leaves = workspace.getLeavesOfType(SYNC_LOG_VIEW_TYPE);
+    const forceOpen = !!onlyFailed || !!filters;
 
     if (onlyFailed) {
       // 供尚未挂载的新日志视图在 onOpen 时消费一次；已挂载的视图则靠下方的 workspace 事件即时切换
@@ -1314,6 +1314,12 @@ export default class FastSync extends Plugin {
       SyncLogManager.getInstance().requestOnlyFailedFilter();
       workspace.trigger('fns:log-view-set-only-failed');
     }
+    if (filters) {
+      // 累计统计胶囊跳转：携带类别/上传下载筛选，并保证面板展开而不是被切换折叠
+      // Cumulative pill jump: carry category/direction filters and always reveal the panel
+      SyncLogManager.getInstance().requestLogFilterRequest(filters);
+      workspace.trigger('fns:log-view-set-filters', filters);
+    }
 
     if (leaves.length > 0) {
       const leaf = leaves[0];
@@ -1321,7 +1327,7 @@ export default class FastSync extends Plugin {
       // Check if the current log panel is fully visible: 1. Right sidebar is not collapsed 2. The log view's container element is shown in the DOM
       const isVisible = !rightSplit?.collapsed && leaf.view.containerEl.isShown();
 
-      if (isVisible && !onlyFailed) {
+      if (isVisible && !forceOpen) {
         // 如果已经显示且处于活动状态，则折叠右侧栏以“隐藏”它，避免销毁视图保留 React 状态
         // If already visible and active, collapse the right sidebar to "hide" it, keeping React state without destroying the view
         rightSplit?.collapse();

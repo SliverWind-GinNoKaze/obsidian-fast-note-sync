@@ -3,6 +3,7 @@ import { KofiImage, WXImage } from "src/lib/utils/helpers_image";
 import { createPortal } from "react-dom";
 import { dump, showSyncNotice } from "src/lib/utils/helpers";
 import FastSync from "src/main";
+import { resetRemoteSyncState } from "../lib/settings/vault_name";
 
 import { UserDTO, SupportRecord, SupportPager } from "../lib/api/http_api_service";
 import { LucideIcon } from "./note-history/lucide-icon";
@@ -107,16 +108,16 @@ export const SettingsView = ({ plugin }: { plugin: FastSync }) => {
           typeof record.apiToken === "string" &&
           typeof record.vault === "string"
         ) {
-          if (plugin.settings.api !== record.api || plugin.settings.apiToken !== record.apiToken) {
-            plugin.wsSettingChange = true;
+          if (plugin.settings.api !== record.api || plugin.settings.apiToken !== record.apiToken ||
+              plugin.settings.vault !== record.vault) {
+            resetRemoteSyncState(plugin);
           }
           plugin.settings.api = record.api;
           plugin.settings.apiToken = record.apiToken;
           plugin.settings.vault = record.vault;
 
-          plugin.localStorageManager.clearSyncTime();
           await plugin.saveAndReloadServices("api");
-          showSyncNotice($("setting.remote.paste_success"));
+          showSyncNotice($("setting.remote.paste_success"), 2500, { tone: "success" });
           showClipboardTip($("setting.remote.paste_success"));
           plugin.settingTab.refresh();
           return;

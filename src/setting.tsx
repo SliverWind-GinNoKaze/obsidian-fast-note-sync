@@ -14,7 +14,8 @@ import { AppWithInternal } from "./lib/utils/types";
 import { RuleEditor } from "./views/rule-editor";
 import { $ } from "./i18n/lang";
 import FastSync from "./main";
-import { updateVaultName } from "./lib/settings/vault_name";
+import { updateVaultName, resetRemoteSyncState } from "./lib/settings/vault_name";
+import { FLOATING_ACTIONS, isFloatingActionId } from "./lib/ui/floating_actions";
 
 
 export interface PluginSettings {
@@ -94,7 +95,13 @@ export interface PluginSettings {
   /** 是否显示同步状态指示器（旋转图标）/ Whether to show sync status indicator (spinning icon) */
   dashboardOnStartup: boolean
   floatingStatus: boolean
-  floatingAction: "popup" | "sync" | "panel"
+  floatingCustomActionEnabled: boolean
+  floatingAction: string
+  floatingShowMetrics: boolean
+  floatingShowStats: boolean
+  floatingShowSummary: boolean
+  floatingShowCumulative: boolean
+  syncLogUnlimited: boolean
   showSyncIndicator: boolean
   /** 是否自动检测 API 跳转 (301/302) */
   autoRedirectEnabled: boolean
@@ -172,7 +179,13 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   showConcurrencyIndicator: true,
   dashboardOnStartup: false,
   floatingStatus: true,
-  floatingAction: "popup",
+  floatingCustomActionEnabled: false,
+  floatingAction: "sync",
+  floatingShowMetrics: true,
+  floatingShowStats: true,
+  floatingShowSummary: true,
+  floatingShowCumulative: true,
+  syncLogUnlimited: false,
   showSyncIndicator: false,
   autoRedirectEnabled: true,
   allowedRedirectDomains: "",
@@ -239,6 +252,8 @@ export class SettingTab extends PluginSettingTab {
   }
 
   private scheduleRemoteSave(setItem: string): void {
+    // Stop sending to the previous destination during the debounce interval.
+    if (this.remoteSaveTimer === null) this.plugin.websocket?.unRegister()
     // 若待保存队列已包含 "api"，保留 "api" 以确保 runApi 同步刷新
     if (this.pendingRemoteSaveType !== "api") {
       this.pendingRemoteSaveType = setItem
@@ -250,7 +265,7 @@ export class SettingTab extends PluginSettingTab {
       this.remoteSaveTimer = null
       const saveType = this.pendingRemoteSaveType ?? ""
       this.pendingRemoteSaveType = null
-      this.plugin.localStorageManager.clearSyncTime()
+      resetRemoteSyncState(this.plugin)
       void this.plugin.saveAndReloadServices(saveType)
     }, 500)
   }
@@ -261,7 +276,7 @@ export class SettingTab extends PluginSettingTab {
       this.remoteSaveTimer = null
       const saveType = this.pendingRemoteSaveType ?? ""
       this.pendingRemoteSaveType = null
-      this.plugin.localStorageManager.clearSyncTime()
+      resetRemoteSyncState(this.plugin)
       void this.plugin.saveAndReloadServices(saveType)
     }
   }
@@ -866,10 +881,10 @@ export class SettingTab extends PluginSettingTab {
       void (async () => {
         try {
           await navigator.clipboard.writeText(this.getDebugInfo())
-          showSyncNotice($("setting.support.debug_desc"))
+          showSyncNotice($("setting.support.debug_desc"), 2500, { tone: "info" })
         } catch (e) {
           console.error("[fast-note-sync] copy debug info failed:", e)
-          showSyncNotice($("ui.setting.copy_debug_failed"))
+          showSyncNotice($("ui.setting.copy_debug_failed"), 2500, { tone: "error" })
         }
       })()
     }
@@ -881,10 +896,10 @@ export class SettingTab extends PluginSettingTab {
         void (async () => {
           try {
             await navigator.clipboard.writeText(this.getDebugInfo())
-            showSyncNotice($("setting.support.debug_desc"))
+            showSyncNotice($("setting.support.debug_desc"), 2500, { tone: "info" })
           } catch (e) {
             console.error("[fast-note-sync] copy debug info failed:", e)
-            showSyncNotice($("ui.setting.copy_debug_failed"))
+            showSyncNotice($("ui.setting.copy_debug_failed"), 2500, { tone: "error" })
           }
           new ConfirmModal(
             this.app,
@@ -929,7 +944,7 @@ export class SettingTab extends PluginSettingTab {
             void (async () => {
               await resetSettingSyncTime(this.plugin, true)
               await clearAllHashes(this.plugin)
-              showSyncNotice($("setting.debug.clear_cache_success"))
+              showSyncNotice($("setting.debug.clear_cache_success"), 2500, { tone: "success" })
             })()
           },
           $("ui.button.confirm"),
@@ -1034,7 +1049,7 @@ export class SettingTab extends PluginSettingTab {
               // 保存设置
               await this.plugin.saveAndReloadServices()
 
-              showSyncNotice($("setting.debug.reset_all_success"))
+              showSyncNotice($("setting.debug.reset_all_success"), 2500, { tone: "success" })
 
               // 重新渲染设置页面以展示变化
               this.refresh()
@@ -1065,6 +1080,13 @@ export class SettingTab extends PluginSettingTab {
     new Setting(set).setName($("ui.log.developer")).setDesc($("ui.log.developer_desc"))
       .addToggle(toggle => toggle.setValue(this.plugin.settings.developerLogOutput)
         .onChange(value => this.plugin.setDeveloperLogOutput(value)))
+
+    new Setting(set).setName($("setting.debug.unlimited_logs")).setDesc($("setting.debug.unlimited_logs_desc"))
+      .setClass("fns-setting-item-checkbox").addToggle(toggle => toggle.setValue(!!this.plugin.settings.syncLogUnlimited)
+        .onChange(async value => {
+          this.plugin.settings.syncLogUnlimited = value
+          await this.plugin.saveSettings()
+        }))
 
     new Setting(set).setName($("setting.support.log")).addDropdown((dropdown) =>
       dropdown
@@ -1167,7 +1189,7 @@ export class SettingTab extends PluginSettingTab {
     dump("[fast-note-sync] startVersionInstall called with input:", inputVersion);
     let latest = inputVersion.trim();
     if (!latest) {
-      showSyncNotice($("setting.debug.version_install_empty") || "请输入要安装的版本号");
+      showSyncNotice($("setting.debug.version_install_empty") || "请输入要安装的版本号", 2500, { tone: "warning" });
       dump("[fast-note-sync] version input is empty");
       return;
     }
@@ -1181,7 +1203,7 @@ export class SettingTab extends PluginSettingTab {
     // 2. 严格的 x.x.x 格式正则表达式校验 / Strict regex validation for x.x.x format
     const versionRegex = /^\d+\.\d+\.\d+$/;
     if (!versionRegex.test(latest)) {
-      showSyncNotice($("setting.debug.version_install_invalid") || "版本号格式错误，必须为 x.x.x 格式（例如: 2.0.12）");
+      showSyncNotice($("setting.debug.version_install_invalid") || "版本号格式错误，必须为 x.x.x 格式（例如: 2.0.12）", 2500, { tone: "warning" });
       dump("[fast-note-sync] version format check failed:", latest);
       return;
     }
@@ -1217,7 +1239,7 @@ export class SettingTab extends PluginSettingTab {
             }
 
             dump(`[fast-note-sync] preparing download. Source: ${source}, Tag: ${tag}, Zip: ${zipFileName}, Dir: ${pluginDir}, URL: ${url}`);
-            showSyncNotice($("ui.version.downloading_file", { file: zipFileName }) || `正在下载 ${zipFileName}...`);
+            showSyncNotice($("ui.version.downloading_file", { file: zipFileName }) || `正在下载 ${zipFileName}...`, 2500, { tone: "info" });
 
             // 3. 跨域下载 Zip 包 / Download zip with requestUrl to bypass CORS and gain speed
             dump("[fast-note-sync] initiating requestUrl request to:", url);
@@ -1231,7 +1253,7 @@ export class SettingTab extends PluginSettingTab {
               throw new Error(`Failed to download ${zipFileName}: ${response.status}`);
             }
 
-            showSyncNotice($("ui.setting.extracting_update"));
+            showSyncNotice($("ui.setting.extracting_update"), 2500, { tone: "info" });
             const arrayBuffer = response.arrayBuffer;
             dump("[fast-note-sync] arrayBuffer loaded. size in bytes:", arrayBuffer.byteLength);
 
@@ -1292,7 +1314,7 @@ export class SettingTab extends PluginSettingTab {
             dump("[fast-note-sync] all files successfully extracted and written to filesystem.");
 
             // 6. 热重载插件 / Hot reload plugin
-            showSyncNotice($("setting.debug.version_installing_notice") || "正在安装指定版本插件...");
+            showSyncNotice($("setting.debug.version_installing_notice") || "正在安装指定版本插件...", 2500, { tone: "info" });
             dump("[fast-note-sync] initiating plugin hot reload...");
 
             const app = this.app as AppWithInternal;
@@ -1314,11 +1336,11 @@ export class SettingTab extends PluginSettingTab {
             await plugins.enablePlugin(id);
 
             dump("[fast-note-sync] hot reload finished successfully.");
-            showSyncNotice($("setting.debug.version_install_success") || "插件安装并重载成功", 10000);
+            showSyncNotice($("setting.debug.version_install_success") || "插件安装并重载成功", 10000, { tone: "success" });
           } catch (e) {
             const errorMsg = e instanceof Error ? e.message : String(e);
             dumpError("[fast-note-sync] manual version install failed with error:", e);
-            showSyncNotice(($("setting.debug.version_install_fail") || "插件安装失败") + ": " + errorMsg);
+            showSyncNotice(($("setting.debug.version_install_fail") || "插件安装失败") + ": " + errorMsg, 2500, { tone: "error" });
           } finally {
             dump("[fast-note-sync] startVersionInstall execution completed. Restoring button state.");
             btn.disabled = false;
@@ -1416,14 +1438,43 @@ export class SettingTab extends PluginSettingTab {
           this.plugin.settings.floatingStatus = value
           await this.plugin.saveSettings()
         }))
-    new Setting(set).setName($("ui.tools.action")).addDropdown(dropdown => dropdown
-      .addOption("popup", $("ui.tools.popup")).addOption("panel", $("ui.tools.panel"))
-      .addOption("sync", $("ui.menu.default_sync")).setValue(this.plugin.settings.floatingAction)
-      .onChange(async value => {
-        if (value !== "popup" && value !== "panel" && value !== "sync") return
-        this.plugin.settings.floatingAction = value
-        await this.plugin.saveSettings()
-      }))
+    let setFloatingActionValue: (value: string) => void = () => {};
+    new Setting(set).setName($("setting.general.floating_custom_action")).setDesc($("setting.general.floating_custom_action_desc"))
+      .setClass("fns-setting-item-checkbox").addToggle(toggle => toggle.setValue(this.plugin.settings.floatingCustomActionEnabled)
+        .onChange(async value => {
+          this.plugin.settings.floatingCustomActionEnabled = value
+          if (value && !isFloatingActionId(this.plugin.settings.floatingAction)) {
+            this.plugin.settings.floatingAction = "sync"
+            setFloatingActionValue("sync")
+          }
+          await this.plugin.saveSettings()
+          if (value) showSyncNotice($("setting.general.floating_custom_action_notice"), 5000, { tone: "info" })
+        }))
+    new Setting(set).setName($("setting.general.floating_action")).setDesc($("setting.general.floating_action_desc"))
+      .addDropdown(dropdown => {
+        for (const action of FLOATING_ACTIONS) dropdown.addOption(action.id, $(action.labelKey))
+        setFloatingActionValue = value => { dropdown.setValue(value); }
+        dropdown.setValue(isFloatingActionId(this.plugin.settings.floatingAction) ? this.plugin.settings.floatingAction : "sync")
+          .onChange(async value => {
+            if (!isFloatingActionId(value)) return
+            this.plugin.settings.floatingAction = value
+            await this.plugin.saveSettings()
+          })
+      })
+    const floatingSectionToggles: Array<[keyof typeof this.plugin.settings, string, string]> = [
+      ["floatingShowMetrics", "setting.general.floating_show_metrics", "setting.general.floating_show_metrics_desc"],
+      ["floatingShowCumulative", "setting.general.floating_show_cumulative", "setting.general.floating_show_cumulative_desc"],
+      ["floatingShowStats", "setting.general.floating_show_stats", "setting.general.floating_show_stats_desc"],
+      ["floatingShowSummary", "setting.general.floating_show_summary", "setting.general.floating_show_summary_desc"],
+    ]
+    for (const [key, nameKey, descKey] of floatingSectionToggles) {
+      new Setting(set).setName($(nameKey as Parameters<typeof $>[0])).setDesc($(descKey as Parameters<typeof $>[0]))
+        .setClass("fns-setting-item-checkbox").addToggle(toggle => toggle.setValue(!!this.plugin.settings[key])
+          .onChange(async value => {
+            (this.plugin.settings as unknown as Record<string, unknown>)[key] = value
+            await this.plugin.saveSettings()
+          }))
+    }
 
     // 同步状态指示器 / Sync status indicator
     const syncSetting = new Setting(set).setName($("setting.display.show_sync_indicator")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
@@ -1578,7 +1629,7 @@ export class SettingTab extends PluginSettingTab {
           new VaultNameModal(this.app, this.plugin.settings.vault, async (newValue) => {
             await updateVaultName(this.plugin, newValue);
             text.setValue(newValue);
-            showSyncNotice($("setting.debug.clear_cache_success") || "Sync cache cleared successfully");
+            showSyncNotice($("setting.debug.clear_cache_success") || "Sync cache cleared successfully", 2500, { tone: "success" });
           }).open();
         };
       });
@@ -2216,7 +2267,7 @@ export class InputModal extends Modal {
     if (val) {
       this.onSubmit(val);
     } else {
-      showSyncNotice($("setting.debug.version_install_empty") || "请输入要安装的版本号");
+      showSyncNotice($("setting.debug.version_install_empty") || "请输入要安装的版本号", 2500, { tone: "warning" });
     }
   }
 
@@ -2291,7 +2342,7 @@ export class VaultNameModal extends Modal {
   private async submit() {
     const val = this.inputEl.value.trim();
     if (!val) {
-      showSyncNotice($("setting.remote.vault_name_empty") || "库名不能为空！");
+      showSyncNotice($("setting.remote.vault_name_empty") || "库名不能为空！", 2500, { tone: "warning" });
       return;
     }
     this.close();

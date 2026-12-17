@@ -145,17 +145,22 @@ export class EventManager {
     }
   }
 
-  /**
-   * 停止所有定时器并清除任务状态
-   * Stop all timers and clear task status
-   */
-  public stop() {
+  // Delayed edits and authentication retries belong to the previous remote.
+  public clearPendingEvents() {
     this.rawEventTimers.forEach((timer) => window.clearTimeout(timer))
     this.rawEventTimers.clear()
     this.authRetryTimers.forEach((timer) => window.clearTimeout(timer))
     this.authRetryTimers.clear()
     this.pendingRenamePaths.clear()
     this.pendingRenameOrigin.clear()
+  }
+
+  /**
+   * 停止所有定时器并清除任务状态
+   * Stop all timers and clear task status
+   */
+  public stop() {
+    this.clearPendingEvents()
     if (this.registerRetryTimer !== null) {
       window.clearTimeout(this.registerRetryTimer)
       this.registerRetryTimer = null

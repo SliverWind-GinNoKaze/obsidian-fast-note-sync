@@ -4,6 +4,17 @@ import { dump } from "../utils/helpers";
 export type SyncType = 'note' | 'file' | 'setting' | 'folder';
 export type SyncPhase = 'hash' | 'upload' | 'download' | 'idle';
 
+interface DownloadPage {
+  totalCount: number;
+  completedCount: number;
+  acked: boolean;
+  isLast: boolean;
+  dispatched: number;
+  // Keys are retained only until the last detail has been dispatched.
+  occurrences?: Map<string, number>;
+  replay?: Map<string, number>;
+}
+
 /**
  * Tracks progress state for a single sync type.
  * 追踪单个同步类型的进度状态。
@@ -15,7 +26,11 @@ interface TypeProgress {
   // Overall page-driven tasks progress
   pageTaskTotal: number;       // Accumulated total items from all SyncPages / 从所有分页消息中累加的总项数
   pageTaskCompleted: number;   // Processed items (completed, error, skipped) / 已处理的项数
-  allPagesReceived: boolean;   // Has the last SyncPage (isLast: true) been received / 是否已收到最后一页
+  allPagesReceived: boolean;   // Every page from zero through the terminal page is registered.
+  declaredTaskTotal: number;   // Original SyncEnd count, independent of UI corrections.
+  finalPageIndex?: number;
+  nextMissingPage: number;
+  indexedDetails: boolean;
 
   // New field: precise received total from server for completion check / 实际收到的精准任务总数，仅用于完成判定，防卡死
   receivedTaskTotal: number;
@@ -43,7 +58,7 @@ interface TypeProgress {
   // (no envelope pageIndex) keep using the single-page fields above — this map still gets
   // registered (Page metadata always had its own pageIndex field, independent of protocol version)
   // but simply sits unused, which is harmless.
-  pages: Map<number, { totalCount: number; completedCount: number; acked: boolean; isLast: boolean }>;
+  pages: Map<number, DownloadPage>;
   // 下一个待判定 ack 的页索引（水位线）：watermark 及其之前的页全部 completedCount>=totalCount 时才可能推进
   // Next page index awaiting ack determination (watermark); can only advance past pages that are
   // already fully completed (completedCount>=totalCount)
@@ -59,8 +74,10 @@ export class SyncProgressTracker {
   private progressMap: Map<SyncType, TypeProgress> = new Map();
   private lastReportedPct = 0; // Prevent progress bar from going backwards / 防退保护，确保百分比不回退
   
-  // Hash progress (0 to 1) / 哈希计算进度 (0-1)
-  private hashProgress = 0;
+  // Search/scan progress (0 to 1), combined across all scan tasks / 多类检索综合进度 (0-1)
+  private searchProgress = 0;
+  // Individual scan tasks registered for the current search phase / 当前检索阶段的多个任务
+  private searchTasks = new Map<string, { total: number; done: number }>();
 
   // Track if synchronization has been officially completed / 标记同步是否已正式完成
   private isForcedComplete = false;
@@ -120,6 +137,12 @@ export class SyncProgressTracker {
     const prog = this.progressMap.get(type);
     if (prog) {
       prog.initialAckSent = sent;
+      if (sent && !this.isTypeFullyDone(type)) {
+        this.lastAckedPage.set(type, prog.ackWatermark - 1);
+        this.scheduleStagnationRecheck(type);
+      } else {
+        this.clearStagnationTimer(type);
+      }
     }
   }
 
@@ -164,7 +187,8 @@ export class SyncProgressTracker {
     this.activeTypes = new Set(activeTypes);
     this.progressMap.clear();
     this.lastReportedPct = 0;
-    this.hashProgress = 0;
+    this.searchProgress = 0;
+    this.searchTasks.clear();
     this.isForcedComplete = false;
     this.lastActivityTime = Date.now();
     this.lastAckedPage.clear();
@@ -175,6 +199,9 @@ export class SyncProgressTracker {
         pageTaskTotal: 0,
         pageTaskCompleted: 0,
         allPagesReceived: false,
+        declaredTaskTotal: 0,
+        nextMissingPage: 0,
+        indexedDetails: false,
         receivedTaskTotal: 0,
         downloadPageIndex: -1,
         downloadPageCount: 0,
@@ -192,11 +219,80 @@ export class SyncProgressTracker {
   }
 
   /**
-   * Record hash calculation progress.
-   * 记录哈希计算进度 (0 to 100).
+   * Register the scan/search tasks for the current sync round. Each task is weighted by
+   * its item total so multiple searches (vault, tracked files, configs, etc.) contribute
+   * proportionally to one uniform 0-100 search percentage.
+   * 注册本轮检索任务。每个任务按条目总数加权，多种检索按实际工作量综合成 0-100 的均匀进度。
+   */
+  beginSearch(tasks: Array<{ id: string; total: number }>): void {
+    this.searchTasks.clear();
+    for (const task of tasks) {
+      this.searchTasks.set(task.id, { total: Math.max(0, Math.floor(task.total)), done: 0 });
+    }
+    this.searchProgress = 0;
+    this.lastActivityTime = Date.now();
+    this.notify();
+  }
+
+  /**
+   * Record processed item count for one weighted search task.
+   * 记录单个加权检索任务已处理的条目数。
+   */
+  recordSearchProgress(id: string, processed: number): void {
+    const task = this.searchTasks.get(id);
+    if (!task) return;
+    const next = Math.max(0, Math.min(task.total, Math.floor(processed)));
+    if (next === task.done) return;
+    task.done = Math.max(task.done, next);
+    let total = 0;
+    let done = 0;
+    for (const entry of this.searchTasks.values()) {
+      total += entry.total;
+      done += entry.done;
+    }
+    this.searchProgress = total > 0 ? Math.min(1, done / total) : 1;
+    this.lastActivityTime = Date.now();
+    this.notify();
+  }
+
+  /**
+   * Mark every registered search task complete when scanning ends.
+   * 扫描结束时将所有检索任务标记完成。
+   */
+  finishSearch(): void {
+    for (const task of this.searchTasks.values()) {
+      task.total = Math.max(task.total, task.done);
+      task.done = task.total;
+    }
+    this.searchProgress = 1;
+    this.lastActivityTime = Date.now();
+    this.notify();
+  }
+
+  /**
+   * Current combined search percentage 0-100.
+   * 当前多任务综合检索百分比 0-100。
+   */
+  getSearchPct(): number {
+    if (this.searchTasks.size > 0) {
+      let total = 0;
+      let done = 0;
+      for (const task of this.searchTasks.values()) {
+        total += task.total;
+        done += task.done;
+      }
+      if (total > 0) return Math.min(100, Math.floor((done / total) * 100));
+      return this.searchProgress >= 1 ? 100 : 0;
+    }
+    return Math.min(100, Math.floor(this.searchProgress * 100));
+  }
+
+  /**
+   * Legacy single-value hash progress (0-100). Kept for compatibility.
+   * 兼容旧接口的单一进度写入 (0-100)。
    */
   recordHashProgress(progress: number): void {
-    this.hashProgress = Math.min(100, Math.max(0, progress)) / 100;
+    this.searchProgress = Math.min(100, Math.max(0, progress)) / 100;
     this.lastActivityTime = Date.now();
     this.notify();
   }
@@ -211,6 +307,7 @@ export class SyncProgressTracker {
 
     prog.uploadComplete = true;
     prog.uploadTasksBase = completedUploadsBase;
+    prog.pageTaskCompleted = Math.max(prog.pageTaskCompleted, completedUploadsBase);
     // If no pages were received, then we have all pages (0 total tasks)
     if (prog.pageTaskTotal === 0) {
       prog.allPagesReceived = true;
@@ -262,7 +359,9 @@ export class SyncProgressTracker {
     this.lastActivityTime = Date.now();
 
     if (pageIndex === undefined) {
-      // --- 旧路径：单页全局计数，逐字保留 ---
+      // Legacy details are unindexed, but still require an open page. Once
+      // indexed details arrive, live messages cannot fill their page slots.
+      if (prog.indexedDetails || prog.downloadPageIndex < 0) return;
       prog.pageTaskCompleted++;
       prog.downloadPageDone++;
 
@@ -271,6 +370,7 @@ export class SyncProgressTracker {
       // Check if the current page has finished processing / 检查当前页是否处理完成
       if (prog.downloadPageDone >= prog.downloadPageCount && prog.downloadPageIndex !== -1) {
         const completedPage = prog.downloadPageIndex;
+        this.lastAckedPage.set(type, completedPage);
         prog.downloadPageIndex = -1; // Reset to avoid double triggering / 重置以防重复触发
 
         // 如果最后一页已收到，无需发送最终确认 ACK (已由服务端主动销毁缓存)
@@ -294,17 +394,10 @@ export class SyncProgressTracker {
     // --- 新路径：多页在途，按 pageIndex 归账 ---
     const bucket = prog.pages.get(pageIndex);
     if (!bucket) {
-      // 理论上 Page 元数据必然先于其明细到达；防御性地只推进全局计数，不做页归属
-      // Page metadata should always precede its details; defensively bump the global
-      // counter only, without page attribution
-      dump(`[SyncProgressTracker] [recordCompleted] page bucket missing for pageIndex ${pageIndex}, type: ${type} — counting globally only`);
-      prog.pageTaskCompleted++;
-      if (this.isTypeFullyDone(type)) {
-        this.clearStagnationTimer(type);
-      }
-      this.notify();
+      dump(`[SyncProgressTracker] Ignoring detail for unknown page ${pageIndex}, type: ${type}`);
       return;
     }
+    prog.indexedDetails = true;
 
     if (bucket.completedCount >= bucket.totalCount) {
       // 幂等丢弃：服务端窗口回退整页重发的重复明细（completed 不重复累加，设计稿 §4.5）
@@ -395,13 +488,13 @@ export class SyncProgressTracker {
     if (!prog) return;
     // PR #287: 如果下一待确认页（ackWatermark）已到达且正在处理中，说明并未丢包，
     // 跳过重发上一页 ACK 以避免触发服务端重复下发整页，仅顺延下一次停滞检查
-    if (prog.pages.has(prog.ackWatermark)) {
-      dump(`[SyncProgressTracker] [Stagnation] Page ${prog.ackWatermark} for type ${type} already received and still processing; skipping redundant ACK resend`);
+    const highest = this.lastAckedPage.get(type);
+    if (highest === undefined) return;
+    if (prog.pages.has(highest + 1)) {
+      dump(`[SyncProgressTracker] [Stagnation] Page ${highest + 1} for type ${type} already received and still processing; skipping redundant ACK resend`);
       this.scheduleStagnationRecheck(type);
       return;
     }
-    const highest = this.lastAckedPage.get(type);
-    if (highest === undefined) return;
     dump(`[SyncProgressTracker] [Stagnation] 15s with no new detail for type ${type}, resending ack for highest confirmed pageIndex ${highest}`);
     this.onPageComplete?.(type, highest);
     // 继续排下一次检查，连续多次丢包场景下每 15s 补发一次，直到有新明细到达或同步结束
@@ -416,10 +509,34 @@ export class SyncProgressTracker {
   setDownloadTotal(type: SyncType, total: number, syncDownChunkNum = 200): void {
     const prog = this.progressMap.get(type);
     if (!prog) return;
+    prog.declaredTaskTotal = total;
     prog.pageTaskTotal = total;
     prog.expectedPages = total === 0 ? 0 : Math.ceil(total / syncDownChunkNum);
     this.lastActivityTime = Date.now();
     this.notify();
+  }
+
+  // A retransmitted page starts with the same header. Skip the occurrences
+  // already dispatched, including tasks still waiting on disk or upload ACKs.
+  // Within a single delivery a repeated action/path remains a distinct task.
+  claimPageItem(type: SyncType, pageIndex: number, action: string, path: string): boolean {
+    const page = this.progressMap.get(type)?.pages.get(pageIndex);
+    if (!page || page.dispatched >= page.totalCount || page.completedCount >= page.totalCount) return false;
+    const key = action + "\0" + path;
+    const repeats = page.replay?.get(key) ?? 0;
+    if (repeats > 0) {
+      page.replay?.set(key, repeats - 1);
+      return false;
+    }
+    page.dispatched++;
+    if (page.dispatched === page.totalCount) {
+      page.occurrences = undefined;
+      page.replay = undefined;
+    } else {
+      page.occurrences ??= new Map();
+      page.occurrences.set(key, (page.occurrences.get(key) ?? 0) + 1);
+    }
+    return true;
   }
 
   /**
@@ -434,7 +551,11 @@ export class SyncProgressTracker {
 
     // 分页幂等：同一 pageIndex 重复到达（重传/乱序）时直接忽略，防止 receivedTaskTotal
     // 盲累加、allPagesReceived 被旧包覆盖，导致完成判定永远达不到，卡在 300s 超时分支
+    if (!Number.isSafeInteger(pageIndex) || pageIndex < 0 ||
+        (prog.finalPageIndex !== undefined && pageIndex > prog.finalPageIndex)) return;
     if (prog.receivedPageIndexes.has(pageIndex)) {
+      const page = prog.pages.get(pageIndex);
+      if (page?.occurrences) page.replay = new Map(page.occurrences);
       dump(`[SyncProgressTracker] [recordPageProgress] duplicate pageIndex ${pageIndex} for type: ${type}, ignoring`);
       return;
     }
@@ -445,7 +566,7 @@ export class SyncProgressTracker {
     // Per-page bucket registration (design §4.3, C3): registered unconditionally regardless of
     // protocol version — Page metadata always carried its own pageIndex field. On old servers this
     // bucket simply never gets advanced by recordCompleted(type, pageIndex); harmless no-op.
-    prog.pages.set(pageIndex, { totalCount, completedCount: 0, acked: false, isLast });
+    prog.pages.set(pageIndex, { totalCount, completedCount: 0, acked: false, isLast, dispatched: 0 });
 
     prog.downloadPageIndex = totalCount === 0 ? -1 : pageIndex;
     prog.downloadPageCount = totalCount;
@@ -456,11 +577,11 @@ export class SyncProgressTracker {
     // Accumulate precisely received total task count from server / 累加绝对精准的已收到任务总数
     prog.receivedTaskTotal += totalCount;
 
-    // 如果收到最后一页标志，则标记所有页均已收到；isLast 只能置 true 不可回退，
-    // 防止晚到的非末页（isLast: false）把已经确认的 allPagesReceived 覆盖回 false
-    if (isLast) {
-      prog.allPagesReceived = true;
-    }
+    // A terminal frame may arrive before earlier pages. Walk each page once,
+    // even when an entire window is redelivered in reverse order.
+    if (isLast) prog.finalPageIndex = pageIndex;
+    while (prog.receivedPageIndexes.has(prog.nextMissingPage)) prog.nextMissingPage++;
+    prog.allPagesReceived = prog.finalPageIndex !== undefined && prog.nextMissingPage > prog.finalPageIndex;
 
     // Correct UI total if received count exceeds it / 如果实际收到的数量超过了估算值，调大估算分母
     if (prog.pageTaskTotal < prog.receivedTaskTotal) {
@@ -468,7 +589,7 @@ export class SyncProgressTracker {
     }
 
     // Sync UI total with precise received total on final page / 如果是最后一页，使 UI 估算分母与实际接收总数对齐
-    if (isLast) {
+    if (prog.allPagesReceived) {
       prog.pageTaskTotal = prog.receivedTaskTotal;
     }
 
@@ -511,10 +632,18 @@ export class SyncProgressTracker {
     this.lastAckedPage.clear();
     this.isForcedComplete = true;
     this.lastReportedPct = 0;
-    this.hashProgress = 0;
+    this.searchProgress = 0;
+    this.searchTasks.clear();
     this.onPageComplete = undefined;
     this.onChange = undefined;
     this.onProgressChange = undefined;
+  }
+
+  // Completion means no more detail is pending. A short delivery must still
+  // fail the round so a later incremental sync can retry the omitted items.
+  hasIncompleteDownload(type: SyncType): boolean {
+    const prog = this.progressMap.get(type);
+    return !!prog && prog.allPagesReceived && prog.receivedTaskTotal < prog.declaredTaskTotal;
   }
 
   /**
@@ -536,7 +665,7 @@ export class SyncProgressTracker {
   getPhase(): SyncPhase {
     if (this.isForcedComplete || this.activeTypes.size === 0) return 'idle';
 
-    if (this.hashProgress < 1) {
+    if (this.searchProgress < 1) {
       return 'hash';
     }
 
@@ -563,31 +692,34 @@ export class SyncProgressTracker {
     if (this.activeTypes.size === 0) return 100;
 
     const phase = this.getPhase();
+    const SEARCH_WEIGHT = 50;
     if (phase === 'hash') {
-      const hashPct = this.hashProgress * 5;
-      return Math.min(5, Math.round(hashPct));
+      // Search drives the first 50% of total progress; cap at 49 until search truly finishes.
+      // 检索阶段占整体前 50%，检索完成前最高显示 49%，完成后再进入同步阶段。
+      return Math.min(SEARCH_WEIGHT - 1, Math.floor(this.searchProgress * SEARCH_WEIGHT));
     }
-
-    const hasSetting = this.activeTypes.has('setting');
-    const uploadTotalWeight = hasSetting ? 20 : 15;
 
     const activeUploadComponents = ['folder', 'note', 'file', 'setting'].filter(
       type => this.activeTypes.has(type as SyncType)
     ) as SyncType[];
+    // Upload completion is a coarse per-type step; scale it near the old relative weight.
+    // 上传完成按类型推进为较粗粒度的台阶，占比接近旧版的相对权重。
+    const uploadStep = 3;
+    const uploadTotalWeight = activeUploadComponents.length * uploadStep;
 
     let uploadSum = 0;
     for (const type of activeUploadComponents) {
       const prog = this.progressMap.get(type);
       if (prog && prog.uploadComplete) {
-        uploadSum += 5;
+        uploadSum += uploadStep;
       }
     }
 
     if (phase === 'upload') {
-      return Math.min(5 + uploadTotalWeight, 5 + uploadSum);
+      return Math.min(SEARCH_WEIGHT + uploadTotalWeight, SEARCH_WEIGHT + uploadSum);
     }
 
-    const downloadTotalWeight = hasSetting ? 75 : 80;
+    const downloadTotalWeight = 50 - uploadTotalWeight;
 
     let downloadSum = 0;
     let activeDownloadCount = 0;
@@ -609,7 +741,7 @@ export class SyncProgressTracker {
     const downloadPct = avgDownloadRatio * downloadTotalWeight;
 
     // 任务未全部完成时封顶 99%，仅在 forceComplete 时显示 100%
-    return Math.min(99, Math.round(5 + uploadTotalWeight + downloadPct));
+    return Math.min(99, Math.round(SEARCH_WEIGHT + uploadTotalWeight + downloadPct));
   }
 
   /**
@@ -647,8 +779,8 @@ export class SyncProgressTracker {
       folder: '文件夹'
     };
 
-    if (this.hashProgress < 1) {
-      parts.push(`检查文件: ${Math.round(this.hashProgress * 100)}%`);
+    if (this.searchProgress < 1) {
+      parts.push(`检查文件: ${this.getSearchPct()}%`);
     }
 
     for (const type of this.activeTypes) {

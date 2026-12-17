@@ -5,8 +5,15 @@ interface ClearableCollection {
 interface VaultNameSettingsOwner {
   settings: { vault: string }
   wsSettingChange: boolean
+  websocket?: { unRegister(): void }
+  eventManager?: { clearPendingEvents(): void }
+  configManager?: { clearPendingChanges(): void }
+  syncState?: { conflictedPaths: ClearableCollection; newConflictedPathsThisRound: ClearableCollection }
+  statusBarManager?: { updateConflictBadge(): void }
   localStorageManager: {
     clearSyncTime(): void
+    getMetadata?(field: "conflictScopeTime"): unknown
+    setMetadata?(field: "conflictScopeTime" | "lastSyncSuccessTime", value: number): void
     clearPending?(field: "pendingNoteModifies" | "pendingUploadHashes" | "pendingConfigModifies"): void
   }
   fileHashManager?: { clearAll(): void }
@@ -33,14 +40,31 @@ interface VaultNameSettingsOwner {
 export async function updateVaultName(plugin: VaultNameSettingsOwner, value: string): Promise<void> {
   if (value === plugin.settings.vault) return
 
-  plugin.wsSettingChange = true
+  resetRemoteSyncState(plugin)
   plugin.settings.vault = value
+  await plugin.saveAndReloadServices()
+}
+
+// A different account on the same host can have a vault with the same name.
+// Never send pending deletes or use comparison hashes from the previous destination.
+export function resetRemoteSyncState(plugin: VaultNameSettingsOwner): void {
+  plugin.wsSettingChange = true
+  plugin.websocket?.unRegister()
+  plugin.eventManager?.clearPendingEvents()
+  plugin.configManager?.clearPendingChanges()
 
   // 切换远端仓库名后清空本地同步基准、快照和待确认队列，防止旧仓库状态污染新仓库
   plugin.fileHashManager?.clearAll()
   plugin.configHashManager?.clearAll()
   plugin.folderSnapshotManager?.clearAll()
 
+  const previous = Number(plugin.localStorageManager.getMetadata?.("conflictScopeTime"))
+  const scope = Number.isSafeInteger(previous) ? Math.max(Date.now(), previous + 1) : Date.now()
+  plugin.localStorageManager.setMetadata?.("conflictScopeTime", scope)
+  plugin.localStorageManager.setMetadata?.("lastSyncSuccessTime", 0)
+  plugin.syncState?.conflictedPaths.clear()
+  plugin.syncState?.newConflictedPathsThisRound.clear()
+  plugin.statusBarManager?.updateConflictBadge()
   plugin.localStorageManager.clearSyncTime()
   plugin.localStorageManager.clearPending?.("pendingNoteModifies")
   plugin.localStorageManager.clearPending?.("pendingUploadHashes")
@@ -67,6 +91,4 @@ export async function updateVaultName(plugin: VaultNameSettingsOwner, value: str
   plugin.scannedNoteHashes?.clear()
   plugin.scannedFileHashes?.clear()
   plugin.scannedConfigHashes?.clear()
-
-  await plugin.saveAndReloadServices()
 }

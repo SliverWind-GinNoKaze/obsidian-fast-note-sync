@@ -13,10 +13,9 @@ function inScope(p: FastSync, item: MirrorItem) {
   if (!path || path !== normalizePath(path) || path.split("/").some(part => !part || part.startsWith(".")) ||
       isFolderSyncPathExcluded(path, p)) return false;
   if (kind === "folder") return true;
-  if (kind === "note") return path.endsWith(".md") && (size ?? 0) <= (p.settings.noteSyncLimit ?? 20) * 1048576;
+  if (kind === "note") return path.toLowerCase().endsWith(".md") && (size ?? 0) <= (p.settings.noteSyncLimit ?? 20) * 1048576;
   if (size === undefined || !Number.isSafeInteger(size) || size < 0) throw Error("Invalid attachment size");
-  return !path.endsWith(".md") && !isLargeBinarySyncRisk(size, p) &&
-    size <= (p.settings.attachmentSyncLimit ?? 50) * 1048576 &&
+  return !path.toLowerCase().endsWith(".md") && !isLargeBinarySyncRisk(size, p) &&
     !(p.settings.cloudPreviewEnabled && (!p.settings.cloudPreviewTypeRestricted ||
       FileCloudPreview.isRestrictedType("." + path.split(".").pop())));
 }
@@ -26,7 +25,7 @@ function local(p: FastSync): Snapshot {
   for (const f of p.app.vault.getAllLoadedFiles()) {
     if (!(f instanceof TFile || f instanceof TFolder) || f.path === "/") continue;
     const item: MirrorItem = f instanceof TFolder ? { path:f.path, kind:"folder", revision:0 } :
-      { path:f.path, kind:f.extension === "md" ? "note" : "file", revision:f.stat.mtime, size:f.stat.size };
+      { path:f.path, kind:f.extension.toLowerCase() === "md" ? "note" : "file", revision:f.stat.mtime, size:f.stat.size };
     if (inScope(p, item)) result.set(item.path, item);
   }
   return result;
@@ -105,7 +104,8 @@ export async function prepareMirror(p: FastSync, ctx: string, direction: "push"|
       const file = p.app.vault.getFileByPath(path);
       if (!file) throw Error("Missing file: " + path);
       const hash = push ? hashes.get(path) : item.kind === "note" ?
-        await hashContentAsync(await p.app.vault.read(file)) : await hashFileAsync(p.app,path);
+        await hashContentAsync(await p.app.vault.read(file)) :
+        await hashFileAsync(p.app, path, file.stat.size === item.size ? item.contentHash : undefined);
       if (!hash || hash !== latest.get(path)?.contentHash) throw Error("Mirror hash mismatch: " + path);
     }
     const pending = mirrorExtras(source,dest);

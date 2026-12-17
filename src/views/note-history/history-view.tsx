@@ -101,7 +101,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath, kind
                         : await service.restoreNoteVersion(id);
                     if (!isMountedRef.current) return;
                     if (success) {
-                        showSyncNotice($("ui.history.restore_success"));
+                        showSyncNotice($("ui.history.restore_success"), 2500, { tone: "success" });
                         await loadHistory(page);
                     }
                 } catch (e) {

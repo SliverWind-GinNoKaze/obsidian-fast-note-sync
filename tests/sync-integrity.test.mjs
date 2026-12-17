@@ -1,0 +1,174 @@
+// Run with node --test tests/sync-integrity.test.mjs. No vault or live service.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import fs from "node:fs";
+import vm from "node:vm";
+import ts from "typescript";
+
+const noop = () => {};
+const stubs = {
+  obsidian: { TFile: class {}, normalizePath: s => s, Platform: {} },
+  "../../i18n/lang": { $: key => key },
+  "../helpers_obsidian_bypass": { dump: noop, dumpError: noop },
+  "./operator_file": { failStalledFileDownloadSessions: noop, resetFileDownloadSessions: noop },
+  "./websocket_client": { WebSocketClient: class { registerBinaryHandler() {} } },
+};
+const log = { getLogs: () => [], addLog: noop, addOrUpdateLog: noop, logReceivedMessage: noop };
+stubs["./sync_log_manager"] = stubs["../sync/sync_log_manager"] = {SyncLogManager: { getInstance: () => log }};
+function load(name) {
+  const exports = {};
+  const source = fs.readFileSync(new URL("../src/lib/" + name + ".ts", import.meta.url), "utf8");
+  vm.runInNewContext(ts.transpileModule(source, {
+    compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022},
+  }).outputText, {
+    exports, require: id => stubs[id] ?? {}, window: {setTimeout,clearTimeout,clearInterval}, console,
+  });
+  return exports;
+}
+const helpers = stubs["../utils/helpers"] = {...load("utils/helpers"), generateUUID: () => "ctx", showSyncNotice: noop};
+stubs["./websocket_action"] = load("sync/websocket_action");
+const {handleSync,checkSyncCompletion} = stubs["./operator"] = load("sync/operator");
+const {SyncProgressTracker} = load("sync/sync_progress_tracker");
+const {SyncState} = load("sync/sync_state");
+const {WebSocketManager} = load("sync/websocket_manager");
+const {loadConflictData,resolveConflictWithContent} = load("ui/conflict_resolution");
+
+function pluginFor(t) {
+  const syncState = new SyncState();
+  const progressTracker = new SyncProgressTracker();
+  t.after(() => progressTracker.dispose());
+  const fields = new Map([["lastNoteSyncTime",100]]);
+  const plugin = {
+    syncState, progressTracker, fields, settings:{vault:"v",syncEnabled:true}, manifest:{id:"test"},
+    app:{vault:{configDir:".obsidian"}}, menuManager:{ribbonIconStatus:false}, websocket:{isRegister:false},
+    fileDownloadSessions:new Map(), syncPageStateMap:new Map(), concurrencyLimiter:{clear:noop},
+    resetSyncTasks:noop, statusBarManager:{updateConflictBadge:noop}, configManager:{flushPendingChanges:async()=>{}},
+    updateStatusBar(text) {this.status=text;},
+    localStorageManager:{getMetadata:k=>fields.get(k),setMetadata:(k,v)=>fields.set(k,v)},
+    pendingNoteModifies:new Map([["pending.md","123"]]),
+  };
+  for (const key of ["noteSyncTasks","fileSyncTasks","folderSyncTasks","configSyncTasks",
+    "pendingDeleteNotePaths","pendingDeleteFilePaths","pendingDeleteFolderPaths","pendingDeleteConfigPaths",
+    "pendingNoteDeleteAcks","pendingFileDeleteAcks","pendingConfigDeleteAcks"]) plugin[key] = syncState[key] ?? new Set();
+  return plugin;
+}
+
+test("cleanup preserves unresolved backups, including nested names and intentionally empty remote notes", async t => {
+  const p=pluginFor(t);
+  const dir=".obsidian/plugins/test/conflict-notes";
+  const files=new Map([[dir+"/orphan_123.base.md","stale"],[dir+"/README.md","keep"]]);
+  p.app.vault.adapter={exists:async k=>k===dir||files.has(k),list:async()=>({files:[...files.keys()]}),
+    remove:async k=>files.delete(k),read:async k=>files.get(k)};
+  p.app.vault.getFileByPath=path=>({path});
+  p.app.vault.read=async()=>"local";
+  for (const path of ["a.md","项目/多层/📘.md"]) {
+    p.syncState.conflictedPaths.add(path);
+    const prefix=dir+"/"+path.slice(0,-3).replaceAll("/","_")+"_"+helpers.hashContent(path);
+    files.set(prefix+".base.md","base");
+    files.set(prefix+".remote.md","");
+    files.set(prefix+".meta.json",JSON.stringify({serverHash:"0"}));
+  }
+  await handleSync(p);
+  assert.equal(files.size,7);
+  assert.ok(files.has(dir+"/README.md"));
+  for (const path of p.syncState.conflictedPaths) {
+    const data=await loadConflictData(p,path);
+    assert.equal(data.serverContent,"");
+    assert.equal(data.baseContent,"base");
+    const remote=dir+"/"+helpers.conflictBackupStem(path)+".remote.md";
+    files.set(remote,"changed");
+    await assert.rejects(loadConflictData(p,path), /inconsistent/);
+    files.delete(remote);
+    await assert.rejects(loadConflictData(p,path), /Missing/);
+  }
+});
+
+for (const scenario of ["short","complete","cancelled","write-failed"]) {
+  test("checkpoint on "+scenario+" round",async t=>{
+    const p=pluginFor(t);
+    p.syncState.activeSyncContext="ctx";
+    p.syncState.pendingSyncEndTimestamps.note=200;
+    p.syncState.offlineGuardSkippedThisRound=scenario==="cancelled";
+    if (scenario==="write-failed") p.noteSyncTasks.failed++;
+    p.progressTracker.reset(["note"]);
+    p.progressTracker.setDownloadTotal("note",1);
+    p.progressTracker.recordUploadComplete("note");
+    p.progressTracker.recordPageProgress("note",0,scenario==="short"?0:1,true);
+    if (scenario!=="short") p.progressTracker.recordCompleted("note",0);
+    await checkSyncCompletion(p,undefined,Date.now(),"ctx");
+    assert.equal(p.syncState.activeSyncContext,null);
+    assert.equal(p.fields.get("lastNoteSyncTime"),scenario==="complete"?200:100);
+    assert.equal(p.fields.has("lastSyncSuccessTime"),scenario==="complete");
+    assert.equal(p.status,scenario==="complete"?"ui.status.completed":scenario==="cancelled"?"ui.status.cancelled":"ui.status.completed_with_failures");
+  });
+}
+
+test("a scoped server error stops only its own round and keeps unsent edits",t=>{
+  const p=pluginFor(t);
+  const ws=new WebSocketManager(p);
+  p.syncState.activeSyncContext="round";
+  p.isSyncing=true;
+  const error={code:439,status:false,context:"round",vault:"v"};
+  ws.handleStructuredMessage("NoteSync",{...error,context:"old"});
+  ws.handleStructuredMessage("NoteSync",{...error,vault:"another"});
+  assert.equal(p.syncState.activeSyncContext,"round");
+  ws.handleStructuredMessage("NoteSync",error);
+  assert.equal(p.syncState.activeSyncContext,null);
+  assert.equal(p.isSyncing,false);
+  assert.equal(p.status,"ui.status.failed");
+  assert.equal(p.fields.get("lastNoteSyncTime"),100);
+  assert.equal(p.pendingNoteModifies.get("pending.md"),"123");
+});
+
+test("same vault name on a different account cannot reuse old conflict logs or backup paths", async t => {
+  const p=pluginFor(t);
+  const oldDir=helpers.conflictDirectory(p);
+  p.fields.set("conflictScopeTime",1234);
+  const newDir=helpers.conflictDirectory(p);
+  assert.equal(newDir,oldDir+"/1234");
+  assert.equal(helpers.configIsPathExcluded(newDir+"/example.remote.md",p),true);
+  const dirs=new Set();
+  p.app.vault.adapter={exists:async path=>dirs.has(path),mkdir:async path=>dirs.add(path)};
+  await helpers.ensureConflictDirectory(p,newDir);
+  assert.deepEqual([...dirs],[oldDir,newDir]);
+  p.app.vault.getFileByPath=path=>({path});
+  p.app.vault.read=async()=>"local";
+  const payload={serverContent:"old",serverHash:helpers.hashContent("old")};
+  log.getLogs=()=>[{action:"NoteManualMergeConflict",vault:"v",path:"x.md",message:JSON.stringify(payload)}];
+  t.after(()=>{log.getLogs=()=>[];});
+  await assert.rejects(loadConflictData(p,"x.md"),/Missing/);
+  payload.scope=1234;
+  assert.equal((await loadConflictData(p,"x.md")).serverContent,"old");
+});
+
+test("a manual resolution is guarded and stays recoverable until the server acknowledges it", async t => {
+  const p=pluginFor(t);
+  const path="edit.md";
+  const file={path,stat:{mtime:1,ctime:1,size:5}};
+  const data={path,file,scope:0,serverHash:"123",localContent:"local"};
+  p.syncState.conflictedPaths.add(path);
+  p.app.vault.getFileByPath=()=>file;
+  p.app.vault.adapter={exists:async()=>false};
+  let disk="local";
+  p.app.vault.read=async()=>disk;
+  p.app.vault.modify=async(_,body)=>{disk=body;};
+  p.lockManager={withLock:(_,fn)=>fn()};
+  p.fileHashManager={setFileHash:noop};
+  p.localStorageManager.savePending=p.localStorageManager.setConflictedPaths=noop;
+  p.addIgnoredFile=p.removeIgnoredFile=noop;
+  p.concurrencyLimiter={waitForSlot:async()=>true,releaseSlot:noop};
+  p.websocket={isAuth:true,SendMessage:async()=>true};
+  p.settings.readonlySyncEnabled=true;
+  assert.equal(await resolveConflictWithContent(p,data,"merge"),"locked");
+  p.settings.readonlySyncEnabled=false;
+  assert.equal(await resolveConflictWithContent(p,{...data,scope:80},"merge"),"locked");
+  assert.equal(await resolveConflictWithContent(p,{...data,localContent:"stale"},"merge"),"locked");
+  assert.equal(disk,"local");
+  assert.equal(await resolveConflictWithContent(p,data,"merge"),"sent");
+  assert.equal(disk,"merge");
+  assert.ok(p.syncState.conflictedPaths.has(path));
+  assert.equal(await resolveConflictWithContent(p,data,"later"),"locked");
+  load("sync/operator_note").receiveNoteModifyAck({path},p);
+  assert.equal(p.syncState.conflictedPaths.has(path),false);
+  assert.equal(p.pendingNoteModifies.has(path),false);
+});

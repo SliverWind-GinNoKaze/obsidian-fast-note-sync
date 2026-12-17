@@ -568,6 +568,39 @@ export const hashContent = function (content: string): string {
   return String(hash)
 }
 
+export function conflictScope(plugin: FastSync): number {
+  const scope = Number(plugin.localStorageManager.getMetadata("conflictScopeTime"))
+  return Number.isSafeInteger(scope) && scope > 0 ? scope : 0
+}
+
+// Keep legacy files readable until the first remote/account switch.
+export function conflictDirectory(plugin: FastSync): string {
+  const scope = conflictScope(plugin)
+  const root = getPluginDir(plugin) + "/conflict-notes"
+  return scope ? root + "/" + scope : root
+}
+
+export async function ensureConflictDirectory(plugin: FastSync, directory: string): Promise<void> {
+  const adapter = plugin.app.vault.adapter
+  const root = getPluginDir(plugin) + "/conflict-notes"
+  for (const path of new Set([root, directory])) {
+    if (!await adapter.exists(path)) {
+      try {
+        await adapter.mkdir(path)
+      } catch (error) {
+        if (!await adapter.exists(path)) throw error
+      }
+    }
+  }
+}
+
+/** Shared by conflict writers, the resolver and orphan cleanup. */
+export function conflictBackupStem(path: string): string {
+  const normalized = normalizePath(path)
+  const name = normalized.replace(/\.md$/, "").replace(/[/\\]/g, "_")
+  return name + "_" + hashContent(normalized)
+}
+
 /**
  * 对字符串内容进行异步哈希 (支持大字符串分段处理，防止 UI 挂起)
  * Async version of hashContent that yields the thread for large strings
@@ -609,7 +642,7 @@ function computeMidSliceStart(size: number): number {
  * 对于超过 10MB 的数据，仅计算前 5MB、中间 5MB (以文件中点为中心) 和后 5MB 的哈希值。
  * 分段计算并适时让出主线程，防止大文件导致 UI 卡顿 (Processed in chunks to yield main thread)
  */
-export const hashArrayBuffer = async function (buffer: ArrayBuffer): Promise<string> {
+export const hashArrayBuffer = async function (buffer: ArrayBuffer, expectedHash?: string): Promise<string> {
   const size = buffer.byteLength
   let view: Uint8Array | null
 
@@ -632,7 +665,20 @@ export const hashArrayBuffer = async function (buffer: ArrayBuffer): Promise<str
     view.set(fullView.subarray(tailStart, size), FILE_HASH_SLICE_SIZE * 2)
   }
 
-  return await computeRollingHash(view)
+  return await computeAttachmentHash(view, expectedHash)
+}
+
+// Older API/MCP uploads stored a head + tail hash. Only use it while verifying
+// an existing, same-size object. Scanning and new uploads always use three slices.
+async function computeAttachmentHash(view: Uint8Array, expectedHash?: string): Promise<string> {
+  const hash = await computeRollingHash(view)
+  if (expectedHash && hash !== expectedHash && view.length === FILE_HASH_SLICE_SIZE * 3) {
+    // This is our private three-slice copy, never the input file.
+    view.copyWithin(FILE_HASH_SLICE_SIZE, FILE_HASH_SLICE_SIZE * 2)
+    const legacyHash = await computeRollingHash(view.subarray(0, FILE_HASH_SLICE_SIZE * 2))
+    if (legacyHash === expectedHash) return legacyHash
+  }
+  return hash
 }
 
 /**
@@ -654,10 +700,7 @@ async function readRange(app: App, path: string, offset: number, length: number)
 
     if (response.status === 206) {
       const buffer = await response.arrayBuffer()
-      // 若返回的字节数超出预期长度，截取到预期长度以保持一致性
-      if (buffer.byteLength > length) {
-        return buffer.slice(0, length)
-      }
+      if (buffer.byteLength !== length) throw new Error("Unexpected Range response length")
       return buffer
     }
     // 200 表示服务端/WebView 忽略了 Range 请求并返回了全量文件；主动抛错让调用方回退单次 readBinary，避免 3 倍全量读取导致 OOM 与哈希错误
@@ -676,7 +719,7 @@ async function readRange(app: App, path: string, offset: number, length: number)
  * 直接通过文件路径计算哈希 (优化：大文件仅读取头/中/尾，避免 OOM)
  * Calculate hash directly from file path (Optimization: read only head/tail for large files to avoid OOM)
  */
-export const hashFileAsync = async function (app: App, path: string): Promise<string> {
+export const hashFileAsync = async function (app: App, path: string, expectedHash?: string): Promise<string> {
   const stat = await app.vault.adapter.stat(path)
   if (!stat) return "0"
 
@@ -728,7 +771,7 @@ export const hashFileAsync = async function (app: App, path: string): Promise<st
     }
   }
 
-  const hash = await computeRollingHash(view)
+  const hash = await computeAttachmentHash(view, expectedHash)
   dump(`[HashFile] [Calc] path=${path} size=${formatFileSize(size)} hash=${hash}`)
   return hash
 }
@@ -1032,7 +1075,7 @@ export function generateUUID(): string {
  * 显示错误消息通知
  */
 export const showErrorDialog = function (message: string): void {
-  showSyncNotice(message)
+  showSyncNotice(message, 2500, { tone: "error" })
 }
 
 /**
@@ -1102,25 +1145,72 @@ export interface SyncNotice {
   hide(): void
 }
 
+export type NoticeTone = "info" | "success" | "error" | "warning"
+
+const NOTICE_TONE_ICONS: Record<NoticeTone, string> = {
+  info: "info",
+  success: "circle-check",
+  error: "circle-x",
+  warning: "alert-triangle",
+}
+
+export interface SyncNoticeOptions {
+  /** Semantic tone: controls the default icon and color. // 语义类型：决定默认图标与颜色 */
+  tone?: NoticeTone
+  /** Leading icon name; pass null to hide. Defaults to the tone icon. // 左侧图标名；传 null 可隐藏，默认按语义类型取图标 */
+  icon?: string | null
+}
+
+function createNoticeContent(message: string | DocumentFragment, icon: string | null, tone: NoticeTone): { root: HTMLElement; text: HTMLElement } {
+  const root = createDiv({ cls: `fns-notice-content is-${tone}` })
+  if (icon) {
+    const iconEl = createSpan({ cls: "fns-notice-icon", attr: { "aria-hidden": "true" } })
+    setIcon(iconEl, icon)
+    root.appendChild(iconEl)
+  }
+  const text = createSpan({ cls: "fns-notice-text" })
+  if (typeof message === "string") text.textContent = message
+  else text.appendChild(message)
+  root.appendChild(text)
+  return { root, text }
+}
+
 /**
  * 显示同步状态通知（桌面端用标准 Notice，移动端用右上角小型 toast）
  * Show sync status notification (desktop: standard Notice, mobile: compact floating toast)
  */
-export function showSyncNotice(message: string | DocumentFragment, duration: number = 2500): SyncNotice {
+export function showSyncNotice(
+  message: string | DocumentFragment,
+  duration: number = 2500,
+  options?: SyncNoticeOptions
+): SyncNotice {
+  const tone = options?.tone ?? "info"
+  const icon = options?.icon === null ? null : (options?.icon ?? NOTICE_TONE_ICONS[tone])
   if (!Platform.isMobile) {
-    const notice = new Notice(message, duration)
+    if (typeof activeDocument === "undefined" || !activeDocument) {
+      const notice = new Notice(message, duration)
+      return {
+        setMessage: (msg: string) => notice.setMessage(msg),
+        hide: () => notice.hide(),
+      }
+    }
+    const { root, text } = createNoticeContent(message, icon, tone)
+    const fragment = createFragment()
+    fragment.appendChild(root)
+    const notice = new Notice(fragment, duration)
     return {
-      setMessage: (msg: string) => notice.setMessage(msg),
+      setMessage: (msg: string) => { text.textContent = msg },
       hide: () => notice.hide(),
     }
   }
+  const { root, text } = createNoticeContent(message, icon, tone)
   // 移除已有 toast 避免堆叠 / Remove existing toast to avoid stacking
   const existing = activeDocument.querySelector(".fns-mobile-toast")
   if (existing) existing.remove()
 
   const toast = activeDocument.body.createDiv()
   toast.className = "fns-mobile-toast"
-  toast.append(message)
+  toast.appendChild(root)
 
   let hideTimeout: number | null = null
   let isHiding = false
@@ -1152,7 +1242,7 @@ export function showSyncNotice(message: string | DocumentFragment, duration: num
 
   return {
     setMessage: (msg: string) => {
-      toast.textContent = msg
+      text.textContent = msg
     },
     hide: () => {
       startHide()
@@ -1485,10 +1575,7 @@ export const checkAndNotifyCaseConflict = function (
     if (matchedFile && matchedFile.path !== normalizedPath) {
       const typeLabel = typeSync.startsWith('File') ? $('ui.log.category_attachment') : typeSync.startsWith('Config') ? $('ui.log.category_config') : typeSync.startsWith('Folder') ? $('ui.log.category_folder') : $('ui.log.category_note');
       const noticeMsg = $('ui.status.case_conflict.title', { type: typeLabel, expectedPath: normalizedPath, actualPath: matchedFile.path });
-      const warning = createFragment();
-      setIcon(warning.createSpan({ cls: "fns-inline-icon" }), "alert-triangle");
-      warning.append(noticeMsg);
-      showSyncNotice(warning, 15000); // 提示持续 15 秒 / Duration of 15 seconds
+      showSyncNotice(noticeMsg, 15000, { tone: "warning" }); // 提示持续 15 秒 / Duration of 15 seconds
       SyncLogManager.getInstance().addLog('receive', typeSync, $('ui.status.case_conflict.log', { actualPath: matchedFile.path }), 'error', relativePath);
       return true;
     }

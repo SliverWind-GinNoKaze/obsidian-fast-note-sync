@@ -17,12 +17,6 @@ function isNotFoundError(error: unknown): boolean {
     return msg.includes("enoent") || msg.includes("no such file") || msg.includes("does not exist") || msg.includes("not found");
 }
 
-function advanceLastFolderSyncTime(plugin: FastSync, lastTime?: number): void {
-    if (lastTime && lastTime > Number(plugin.localStorageManager.getMetadata("lastFolderSyncTime"))) {
-        plugin.localStorageManager.setMetadata("lastFolderSyncTime", lastTime);
-    }
-}
-
 /**
  * 文件夹修改/创建事件处理
  */
@@ -174,11 +168,11 @@ export const folderRename = async function (folder: TFolder, oldPath: string, pl
 /**
  * 接收服务端文件夹修改通知
  */
-export const receiveFolderSyncModify = async function (data: { path: string, mtime?: number, lastTime?: number, pathHash?: string, pageIndex?: number }, plugin: FastSync) {
+export const receiveFolderSyncModify = async function (data: { path: string, mtime?: number, lastTime?: number, pathHash?: string, pageIndex?: number; context?: string }, plugin: FastSync) {
     if (plugin.settings.syncEnabled == false) return;
     const normalizedPath = normalizePath(data.path);
     if (isFolderSyncPathExcluded(normalizedPath, plugin)) {
-        plugin.recordSyncCompleted('folder', data.pageIndex);
+        plugin.recordSyncCompleted('folder', data.pageIndex, data.context ?? "");
         return;
     }
     dump(`Receive folder modify:`, normalizedPath, data.pathHash);
@@ -203,7 +197,6 @@ export const receiveFolderSyncModify = async function (data: { path: string, mti
                     }
                 }
                 plugin.folderSnapshotManager.setFolderMtime(normalizedPath, data.mtime || Date.now());
-                advanceLastFolderSyncTime(plugin, data.lastTime);
             } finally {
                 window.setTimeout(() => {
                     plugin.removeIgnoredFile(normalizedPath);
@@ -217,18 +210,18 @@ export const receiveFolderSyncModify = async function (data: { path: string, mti
         }
         plugin.folderSyncTasks.failed++;
     } finally {
-        plugin.recordSyncCompleted('folder', data.pageIndex);
+        plugin.recordSyncCompleted('folder', data.pageIndex, data.context ?? "");
     }
 };
 
 /**
  * 接收服务端文件夹删除通知
  */
-export const receiveFolderSyncDelete = async function (data: { path: string, lastTime?: number, pathHash?: string, pageIndex?: number }, plugin: FastSync) {
+export const receiveFolderSyncDelete = async function (data: { path: string, lastTime?: number, pathHash?: string, pageIndex?: number; context?: string }, plugin: FastSync) {
     if (plugin.settings.syncEnabled == false) return;
     const normalizedPath = normalizePath(data.path);
     if (isFolderSyncPathExcluded(normalizedPath, plugin)) {
-        plugin.recordSyncCompleted('folder', data.pageIndex);
+        plugin.recordSyncCompleted('folder', data.pageIndex, data.context ?? "");
         return;
     }
     dump(`Receive folder delete:`, normalizedPath, data.pathHash);
@@ -244,6 +237,7 @@ export const receiveFolderSyncDelete = async function (data: { path: string, las
                     if (!isEmpty) {
                         // 超时后目录仍非空（可能有文件未下载完或用户新建了文件），放弃本次删除，
                         // 避免强制递归删除误删用户数据；不推进 lastFolderSyncTime，等待下一轮同步重新判定
+                        plugin.folderSyncTasks.failed++;
                         dump(`[FastSync] Folder not empty after wait, skip delete: ${normalizedPath}`);
                         SyncLogManager.getInstance().addLog('receive', 'FolderDeleteSkipped', `目录非空，跳过删除，等待下轮同步: ${normalizedPath}`, 'cancelled', normalizedPath);
                         return;
@@ -264,7 +258,6 @@ export const receiveFolderSyncDelete = async function (data: { path: string, las
                         }
                     }
                     plugin.folderSnapshotManager.removeFolder(normalizedPath);
-                    advanceLastFolderSyncTime(plugin, data.lastTime);
                 } finally {
                     window.setTimeout(() => {
                         plugin.removeIgnoredFile(normalizedPath);
@@ -274,7 +267,6 @@ export const receiveFolderSyncDelete = async function (data: { path: string, las
             } else {
                 // 目录已不存在，视为幂等成功并清理快照
                 plugin.folderSnapshotManager.removeFolder(normalizedPath);
-                advanceLastFolderSyncTime(plugin, data.lastTime);
             }
         }, { maxRetries: 10, retryInterval: 200 });
     } catch (e) {
@@ -282,7 +274,7 @@ export const receiveFolderSyncDelete = async function (data: { path: string, las
         SyncLogManager.getInstance().addLog('receive', 'FolderDelete', e instanceof Error ? e.message : String(e), 'error', normalizedPath);
         plugin.folderSyncTasks.failed++;
     } finally {
-        plugin.recordSyncCompleted('folder', data.pageIndex);
+        plugin.recordSyncCompleted('folder', data.pageIndex, data.context ?? "");
     }
 };
 
@@ -294,14 +286,13 @@ export const receiveFolderSyncRename = async function (data: FolderSyncRenameMes
     const normalizedOldPath = normalizePath(data.oldPath);
     const normalizedNewPath = normalizePath(data.path);
     if (isFolderSyncPathExcluded(normalizedNewPath, plugin) || isFolderSyncPathExcluded(normalizedOldPath, plugin)) {
-        plugin.recordSyncCompleted('folder', data.pageIndex);
+        plugin.recordSyncCompleted('folder', data.pageIndex, data.context ?? "");
         return;
     }
 
     if (normalizedOldPath === normalizedNewPath) {
         dump(`Receive folder rename skipped (same path): ${normalizedNewPath}`);
-        advanceLastFolderSyncTime(plugin, data.lastTime);
-        plugin.recordSyncCompleted('folder', data.pageIndex);
+        plugin.recordSyncCompleted('folder', data.pageIndex, data.context ?? "");
         return;
     }
 
@@ -338,7 +329,6 @@ export const receiveFolderSyncRename = async function (data: FolderSyncRenameMes
                     await plugin.app.vault.rename(folder, normalizedNewPath);
                     plugin.folderSnapshotManager.removeFolder(normalizedOldPath);
                     plugin.folderSnapshotManager.setFolderMtime(normalizedNewPath, data.mtime || Date.now());
-                    advanceLastFolderSyncTime(plugin, data.lastTime);
                 } finally {
                     window.setTimeout(() => {
                         plugin.removeIgnoredFile(normalizedNewPath);
@@ -365,7 +355,6 @@ export const receiveFolderSyncRename = async function (data: FolderSyncRenameMes
                     }
                     plugin.folderSnapshotManager.removeFolder(normalizedOldPath);
                     plugin.folderSnapshotManager.setFolderMtime(normalizedNewPath, data.mtime || Date.now());
-                    advanceLastFolderSyncTime(plugin, data.lastTime);
                 } finally {
                     window.setTimeout(() => {
                         plugin.removeIgnoredFile(normalizedNewPath);
@@ -380,30 +369,14 @@ export const receiveFolderSyncRename = async function (data: FolderSyncRenameMes
         }
         plugin.folderSyncTasks.failed++;
     } finally {
-        plugin.recordSyncCompleted('folder', data.pageIndex);
+        plugin.recordSyncCompleted('folder', data.pageIndex, data.context ?? "");
     }
 };
 
-/**
- * 接收文件夹修改确认 ACK，推进 lastFolderSyncTime
- */
-export const receiveFolderModifyAck = function (data: { lastTime?: number; path?: string }, plugin: FastSync) {
-    advanceLastFolderSyncTime(plugin, data?.lastTime);
-};
-
-/**
- * 接收文件夹重命名确认 ACK，推进 lastFolderSyncTime
- */
-export const receiveFolderRenameAck = function (data: { lastTime?: number; path?: string }, plugin: FastSync) {
-    advanceLastFolderSyncTime(plugin, data?.lastTime);
-};
-
-/**
- * 接收文件夹删除确认 ACK，推进 lastFolderSyncTime
- */
-export const receiveFolderDeleteAck = function (data: { lastTime?: number; path?: string }, plugin: FastSync) {
-    advanceLastFolderSyncTime(plugin, data?.lastTime);
-};
+// Folder ACKs confirm a single operation, never a complete inventory.
+export const receiveFolderModifyAck = function () { return; };
+export const receiveFolderRenameAck = receiveFolderModifyAck;
+export const receiveFolderDeleteAck = receiveFolderModifyAck;
 
 /**
  * 接收文件夹同步结束通知
@@ -419,10 +392,5 @@ export const receiveFolderSyncEnd = async function (data: unknown, plugin: FastS
     plugin.folderSyncTasks.needSyncMtime = syncData.needSyncMtimeCount || 0;
     plugin.folderSyncTasks.needDelete = syncData.needDeleteCount || 0;
 
-    const totalTasks = plugin.folderSyncTasks.needUpload + plugin.folderSyncTasks.needModify + plugin.folderSyncTasks.needSyncMtime + plugin.folderSyncTasks.needDelete;
-    // 仅当本轮无待执行任务时立即推进 lastFolderSyncTime；存在待执行任务时由 checkSyncCompletion 在无失败完成后统一推进
-    if (totalTasks === 0 && syncData.lastTime) {
-        advanceLastFolderSyncTime(plugin, syncData.lastTime);
-    }
     plugin.syncTypeCompleteCount++;
 };

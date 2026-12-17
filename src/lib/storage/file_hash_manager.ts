@@ -180,7 +180,7 @@ export class FileHashManager {
   }
 
   private async buildFileHashMap(targetMap?: Map<string, HashCache>, persist: boolean = true): Promise<Map<string, HashCache>> {
-    const notice = showSyncNotice("正在初始化文件哈希映射...", 0);
+    const notice = showSyncNotice("正在初始化文件哈希映射...", 0, { tone: "info" });
     const buildTarget = targetMap ?? new Map<string, HashCache>();
 
     try {
@@ -211,7 +211,7 @@ export class FileHashManager {
           continue;
         }
 
-        if (file.extension !== "md" && isLargeBinarySyncRisk(file.stat.size, this.plugin)) {
+        if (file.extension.toLowerCase() !== "md" && isLargeBinarySyncRisk(file.stat.size, this.plugin)) {
           dump(`FileHashManager: skip large binary hash (${describeBinarySyncLimit(this.plugin)} limit): ${file.path}`, file.stat.size);
           processedFiles++;
           continue;
@@ -222,7 +222,7 @@ export class FileHashManager {
             let contentHash: string;
 
             // 根据文件类型选择不同的哈希计算方式
-            if (file.extension === "md") {
+            if (file.extension.toLowerCase() === "md") {
               // md 文件使用文本内容计算哈希
               let content: string | null = await this.plugin.app.vault.read(file);
               contentHash = await hashContentAsync(content);
@@ -274,7 +274,7 @@ export class FileHashManager {
     } catch (error) {
       notice.hide();
       const msg = error instanceof Error ? error.message : String(error);
-      showSyncNotice(`文件哈希映射初始化失败: ${msg}`);
+      showSyncNotice(`文件哈希映射初始化失败: ${msg}`, 2500, { tone: "error" });
       dump("FileHashManager: 构建失败", error);
       throw error;
     }
@@ -474,7 +474,7 @@ export class FileHashManager {
     } catch (error) {
       dump("FileHashManager: 保存到 localStorage 失败", error);
       const msg = error instanceof Error ? error.message : String(error);
-      showSyncNotice(`保存文件哈希映射失败: ${msg}`);
+      showSyncNotice(`保存文件哈希映射失败: ${msg}`, 2500, { tone: "error" });
     }
 
     // 即使 localStorage 写入失败 (如配额)，镜像写入也照常进行

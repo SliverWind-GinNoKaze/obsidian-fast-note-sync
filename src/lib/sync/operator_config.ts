@@ -43,12 +43,6 @@ function couldWhitelistMatchDescendant(dir: string, whitelist: SyncRule[]): bool
     return false;
 }
 
-function advanceLastConfigSyncTime(plugin: FastSync, lastTime?: number): void {
-    if (lastTime && lastTime > Number(plugin.localStorageManager.getMetadata("lastConfigSyncTime"))) {
-        plugin.localStorageManager.setMetadata("lastConfigSyncTime", lastTime);
-    }
-}
-
 /**
  * 配置操作函数导出
  */
@@ -195,16 +189,16 @@ export const receiveConfigSyncModify = async function (data: ReceiveMessage, plu
     const normalizedPath = isVirtual ? data.path : normalizePath(data.path);
 
     if (!isPathInConfigSyncDirs(normalizedPath, plugin)) {
-        plugin.recordSyncCompleted('setting', data.pageIndex);
+        plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
         return;
     }
 
     if (configIsPathExcluded(normalizedPath, plugin)) {
-        plugin.recordSyncCompleted('setting', data.pageIndex);
+        plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
         return;
     }
     if (plugin.ignoredConfigFiles.has(normalizedPath)) {
-        plugin.recordSyncCompleted('setting', data.pageIndex);
+        plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
         return;
     }
 
@@ -214,7 +208,6 @@ export const receiveConfigSyncModify = async function (data: ReceiveMessage, plu
         if (isVirtual) {
             const updated = await plugin.localStorageManager.handleReceivedUpdate(normalizedPath, data.content);
             if (updated) {
-                advanceLastConfigSyncTime(plugin, data.lastTime);
                 if (plugin.configHashManager && plugin.configHashManager.isReady()) {
                     const mtime = data.mtime || Date.now();
                     const size = data.content?.length || 0;
@@ -268,12 +261,12 @@ export const receiveConfigSyncModify = async function (data: ReceiveMessage, plu
                     plugin.pendingConfigModifies.delete(normalizedPath);
                     plugin.localStorageManager.savePending('pendingConfigModifies', plugin.pendingConfigModifies);
                     plugin.pendingConfigDeleteAcks.delete(normalizedPath);
-                    advanceLastConfigSyncTime(plugin, data.lastTime);
                     return;
                 }
             }
 
             dump(`[FastSync] Skip config overwrite, local unsynced edit detected: ${normalizedPath}`);
+            showSyncNotice($("ui.status.config_conflict_protected", { path: normalizedPath }), 8000, { tone: "warning" });
             SyncLogManager.getInstance().addLog('receive', 'ConfigModifyConflict', `本地配置存在未同步的改动，跳过服务端覆盖，等待下一轮同步处理冲突: ${normalizedPath}`, 'cancelled', normalizedPath);
             return;
         }
@@ -295,7 +288,6 @@ export const receiveConfigSyncModify = async function (data: ReceiveMessage, plu
             plugin.configManager.updateFileState(normalizedPath, effectiveMtime);
         }
 
-        advanceLastConfigSyncTime(plugin, data.lastTime);
 
         if (plugin.configHashManager && plugin.configHashManager.isReady()) {
             plugin.configHashManager.setFileHash(normalizedPath, data.contentHash, effectiveMtime, effectiveSize);
@@ -313,7 +305,7 @@ export const receiveConfigSyncModify = async function (data: ReceiveMessage, plu
         plugin.configSyncTasks.failed++;
     } finally {
         plugin.removeIgnoredConfigFile(normalizedPath);
-        plugin.recordSyncCompleted('setting', data.pageIndex);
+        plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
     }
 };
 
@@ -323,7 +315,7 @@ export const receiveConfigUpload = async function (data: ReceivePathMessage, plu
         if (plugin.settings.readonlySyncEnabled) {
             dump(`Read-only mode: Intercepted config upload request for ${data.path}`);
         }
-        plugin.recordSyncCompleted('setting', data.pageIndex);
+        plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
         return;
     }
 
@@ -331,16 +323,16 @@ export const receiveConfigUpload = async function (data: ReceivePathMessage, plu
     const normalizedPath = isVirtual ? data.path : normalizePath(data.path);
 
     if (!isPathInConfigSyncDirs(normalizedPath, plugin)) {
-        plugin.recordSyncCompleted('setting', data.pageIndex);
+        plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
         return;
     }
 
     if (configIsPathExcluded(normalizedPath, plugin)) {
-        plugin.recordSyncCompleted('setting', data.pageIndex);
+        plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
         return;
     }
     if (isVirtual) {
-        plugin.recordSyncCompleted('setting', data.pageIndex);
+        plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
         return;
     }
 
@@ -367,12 +359,12 @@ export const receiveConfigUpload = async function (data: ReceivePathMessage, plu
         dumpError("读取配置文件出错:", error);
         SyncLogManager.getInstance().addLog('send', 'ConfigModify', `Unable to read UTF-8 configuration: ${normalizedPath}`, 'error', normalizedPath);
         plugin.configSyncTasks.failed++;
-        plugin.recordSyncCompleted('setting', data.pageIndex);
+        plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
         return;
     }
 
     if (!contentBuf || mtime === 0) {
-        plugin.recordSyncCompleted('setting', data.pageIndex);
+        plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
         return;
     }
 
@@ -407,7 +399,7 @@ export const receiveConfigUpload = async function (data: ReceivePathMessage, plu
         plugin.syncState.pendingConfigPushPaths.delete(normalizedPath);
         plugin.syncState.pendingConfigPushPageIndex.delete(normalizedPath);
         plugin.configSyncTasks.failed++;
-        plugin.recordSyncCompleted('setting', data.pageIndex);
+        plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
     }
 };
 
@@ -419,18 +411,18 @@ export const receiveConfigSyncMtime = async function (data: ReceiveMtimeMessage 
 
     if (!isPathInConfigSyncDirs(normalizedPath, plugin)) {
         plugin.concurrencyLimiter.releaseSlot(normalizedPath);
-        plugin.recordSyncCompleted('setting', data.pageIndex);
+        plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
         return;
     }
 
     if (configIsPathExcluded(normalizedPath, plugin)) {
         plugin.concurrencyLimiter.releaseSlot(normalizedPath);
-        plugin.recordSyncCompleted('setting', data.pageIndex);
+        plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
         return;
     }
     if (plugin.ignoredConfigFiles.has(normalizedPath)) {
         plugin.concurrencyLimiter.releaseSlot(normalizedPath);
-        plugin.recordSyncCompleted('setting', data.pageIndex);
+        plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
         return;
     }
 
@@ -460,7 +452,6 @@ export const receiveConfigSyncMtime = async function (data: ReceiveMtimeMessage 
             }
         }
 
-        advanceLastConfigSyncTime(plugin, data.lastTime);
     } catch (e) {
         dumpError("[updateConfigFileTime] error:", e);
         if (!checkAndNotifyCaseConflict(e, normalizedPath, plugin, 'ConfigMtime')) {
@@ -486,23 +477,23 @@ export const receiveConfigSyncMtime = async function (data: ReceiveMtimeMessage 
     }
 };
 
-export const receiveConfigSyncDelete = async function (data: { path: string, lastTime?: number, pageIndex?: number }, plugin: FastSync) {
+export const receiveConfigSyncDelete = async function (data: { path: string, lastTime?: number, pageIndex?: number; context?: string }, plugin: FastSync) {
     if (plugin.settings.configSyncEnabled == false) return;
 
     const isVirtual = data.path.startsWith(plugin.localStorageManager.syncPathPrefix);
     const normalizedPath = isVirtual ? data.path : normalizePath(data.path);
 
     if (!isPathInConfigSyncDirs(normalizedPath, plugin)) {
-        plugin.recordSyncCompleted('setting', data.pageIndex);
+        plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
         return;
     }
 
     if (configIsPathExcluded(normalizedPath, plugin)) {
-        plugin.recordSyncCompleted('setting', data.pageIndex);
+        plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
         return;
     }
     if (plugin.ignoredConfigFiles.has(normalizedPath)) {
-        plugin.recordSyncCompleted('setting', data.pageIndex);
+        plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
         return;
     }
 
@@ -525,14 +516,13 @@ export const receiveConfigSyncDelete = async function (data: { path: string, las
         }
         plugin.pendingConfigModifies.delete(normalizedPath);
         plugin.localStorageManager.savePending('pendingConfigModifies', plugin.pendingConfigModifies);
-        advanceLastConfigSyncTime(plugin, data.lastTime);
     } catch (e) {
         dumpError("[receiveConfigSyncDelete] error:", e);
         SyncLogManager.getInstance().addLog('receive', 'ConfigDelete', e instanceof Error ? e.message : String(e), 'error', normalizedPath);
         plugin.configSyncTasks.failed++;
     } finally {
         plugin.concurrencyLimiter.releaseSlot(normalizedPath);
-        plugin.recordSyncCompleted('setting', data.pageIndex);
+        plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
     }
 };
 
@@ -547,17 +537,12 @@ export const receiveConfigSyncEnd = async function (data: unknown, plugin: FastS
     plugin.configSyncTasks.needSyncMtime = syncData.needSyncMtimeCount || 0;
     plugin.configSyncTasks.needDelete = syncData.needDeleteCount || 0;
 
-    const totalTasks = plugin.configSyncTasks.needUpload + plugin.configSyncTasks.needModify + plugin.configSyncTasks.needSyncMtime + plugin.configSyncTasks.needDelete;
-    // 无待执行任务时立即推进 lastConfigSyncTime；有任务时由 checkSyncCompletion 在无失败完成后统一推进
-    if (totalTasks === 0 && syncData.lastTime) {
-        advanceLastConfigSyncTime(plugin, syncData.lastTime);
-    }
     plugin.syncTypeCompleteCount++;
 };
 
 export const receiveConfigSyncClear = async function (_data: unknown, plugin: FastSync) {
     plugin.localStorageManager.setMetadata("lastConfigSyncTime", 0);
-    showSyncNotice($("ui.status.clear_success"));
+    showSyncNotice($("ui.status.clear_success"), 2500, { tone: "success" });
     plugin.configSyncTasks.completed++;
 
     if (plugin.isWaitClearSync) {
@@ -568,8 +553,8 @@ export const receiveConfigSyncClear = async function (_data: unknown, plugin: Fa
 };
 
 /**
- * 收到 SettingModifyAck，将 pending hash 转移到正式 configHashManager 并更新 lastConfigSyncTime
- * Receive SettingModifyAck, move pending hash to formal configHashManager and update lastConfigSyncTime
+ * 收到 SettingModifyAck，将 pending hash 转移到正式 configHashManager
+ * Receive SettingModifyAck, move pending hash to formal configHashManager
  */
 export const receiveConfigModifyAck = async function (data: { lastTime?: number; path?: string }, plugin: FastSync) {
     const isVirtual = !!data.path && data.path.startsWith(plugin.localStorageManager.syncPathPrefix);
@@ -596,7 +581,6 @@ export const receiveConfigModifyAck = async function (data: { lastTime?: number;
         }
     }
 
-    advanceLastConfigSyncTime(plugin, data.lastTime);
 
     if (normalizedPath) {
         plugin.concurrencyLimiter.releaseSlot(normalizedPath);
@@ -617,7 +601,7 @@ export const receiveConfigModifyAck = async function (data: { lastTime?: number;
 };
 
 /**
- * 收到 SettingDeleteAck，仅当路径仍在 pending set 中时才从 configHashManager 移除并更新 lastConfigSyncTime
+ * 收到 SettingDeleteAck，仅当路径仍在 pending set 中时才从 configHashManager 移除
  */
 export const receiveConfigDeleteAck = function (data: { lastTime?: number; path?: string }, plugin: FastSync) {
     const isVirtual = !!data.path && data.path.startsWith(plugin.localStorageManager.syncPathPrefix);
@@ -629,7 +613,6 @@ export const receiveConfigDeleteAck = function (data: { lastTime?: number; path?
         }
         plugin.pendingConfigDeleteAcks.delete(normalizedPath);
     }
-    advanceLastConfigSyncTime(plugin, data.lastTime);
     if (normalizedPath) {
         plugin.concurrencyLimiter.releaseSlot(normalizedPath);
     }

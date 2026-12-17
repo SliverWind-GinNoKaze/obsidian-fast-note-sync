@@ -1,18 +1,28 @@
-import { setIcon, type App } from "obsidian";
+import { addIcon, setIcon, type App } from "obsidian";
 import { $ } from "../../i18n/lang";
 
 export type SyncDisplay = { icon: string; label: string; tone: "idle" | "active" | "success" | "warning" | "error" };
 const POSITION_KEY = "fast-note-sync-floating-position";
 const EDGE_GAP = 8;
 const LONG_PRESS_MS = 450;
+const TERMINAL_LOGO_DELAY_MS = 1000;
+let fnsLogoRegistered = false;
+// 将 FNS 标志在 100×100 viewBox 中居中并放大，避免贴在底部显得过小或被裁切
+// Center and enlarge the FNS mark inside the 100×100 viewBox so it fills the ball properly
+const FNS_LOGO_MARKUP = '<g transform="translate(-12.4,-28) scale(5.2)" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13a10 10 0 0 1 14 0"/><path d="M8.5 16.5a5 5 0 0 1 7 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></g>';
 
 export function mountStatusControls(app: App, options: {
   activate: () => void;
   clickOpensPopup: () => boolean;
   renderPopup: (element: HTMLElement, close: () => void) => () => void;
+  onOpen?: () => void;
 }) {
   const document = app.workspace.containerEl.doc;
   const win = app.workspace.containerEl.win;
+  if (!fnsLogoRegistered) {
+    addIcon("fns-logo", FNS_LOGO_MARKUP);
+    fnsLogoRegistered = true;
+  }
   const ball = document.body.createEl("button", { cls: "clickable-icon fns-floating-status", attr: { type: "button" } });
   ball.hidden = true;
   const ballIcon = ball.createSpan({ cls: "fns-floating-icon", attr: { "aria-hidden": "true" } });
@@ -22,8 +32,6 @@ export function mountStatusControls(app: App, options: {
     id: "fns-floating-popup", role: "group", "aria-label": $("ui.tools.popup"),
   } });
   popup.hidden = true;
-  const nativePopover = typeof popup.showPopover === "function" && typeof popup.hidePopover === "function";
-  if (nativePopover) popup.setAttribute("popover", "manual");
   ball.setAttribute("aria-controls", popup.id);
   ball.setAttribute("aria-expanded", "false");
   const refreshPopup = options.renderPopup(popup, closePopup);
@@ -35,6 +43,9 @@ export function mountStatusControls(app: App, options: {
     state: "pending" | "held" | "dragging" } | undefined;
   let holdTimer: number | undefined;
   let suppressClick = false;
+  let logoTimer: number | undefined;
+  let logoRevealTimer: number | undefined;
+  let logoTimerKey = "";
 
   // 为屏幕阅读器播报落边结果 / Announce the snapped side to screen readers
   function announceMoved() {
@@ -70,10 +81,11 @@ export function mountStatusControls(app: App, options: {
 
   function openPopup(focus = false) {
     if (popup.hidden) {
+      options.onOpen?.();
       refreshPopup();
       popup.hidden = false;
-      if (nativePopover) popup.showPopover();
       ball.setAttribute("aria-expanded", "true");
+      ball.addClass("has-active-menu");
     }
     positionPopup();
     if (focus) popup.querySelector<HTMLButtonElement>("button")?.focus({ preventScroll: true });
@@ -81,9 +93,9 @@ export function mountStatusControls(app: App, options: {
 
   function closePopup() {
     if (popup.hidden) return;
-    if (nativePopover) popup.hidePopover();
     popup.hidden = true;
     ball.setAttribute("aria-expanded", "false");
+    ball.removeClass("has-active-menu");
   }
 
   function place() {
@@ -106,6 +118,7 @@ export function mountStatusControls(app: App, options: {
   const stopHold = () => { win.clearTimeout(holdTimer); holdTimer = undefined; };
   const outside = (event: PointerEvent) => {
     const path = event.composedPath();
+    if (path.some(node => node instanceof Element && node.classList.contains("menu"))) return;
     if (!path.includes(ball) && !path.includes(popup)) closePopup();
   };
   const escape = (event: KeyboardEvent) => {
@@ -201,6 +214,33 @@ export function mountStatusControls(app: App, options: {
     announceMoved();
   });
 
+  const isTerminalTone = (tone: SyncDisplay["tone"]) => tone === "success" || tone === "warning" || tone === "error";
+  const clearLogoTransitions = () => {
+    if (logoTimer !== undefined) { win.clearTimeout(logoTimer); logoTimer = undefined; }
+    if (logoRevealTimer !== undefined) { win.clearTimeout(logoRevealTimer); logoRevealTimer = undefined; }
+    ballIcon.removeClass("is-logo-reveal");
+  };
+  const revealLogo = () => {
+    logoTimer = undefined;
+    setIcon(ballIcon, "fns-logo");
+    ballIcon.removeClass("is-logo-reveal");
+    ballIcon.addClass("is-logo-reveal");
+    logoRevealTimer = win.setTimeout(() => {
+      logoRevealTimer = undefined;
+      ballIcon.removeClass("is-logo-reveal");
+    }, 420);
+  };
+  const applyStatusIcon = (display: SyncDisplay) => {
+    const key = display.tone + "|" + display.icon;
+    if (key === logoTimerKey) return;
+    clearLogoTransitions();
+    logoTimerKey = key;
+    setIcon(ballIcon, display.icon);
+    if (isTerminalTone(display.tone)) {
+      logoTimer = win.setTimeout(revealLogo, TERMINAL_LOGO_DELAY_MS);
+    }
+  };
+
   let rendered = "";
   return {
     update(display: SyncDisplay, floating: boolean, floatingLabel: string) {
@@ -213,16 +253,18 @@ export function mountStatusControls(app: App, options: {
       const signature = display.icon + display.label + display.tone + floatingLabel;
       if (signature !== rendered) {
         rendered = signature;
-        setIcon(ballIcon, display.icon);
+        applyStatusIcon(display);
         ballLabel.setText(display.label);
         ballIcon.toggleClass("fns-ball-spinner", display.tone === "active");
         ball.dataset.tone = display.tone;
+        ball.toggleClass("is-idle", display.tone === "success" || display.tone === "idle");
         ball.title = display.label + " · " + floatingLabel;
         ball.setAttribute("aria-label", ball.title + ". " + $("ui.tools.ballHint"));
       }
     },
     dispose() {
       stopHold();
+      clearLogoTransitions();
       closePopup();
       pointer = undefined;
       suppressClick = false;
