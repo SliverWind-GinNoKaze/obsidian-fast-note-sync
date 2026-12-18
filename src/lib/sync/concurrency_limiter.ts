@@ -98,7 +98,9 @@ export class ConcurrencyLimiter {
         this.plugin = plugin;
     }
 
-    // One download per path. The server only offers four credit windows per socket.
+    // Large files share one socket and renderer. Keep two transfers overlapping
+    // while leaving headroom for the editor and other plugins.
+    private readonly largeDownloadLimit = 2;
     // Wait outside the ordinary pool so queued attachments cannot block edits.
     private downloads = new Map<string, boolean>();
     private waitingDownloads = new Map<string, Array<{ large: boolean; resolve: (ok: boolean) => void }>>();
@@ -117,7 +119,7 @@ export class ConcurrencyLimiter {
         const queue = this.waitingDownloads.get(key);
         if (!queue || this.downloads.has(key)) return;
         const task = queue[0];
-        if (task.large && this.largeDownloads >= 4) return;
+        if (task.large && this.largeDownloads >= this.largeDownloadLimit) return;
         queue.shift();
         if (!queue.length) this.waitingDownloads.delete(key);
         this.downloads.set(key, task.large);
@@ -211,7 +213,7 @@ export class ConcurrencyLimiter {
             void Promise.resolve().then(() => {
                 if (large) {
                     for (const next of this.waitingDownloads.keys()) {
-                        if (this.largeDownloads >= 4) break;
+                        if (this.largeDownloads >= this.largeDownloadLimit) break;
                         this.admitDownload(next);
                     }
                 }

@@ -1326,7 +1326,7 @@ export const receiveFileSyncChunkDownload = async function (data: FileSyncChunkD
       },
       (index, digest) => current() && plugin.websocket.requestChunk(session.sessionId,index,digest),
       e => { void failWindowDownload(plugin,session.sessionId,formatDownloadError(e)); },
-      () => document.hidden || plugin.syncState.pendingNoteSendSnapshots.size > 0,
+      () => document.hidden || !!plugin.smartSync?.editing() || plugin.syncState.pendingNoteSendSnapshots.size > 0,
       () => plugin.fileDownloadSessions.size);
     void rt.window.pump();
   }
@@ -1511,7 +1511,7 @@ async function processDownloadedChunk(sessionId: string, chunkIndex: number, chu
     }
 
     if (plugin.fileDownloadSessions.get(sessionId) !== session) return;
-    rt?.window?.committed(chunkIndex,performance.now()-start);
+    rt?.window?.committed(chunkIndex,performance.now()-start,reused);
     if (isNewChunk) {
       plugin.downloadedChunksCount++;
     }

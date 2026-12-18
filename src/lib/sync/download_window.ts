@@ -55,12 +55,12 @@ let busyUntil = 0;
 function sampleRenderer() {
   if (sampling || typeof setTimeout !== "function") return;
   sampling = true;
-  const due = performance.now() + 32;
+  const due = performance.now() + 16;
   setTimeout(() => {
     sampling = false;
     const now = performance.now();
-    if (now - due > 32) busyUntil = now + 1000;
-  }, 32);
+    if (now - due > 16) busyUntil = now + 1000;
+  }, 16);
 }
 
 export class DownloadWindow {
@@ -68,7 +68,10 @@ export class DownloadWindow {
   private next = 0;
   private width = 2;
   private pumping = false;
-  private fast = 0;
+  private sampleStart?: number;
+  private samples = 0;
+  private previousRate = 0;
+  private holdUntil = 0;
   private baseline = Infinity;
   private stopped = false;
   private slowWrites = 0;
@@ -89,11 +92,12 @@ export class DownloadWindow {
     // Divide credits and bytes fairly, keeping one chunk for forward progress.
     // Existing requests drain normally when a new file joins.
     const count = Math.max(1, this.active());
-    const moderate = performance.now() < Math.max(busyUntil, this.slowUntil);
+    const now = performance.now();
+    if (now < busyUntil) return 1;
     return Math.max(1, Math.floor(Math.min(
-      moderate ? 2 : (small ? 3 : 8),
-      (small ? 4 : 12) / count,
-      (small ? 4 : 12) * MiB / (this.chunk * count)
+      now < this.slowUntil ? 2 : (small ? 3 : 4),
+      (small ? 4 : 6) / count,
+      (small ? 4 : 6) * MiB / (this.chunk * count)
     )));
   }
 
@@ -133,9 +137,44 @@ export class DownloadWindow {
     return result;
   }
 
+  private resetSample() {
+    this.samples = 0;
+    this.sampleStart = undefined;
+    this.previousRate = 0;
+  }
+
+  // Compare two complete windows at each width. More bytes queued on the same
+  // socket are only worthwhile if the completed full chunks arrive faster.
+  private probe(now: number, limit: number) {
+    if (this.width === 1) {
+      this.width = Math.min(2, limit);
+      return;
+    }
+    if (now < this.holdUntil) return;
+    if (this.sampleStart === undefined) {
+      this.sampleStart = now;
+      return;
+    }
+    if (++this.samples < 2 * this.width) return;
+    const duration = now - this.sampleStart;
+    const rate = this.samples / Math.max(1, duration);
+    this.samples = 0;
+    this.sampleStart = now;
+    if (this.previousRate && rate < this.previousRate * 1.1) {
+      this.width--;
+      this.holdUntil = now + 4000;
+      this.resetSample();
+    } else if (this.width < limit) {
+      this.previousRate = rate;
+      this.width++;
+    } else {
+      this.previousRate = 0;
+    }
+  }
+
   // Replenish only after disk commit. Back off on slow storage, congestion
   // or UI pressure; probe one extra slot after a clean window.
-  committed(index:number, writeMs:number) {
+  committed(index:number, writeMs:number, reused = false) {
     const entry = this.pending.get(index);
     if (!entry || this.stopped) return;
     this.pending.delete(index);
@@ -146,13 +185,17 @@ export class DownloadWindow {
     this.slowWrites = writeMs > 32 ? this.slowWrites + 1 : 0;
     if (this.slowWrites >= 2) this.slowUntil = now + 1000;
     this.baseline = Math.min(elapsed,this.baseline*1.05);
-    if (writeMs > 120 || elapsed > Math.max(450,this.baseline*3) || this.pressure()) {
-      this.width = Math.max(1,Math.floor(this.width/2)); this.fast = 0;
+    const limit = this.limit();
+    if (writeMs > 120 || elapsed > Math.max(450,this.baseline*3)) {
+      this.width = Math.min(limit, Math.max(1, Math.floor(this.width / 2)));
+      this.resetSample();
+    } else if (this.width > limit || this.pending.size >= this.width) {
+      this.width = Math.min(limit, this.width);
+      this.resetSample();
+    } else if (reused || this.length(index) !== this.chunk) {
+      this.resetSample();
     } else {
-      this.width = Math.min(this.limit(), this.width);
-      if (++this.fast >= this.width) {
-        this.width = Math.min(this.limit(),this.width+1); this.fast = 0;
-      }
+      this.probe(now, limit);
     }
     void this.pump();
   }

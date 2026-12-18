@@ -219,11 +219,11 @@ test("large multi-lane batches finish without stranded paths or exceeding the us
   assert.equal(q.activeKeys.size, 0);
 });
 
-test("four large windows leave room for notes and small files even without ordinary limits", async () => {
+test("two large windows leave room for notes and small files even without ordinary limits", async () => {
   for (const enabled of [true,false]) {
     const q=limiter(20);
     q.plugin.settings.concurrencyControlEnabled=enabled;
-    for (let i=0;i<4;i++) assert.ok(await q.waitForDownload("download_"+i,true));
+    for (let i=0;i<2;i++) assert.ok(await q.waitForDownload("download_"+i,true));
     let admitted=false;
     const next=q.waitForDownload("download_4",true).then(ok=>admitted=ok);
     assert.ok(await q.waitForDownload("download_small",false));

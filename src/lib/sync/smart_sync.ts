@@ -25,6 +25,7 @@ export class SmartSync {
   private round?: Round;
   private timer?: number;
   private lastEdit = Date.now();
+  private editingUntil = 0;
   private lastAudit = Date.now();
   private auditing = false;
   private observed?: Head;
@@ -173,6 +174,8 @@ export class SmartSync {
     if (this.timer === undefined) this.timer = window.setTimeout(() => this.save(), 300);
   }
 
+  editing() { return Date.now() < this.editingUntil; }
+
   start() {
     if (this.started) return;
     const p = this.plugin, vault = p.app.vault;
@@ -181,7 +184,10 @@ export class SmartSync {
     p.registerEvent(vault.on("modify", f => this.changed(f)));
     p.registerEvent(vault.on("delete", f => this.changed(f, true)));
     p.registerEvent(vault.on("rename", f => this.changed(f, true)));
-    p.registerEvent(p.app.workspace.on("editor-change", () => { this.lastEdit = Date.now(); }));
+    p.registerEvent(p.app.workspace.on("editor-change", () => {
+      this.lastEdit = Date.now();
+      this.editingUntil = this.lastEdit + 1200;
+    }));
     p.registerInterval(window.setInterval(() => { void this.idle(); }, 30_000));
     this.started = true;
   }

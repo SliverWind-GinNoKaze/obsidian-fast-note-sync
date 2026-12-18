@@ -333,3 +333,13 @@ test("an exhausted attachment cannot starve probes, audits or a new note after r
   assert.deepEqual([...s.pausedTransfers()],[]);
   assert.ok(s.recovering("stuck.pdf"));
 });
+
+test("typing reserves the renderer briefly without treating remote vault writes as typing", async () => {
+  const {s,events,file,idle} = harness();
+  events.modify(file);
+  assert.equal(s.editing(),false);
+  events["editor-change"]();
+  assert.equal(s.editing(),true);
+  await idle();
+  assert.equal(s.editing(),false);
+});

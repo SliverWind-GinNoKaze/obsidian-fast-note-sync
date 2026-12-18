@@ -32,13 +32,15 @@ test("credit window grows on clean writes, shrinks on storage pressure, stops on
   assert.deepEqual(sent,[0,1]);
   w.resolve(1,new ArrayBuffer(1));w.committed(1,1);await tick();
   w.resolve(0,new ArrayBuffer(1));w.committed(0,1);await tick();
-  assert.equal(sent.length,5);
+  assert.equal(sent.length,4);
+  for (const i of [2,3,4]) { w.resolve(i,new ArrayBuffer(1)); w.committed(i,1); await tick(); }
+  assert.equal(sent.length,8);
   pressure=true;
-  for(const i of [2,3]){w.resolve(i,new ArrayBuffer(1));w.committed(i,180);await tick();}
-  assert.equal(sent.length,5);
-  assert.throws(()=>w.resolve(4,new ArrayBuffer(0)));
+  for(const i of [5,6]){w.resolve(i,new ArrayBuffer(1));w.committed(i,180);await tick();}
+  assert.equal(sent.length,8);
+  assert.throws(()=>w.resolve(7,new ArrayBuffer(0)));
   w.stop();await w.pump();
-  assert.equal(sent.length,5);
+  assert.equal(sent.length,8);
 });
 
 test("encrypted temporary chunks reject tampering, a swapped index and a fresh key",async()=>{

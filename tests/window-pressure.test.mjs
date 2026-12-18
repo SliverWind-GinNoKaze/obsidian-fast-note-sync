@@ -26,11 +26,11 @@ function harness() {
     return {
       start: () => w.pump(),
       pending: () => requests.length,
-      async commit(count, writeMs = 1) {
+      async commit(count, writeMs = 1, spacing = writeMs, cached = false) {
         for (let i = 0; i < count; i++) {
           assert.ok(requests.length > 0, "no starvation");
-          now += writeMs;
-          w.committed(requests.shift(), writeMs);
+          now += spacing;
+          w.committed(requests.shift(), writeMs, cached);
           await new Promise(resolve => setImmediate(resolve));
         }
       }
@@ -43,14 +43,21 @@ test("parallel downloads share credits and bytes, draining in-flight work before
   const {state, open} = harness();
   const file = open();
   await file.start();
-  await file.commit(40);
-  assert.equal(file.pending(), 8);
-  state.active = 3;
-  await file.commit(8);
-  assert.equal(file.pending(), 4);
-  state.active = 4;
-  await file.commit(8);
+  await file.commit(5, 1, 20);
   assert.equal(file.pending(), 3);
+  await file.commit(6, 1, 12);
+  assert.equal(file.pending(), 4);
+  await file.commit(8, 1, 8);
+  assert.equal(file.pending(), 4);
+  state.active = 2;
+  await file.commit(4);
+  assert.equal(file.pending(), 3);
+  state.active = 3;
+  await file.commit(4);
+  assert.equal(file.pending(), 2);
+  state.active = 4;
+  await file.commit(4);
+  assert.equal(file.pending(), 1);
   const large = open(4 * 1024 * 1024);
   await large.start();
   assert.equal(large.pending(), 1);
@@ -58,7 +65,7 @@ test("parallel downloads share credits and bytes, draining in-flight work before
   await phone.start();
   assert.equal(phone.pending(), 1);
   state.active = 1;
-  await phone.commit(12);
+  await phone.commit(6);
   assert.equal(phone.pending(), 3);
 });
 
@@ -73,10 +80,10 @@ test("moderate disk stalls retain overlap, severe stalls serialize, clean writes
   // Resume the renderer timer at regular intervals until the lag cooldown expires.
   for (let i = 0; i < 34; i++) {
     await file.commit(1);
-    advance(31);
+    advance(30);
   }
-  await file.commit(40);
-  assert.equal(file.pending(), 8);
+  await file.commit(6);
+  assert.ok(file.pending() >= 2);
 });
 
 test("renderer lag throttles all windows, pressure overrides it, then both recover", async () => {
@@ -85,13 +92,13 @@ test("renderer lag throttles all windows, pressure overrides it, then both recov
   state.active = files.length;
   for (const file of files) {
     await file.start();
-    await file.commit(24);
-    assert.equal(file.pending(), 6);
+    await file.commit(6);
+    assert.equal(file.pending(), 3);
   }
   advance(80);
   for (const file of files) {
     await file.commit(8);
-    assert.equal(file.pending(), 2);
+    assert.equal(file.pending(), 1);
   }
   state.pressure = true;
   for (const file of files) {
@@ -100,11 +107,51 @@ test("renderer lag throttles all windows, pressure overrides it, then both recov
   }
   state.pressure = false;
   for (let i = 0; i < 34; i++) {
-    await files[0].commit(1);
-    advance(31);
+    for (const file of files) await file.commit(1);
+    advance(30);
   }
   for (const file of files) {
-    await file.commit(24);
-    assert.equal(file.pending(), 6);
+    await file.commit(6);
+    assert.equal(file.pending(), 3);
   }
+});
+
+test("a saturated link drops the extra credit and only probes again after cooldown", async () => {
+  const {open} = harness();
+  const f = open();
+  await f.start();
+  await f.commit(5, 1, 20);
+  assert.equal(f.pending(), 3);
+  await f.commit(7, 1, 20);
+  assert.equal(f.pending(), 2);
+  await f.commit(180, 1, 20);
+  assert.equal(f.pending(), 2);
+  await f.commit(24, 1, 20);
+  assert.equal(f.pending(), 3);
+});
+
+test("cached acknowledgements do not inflate measured throughput", async () => {
+  const {open} = harness();
+  const f = open();
+  await f.start();
+  await f.commit(32, 1, 1, true);
+  assert.equal(f.pending(), 2);
+  await f.commit(5, 1, 20);
+  assert.equal(f.pending(), 3);
+});
+
+test("a stalled transfer recovers conservatively even when the renderer is responsive again", async () => {
+  const {open, advance} = harness();
+  const f = open();
+  await f.start();
+  await f.commit(5);
+  advance(1100);
+  await f.commit(3);
+  assert.equal(f.pending(), 1);
+  for (let i = 0; i < 34; i++) {
+    advance(30);
+    await f.commit(1);
+  }
+  await f.commit(6);
+  assert.equal(f.pending(), 3);
 });
