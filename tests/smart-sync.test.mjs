@@ -207,3 +207,101 @@ test("receipt metadata belongs to live envelopes only and never crosses vaults o
   assert.equal(logs.length,1);
   assert.equal(logs[0][1],"PeerApplied");
 });
+
+test("failed transfers survive reload, partial rounds and a second failure while recovering", () => {
+  const a = harness();
+  a.s.retryTransfer("a.md");
+  const {s,plugin} = harness(a.store);
+  assert.ok(s.needsInventory());
+  assert.ok(s.recovering("a.md"));
+  s.begin("partial",false,false,false);
+  s.finish("partial",true);
+  assert.ok(s.needsInventory());
+  s.begin("inventory",false,true,false);
+  s.retryTransfer("a.md");
+  s.finish("inventory",true);
+  assert.ok(s.needsInventory());
+  s.begin("final",false,true,false);
+  s.finish("final",true);
+  assert.equal(s.needsInventory(),false);
+  s.retryTransfer("x.json",true);
+  assert.equal(s.needsInventory(),false);
+  plugin.settings.configSyncEnabled=true;
+  assert.ok(s.needsInventory());
+  plugin.settings.vault="different";
+  assert.equal(s.needsInventory(),false);
+});
+
+test("an interrupted download survives a hard stop, a finished download and a mirror do not", () => {
+  const {s,plugin,store} = harness();
+  plugin.fileDownloadSessions.set("temp", {path:"a.pdf"});
+  s.checkpointDownloads();
+  assert.ok(harness(store).s.recovering("a.pdf"));
+  plugin.fileDownloadSessions.clear();
+  s.checkpointDownloads();
+  assert.equal(harness(store).s.needsInventory(),false);
+  plugin.syncState.direction="pull";
+  plugin.fileDownloadSessions.set("temp", {path:"b.pdf"});
+  s.checkpointDownloads();
+  s.retryTransfer("b.pdf");
+  s.stop();
+  assert.equal(harness(store).s.needsInventory(),false);
+});
+
+test("manual mode prevents retry, automatic attempts back off and stop without losing the path", async () => {
+  const {s,plugin,calls,idle} = harness();
+  plugin.settings.manualSyncEnabled=true;
+  plugin.settings.backgroundAudit=false;
+  s.retryTransfer("manual.md");
+  await idle();
+  assert.deepEqual(calls,[]);
+  plugin.settings.manualSyncEnabled=false;
+  for(let i=0;i<6;i++){
+    await idle();await idle();await idle();
+    assert.ok(calls.at(-1));
+    s.begin(String(i),false,true,false);
+    s.finish(String(i),false);
+  }
+  calls.length=0;
+  await idle();await idle();await idle();
+  assert.deepEqual(calls,[]);
+  assert.ok(s.needsInventory());
+});
+
+test("ordered replay rewinds only the affected types, includes timestamp ties and never advances a cursor", () => {
+  const {s,plugin} = harness();
+  plugin.settings.changeSequence=true;
+  s.connect(noop);
+  s.observe({epoch:"a",seq:1,inventory:true});
+  assert.ok(s.needsInventory());
+  s.begin("base",false,true,false);
+  s.finish("base",true);
+  s.observe({epoch:"a",seq:4,changes:[
+    {seq:2,kind:"file",stamp:22},{seq:3,kind:"note",stamp:44},{seq:4,kind:"file",stamp:17}
+  ]});
+  assert.equal(s.needsInventory(),false);
+  s.begin("delta",true,true,false);
+  assert.equal(s.cursor("delta","file",80),16);
+  assert.equal(s.cursor("delta","note",80),43);
+  assert.equal(s.cursor("delta","folder",80),80);
+  assert.equal(s.cursor("delta","note",10),10);
+  s.finish("delta",false);
+  assert.equal(s.watchCursor().after,1);
+  s.begin("retry",true,true,false);
+  s.finish("retry",true);
+  assert.equal(s.watchCursor().after,4);
+  s.observe({epoch:"a",seq:6,changes:[{seq:6,kind:"note",stamp:55}]});
+  assert.ok(s.needsInventory());
+});
+
+test("a late disconnect cannot move an old account's interrupted paths to a new vault", () => {
+  const {s,plugin,store} = harness();
+  plugin.fileDownloadSessions.set("pending",{path:"private.pdf"});
+  s.checkpointDownloads();
+  plugin.settings.vault="other";
+  s.retryTransfer("private.pdf");
+  s.checkpointDownloads();
+  plugin.fileDownloadSessions.clear();
+  assert.equal(s.needsInventory(),false);
+  assert.ok(harness(store).s.recovering("private.pdf"));
+});

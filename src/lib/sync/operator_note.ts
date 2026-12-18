@@ -389,6 +389,7 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
     if (!checkAndNotifyCaseConflict(e, normalizedPath, plugin, 'NoteModify')) {
       SyncLogManager.getInstance().addLog('receive', 'NoteModify', e instanceof Error ? e.message : String(e), 'error', normalizedPath);
     }
+    plugin.smartSync?.retryTransfer(normalizedPath);
     plugin.noteSyncTasks.failed++;
   } finally {
     plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
@@ -462,6 +463,7 @@ export const receiveNoteUpload = async function (data: ReceivePathMessage, plugi
       // An overlapping live write already owns the ACK. Keep the page retryable.
       if (inFlight.context !== data.context || inFlight.hash !== contentHash) {
         inFlight.dirty = true;
+        plugin.smartSync?.retryTransfer(normalizedPath);
         plugin.noteSyncTasks.failed++;
         plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
       }
@@ -491,6 +493,7 @@ export const receiveNoteUpload = async function (data: ReceivePathMessage, plugi
       plugin.syncState.pendingNotePushPaths.delete(normalizedPath);
       plugin.syncState.pendingNotePushPageIndex.delete(normalizedPath);
       plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
+      plugin.smartSync?.retryTransfer(normalizedPath);
       plugin.noteSyncTasks.failed++;
       plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
       dump(`Note upload failed to send: ${normalizedPath}`);
@@ -506,6 +509,7 @@ export const receiveNoteUpload = async function (data: ReceivePathMessage, plugi
     plugin.syncState.pendingNotePushPageIndex.delete(normalizedPath);
     plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
     SyncLogManager.getInstance().addLog('send', 'NoteModify', e instanceof Error ? e.message : String(e), 'error', normalizedPath);
+    plugin.smartSync?.retryTransfer(normalizedPath);
     plugin.noteSyncTasks.failed++;
     plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
   }
@@ -567,6 +571,7 @@ export const receiveNoteSyncMtime = async function (data: ReceiveMtimeMessage & 
     if (!checkAndNotifyCaseConflict(e, normalizedPath, plugin, 'NoteMtime')) {
       SyncLogManager.getInstance().addLog('receive', 'NoteMtime', e instanceof Error ? e.message : String(e), 'error', normalizedPath);
     }
+    plugin.smartSync?.retryTransfer(normalizedPath);
     plugin.noteSyncTasks.failed++;
   } finally {
     // Issue #279 / P1-7: 服务端对 NoteModify 回复 NoteSyncMtime 时必须释放并发槽位
@@ -659,6 +664,7 @@ export const receiveNoteSyncDelete = async function (data: ReceiveMessage, plugi
   } catch (e) {
     dumpError(`[FastSync] Failed to receiveNoteSyncDelete: ${normalizedPath}`, e);
     SyncLogManager.getInstance().addLog('receive', 'NoteDelete', e instanceof Error ? e.message : String(e), 'error', normalizedPath);
+    plugin.smartSync?.retryTransfer(normalizedPath);
     plugin.noteSyncTasks.failed++;
   } finally {
     plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
@@ -805,6 +811,7 @@ export const receiveNoteSyncRename = async function (data: { path: string, oldPa
     if (!checkAndNotifyCaseConflict(e, normalizedNewPath, plugin, 'NoteRename')) {
       SyncLogManager.getInstance().addLog('receive', 'NoteRename', e instanceof Error ? e.message : String(e), 'error', normalizedNewPath);
     }
+    plugin.smartSync?.retryTransfer(normalizedNewPath);
     plugin.noteSyncTasks.failed++;
   } finally {
     plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");

@@ -314,6 +314,7 @@ export const receiveConfigSyncModify = async function (data: ReceiveMessage, plu
         if (!checkAndNotifyCaseConflict(e, normalizedPath, plugin, 'ConfigModify')) {
             SyncLogManager.getInstance().addLog('receive', 'ConfigModify', e instanceof Error ? e.message : String(e), 'error', normalizedPath);
         }
+        plugin.smartSync?.retryTransfer(normalizedPath, true);
         plugin.configSyncTasks.failed++;
     } finally {
         plugin.removeIgnoredConfigFile(normalizedPath);
@@ -370,6 +371,7 @@ export const receiveConfigUpload = async function (data: ReceivePathMessage, plu
     } catch (error) {
         dumpError("读取配置文件出错:", error);
         SyncLogManager.getInstance().addLog('send', 'ConfigModify', `Unable to read UTF-8 configuration: ${normalizedPath}`, 'error', normalizedPath);
+        plugin.smartSync?.retryTransfer(normalizedPath, true);
         plugin.configSyncTasks.failed++;
         plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
         return;
@@ -410,6 +412,7 @@ export const receiveConfigUpload = async function (data: ReceivePathMessage, plu
         plugin.concurrencyLimiter.releaseSlot(normalizedPath);
         plugin.syncState.pendingConfigPushPaths.delete(normalizedPath);
         plugin.syncState.pendingConfigPushPageIndex.delete(normalizedPath);
+        plugin.smartSync?.retryTransfer(normalizedPath, true);
         plugin.configSyncTasks.failed++;
         plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
     }
@@ -469,6 +472,7 @@ export const receiveConfigSyncMtime = async function (data: ReceiveMtimeMessage 
         if (!checkAndNotifyCaseConflict(e, normalizedPath, plugin, 'ConfigMtime')) {
             SyncLogManager.getInstance().addLog('receive', 'ConfigMtime', e instanceof Error ? e.message : String(e), 'error', normalizedPath);
         }
+        plugin.smartSync?.retryTransfer(normalizedPath, true);
         plugin.configSyncTasks.failed++;
     } finally {
         plugin.removeIgnoredConfigFile(normalizedPath);
@@ -531,6 +535,7 @@ export const receiveConfigSyncDelete = async function (data: { path: string, las
     } catch (e) {
         dumpError("[receiveConfigSyncDelete] error:", e);
         SyncLogManager.getInstance().addLog('receive', 'ConfigDelete', e instanceof Error ? e.message : String(e), 'error', normalizedPath);
+        plugin.smartSync?.retryTransfer(normalizedPath, true);
         plugin.configSyncTasks.failed++;
     } finally {
         plugin.concurrencyLimiter.releaseSlot(normalizedPath);

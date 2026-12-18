@@ -141,7 +141,7 @@ const cleanupFileDownloadSession = async (plugin: FastSync, session: FileDownloa
       dump(`Failed to clear temp chunks dir for ${session.sessionId}:`, e);
     }
   }
-  if (failed) plugin.fileSyncTasks.failed++;
+  if (failed) { plugin.smartSync?.retryTransfer(session.path); plugin.fileSyncTasks.failed++; }
   plugin.recordSyncCompleted('file', session.pageIndex, session.context ?? "");
 };
 
@@ -167,10 +167,11 @@ const failFileDownloadSession = async (plugin: FastSync, session: FileDownloadSe
 /**
  * 重置所有活跃的文件下载会话（断线、取消同步或超时时调用）
  */
-export const resetFileDownloadSessions = (plugin: FastSync): void => {
+export const resetFileDownloadSessions = (plugin: FastSync, recover = true): void => {
   for (const [, session] of Array.from(plugin.fileDownloadSessions.entries())) {
     const rt = sessionRuntimeMap.get(session);
     if (rt) rt.completing = true;
+    if (recover) plugin.smartSync?.retryTransfer(session.path);
     releaseSessionMemory(session);
     if (session.tempDir && session.sessionId) {
       void clearTempChunksDir(plugin, session.sessionId).catch(e => {
@@ -180,7 +181,9 @@ export const resetFileDownloadSessions = (plugin: FastSync): void => {
     const slotKey = session.initialSlotKey || `download_${session.path}`;
     plugin.concurrencyLimiter.releaseSlot(slotKey);
   }
+  const hadDownloads = plugin.fileDownloadSessions.size > 0;
   plugin.fileDownloadSessions.clear();
+  if (hadDownloads) plugin.smartSync?.checkpointDownloads();
   currentDownloadBufferBytes = 0;
   chunkProcessingChains.clear();
 };
@@ -556,6 +559,7 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
   if (isSyncRoundUpload && previous) {
     if (previous.context === incomingContext) return;
     // A concurrent live upload owns this path. Do not let its ACK complete this page.
+    plugin.smartSync?.retryTransfer(normalizedPath);
     plugin.fileSyncTasks.failed++;
     plugin.recordSyncCompleted('file', data.pageIndex, data.context ?? "");
     return;
@@ -568,6 +572,7 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
     plugin.syncState.pendingFilePushPaths.delete(normalizedPath);
     const pageIndex = data.pageIndex ?? plugin.syncState.pendingFilePushPageIndex.get(normalizedPath);
     plugin.syncState.pendingFilePushPageIndex.delete(normalizedPath);
+    if (failed) plugin.smartSync?.retryTransfer(normalizedPath);
     if (isSyncRoundUpload) {
       if (failed) plugin.fileSyncTasks.failed++;
       plugin.recordSyncCompleted('file', pageIndex);
@@ -957,6 +962,7 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
       localSnapshot,
     });
     plugin.fileDownloadSessions.set(tempKey, tempSession);
+    plugin.smartSync?.checkpointDownloads();
     plugin.progressTracker.touchActivity();
 
     const requestData = {
@@ -970,11 +976,13 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
       plugin.fileDownloadSessions.delete(tempKey);
       plugin.totalFilesToDownload = Math.max(0, plugin.totalFilesToDownload - 1);
       plugin.concurrencyLimiter.releaseSlot(slotKey);
+      plugin.smartSync?.retryTransfer(normalizedPath);
       plugin.fileSyncTasks.failed++;
       plugin.recordSyncCompleted('file', data.pageIndex, data.context ?? "");
       return;
     }
   } catch (e) {
+    plugin.smartSync?.retryTransfer(normalizedPath);
     plugin.fileDownloadSessions.delete(`temp_${normalizedPath}`);
     plugin.concurrencyLimiter.releaseSlot(slotKey);
     throw e;
@@ -1018,6 +1026,7 @@ export const receiveFileSyncDelete = async function (data: ReceivePathMessage, p
   }, { maxRetries: 5, retryInterval: 100 }).catch(e => {
     dumpError(`[FastSync] Failed to receiveFileSyncDelete: ${normalizedPath}`, e);
     SyncLogManager.getInstance().addLog('receive', 'FileDelete', e instanceof Error ? e.message : String(e), 'error', normalizedPath);
+    plugin.smartSync?.retryTransfer(normalizedPath);
     plugin.fileSyncTasks.failed++;
   });
 
@@ -1082,6 +1091,7 @@ export const receiveFileSyncMtime = async function (data: ReceiveMtimeMessage, p
     if (!checkAndNotifyCaseConflict(e, normalizedPath, plugin, 'FileMtime')) {
       SyncLogManager.getInstance().addLog('receive', 'FileMtime', e instanceof Error ? e.message : String(e), 'error', normalizedPath);
     }
+    plugin.smartSync?.retryTransfer(normalizedPath);
     plugin.fileSyncTasks.failed++;
   });
 
@@ -1521,6 +1531,7 @@ export const receiveFileSyncRename = async function (data: { oldPath: string; pa
     if (!checkAndNotifyCaseConflict(e, normalizedNewPath, plugin, 'FileRename')) {
       SyncLogManager.getInstance().addLog('receive', 'FileRename', e instanceof Error ? e.message : String(e), 'error', normalizedNewPath);
     }
+    plugin.smartSync?.retryTransfer(normalizedNewPath);
     plugin.fileSyncTasks.failed++;
   });
 
@@ -1658,10 +1669,12 @@ const handleFileChunkDownloadComplete = async function (session: FileDownloadSes
 
     releaseSessionMemory(session);
     plugin.fileDownloadSessions.delete(session.sessionId);
+    plugin.smartSync?.checkpointDownloads();
     if (session.tempDir) await clearTempChunksDir(plugin, session.sessionId);
     if (!commitAborted) {
       plugin.downloadedFilesCount++;
     } else if (session.context && session.context === plugin.syncState.activeSyncContext) {
+      plugin.smartSync?.retryTransfer(session.path);
       plugin.fileSyncTasks.failed++;
     }
     // P0-3: 不再重复调用 progressTracker.recordDownloadComplete('file')，recordSyncCompleted 已通过 Proxy 推进进度
@@ -1766,6 +1779,7 @@ export const receiveFileUploadSessionNotFound = function (sessionId: string, plu
   sessionIdToPathMap.delete(sessionId);
   const pending = plugin.syncState.pendingFileSendSnapshots.get(path);
   if (pending?.sessionId && pending.sessionId !== sessionId) return;
+  plugin.smartSync?.retryTransfer(path);
   plugin.syncState.pendingFileSendSnapshots.delete(path);
 
   const isSyncPush = plugin.syncState.pendingFilePushPaths.has(path) || plugin.syncState.pendingFilePushPageIndex.has(path);

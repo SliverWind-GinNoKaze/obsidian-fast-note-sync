@@ -255,7 +255,12 @@ export class WebSocketManager {
    * 防止残留的同步上下文、下载会话、并发槽位、批发送会话或旧 pv2 协商参数污染下次连接。
    */
   private resetConnectionRuntimeState(): void {
-    this.plugin.smartSync?.disconnect();
+    if (this.plugin.smartSync) {
+      for (const path of this.plugin.syncState.pendingFileSendSnapshots.keys()) this.plugin.smartSync.retryTransfer(path);
+      for (const path of this.plugin.syncState.pendingNoteSendSnapshots.keys()) this.plugin.smartSync.retryTransfer(path);
+      for (const path of this.plugin.syncState.pendingConfigPushPaths) this.plugin.smartSync.retryTransfer(path, true);
+      this.plugin.smartSync.disconnect();
+    }
     this.currentStartHandleId++;
     this.plugin.isSyncing = false;
     this.plugin.isSyncRequesting = false;
@@ -478,7 +483,8 @@ export class WebSocketManager {
         this.sendClientInfo();
         if (!this.temporary) {
           const watch = (sequence: boolean) => {
-            try { this.client.Send("SyncWatch", { vault: this.plugin.settings.vault, sequence }); }
+            try { this.client.Send("SyncWatch", { vault: this.plugin.settings.vault, sequence,
+              ...(sequence && data.data?.syncReplay === true ? this.plugin.smartSync?.watchCursor() : {}) }); }
             catch (error) { dumpError("SyncWatch", error); }
           };
           const probe = data.data?.syncSequence === true ? () => watch(true) : undefined;
@@ -586,6 +592,10 @@ export class WebSocketManager {
     const rawPathStr = typeof rawPath === "string" && rawPath !== "" ? rawPath : null;
     const normalizedPath = rawPathStr ? normalizePath(rawPathStr) : null;
 
+    if (normalizedPath && data.code !== ERROR_SYNC_CONFLICT &&
+        /^(Note|File|Setting)(Modify|Upload|ChunkDownload|SyncChunkDownload|UploadCheck|SyncUpdate)(Ack)?$/.test(msgAction)) {
+      this.plugin.smartSync?.retryTransfer(normalizedPath, msgAction.startsWith("Setting"));
+    }
     // 处理冲突相关错误码
     if (data.code === ERROR_SYNC_CONFLICT) {
       void this.handleConflictError(data);

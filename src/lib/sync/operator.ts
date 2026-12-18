@@ -311,6 +311,13 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
     plugin.folderSnapshotManager?.flush();
     const indexed = !direction && plugin.smartSync?.finish(plugin.syncState.activeSyncContext ?? "",
       totalFailed === 0 && !offlineGuardSkippedThisRound);
+    if (!direction) {
+      const paused = plugin.smartSync?.pausedTransfers() ?? [];
+      for (let i = 0; i < paused.length; i += 50) {
+        SyncLogManager.getInstance().addLog("info", "TransferRetry",
+          "自动重试已暂停，下次同步时重新核对 · " + paused.slice(i, i + 50).join("\n"), "error", paused[i]);
+      }
+    }
     if (!indexed && !direction && folderCleanSuccess && plugin.folderSnapshotManager?.isReady()) {
       plugin.folderSnapshotManager.reconcileWithVault();
     }
@@ -868,7 +875,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
       plugin.eventManager?.flushAuthRetries?.();
     }
     const recovery = scanRecovery(plugin, context, !!direction);
-    const indexedFiles = !direction && syncNotesActive
+    const indexedFiles = !direction && (syncNotesActive || (syncMode === "auto" && syncConfigsActive))
       ? plugin.smartSync?.begin(context, isLoadLastTime && !deepScan, syncMode === "auto", recovery.hasPending) ?? null
       : null;
     const vaultList = indexedFiles ?? (syncNotesActive ? plugin.app.vault.getAllLoadedFiles() : []);
@@ -1173,7 +1180,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
             plugin.progressTracker.recordSearchProgress('tracked', trackedProcessed);
           }
           if (isPathExcluded(path, plugin)) continue;
-          if (!localPathsSet.has(path)) {
+          if (!localPathsSet.has(path) && !plugin.smartSync?.recovering(path)) {
             const item = { path: path, pathHash: hashContent(path) };
             if (path.toLowerCase().endsWith(".md")) {
               delNotes.push(item);
@@ -1294,7 +1301,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
           });
         }
 
-        let contentHash = deepScan || recovery.retry(path) ? null : plugin.configHashManager.getValidHash(path, stat.mtime, stat.size);
+        let contentHash = deepScan || plugin.smartSync?.recovering(path) || recovery.retry(path) ? null : plugin.configHashManager.getValidHash(path, stat.mtime, stat.size);
         if (contentHash === null) {
           try {
             contentHash = await hashFileAsync(plugin.app, path);
@@ -1371,7 +1378,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
               plugin.progressTracker.recordSearchProgress('configTracked', trackedConfigProcessed);
             }
             if (!shouldCheckTrackedConfig(path)) continue;
-            if (!localConfigPathsSet.has(path)) {
+            if (!localConfigPathsSet.has(path) && !plugin.smartSync?.recovering(path)) {
               delConfigs.push({ path: path, pathHash: hashContent(path) });
             }
           }
@@ -1403,9 +1410,13 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     let fileTime = 0, noteTime = 0, configTime = 0, folderTime = 0;
     if (isLoadLastTime) {
       fileTime = Number(plugin.localStorageManager.getMetadata("lastFileSyncTime"));
+      fileTime = plugin.smartSync?.cursor(context, "file", fileTime) ?? fileTime;
       noteTime = Number(plugin.localStorageManager.getMetadata("lastNoteSyncTime"));
+      noteTime = plugin.smartSync?.cursor(context, "note", noteTime) ?? noteTime;
       configTime = Number(plugin.localStorageManager.getMetadata("lastConfigSyncTime"));
+      configTime = plugin.smartSync?.cursor(context, "setting", configTime) ?? configTime;
       folderTime = Number(plugin.localStorageManager.getMetadata("lastFolderSyncTime"));
+      folderTime = plugin.smartSync?.cursor(context, "folder", folderTime) ?? folderTime;
     }
 
     // 分批发送方案替代原截断方案：不再对 sync 数组截断，所有数据通过 sendInBatches 分批发送
@@ -1522,7 +1533,7 @@ export function cancelSync(plugin: FastSync, silent = false, preservePending = f
   plugin.syncTypeCompleteCount = 0;
 
   // 清理下载会话、批发送窗口会话与并发槽位（P0-6 / P1-5）
-  resetFileDownloadSessions(plugin);
+  resetFileDownloadSessions(plugin, preservePending);
   settleAllBatchSendSessionsOnClose();
   plugin.concurrencyLimiter.clear();
 
