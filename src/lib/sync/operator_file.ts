@@ -34,6 +34,18 @@ interface DownloadSessionRuntime {
   revoked?: boolean;
   localSnapshot: { existed: boolean; mtime: number; size: number };
 }
+// A delete can arrive before a queued download has a session ID.
+const waitingDownloads = new WeakMap<FastSync, Set<{ path: string; deleted: boolean }>>();
+// Late packets already in the socket when a transfer is revoked are expected.
+const revokedDownloads = new WeakMap<FastSync, Set<string>>();
+function forgetDownload(plugin: FastSync, id: string) {
+  if (!id) return;
+  let ids = revokedDownloads.get(plugin);
+  if (!ids) revokedDownloads.set(plugin, ids = new Set<string>());
+  ids.add(id);
+  if (ids.size > 256) ids.delete(ids.values().next().value!);
+}
+
 const sessionRuntimeMap = new WeakMap<FileDownloadSession, DownloadSessionRuntime>();
 
 // 每个下载 sessionId 的串行处理链，避免并发分片乱序写盘或重复触发组装
@@ -177,6 +189,7 @@ const cleanupFileDownloadSession = async (plugin: FastSync, session: FileDownloa
 };
 
 const failFileDownloadSession = async (plugin: FastSync, session: FileDownloadSession, message: string, releaseSlot = true) => {
+  if (sessionRuntimeMap.get(session)?.revoked) return;
   dumpError(`File download failed: ${session.path} (${session.sessionId}) - ${message}`);
   const completedCount = getCompletedDownloadChunks(session);
   SyncLogManager.getInstance().addOrUpdateLog({
@@ -934,8 +947,13 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
   }
 
   const slotKey = `download_${normalizedPath}`;
-  const acquired = await plugin.concurrencyLimiter.waitForSlot(slotKey, false, data.size >= LARGE_TRANSFER ? -20 : -10, "default", true);
+  const waiting = waitingDownloads.get(plugin) ?? new Set<{ path: string; deleted: boolean }>();
+  waitingDownloads.set(plugin, waiting);
+  const request = { path: normalizedPath, deleted: false };
+  waiting.add(request);
+  const acquired = await plugin.concurrencyLimiter.waitForDownload(slotKey, data.size >= LARGE_TRANSFER);
   if (!acquired) {
+    waiting.delete(request);
     dump(`File download aborted (concurrency slot cancelled): ${normalizedPath}`);
     return;
   }
@@ -950,7 +968,7 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
     }
 
     // 下载内存缓冲控制：等待期间若连接断开或插件卸载立即退出，避免无限空等
-    while (currentDownloadBufferBytes > MAX_DOWNLOAD_BUFFER_BYTES) {
+    while (!request.deleted && currentDownloadBufferBytes > MAX_DOWNLOAD_BUFFER_BYTES) {
       if (!plugin.websocket.isConnected() || isPluginUnloading) {
         plugin.concurrencyLimiter.releaseSlot(slotKey);
         return;
@@ -963,6 +981,11 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
       return;
     }
 
+    if (request.deleted || !plugin.settings.syncEnabled || isPathExcluded(normalizedPath, plugin)) {
+      plugin.concurrencyLimiter.releaseSlot(slotKey);
+      plugin.recordSyncCompleted("file", data.pageIndex, data.context ?? "");
+      return;
+    }
     dump(`Receive file sync update(download): `, normalizedPath);
     const localSnapshot = captureLocalFileSnapshot(plugin, normalizedPath);
     const tempKey = `temp_${normalizedPath}`;
@@ -997,6 +1020,7 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
     };
     plugin.totalFilesToDownload++;
     const sent = await plugin.websocket.SendMessage("FileChunkDownload", requestData);
+    if (sessionRuntimeMap.get(tempSession)?.revoked) return;
     if (!sent) {
       plugin.fileDownloadSessions.delete(tempKey);
       plugin.totalFilesToDownload = Math.max(0, plugin.totalFilesToDownload - 1);
@@ -1007,10 +1031,13 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
       return;
     }
   } catch (e) {
+    if (request.deleted) return;
     plugin.smartSync?.retryTransfer(normalizedPath);
     plugin.fileDownloadSessions.delete(`temp_${normalizedPath}`);
     plugin.concurrencyLimiter.releaseSlot(slotKey);
     throw e;
+  } finally {
+    waiting.delete(request);
   }
 };
 
@@ -1028,6 +1055,22 @@ export const receiveFileSyncDelete = async function (data: ReceivePathMessage, p
   }
 
   dump(`Receive file delete: `, normalizedPath);
+  for (const request of waitingDownloads.get(plugin) ?? []) {
+    if (request.path === normalizedPath) request.deleted = true;
+  }
+  // Revoke synchronously, before waiting on disk or the path lock. Never sweep a later recreation.
+  const cancelled: Promise<void>[] = [];
+  for (const [key, session] of plugin.fileDownloadSessions) {
+    if (session.path !== normalizedPath) continue;
+    plugin.fileDownloadSessions.delete(key);
+    const rt = sessionRuntimeMap.get(session);
+    forgetDownload(plugin, session.sessionId);
+    if (rt?.revoked) continue;
+    if (rt) { rt.revoked = true; rt.completing = true; }
+    cancelled.push(cleanupFileDownloadSession(plugin, session).finally(() =>
+      plugin.concurrencyLimiter.releaseSlot(session.initialSlotKey || `download_${normalizedPath}`)));
+  }
+  if (cancelled.length) plugin.smartSync?.checkpointDownloads();
 
   await plugin.lockManager.withLock(normalizedPath, async () => {
     const file = plugin.app.vault.getFileByPath(normalizedPath);
@@ -1055,6 +1098,7 @@ export const receiveFileSyncDelete = async function (data: ReceivePathMessage, p
     plugin.fileSyncTasks.failed++;
   });
 
+  await Promise.all(cancelled);
   plugin.recordSyncCompleted('file', data.pageIndex, data.context ?? "");
 };
 
@@ -1142,7 +1186,7 @@ export const receiveFileSyncMtime = async function (data: ReceiveMtimeMessage, p
 export const receiveFileSyncChunkDownload = async function (data: FileSyncChunkDownloadMessage, plugin: FastSync) {
   if (plugin.settings.syncEnabled == false) return;
   if (!/^[a-zA-Z0-9_-]{36}$/.test(data.sessionId)) return;
-  if (plugin.fileDownloadSessions.has(data.sessionId)) return;
+  if (plugin.fileDownloadSessions.has(data.sessionId) || revokedDownloads.get(plugin)?.has(data.sessionId)) return;
   if (data.window && (!Number.isSafeInteger(data.chunkSize) || data.chunkSize < 65536 ||
       data.chunkSize > 4194304 || !Number.isSafeInteger(data.size) || data.size <= 0 ||
       data.totalChunks !== Math.ceil(data.size / data.chunkSize))) {
@@ -1179,50 +1223,40 @@ export const receiveFileSyncChunkDownload = async function (data: FileSyncChunkD
   const tempKey = `temp_${normalizedPath}`;
   const tempSession = plugin.fileDownloadSessions.get(tempKey) ?? plugin.fileDownloadSessions.get(`temp_${data.path}`);
   const prevRt = tempSession ? sessionRuntimeMap.get(tempSession) : undefined;
-  let session: FileDownloadSession;
 
-  if (data.window && (!tempSession || isLargeBinarySyncRisk(data.size,plugin) ||
-      shouldSkipForCloudPreview(normalizedPath,plugin))) {
-    plugin.websocket.requestChunk(data.sessionId,-1);
-    if (tempSession) await failFileDownloadSession(plugin,tempSession,"Attachment no longer eligible for transfer");
+  // Both legacy and windowed metadata answer FileChunkDownload. A late response
+  // must not create a new session after cancellation or deletion.
+  if (!tempSession) {
+    forgetDownload(plugin, data.sessionId);
+    if (data.window) plugin.websocket.requestChunk(data.sessionId, -1);
     return;
   }
-  if (tempSession) {
-    // 保留已被 receiveFileSyncRename 重定向后的 tempSession.path，避免被旧 path 覆写
-    const targetPath = tempSession.path || normalizedPath;
-    session = {
-      path: targetPath,
-      receipt: targetPath === normalizedPath && data.contentHash === tempSession.contentHash ? tempSession.receipt : undefined,
-      contentHash: data.contentHash ?? tempSession.contentHash,
-      ctime: data.ctime,
-      mtime: data.mtime,
-      lastTime: tempSession.lastTime,
-      sessionId: data.sessionId,
-      totalChunks: data.totalChunks,
-      size: data.size,
-      pageIndex: tempSession.pageIndex,
-      context: tempSession.context,
-      initialSlotKey: tempSession.initialSlotKey,
-      ...createDownloadStorage(plugin, data.sessionId, data.size),
-    };
-    plugin.fileDownloadSessions.set(data.sessionId, session);
-    plugin.fileDownloadSessions.delete(tempKey);
-    plugin.fileDownloadSessions.delete(`temp_${data.path}`);
-  } else {
-    session = {
-      path: normalizedPath,
-      contentHash: data.contentHash,
-      ctime: data.ctime,
-      mtime: data.mtime,
-      lastTime: 0,
-      sessionId: data.sessionId,
-      totalChunks: data.totalChunks,
-      size: data.size,
-      initialSlotKey: `download_${normalizedPath}`,
-      ...createDownloadStorage(plugin, data.sessionId, data.size),
-    };
-    plugin.fileDownloadSessions.set(data.sessionId, session);
+  if (data.window && (isLargeBinarySyncRisk(data.size,plugin) ||
+      shouldSkipForCloudPreview(normalizedPath,plugin))) {
+    plugin.websocket.requestChunk(data.sessionId,-1);
+    await failFileDownloadSession(plugin,tempSession,"Attachment no longer eligible for transfer");
+    return;
   }
+  // 保留已被 receiveFileSyncRename 重定向后的 tempSession.path，避免被旧 path 覆写
+  const targetPath = tempSession.path || normalizedPath;
+  const session: FileDownloadSession = {
+    path: targetPath,
+    receipt: targetPath === normalizedPath && data.contentHash === tempSession.contentHash ? tempSession.receipt : undefined,
+    contentHash: data.contentHash ?? tempSession.contentHash,
+    ctime: data.ctime,
+    mtime: data.mtime,
+    lastTime: tempSession.lastTime,
+    sessionId: data.sessionId,
+    totalChunks: data.totalChunks,
+    size: data.size,
+    pageIndex: tempSession.pageIndex,
+    context: tempSession.context,
+    initialSlotKey: tempSession.initialSlotKey,
+    ...createDownloadStorage(plugin, data.sessionId, data.size),
+  };
+  plugin.fileDownloadSessions.set(data.sessionId, session);
+  plugin.fileDownloadSessions.delete(tempKey);
+  plugin.fileDownloadSessions.delete(`temp_${data.path}`);
 
   sessionRuntimeMap.set(session, {
     lastActivityAt: Date.now(),
@@ -1292,8 +1326,8 @@ export const receiveFileSyncChunkDownload = async function (data: FileSyncChunkD
       },
       (index, digest) => current() && plugin.websocket.requestChunk(session.sessionId,index,digest),
       e => { void failWindowDownload(plugin,session.sessionId,formatDownloadError(e)); },
-      () => document.hidden || plugin.syncState.pendingNoteSendSnapshots.size > 0 ||
-        plugin.fileDownloadSessions.size > (Platform.isMobile ? 1 : 3));
+      () => document.hidden || plugin.syncState.pendingNoteSendSnapshots.size > 0,
+      () => plugin.fileDownloadSessions.size);
     void rt.window.pump();
   }
   if (data.totalChunks === 0) {
@@ -1378,6 +1412,7 @@ export const handleFileChunkDownload = async function (buf: ArrayBuffer | Blob, 
 
   const sessionIdBytes = new Uint8Array(binaryData, 0, 36);
   const sessionId = new TextDecoder().decode(sessionIdBytes);
+  if (revokedDownloads.get(plugin)?.has(sessionId)) return;
   const chunkIndexBytes = new Uint8Array(binaryData, 36, 4);
   const view = new DataView(chunkIndexBytes.buffer, chunkIndexBytes.byteOffset, 4);
   const chunkIndex = view.getUint32(0, false);
@@ -1402,6 +1437,7 @@ async function processDownloadedChunk(sessionId: string, chunkIndex: number, chu
 
   const session = plugin.fileDownloadSessions.get(sessionId);
   if (!session) {
+    if (revokedDownloads.get(plugin)?.has(sessionId)) return;
     const message = `File download chunk dropped: session not found (${sessionId}), chunk ${chunkIndex}`;
     dumpError(message);
     SyncLogManager.getInstance().addOrUpdateLog({

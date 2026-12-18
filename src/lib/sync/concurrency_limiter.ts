@@ -98,6 +98,33 @@ export class ConcurrencyLimiter {
         this.plugin = plugin;
     }
 
+    // One download per path. The server only offers four credit windows per socket.
+    // Wait outside the ordinary pool so queued attachments cannot block edits.
+    private downloads = new Map<string, boolean>();
+    private waitingDownloads = new Map<string, Array<{ large: boolean; resolve: (ok: boolean) => void }>>();
+    private largeDownloads = 0;
+
+    public waitForDownload(key: string, large: boolean): Promise<boolean> {
+        return new Promise(resolve => {
+            const queue = this.waitingDownloads.get(key) ?? [];
+            queue.push({ large, resolve });
+            this.waitingDownloads.set(key, queue);
+            this.admitDownload(key);
+        });
+    }
+
+    private admitDownload(key: string) {
+        const queue = this.waitingDownloads.get(key);
+        if (!queue || this.downloads.has(key)) return;
+        const task = queue[0];
+        if (task.large && this.largeDownloads >= 4) return;
+        queue.shift();
+        if (!queue.length) this.waitingDownloads.delete(key);
+        this.downloads.set(key, task.large);
+        if (task.large) this.largeDownloads++;
+        void this.waitForSlot(key, false, task.large ? -20 : -10, "default", true).then(task.resolve);
+    }
+
     private getMaxConcurrent(): number {
         return Math.max(1, Number(this.plugin.settings.maxConcurrentUploads) || 1);
     }
@@ -176,6 +203,21 @@ export class ConcurrencyLimiter {
      * @param fifoGroup FIFO 分组
      */
     public releaseSlot(key?: string, fifoGroup: FifoGroup = "default"): void {
+        if (key && this.downloads.has(key)) {
+            const large = this.downloads.get(key);
+            this.downloads.delete(key);
+            if (large) this.largeDownloads--;
+            // Finish releasing the ordinary slot before admitting a same-path successor.
+            void Promise.resolve().then(() => {
+                if (large) {
+                    for (const next of this.waitingDownloads.keys()) {
+                        if (this.largeDownloads >= 4) break;
+                        this.admitDownload(next);
+                    }
+                }
+                this.admitDownload(key);
+            });
+        }
         if (!this.plugin.settings.concurrencyControlEnabled) {
             this.drainDisabledState();
             return;
@@ -261,6 +303,10 @@ export class ConcurrencyLimiter {
      * 取消所有排队中的等待者（resolve(false)），绝不将已取消的 key 重新加入 activeKeys 或 fifoQueues
      */
     public clear(): void {
+        for (const tasks of this.waitingDownloads.values()) for (const task of tasks) task.resolve(false);
+        this.waitingDownloads.clear();
+        this.downloads.clear();
+        this.largeDownloads = 0;
         dump(`Concurrency: Clearing all ${this.activeKeys.size} active tasks and ${this.queue.length} queued tasks.`);
         this.activeKeys.clear();
         this.bulkKeys.clear();

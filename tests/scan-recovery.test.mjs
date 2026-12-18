@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { test } from "node:test";
+import ts from "typescript";
 import { runInNewContext } from "node:vm";
 
 // Exercise the actual handlers without loading Obsidian or opening a connection.
@@ -92,7 +93,7 @@ for (const [name, hash, content, pending, expected] of [
 ]) test(name, async () => {
   let writes = 0, reloads = 0, completed = 0;
   const noop = () => {};
-  const receive = handler("operator_config", "export const receiveConfigSyncModify =", "export const receiveConfigUpload =", "receiveConfigSyncModify", {
+  const receive = handler("operator_config", "type ConfigQueue =", "export const receiveConfigUpload =", "receiveConfigSyncModify", {
     normalizePath: String, isPathInConfigSyncDirs: () => true, configIsPathExcluded: () => false,
     hashFileAsync: async () => "h", dump: noop, dumpError: noop, isSyncRulesFilePath: () => false,
     configReload: () => reloads++, showSyncNotice: noop, $: String,
@@ -136,4 +137,172 @@ test("size exclusions are reported and make a mirror unsafe", () => {
   const mirror = start(true);
   mirror.excluded("file", "movie", "20 MB");
   assert.ok(mirror.failed.has("movie"));
+});
+
+// Run the real queued handlers with delayed disk writes and a controlled reload timer.
+const src = readFileSync(
+  new URL("../src/lib/sync/operator_config.ts", import.meta.url),
+  "utf8",
+);
+const js = ts.transpileModule(src, {
+  compilerOptions: {
+    module: ts.ModuleKind.CommonJS,
+    target: ts.ScriptTarget.ES2020,
+  },
+}).outputText;
+const noop = () => {};
+const stubs = {
+  dumpError: console.error,
+  dump: noop,
+  normalizePath: (x) => x,
+  isPathInConfigSyncDirs: () => true,
+  configIsPathExcluded: () => false,
+  isSyncRulesFilePath: () => false,
+  checkAndNotifyCaseConflict: () => false,
+  hashFileAsync: (app, path) => app.vault.adapter.read(path),
+  SyncLogManager: { getInstance: () => ({ addLog: noop }) },
+};
+const lib = {};
+let reload;
+runInNewContext(js, {
+  exports: lib,
+  console,
+  performance,
+  window: {
+    setTimeout: (fn, ms) => {
+      if (ms === 1000) reload = fn;
+      return 1;
+    },
+    clearTimeout: noop,
+  },
+  require: () => stubs,
+});
+async function run(paths, n, action, lag = 1, invalidate) {
+  const disk = new Map(),
+    hashes = new Map(),
+    ack = [];
+  let active = 0,
+    peak = 0,
+    done = 0;
+  const write = async (p, content, { mtime }) => {
+    peak = Math.max(++active, peak);
+    if (lag) await new Promise((r) => setTimeout(r, lag));
+    active--;
+    disk.set(p, { mtime, content, size: content.length });
+  };
+  const adapter = {
+    exists: async (p) => p === ".obsidian" || disk.has(p),
+    stat: async (p) => disk.get(p),
+    write,
+    writeBinary: write,
+    read: async (p) => disk.get(p)?.content,
+    readBinary: async (p) => disk.get(p)?.content,
+    remove: async (p) => disk.delete(p),
+  };
+  const plugin = {
+    app: {
+      vault: { adapter, configDir: ".obsidian", reloadConfig: () => reloads++ },
+    },
+    settings: { configSyncEnabled: true },
+    localStorageManager: { syncPathPrefix: "local/", savePending: noop },
+    ignoredConfigFiles: new Set(),
+    addIgnoredConfigFile(p) {
+      this.ignoredConfigFiles.add(p);
+    },
+    removeIgnoredConfigFile(p) {
+      this.ignoredConfigFiles.delete(p);
+    },
+    configHashManager: {
+      isReady: () => true,
+      setFileHash: (p, h) => hashes.set(p, h),
+      getPathHash: (p) => hashes.get(p) ?? null,
+      removeFileHash: (p) => hashes.delete(p),
+    },
+    pendingConfigModifies: new Map(),
+    pendingConfigDeleteAcks: new Set(),
+    syncState: {
+      pendingConfigPushPaths: new Set(),
+      pendingConfigPushPageIndex: new Map(),
+      activeSyncContext: null,
+    },
+    lastSyncMtime: new Map(),
+    lastSyncPathDeleted: new Set(),
+    concurrencyLimiter: { releaseSlot: noop },
+    configSyncTasks: { failed: 0 },
+    websocket: { confirmApplied: (r) => ack.push(r) },
+    recordSyncCompleted: () => done++,
+  };
+  let reloads = 0;
+  const retry = [];
+  plugin.smartSync = { retryTransfer: (path) => retry.push(path) };
+  if (invalidate)
+    adapter.stat = async () => {
+      invalidate(plugin);
+      return null;
+    };
+  const all = [];
+  for (let i = 1; i <= n; i++)
+    for (let j = 0; j < paths; j++) {
+      const path = ".obsidian/f" + j + ".json",
+        content = String(i),
+        handler = lib["receiveConfigSync" + (i === n ? action : "Modify")];
+      const invoke = () =>
+        handler(
+          {
+            path,
+            content,
+            contentHash: content,
+            mtime: i,
+            receipt: i,
+            pageIndex: i,
+          },
+          plugin,
+        );
+      const promise = invoke();
+      all.push(promise);
+    }
+  await Promise.all(all);
+
+  if (invalidate) {
+    assert.equal(disk.size, 0);
+    assert.equal(done, 0);
+    assert.equal(ack.length, 0);
+    assert.equal(retry.length, plugin.settings.vault ? 0 : 2);
+    return;
+  }
+  assert.equal(done, paths * n);
+  assert.equal(plugin.configSyncTasks.failed, 0);
+  assert.equal(ack.length, paths * (action === "Modify" ? n : n - 1));
+  assert.equal(plugin.ignoredConfigFiles.size, 0);
+  if (action === "Delete") {
+    assert.equal(disk.size, 0);
+    reload();
+    assert.equal(reloads, 0);
+  } else {
+    assert.equal(disk.size, paths);
+    for (const x of disk.values()) {
+      assert.equal(x.mtime, n);
+      assert.equal(x.content, String(action === "Mtime" ? n - 1 : n));
+    }
+  }
+  return peak;
+}
+for (const action of ["Modify", "Delete", "Mtime"]) {
+  test(
+    "queued config " + action + " survives an overlapping write",
+    async () => {
+      await run(1, 2, action, 10);
+    },
+  );
+}
+test("bursts on independent config paths preserve the last version and all receipts", async () => {
+  assert.equal(await run(32, 10, "Modify"), 4);
+});
+test("queued changes never cross vault or socket boundaries", async () => {
+  await run(1, 2, "Modify", 0, (p) => {
+    p.settings.vault = "other";
+  });
+  await run(1, 2, "Modify", 0, (p) => {
+    p.websocket.ws = { readyState: 1 };
+  });
 });

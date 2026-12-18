@@ -48,7 +48,7 @@ function couldWhitelistMatchDescendant(dir: string, whitelist: SyncRule[]): bool
  */
 
 let reloadTimer: number | null = null;
-const pendingConfigUpdates: Map<string, string> = new Map();
+const pendingConfigUpdates = new Map<string, { data: string; current: () => boolean }>();
 
 /**
  * 清理模块级 reloadTimer（插件卸载时调用，避免定时器在插件卸载后仍触发回调）
@@ -182,7 +182,58 @@ export const configDelete = async function (path: string, plugin: FastSync, even
     }
 };
 
-export const receiveConfigSyncModify = async function (data: ReceiveMessage, plugin: FastSync) {
+// A local file watcher may ignore our writes. Incoming server changes must instead
+// wait for earlier changes to that path. Keep these slots independent of outbound
+// uploads: a queued mtime may itself be the acknowledgement that releases one.
+type ConfigQueue = {
+    tails: Map<string, Promise<void>>;
+    available: number;
+    waiting: Array<() => void>;
+};
+const configQueues = new WeakMap<FastSync, ConfigQueue>();
+
+function orderedConfigChange<T extends { path: string }>(
+    apply: (data: T, plugin: FastSync, current: () => boolean) => Promise<void>
+) {
+    return async (data: T, plugin: FastSync) => {
+        if (!plugin.settings.configSyncEnabled || plugin.unloaded) return;
+        const path = data.path.startsWith(plugin.localStorageManager.syncPathPrefix) ? data.path : normalizePath(data.path);
+        const { api, apiToken, vault } = plugin.settings;
+        const socket = plugin.websocket?.ws;
+        const sameScope = () => !plugin.unloaded && plugin.settings.api === api &&
+            plugin.settings.apiToken === apiToken && plugin.settings.vault === vault;
+        const current = () => sameScope() && plugin.settings.configSyncEnabled && plugin.websocket?.ws === socket &&
+            (!socket || socket.readyState === 1);
+        let queue = configQueues.get(plugin);
+        if (!queue) {
+            queue = { tails: new Map(), available: 4, waiting: [] };
+            configQueues.set(plugin, queue);
+        }
+        const q = queue;
+        const previous = q.tails.get(path);
+        const work = async () => {
+            if (q.available) q.available--;
+            else await new Promise<void>(resolve => q.waiting.push(resolve));
+            try {
+                if (current()) await apply(data, plugin, current);
+                if (!current() && sameScope()) plugin.smartSync?.retryTransfer(path, true);
+            } finally {
+                const next = q.waiting.shift();
+                if (next) next();
+                else q.available++;
+            }
+        };
+        const task = (previous ?? Promise.resolve()).then(work, work);
+        q.tails.set(path, task);
+        try {
+            await task;
+        } finally {
+            if (q.tails.get(path) === task) q.tails.delete(path);
+        }
+    };
+}
+
+export const receiveConfigSyncModify = orderedConfigChange(async function (data: ReceiveMessage, plugin: FastSync, current: () => boolean) {
     if (plugin.settings.configSyncEnabled == false) return;
 
     const isVirtual = data.path.startsWith(plugin.localStorageManager.syncPathPrefix);
@@ -197,17 +248,13 @@ export const receiveConfigSyncModify = async function (data: ReceiveMessage, plu
         plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
         return;
     }
-    if (plugin.ignoredConfigFiles.has(normalizedPath)) {
-        plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
-        return;
-    }
 
     plugin.addIgnoredConfigFile(normalizedPath);
     try {
         // 拦截 LocalStorage 更新
         if (isVirtual) {
             const updated = await plugin.localStorageManager.handleReceivedUpdate(normalizedPath, data.content);
-            if (updated) {
+            if (current() && updated) {
                 if (plugin.configHashManager && plugin.configHashManager.isReady()) {
                     const mtime = data.mtime || Date.now();
                     const size = data.content?.length || 0;
@@ -226,6 +273,7 @@ export const receiveConfigSyncModify = async function (data: ReceiveMessage, plu
         if (folder !== "") {
             const fullFolderPath = normalizePath(folder);
             if (!(await plugin.app.vault.adapter.exists(fullFolderPath))) {
+                if (!current()) return;
                 await plugin.app.vault.adapter.mkdir(fullFolderPath);
             }
         }
@@ -253,12 +301,14 @@ export const receiveConfigSyncModify = async function (data: ReceiveMessage, plu
             return;
         }
 
+        if (!current()) return;
         if (hasPendingLocalEdit || hasDivergedSinceLastSync) {
             // P1-10: 若本地内容哈希与服务端一致，说明已收敛，直接更新状态而不产生误报冲突
             if (existingStat) {
                 if (localContentHash === null) {
                     localContentHash = await hashFileAsync(plugin.app, normalizedPath);
                 }
+                if (!current()) return;
                 if (data.contentHash && localContentHash === data.contentHash) {
                     dump(`[FastSync] Config already matches server hash, converging cleanly: ${normalizedPath}`);
                     const effectiveMtime = existingStat.mtime || data.mtime || 0;
@@ -282,14 +332,17 @@ export const receiveConfigSyncModify = async function (data: ReceiveMessage, plu
 
         await plugin.app.vault.adapter.write(normalizedPath, data.content, { ...(data.ctime > 0 && { ctime: data.ctime }), ...(data.mtime > 0 && { mtime: data.mtime }) });
 
+        if (!current()) return;
         if (isSyncRulesFilePath(plugin, normalizedPath)) {
             await plugin.reloadSyncRulesFromFile();
         }
 
+        if (!current()) return;
         await configReload(normalizedPath, plugin, false, data.content);
 
         // P2-9: 写盘后优先以磁盘实际 stat.mtime 为准（部分移动端/文件系统不支持自定义 mtime）
         const stat = await plugin.app.vault.adapter.stat(normalizedPath);
+        if (!current()) return;
         const effectiveMtime = stat?.mtime || data.mtime || 0;
         const effectiveSize = stat?.size || 0;
 
@@ -310,6 +363,7 @@ export const receiveConfigSyncModify = async function (data: ReceiveMessage, plu
         SyncLogManager.getInstance().addLog("receive", data.context ? "ConfigAppliedScan" : "ConfigAppliedLive",
             undefined, "success", normalizedPath, plugin.settings.vault, { skipPersist: true });
     } catch (e) {
+        if (!current()) return;
         dumpError("[writeConfigFile] error:", e);
         if (!checkAndNotifyCaseConflict(e, normalizedPath, plugin, 'ConfigModify')) {
             SyncLogManager.getInstance().addLog('receive', 'ConfigModify', e instanceof Error ? e.message : String(e), 'error', normalizedPath);
@@ -318,9 +372,9 @@ export const receiveConfigSyncModify = async function (data: ReceiveMessage, plu
         plugin.configSyncTasks.failed++;
     } finally {
         plugin.removeIgnoredConfigFile(normalizedPath);
-        plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
+        if (current()) plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
     }
-};
+});
 
 export const receiveConfigUpload = async function (data: ReceivePathMessage, plugin: FastSync) {
     // Issue #275: 入口处即拦截 configSyncEnabled=false 或只读模式，不读取也不上传配置
@@ -418,7 +472,7 @@ export const receiveConfigUpload = async function (data: ReceivePathMessage, plu
     }
 };
 
-export const receiveConfigSyncMtime = async function (data: ReceiveMtimeMessage & { context?: string }, plugin: FastSync) {
+export const receiveConfigSyncMtime = orderedConfigChange(async function (data: ReceiveMtimeMessage & { context?: string }, plugin: FastSync, current: () => boolean) {
     if (plugin.settings.configSyncEnabled == false) return;
 
     const isVirtual = data.path.startsWith(plugin.localStorageManager.syncPathPrefix);
@@ -435,19 +489,16 @@ export const receiveConfigSyncMtime = async function (data: ReceiveMtimeMessage 
         plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
         return;
     }
-    if (plugin.ignoredConfigFiles.has(normalizedPath)) {
-        plugin.concurrencyLimiter.releaseSlot(normalizedPath);
-        plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
-        return;
-    }
 
     plugin.addIgnoredConfigFile(normalizedPath);
     try {
         if (!isVirtual && await plugin.app.vault.adapter.exists(normalizedPath)) {
             const content = await plugin.app.vault.adapter.readBinary(normalizedPath);
+            if (!current()) return;
             await plugin.app.vault.adapter.writeBinary(normalizedPath, content, { ...(data.ctime > 0 && { ctime: data.ctime }), ...(data.mtime > 0 && { mtime: data.mtime }) });
 
             const stat = await plugin.app.vault.adapter.stat(normalizedPath);
+            if (!current()) return;
             const effectiveMtime = stat?.mtime || data.mtime || 0;
             const effectiveSize = stat?.size || 0;
 
@@ -468,6 +519,7 @@ export const receiveConfigSyncMtime = async function (data: ReceiveMtimeMessage 
         }
 
     } catch (e) {
+        if (!current()) return;
         dumpError("[updateConfigFileTime] error:", e);
         if (!checkAndNotifyCaseConflict(e, normalizedPath, plugin, 'ConfigMtime')) {
             SyncLogManager.getInstance().addLog('receive', 'ConfigMtime', e instanceof Error ? e.message : String(e), 'error', normalizedPath);
@@ -476,6 +528,7 @@ export const receiveConfigSyncMtime = async function (data: ReceiveMtimeMessage 
         plugin.configSyncTasks.failed++;
     } finally {
         plugin.removeIgnoredConfigFile(normalizedPath);
+        if (!current()) return;
         plugin.concurrencyLimiter.releaseSlot(normalizedPath);
         const wasSyncPush =
             plugin.syncState.pendingConfigPushPaths.delete(normalizedPath) ||
@@ -491,9 +544,9 @@ export const receiveConfigSyncMtime = async function (data: ReceiveMtimeMessage 
             plugin.recordSyncCompleted('setting', pushPageIndex);
         }
     }
-};
+});
 
-export const receiveConfigSyncDelete = async function (data: { path: string, lastTime?: number, pageIndex?: number; context?: string }, plugin: FastSync) {
+export const receiveConfigSyncDelete = orderedConfigChange(async function (data: { path: string, lastTime?: number, pageIndex?: number; context?: string }, plugin: FastSync, current: () => boolean) {
     if (plugin.settings.configSyncEnabled == false) return;
 
     const isVirtual = data.path.startsWith(plugin.localStorageManager.syncPathPrefix);
@@ -508,13 +561,12 @@ export const receiveConfigSyncDelete = async function (data: { path: string, las
         plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
         return;
     }
-    if (plugin.ignoredConfigFiles.has(normalizedPath)) {
-        plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
-        return;
-    }
 
+    pendingConfigUpdates.delete(normalizedPath);
+    plugin.addIgnoredConfigFile(normalizedPath);
     try {
         if (!isVirtual && await plugin.app.vault.adapter.exists(normalizedPath)) {
+            if (!current()) return;
             plugin.lastSyncPathDeleted.add(normalizedPath);
             try {
                 await plugin.app.vault.adapter.remove(normalizedPath);
@@ -524,6 +576,7 @@ export const receiveConfigSyncDelete = async function (data: { path: string, las
                 }, 500);
             }
         }
+        if (!current()) return;
         if (plugin.configManager && !isVirtual) {
             plugin.configManager.removeFileState(normalizedPath);
         }
@@ -533,15 +586,18 @@ export const receiveConfigSyncDelete = async function (data: { path: string, las
         plugin.pendingConfigModifies.delete(normalizedPath);
         plugin.localStorageManager.savePending('pendingConfigModifies', plugin.pendingConfigModifies);
     } catch (e) {
+        if (!current()) return;
         dumpError("[receiveConfigSyncDelete] error:", e);
         SyncLogManager.getInstance().addLog('receive', 'ConfigDelete', e instanceof Error ? e.message : String(e), 'error', normalizedPath);
         plugin.smartSync?.retryTransfer(normalizedPath, true);
         plugin.configSyncTasks.failed++;
     } finally {
+        plugin.removeIgnoredConfigFile(normalizedPath);
+        if (!current()) return;
         plugin.concurrencyLimiter.releaseSlot(normalizedPath);
         plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
     }
-};
+});
 
 export const receiveConfigSyncEnd = async function (data: unknown, plugin: FastSync) {
     if (plugin.settings.configSyncEnabled == false) return;
@@ -709,13 +765,17 @@ export const configEmptyFoldersClean = async function (configDir: string, plugin
 };
 
 export const configReload = async function (path: string, plugin: FastSync, _eventEnter: boolean = false, data: string = "") {
-    pendingConfigUpdates.set(normalizePath(path), data);
+    const { api, apiToken, vault } = plugin.settings;
+    const current = () => !plugin.unloaded && plugin.settings.configSyncEnabled &&
+        api === plugin.settings.api && apiToken === plugin.settings.apiToken && vault === plugin.settings.vault;
+    pendingConfigUpdates.set(normalizePath(path), { data, current });
 
     if (reloadTimer) {
         window.clearTimeout(reloadTimer);
     }
 
     const checkAndReload = async () => {
+        if (!current()) { cleanupConfigReloadTimer(); return; }
         if (plugin.isSyncing) {
             const tasks = plugin.configSyncTasks;
             const totalTasks = tasks.needModify + tasks.needSyncMtime + tasks.needDelete;
@@ -755,9 +815,8 @@ export const configReload = async function (path: string, plugin: FastSync, _eve
         const configDir = normalizePath(plugin.app.vault.configDir);
 
         const updates = Array.from(pendingConfigUpdates.entries());
-        const communityPluginsUpdated = updates.some(([p]) => p === `${configDir}/community-plugins.json`);
-        pendingConfigUpdates.clear();
         reloadTimer = null;
+        if (!updates.length) return;
 
         try {
             if (app.vault.reloadConfig) await app.vault.reloadConfig();
@@ -765,8 +824,14 @@ export const configReload = async function (path: string, plugin: FastSync, _eve
             dumpError("[Sync] reloadConfig 失败:", e);
         }
 
+        if (!current()) return;
+        let communityPluginsUpdated = false;
         const pluginsToReload = new Set<string>();
-        for (const [p, d] of updates) {
+        for (const [p, update] of updates) {
+            if (pendingConfigUpdates.get(p) !== update) continue;
+            pendingConfigUpdates.delete(p);
+            if (!update.current()) continue;
+            const d = update.data;
             if (p === `${configDir}/app.json` || p === `${configDir}/appearance.json`) {
                 try {
                     const config = JSON.parse(d) as Record<string, unknown>;
@@ -796,6 +861,7 @@ export const configReload = async function (path: string, plugin: FastSync, _eve
                     dumpError(`[Sync] 处理 ${p} 失败:`, e);
                 }
             } else if (p === `${configDir}/community-plugins.json`) {
+                communityPluginsUpdated = true;
                 try {
                     const newP = JSON.parse(d) as string[];
                     const oldP = plugin.configManager ? Array.from(plugin.configManager.enabledPlugins) : [];

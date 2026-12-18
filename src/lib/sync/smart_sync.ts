@@ -32,9 +32,9 @@ export class SmartSync {
   private inventory = false;
   private configRetries = new Set<string>();
   private retries = new Map<string, number>();
-  private attempts = 0;
-  private nextAttempt = 0;
-  private announced = false;
+  private budgets = new Map<string, { attempts: number; next: number }>();
+  private announced = new Set<string>();
+  private lastProbeRepair?: Head;
   private applied?: Head;
   private checkRemote?: () => void;
   private reconcile: (full: boolean) => void;
@@ -56,8 +56,9 @@ export class SmartSync {
     this.paths.clear();
     this.retries.clear();
     this.configRetries.clear();
-    this.announced = false;
-    this.attempts = this.nextAttempt = 0;
+    this.budgets.clear();
+    this.announced.clear();
+    this.lastProbeRepair = undefined;
     this.inventory = false;
     this.rewind = undefined;
     this.applied = this.observed = undefined;
@@ -76,9 +77,15 @@ export class SmartSync {
       }
       if (Array.isArray(state?.retries)) {
         for (const path of state.retries) if (typeof path === "string") this.retries.set(path, ++this.version);
-        if (this.retries.size && Number.isSafeInteger(state.attempts)) {
-          this.attempts = Math.max(0, Math.min(6, state.attempts));
-          this.nextAttempt = Math.min(Date.now() + 900000, Number(state.nextAttempt) || 0);
+        // Migrate old shared budgets without applying them to future failures.
+        for (const path of this.retries.keys()) {
+          const saved = state.budgets && Object.prototype.hasOwnProperty.call(state.budgets, path)
+            ? state.budgets[path] : undefined;
+          const count = saved?.attempts ?? state.attempts;
+          this.budgets.set(path, {
+            attempts: Number.isSafeInteger(count) ? Math.max(0, Math.min(6, count)) : 0,
+            next: Math.min(Date.now() + 900000, Number(saved?.next ?? state.nextAttempt) || 0),
+          });
         }
       }
       if (validHead(state?.head)) this.applied = state.head;
@@ -93,7 +100,7 @@ export class SmartSync {
       this.plugin.app.saveLocalStorage(this.scope, JSON.stringify({ paths: [...this.paths.keys()], head: this.applied,
         downloads: this.plugin.syncState.direction || this.plugin.websocket?.oneWayPending ? [] :
           Array.from(this.plugin.fileDownloadSessions.values(), session => session.path),
-        configRetries: [...this.configRetries], retries: [...this.retries.keys()], attempts: this.attempts, nextAttempt: this.nextAttempt }));
+        configRetries: [...this.configRetries], retries: [...this.retries.keys()], budgets: Object.fromEntries(this.budgets) }));
     } catch (e) {
       this.invalidate();
       dumpError("Smart sync: index storage unavailable, using inventory", e);
@@ -118,8 +125,8 @@ export class SmartSync {
     const p = this.plugin;
     if (!path || p.syncState.direction || p.websocket?.oneWayPending || (this.scope && this.scope !== this.scopeKey())) return;
     this.ensureScope();
-    if (!this.retries.size) this.nextAttempt = Date.now() + 30000;
     const key = this.retries.size >= MAX_DIRTY && !this.retries.has(path) ? "" : path;
+    if (!this.budgets.has(key)) this.budgets.set(key, { attempts: 0, next: Date.now() + 30000 });
     this.retries.set(key, ++this.version);
     if (config) this.configRetries.add(key);
     this.invalidate();
@@ -132,9 +139,9 @@ export class SmartSync {
   }
 
   pausedTransfers() {
-    if (this.announced || this.attempts < 6) return [];
-    const paths = [...this.enabledRetries().keys()];
-    if (paths.length) this.announced = true;
+    const paths = [...this.enabledRetries().keys()].filter(path =>
+      this.budgets.get(path)?.attempts === 6 && !this.announced.has(path));
+    for (const path of paths) this.announced.add(path);
     return paths;
   }
 
@@ -189,6 +196,7 @@ export class SmartSync {
     this.invalidate();
     this.round = undefined;
     this.checkRemote = undefined;
+    this.lastProbeRepair = undefined;
     this.observed = undefined;
     this.inventory = false;
     this.rewind = undefined;
@@ -263,8 +271,12 @@ export class SmartSync {
     this.trusted = false;
     const retries = completeScope && !quick ? this.enabledRetries() : new Map<string, number>();
     if (retries.size) {
-      this.attempts = Math.min(6, this.attempts + 1);
-      this.nextAttempt = Date.now() + Math.min(900000, 30000 * 2 ** this.attempts);
+      for (const path of retries.keys()) {
+        const budget = this.budgets.get(path);
+        if (budget && (budget.attempts >= 6 || budget.next > Date.now())) continue;
+        const attempts = (budget?.attempts ?? 0) + 1;
+        this.budgets.set(path, { attempts, next: Date.now() + Math.min(900000, 30000 * 2 ** attempts) });
+      }
       this.save();
     }
     this.round = { retries,
@@ -289,13 +301,11 @@ export class SmartSync {
       }
       for (const [path, version] of round.retries) {
         if (this.retries.get(path) === version && !this.plugin.syncState.conflictedPaths.has(path)) {
+          this.budgets.delete(path);
+          this.announced.delete(path);
           this.retries.delete(path);
           this.configRetries.delete(path);
         }
-      }
-      if (!this.retries.size) {
-        this.announced = false;
-        this.attempts = this.nextAttempt = 0;
       }
       if (round.completeScope && round.head) {
         this.applied = round.head;
@@ -325,14 +335,23 @@ export class SmartSync {
     try {
       this.ensureScope();
       const p = this.plugin, s = p.settings;
-      if (this.enabledRetries().size) {
-        if (this.attempts < 6 && Date.now() >= this.nextAttempt) this.reconcile(true);
-        return;
+      const pending = this.enabledRetries();
+      if (s.changeSequence) this.checkRemote?.();
+      for (const path of pending.keys()) {
+        const budget = this.budgets.get(path);
+        if (!budget || (budget.attempts < 6 && Date.now() >= budget.next)) {
+          this.lastProbeRepair = this.observed;
+          this.reconcile(true);
+          return;
+        }
       }
       if (s.changeSequence && this.checkRemote) {
-        this.checkRemote();
         const head = this.observed;
-        if (head && (head.epoch !== this.applied?.epoch || head.seq !== this.applied.seq)) {
+        // A failed transfer must not turn the same remote head into a 30s full-scan loop.
+        const seen = pending.size && head && this.lastProbeRepair?.epoch === head.epoch &&
+          this.lastProbeRepair.seq === head.seq;
+        if (head && !seen && (head.epoch !== this.applied?.epoch || head.seq !== this.applied.seq)) {
+          this.lastProbeRepair = head;
           this.reconcile(this.needsInventory());
           return;
         }
@@ -353,7 +372,7 @@ export class SmartSync {
       };
       for (const file of vault.getAllLoadedFiles()) {
         if (++count % 100 === 0) { await yieldSlice(); if (!current()) return; }
-        if (!(file instanceof TFile) || p.syncState.conflictedPaths.has(file.path) || isPathExcluded(file.path, p)) continue;
+        if (!(file instanceof TFile) || pending.has(file.path) || p.syncState.conflictedPaths.has(file.path) || isPathExcluded(file.path, p)) continue;
         const note = file.extension.toLowerCase() === "md";
         if (note ? file.stat.size > s.noteSyncLimit * 1048576 :
             (s.cloudPreviewEnabled || isLargeBinarySyncRisk(file.stat.size, p))) continue;
@@ -362,7 +381,7 @@ export class SmartSync {
       }
       for (const path of p.fileHashManager.getAllPaths()) {
         if (++count % 100 === 0) { await yieldSlice(); if (!current()) return; }
-        if (!vault.getFileByPath(path) && !isPathExcluded(path, p) &&
+        if (!pending.has(path) && !vault.getFileByPath(path) && !isPathExcluded(path, p) &&
             (!s.cloudPreviewEnabled || path.toLowerCase().endsWith(".md"))) return repair();
       }
       this.lastAudit = Date.now();

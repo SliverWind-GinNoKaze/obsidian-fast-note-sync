@@ -12,15 +12,16 @@ function load(name, stubs={}) {
   const exports={};
   const src=readFileSync(new URL("../src/lib/sync/"+name+".ts",import.meta.url),"utf8");
   const js=ts.transpileModule(src,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText;
-  runInNewContext(js,{exports,crypto:webcrypto,TextEncoder,TextDecoder,performance,Blob,Uint8Array,ArrayBuffer,DataView,
-    window:{setTimeout:noop},document:{hidden:false},require:()=>stubs});
+  runInNewContext(js,{exports,setTimeout,crypto:webcrypto,TextEncoder,TextDecoder,performance,Blob,Uint8Array,ArrayBuffer,DataView,
+    window:{setTimeout:name==="../utils/helpers"?setTimeout:noop},document:{hidden:false},require:()=>stubs});
   return exports;
 }
 const mod = load("download_window");
-const api = load("operator_file",{...mod, normalizePath:s=>s, dump:noop,dumpError:(...a)=>errors.push(a),
+const fileApi = (hashArrayBuffer) => load("operator_file",{...mod, normalizePath:s=>s, dump:noop,dumpError:(...a)=>errors.push(a),
   getPluginDir:()=>"plugin", isPathExcluded:()=>false,isLargeBinarySyncRisk:()=>false,
   Platform:{isMobile:true},TFile:class{},checkAndNotifyCaseConflict:()=>false,
-  ensureParentFolder:noop,hashArrayBuffer:sha,SyncLogManager:{getInstance:()=>({addOrUpdateLog:noop})}});
+  ensureParentFolder:noop,hashArrayBuffer,SyncLogManager:{getInstance:()=>({addOrUpdateLog:noop})}});
+const api=fileApi(sha);
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 
 test("credit window grows on clean writes, shrinks on storage pressure, stops on cancellation",async()=>{
@@ -160,4 +161,61 @@ test("legacy push still completes without requesting credits",async()=>{
   await api.handleFileChunkDownload(frame.buffer,f.p);
   assert.equal(f.requests.length,0);
   assert.equal(sha(f.writes[0]),sha(part));
+});
+
+// Node 22+ with a compiled service. Never point the test at a running server.
+// FNS_LIVE_BINARY=/path/to/fast-note-sync-service node --test tests/download-window.test.mjs
+if (process.env.FNS_LIVE_BINARY) {
+  test("SQLite peers acknowledge writes, resume chunks and reconcile settings after restart", async () => {
+    const { exerciseSync } = await import("./live-sync.mjs");
+    const helpers = load("../utils/helpers", {dump:noop});
+    await exerciseSync(process.env.FNS_LIVE_BINARY, helpers, fileApi(helpers.hashArrayBuffer), fixture(false));
+    assert.deepEqual(errors, []);
+  });
+}
+
+test("a delete revokes a partial transfer and delayed legacy metadata cannot resurrect it",async()=>{
+  const f=fixture(false);
+  const path="a.pdf", id="f".repeat(36);
+  let done=0,released=0;
+  f.p.recordSyncCompleted=()=>done++;
+  f.p.concurrencyLimiter.releaseSlot=()=>released++;
+  f.p.fileHashManager.removeFileHash=noop;
+  await f.start(id);
+  await f.send();
+  await api.receiveFileSyncDelete({path},f.p);
+  assert.equal(done,2);
+  assert.equal(released,1);
+  assert.equal(f.p.fileDownloadSessions.size,0);
+  assert.equal(f.disk.size,1);
+  await api.receiveFileSyncChunkDownload({path,sessionId:id,totalChunks:1,size:1024,chunkSize:1024},f.p);
+  const late=Buffer.alloc(1064);
+  late.write(id);
+  await api.handleFileChunkDownload(late.buffer,f.p);
+  assert.equal(f.p.fileDownloadSessions.size,0);
+  assert.equal(f.writes.length,0);
+  assert.equal(released,1);
+  assert.equal(done,2);
+});
+
+test("delete while waiting for a slot cancels only the old request",async()=>{
+  const {p}=fixture(false);
+  const data={path:"a.pdf",size:8*1024*1024,pathHash:"h"};
+  let slot, sends=0, completed=0;
+  p.pendingFileDeleteAcks=new Set();
+  p.fileHashManager.removeFileHash=noop;
+  p.concurrencyLimiter.waitForDownload=()=>new Promise(resolve=>slot=resolve);
+  p.websocket.SendMessage=async()=>{sends++;return true};
+  p.recordSyncCompleted=()=>completed++;
+  const stale=api.receiveFileSyncUpdate(data,p);
+  await api.receiveFileSyncDelete(data,p);
+  slot(true);
+  await stale;
+  assert.equal(completed,2);
+  assert.equal(sends,0);
+  p.concurrencyLimiter.waitForDownload=async()=>true;
+  await api.receiveFileSyncUpdate(data,p);
+  assert.equal(sends,1);
+  assert.equal(p.fileDownloadSessions.size,1);
+  api.resetFileDownloadSessions(p,false);
 });

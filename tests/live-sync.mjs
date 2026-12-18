@@ -1,0 +1,265 @@
+// Opt-in integration scenario invoked by download-window.test.mjs.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdir, mkdtemp, writeFile, rm } from "node:fs/promises";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+
+export async function exerciseSync(binary, helpers, api, f) {
+  const probe = createServer();
+  probe.listen(0, "127.0.0.1");
+  await once(probe, "listening");
+  const addr = "127.0.0.1:" + probe.address().port;
+  await new Promise((r) => probe.close(r));
+  const url = "http://" + addr + "/api/user/";
+  const dir = await mkdtemp(join(tmpdir(), "fns-live-"));
+  const sockets = [];
+  let child;
+  async function start() {
+    child = spawn(resolve(binary), ["run", "-d", dir, "-c", "config.yaml"], {
+      cwd: dir,
+      stdio: "ignore",
+      env: {
+        PATH: process.env.PATH,
+        HOME: dir,
+        FNS_SYNC_JOURNAL_DIR: join(dir, "journal"),
+        HTTPS_PROXY: "http://127.0.0.1:1",
+        HTTP_PROXY: "http://127.0.0.1:1",
+      },
+    });
+    await once(child, "spawn");
+    for (let i = 0; i < 150; i++) {
+      assert.equal(child.exitCode, null, "test server exited during startup");
+      try {
+        const res = await fetch("http://" + addr + "/", {
+          signal: AbortSignal.timeout(500),
+        });
+        await res.body?.cancel();
+        return;
+      } catch {
+        await delay(50);
+      }
+    }
+    throw Error("local service did not start");
+  }
+  async function stop() {
+    for (const ws of sockets.splice(0)) ws.close();
+    if (child?.pid && child.exitCode === null && !child.signalCode) {
+      const done = once(child, "exit");
+      child.kill("SIGKILL");
+      await done;
+    }
+  }
+  try {
+    await mkdir(join(dir, "config"));
+    await writeFile(
+      join(dir, "config.yaml"),
+      `server:
+  http-port: "${addr}"
+security:
+  auth-token-key: "${crypto.randomUUID()}"
+user:
+  register-is-enable: true
+app:
+  file-chunk-size: "512KB"
+`,
+    );
+    await start();
+    const password = crypto.randomUUID(),
+      username = "testuser";
+    const post = async (route, body) =>
+      (
+        await fetch(url + route, {
+          method: "POST",
+          headers: { "x-client": "webgui", "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        })
+      ).json();
+    const reg = await post("register", {
+      username,
+      email: "test@example.com",
+      password,
+      confirmPassword: password,
+    });
+    assert.equal(reg.code, 1, reg.message);
+    const login = await post("login", { credentials: username, password });
+    assert.equal(login.code, 1, login.message);
+    const issue = await (
+      await fetch(url.replace("user/", "token"), {
+        method: "POST",
+        headers: {
+          "x-client": "webgui",
+          "Content-Type": "application/json",
+          Authorization: "Bearer " + login.data.token,
+        },
+        body: JSON.stringify({ clientType: "ObsidianPlugin", expiredDays: 1 }),
+      })
+    ).json();
+    assert.equal(issue.code, 1, issue.message);
+    const { token } = issue.data;
+    const vault = "v";
+    async function open(name, epoch = "", after = 0) {
+      const ws = new WebSocket(
+        url.replace("http:", "ws:") +
+          "sync?client=ObsidianPlugin&clientName=" +
+          name +
+          "&clientVersion=3.0.255&pv=2&pb=0",
+      );
+      sockets.push(ws);
+      ws.binaryType = "arraybuffer";
+      const q = [];
+      ws.onmessage = ({ data: d }) => {
+        if (typeof d !== "string") return q.push(["bin", d]);
+        const i = d.indexOf("|"),
+          k = d.slice(0, i),
+          v = JSON.parse(d.slice(i + 1));
+        q.push([k, v]);
+      };
+      const send = (k, d) => ws.send(k + "|" + JSON.stringify({ vault, ...d }));
+      const get = async (k) => {
+        for (let i = 0; i < 400; i++) {
+          const j = q.findIndex((x) => x[0] === k);
+          if (j >= 0) return q.splice(j, 1)[0][1];
+          await delay(10);
+        }
+        throw Error(k + " timeout " + JSON.stringify(q.map(([key]) => key)));
+      };
+      ws.onopen = () => ws.send("Authorization|" + token);
+      assert.equal((await get("Authorization")).code, 1);
+      send("SyncWatch", {
+        sequence: true,
+        window: true,
+        replay: true,
+        epoch,
+        after,
+      });
+      const head = (await get("SyncHead")).data;
+      return { ws, send, get, head };
+    }
+    const a = await open("MacA"),
+      b = await open("MacB");
+    const info = (path) => ({
+      path,
+      pathHash: helpers.hashContent(path),
+      ctime: Date.now(),
+      mtime: Date.now(),
+    });
+    const content = "hello你好";
+    a.send("NoteModify", {
+      ...info("test.md"),
+      content,
+      contentHash: helpers.hashContent(content),
+      baseHashMissing: true,
+    });
+    assert.equal((await a.get("NoteModifyAck")).data.path, "test.md");
+    const note = await b.get("NoteSyncModify");
+    assert.equal(note.data.content, content);
+    assert.ok(note.receipt);
+    b.send("SyncApplied", { receipt: note.receipt });
+    assert.equal((await a.get("SyncApplied")).data.path, "test.md");
+    const source = f.source,
+      path = "a.pdf",
+      file = {
+        ...info(path),
+        contentHash: await helpers.hashArrayBuffer(source.buffer),
+        size: source.length,
+      };
+    a.send("FileUploadCheck", file);
+    const u = (await a.get("FileUpload")).data;
+    assert.ok(u.chunkSize > 0);
+    for (let i = 0; i * u.chunkSize < source.length; i++) {
+      const bytes = source.subarray(i * u.chunkSize, (i + 1) * u.chunkSize);
+      const packet = Buffer.alloc(42 + bytes.length);
+      packet.write("00" + u.sessionId);
+      packet.writeUInt32BE(i, 38);
+      bytes.copy(packet, 42);
+      a.ws.send(packet);
+    }
+    assert.equal((await a.get("FileUploadAck")).data.path, path);
+    const update = await b.get("FileSyncUpdate");
+    assert.equal(update.data.path, path);
+    assert.ok((await a.get("SyncUploadPrefix")).data.next > 0);
+    async function download(peer, n) {
+      const { p } = f;
+      p.websocket.requestChunk = (session, index, digest) => {
+        if (peer.ws.readyState !== 1) return false;
+        peer.send("SyncChunk", { session, index, digest, cancel: index < 0 });
+        return true;
+      };
+      peer.send("FileChunkDownload", file);
+      const meta = (await peer.get("FileSyncChunkDownload")).data;
+      assert.equal(meta.window, true);
+      assert.equal(meta.totalChunks, 17);
+      p.fileDownloadSessions.set("temp_" + path, {
+        path,
+        contentHash: file.contentHash,
+      });
+      await api.receiveFileSyncChunkDownload(meta, p);
+      let reused = 0;
+      for (let i = 0; i < (n || meta.totalChunks); i++) {
+        const packet = await peer.get("bin");
+        if (packet.byteLength === 42) reused++;
+        await api.handleFileChunkDownload(packet.slice(2), p);
+      }
+      return reused;
+    }
+    assert.equal(await download(b, 5), 0);
+    b.ws.close();
+    api.resetFileDownloadSessions(f.p);
+    // One cached part has the right size but the wrong bytes. Only four are reusable.
+    const chunks = [...f.disk.keys()].filter((k) => k.endsWith(".bin"));
+    assert.equal(chunks.length, 5);
+    new Uint8Array(f.disk.get(chunks[0]))[0] ^= 1;
+    const c = await open("MacC", b.head.epoch, b.head.seq);
+    assert.deepEqual(
+      c.head.changes.map((x) => x.kind),
+      ["note", "file"],
+    );
+    assert.equal(await download(c), 4);
+    assert.equal(f.writes.length, 1);
+    assert.ok(source.equals(Buffer.from(f.writes[0])));
+    c.ws.close();
+    const setting = {
+      ...info(".obsidian/app.json"),
+      content: "{}",
+      contentHash: helpers.hashContent("{}"),
+    };
+    a.send("SettingModify", setting);
+    assert.equal((await a.get("SettingModifyAck")).data.path, setting.path);
+    await new Promise((r) => {
+      a.ws.onclose = r;
+      a.ws.close();
+    });
+    const d = await open("MacD", c.head.epoch, c.head.seq);
+    assert.deepEqual(
+      d.head.changes.map((x) => x.kind),
+      ["setting"],
+    );
+    // Crash the service after acknowledging the edit. The old cursor must trigger inventory.
+    await stop();
+    await start();
+    const e = await open("MacE", d.head.epoch, d.head.seq);
+    assert.equal(e.head.inventory, true);
+    assert.notEqual(e.head.epoch, d.head.epoch);
+    for (const settings of [[], [setting]]) {
+      const context = crypto.randomUUID();
+      e.send("SettingSync", { settings, context, lastTime: 0 });
+      const end = await e.get("SettingSyncEnd");
+      assert.equal(end.data.needModifyCount, 1 - settings.length);
+      if (!settings.length) {
+        e.send("SettingSyncPageAck", { context, pageIndex: -1 });
+        const page = await e.get("SettingSyncPage");
+        assert.equal(page.data.totalCount, 1);
+        const restored = await e.get("SettingSyncModify");
+        assert.equal(restored.data.path, setting.path);
+        assert.equal(restored.data.content, setting.content);
+      }
+    }
+  } finally {
+    await stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+}

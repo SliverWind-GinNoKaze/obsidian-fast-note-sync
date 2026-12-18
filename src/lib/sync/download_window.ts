@@ -47,6 +47,22 @@ export class PrivateChunks {
 
 type Pending = { start: number; cached?: ArrayBuffer };
 type Connection = { saveData?: boolean; effectiveType?: string };
+
+// All downloads share the renderer thread. Sample while replenishing credits
+// only, with at most one outstanding timer and no session references.
+let sampling = false;
+let busyUntil = 0;
+function sampleRenderer() {
+  if (sampling || typeof setTimeout !== "function") return;
+  sampling = true;
+  const due = performance.now() + 32;
+  setTimeout(() => {
+    sampling = false;
+    const now = performance.now();
+    if (now - due > 32) busyUntil = now + 1000;
+  }, 32);
+}
+
 export class DownloadWindow {
   private pending = new Map<number,Pending>();
   private next = 0;
@@ -55,25 +71,37 @@ export class DownloadWindow {
   private fast = 0;
   private baseline = Infinity;
   private stopped = false;
+  private slowWrites = 0;
+  private slowUntil = 0;
 
   constructor(private size: number, private chunk: number, private mobile: boolean,
     private load: (index:number) => Promise<ArrayBuffer | undefined>,
     private send: (index:number,hash?:string) => boolean,
     private fail: (e:unknown) => void,
-    private pressure: () => boolean) {}
+    private pressure: () => boolean,
+    private active: () => number = () => 1) {}
 
   private limit() {
     const nav = globalThis.navigator as (Navigator & { connection?: Connection; deviceMemory?: number }) | undefined;
     const connection = nav?.connection;
     if (this.pressure() || connection?.saveData || /2g/.test(connection?.effectiveType ?? "")) return 1;
     const small = this.mobile || (nav?.deviceMemory ?? 8) <= 4 || (nav?.hardwareConcurrency ?? 8) <= 2;
-    return Math.max(1,Math.min(small ? 3 : 8, Math.floor((small ? 4 : 12)*MiB / this.chunk)));
+    // Divide credits and bytes fairly, keeping one chunk for forward progress.
+    // Existing requests drain normally when a new file joins.
+    const count = Math.max(1, this.active());
+    const moderate = performance.now() < Math.max(busyUntil, this.slowUntil);
+    return Math.max(1, Math.floor(Math.min(
+      moderate ? 2 : (small ? 3 : 8),
+      (small ? 4 : 12) / count,
+      (small ? 4 : 12) * MiB / (this.chunk * count)
+    )));
   }
 
   stop() { this.stopped = true; this.pending.clear(); }
 
   async pump() {
     if (this.pumping || this.stopped) return;
+    sampleRenderer();
     this.pumping = true;
     try {
       while (!this.stopped && this.next < Math.ceil(this.size / this.chunk) &&
@@ -111,12 +139,20 @@ export class DownloadWindow {
     const entry = this.pending.get(index);
     if (!entry || this.stopped) return;
     this.pending.delete(index);
-    const elapsed = Math.max(1,performance.now()-entry.start);
+    const now = performance.now();
+    const elapsed = Math.max(1,now-entry.start);
+    // Two credits overlap the next request with a moderately slow write.
+    // Avoid growing an unproductive queue behind the per-file writer.
+    this.slowWrites = writeMs > 32 ? this.slowWrites + 1 : 0;
+    if (this.slowWrites >= 2) this.slowUntil = now + 1000;
     this.baseline = Math.min(elapsed,this.baseline*1.05);
     if (writeMs > 120 || elapsed > Math.max(450,this.baseline*3) || this.pressure()) {
       this.width = Math.max(1,Math.floor(this.width/2)); this.fast = 0;
-    } else if (++this.fast >= this.width) {
-      this.width = Math.min(this.limit(),this.width+1); this.fast = 0;
+    } else {
+      this.width = Math.min(this.limit(), this.width);
+      if (++this.fast >= this.width) {
+        this.width = Math.min(this.limit(),this.width+1); this.fast = 0;
+      }
     }
     void this.pump();
   }

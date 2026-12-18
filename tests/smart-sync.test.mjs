@@ -305,3 +305,31 @@ test("a late disconnect cannot move an old account's interrupted paths to a new 
   assert.equal(s.needsInventory(),false);
   assert.ok(harness(store).s.recovering("private.pdf"));
 });
+
+test("an exhausted attachment cannot starve probes, audits or a new note after restart", async () => {
+  const a = harness();
+  a.s.retryTransfer("stuck.pdf");
+  for(let i=0;i<6;i++) {
+    await a.idle(); await a.idle(); await a.idle();
+    a.s.begin(String(i),false,true,false);
+    a.s.finish(String(i),false);
+  }
+  const {s,plugin,calls,idle} = harness(a.store);
+  let probes=0;
+  plugin.settings.changeSequence=true;
+  s.connect(()=>probes++);
+  assert.deepEqual([...s.pausedTransfers()],["stuck.pdf"]);
+  plugin.fileHashManager.getValidHash=()=>null;
+  await idle();
+  assert.deepEqual(calls,[false]);
+  plugin.fileHashManager.getValidHash=()=>"h";
+  s.observe({epoch:"new",seq:1,inventory:true});
+  await idle(); await idle();
+  assert.deepEqual(calls,[false,true]);
+  assert.ok(probes>=4);
+  s.retryTransfer("fresh.md");
+  await idle();
+  assert.deepEqual(calls,[false,true,true]);
+  assert.deepEqual([...s.pausedTransfers()],[]);
+  assert.ok(s.recovering("stuck.pdf"));
+});
