@@ -244,6 +244,15 @@ export const receiveConfigSyncModify = async function (data: ReceiveMessage, plu
             }
         }
 
+        // A delta can echo our own upload after the previous round's read watermark.
+        // Do not rewrite/reload an unchanged file. A sampled hash alone is insufficient.
+        if (!hasPendingLocalEdit && !hasDivergedSinceLastSync && existingStat &&
+            existingStat.mtime === data.mtime && data.contentHash && localContentHash === data.contentHash &&
+            typeof data.content === "string" && await plugin.app.vault.adapter.read(normalizedPath) === data.content) {
+            dump(`[ConfigSync] Identical replay, no disk write: ${normalizedPath} context=${data.context ?? "live"}`);
+            return;
+        }
+
         if (hasPendingLocalEdit || hasDivergedSinceLastSync) {
             // P1-10: 若本地内容哈希与服务端一致，说明已收敛，直接更新状态而不产生误报冲突
             if (existingStat) {
