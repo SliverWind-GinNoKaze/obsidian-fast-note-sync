@@ -114,6 +114,7 @@ export interface PluginSettings {
   /** 手机端失焦延迟暂停同步 / Mobile blur pause delay */
   smartSync: boolean
   backgroundAudit: boolean
+  privateChunks: boolean
   changeSequence: boolean
   advancedSyncSettings: boolean
   fastMobileResume: boolean
@@ -199,6 +200,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   mobileToastTop: Platform.isTablet ? 126 : 110,
   smartSync: true,
   backgroundAudit: true,
+  privateChunks: false,
   changeSequence: false,
   advancedSyncSettings: false,
   fastMobileResume: false,
@@ -1943,6 +1945,13 @@ export class SettingTab extends PluginSettingTab {
         .setDesc($("setting.sync.sequence_desc"))
         .addToggle(toggle => toggle.setValue(this.plugin.settings.changeSequence).onChange(async value => {
           this.plugin.settings.changeSequence = value
+          await this.plugin.saveSettings()
+          this.refresh()
+        }))
+      new Setting(set).setName($("setting.sync.private_chunks")).setClass("fns-setting-item-checkbox")
+        .setDesc($("setting.sync.private_chunks_desc"))
+        .addToggle(toggle => toggle.setValue(this.plugin.settings.privateChunks).onChange(async value => {
+          this.plugin.settings.privateChunks = value
           await this.plugin.saveSettings()
           this.refresh()
         }))

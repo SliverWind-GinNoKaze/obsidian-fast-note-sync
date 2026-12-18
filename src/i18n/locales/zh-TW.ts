@@ -173,6 +173,8 @@ export default {
   "setting.sync.smart_desc": "首次核對後，快速同步優先檢查有改動的檔案。預設在閒置時檢查遺漏，會稍微增加耗電。",
   "setting.sync.audit": "閒置時檢查遺漏",
   "setting.sync.audit_desc": "開啟 Obsidian 且暫停編輯時，約每 5 分鐘分批核對檔案資訊。發現差異會重新同步。關閉可節省電量。",
+  "setting.sync.private_chunks": "加密下載暫存檔",
+  "setting.sync.private_chunks_desc": "預設保留中斷的大檔案分片以供續傳。開啟後，新下載的磁碟暫存分片會加密，中斷後須重新下載。僅保護暫存檔，網路加密請使用 HTTPS。",
   "setting.sync.sequence": "檢查伺服器變更序號",
   "setting.sync.sequence_desc": "需伺服器支援。閒置時定期檢查伺服器變更並自動補同步。會略增網路請求。",
   "setting.sync.server_ack": "伺服器已確認",

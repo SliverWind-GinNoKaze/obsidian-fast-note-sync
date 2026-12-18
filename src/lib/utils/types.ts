@@ -83,6 +83,7 @@ export interface FileUploadMessage {
 }
 
 export interface FileSyncChunkDownloadMessage {
+    window?: boolean;
     path: string;
     contentHash?: string;
     ctime: number;

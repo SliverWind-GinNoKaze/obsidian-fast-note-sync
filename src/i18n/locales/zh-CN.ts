@@ -185,6 +185,8 @@ export default {
   "setting.sync.smart_desc": "首次核对后，快速同步优先检查改动过的文件。默认在空闲时检查遗漏，会稍微增加耗电。",
   "setting.sync.audit": "空闲时检查遗漏",
   "setting.sync.audit_desc": "打开 Obsidian 且暂停编辑时，约每 5 分钟分批核对文件信息。发现差异会重新同步。关闭可节省电量。",
+  "setting.sync.private_chunks": "加密下载临时文件",
+  "setting.sync.private_chunks_desc": "默认保留中断的大文件分片，方便下次续传。开启后，新下载写入磁盘的临时分片会加密，中断后需要重新下载。仅保护临时文件，网络加密请使用 HTTPS。",
   "setting.sync.sequence": "检查服务器变更序号",
   "setting.sync.sequence_desc": "需服务器支持。空闲时定期询问服务器有没有新变更，发现差异会自动补同步。会略增网络请求。",
   "setting.sync.server_ack": "服务器已确认",

@@ -469,6 +469,8 @@ export const configIsPathExcluded = function (relativePath: string, plugin: Fast
   // Hard exclude the plugin's own database and cache files; do not sync them under any circumstances
   const pluginSelfDir = getPluginDir(plugin)
   if (
+    normalizedPath === `${pluginSelfDir}/temp-chunks` ||
+    normalizedPath.startsWith(`${pluginSelfDir}/temp-chunks/`) ||
     normalizedPath === `${pluginSelfDir}/data.json` ||
     normalizedPath === `${pluginSelfDir}/configHashMap.json` ||
     normalizedPath === `${pluginSelfDir}/fileHashMap.json` ||

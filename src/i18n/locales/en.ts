@@ -185,6 +185,8 @@ export default {
   "setting.sync.smart_desc": "After the first scan, quick sync checks changed files first. Idle checks are on by default and use a little more battery.",
   "setting.sync.audit": "Check for missed changes when idle",
   "setting.sync.audit_desc": "While Obsidian is visible and you pause editing, check file details in batches about every 5 minutes. Differences trigger sync. Turn off to save battery.",
+  "setting.sync.private_chunks": "Encrypt temporary download files",
+  "setting.sync.private_chunks_desc": "By default, interrupted large downloads keep chunks to resume later. Encrypt new temporary chunks on disk and restart interrupted downloads from scratch. For network encryption use HTTPS.",
   "setting.sync.sequence": "Check server change sequence",
   "setting.sync.sequence_desc": "Requires server support. Polls for changes when idle and syncs on differences. Adds a small amount of network traffic.",
   "setting.sync.server_ack": "Server acknowledged",

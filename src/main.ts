@@ -570,7 +570,7 @@ export default class FastSync extends Plugin {
       this.versionManager.validateAndRefreshTags();
 
       // 0. 清理残留的临时下载目录 (Cleanup residual temp download dirs)
-      void clearAllTempChunks(this)
+      void clearAllTempChunks(this).catch(e => dumpError("Temporary download cleanup failed",e))
 
       // 1. 初始化统计和日志 (UI)
       void SyncLogManager.getInstance().init(this)
@@ -746,7 +746,7 @@ export default class FastSync extends Plugin {
     }
     // 静默取消当前正在进行的同步并清理全部运行时状态，不写伪造取消日志或挂新的 10s 定时器
     // Silently cancel any active sync and release all runtime resources without spawning new timers
-    cancelSync(this, true)
+    cancelSync(this, true, true)
     abortAllFileOperations()
     resetFileDownloadSessions(this)
     this.progressTracker.dispose()

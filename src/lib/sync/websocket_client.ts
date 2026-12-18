@@ -446,7 +446,7 @@ export class WebSocketClient {
     }
 
     let protoPayload: Uint8Array | null = null;
-    if (this.useProtobuf && this.options.serializeMessage && action !== "SyncWatch" && action !== "SyncApplied") {
+    if (this.useProtobuf && this.options.serializeMessage && action !== "SyncWatch" && action !== "SyncApplied" && action !== "SyncChunk") {
       try {
         let payloadObj: unknown = data;
         if (typeof data === "string") {

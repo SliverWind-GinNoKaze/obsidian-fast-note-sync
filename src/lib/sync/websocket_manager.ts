@@ -1,6 +1,6 @@
 import { moment, Platform, normalizePath } from "obsidian";
 
-import { handleFileChunkDownload, BINARY_PREFIX_FILE_SYNC, clearUploadQueue, receiveFileUploadSessionNotFound, resetFileDownloadSessions } from "./operator_file";
+import { confirmUploadPrefix, failWindowDownload, handleFileChunkDownload, BINARY_PREFIX_FILE_SYNC, clearUploadQueue, receiveFileUploadSessionNotFound, resetFileDownloadSessions } from "./operator_file";
 import { dump, dumpError, addRandomParam, showSyncNotice, safeStringify, conflictDirectory, conflictScope, ensureConflictDirectory, conflictBackupStem } from "../utils/helpers";
 import { enSendDTOToProtobuf, deReceivePacket } from "../../pb/protobuf_mapper";
 import { cancelSync, handleSync, receiveOperators, startupSync, startupFullSync, startupInventorySync, settleAllBatchSendSessionsOnClose } from "./operator";
@@ -412,6 +412,16 @@ export class WebSocketManager {
       return;
     }
 
+    if (msgAction === "SyncUploadPrefix") {
+      if (this.isAuth && data.code === 200 && data.vault === this.plugin.settings.vault && data.data)
+        confirmUploadPrefix(this.plugin,data.data);
+      return;
+    }
+    if (msgAction === "SyncChunkError") {
+      if (this.isAuth && data.vault === this.plugin.settings.vault && typeof data.data?.session === "string")
+        void failWindowDownload(this.plugin, data.data.session, "Server could not finish the download");
+      return;
+    }
     if (msgAction === "SyncHead" || msgAction === "SyncApplied") {
       if (this.temporary || !this.isAuth || data.code !== 200 || !data.data ||
           data.vault !== this.plugin.settings.vault) return;
@@ -484,11 +494,12 @@ export class WebSocketManager {
         if (!this.temporary) {
           const watch = (sequence: boolean) => {
             try { this.client.Send("SyncWatch", { vault: this.plugin.settings.vault, sequence,
+              window: data.data?.syncWindow === true,
               ...(sequence && data.data?.syncReplay === true ? this.plugin.smartSync?.watchCursor() : {}) }); }
             catch (error) { dumpError("SyncWatch", error); }
           };
           const probe = data.data?.syncSequence === true ? () => watch(true) : undefined;
-          if (data.data?.syncReceipts === true && !(probe && this.plugin.settings.changeSequence)) watch(false);
+          if ((data.data?.syncReceipts === true || data.data?.syncWindow === true) && !(probe && this.plugin.settings.changeSequence)) watch(false);
           this.plugin.smartSync?.connect(probe);
         }
         void this.StartHandle();
@@ -737,6 +748,13 @@ export class WebSocketManager {
 
     // 未知动作兜底仅释放可能占用的并发槽位，不污染特定类型任务计数
     this.plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+  }
+
+  public requestChunk(session: string, index: number, digest?: string) {
+    if (!this.isAuth) return false;
+    try {
+      return this.client.Send("SyncChunk", { vault: this.plugin.settings.vault, session, index, digest, cancel: index < 0 });
+    } catch (e) { dumpError("SyncChunk",e); return false; }
   }
 
   public confirmApplied(receipt?: string) {

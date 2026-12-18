@@ -141,6 +141,8 @@ export default {
   "setting.sync.smart_desc": "첫 검사 후 변경된 파일을 먼저 확인합니다. 기본으로 켜진 유휴 검사는 배터리를 조금 더 사용합니다.",
   "setting.sync.audit": "유휴 시 누락 확인",
   "setting.sync.audit_desc": "Obsidian을 열고 편집을 멈추면 약 5분마다 파일 정보를 나누어 확인하고 차이가 있으면 동기화합니다. 끄면 배터리를 절약할 수 있습니다.",
+  "setting.sync.private_chunks": "임시 다운로드 파일 암호화",
+  "setting.sync.private_chunks_desc": "기본적으로 큰 파일의 조각을 보관해 이어받습니다. 새 임시 파일을 암호화하면 중단 시 처음부터 다시 받습니다. 통신 암호화에는 HTTPS를 사용하세요.",
   "setting.sync.sequence": "서버 변경 번호 확인",
   "setting.sync.sequence_desc": "지원 서버가 필요합니다. 유휴 시 서버 변경을 주기적으로 확인하고 차이가 있으면 동기화합니다. 네트워크 사용량이 조금 늘어납니다.",
   "setting.sync.server_ack": "서버 확인 완료",

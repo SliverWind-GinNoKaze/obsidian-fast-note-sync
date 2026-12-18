@@ -141,6 +141,8 @@ export default {
   "setting.sync.smart_desc": "初回確認後は変更したファイルを優先します。標準の待機中チェックで電池消費が少し増えます。",
   "setting.sync.audit": "待機中に同期漏れを確認",
   "setting.sync.audit_desc": "Obsidian の表示中で編集していないとき、約 5 分ごとにファイル情報を少しずつ確認し、差があれば同期します。オフにすると節電できます。",
+  "setting.sync.private_chunks": "ダウンロードの一時ファイルを暗号化",
+  "setting.sync.private_chunks_desc": "通常は中断した大きなファイルの断片を保存し、再開できます。有効にすると新しい一時ファイルを暗号化し、中断時は最初からダウンロードします。通信の暗号化には HTTPS を使用してください。",
   "setting.sync.sequence": "サーバーの変更番号を確認",
   "setting.sync.sequence_desc": "対応サーバーが必要です。待機中に変更を定期確認し、差があれば同期します。通信量が少し増えます。",
   "setting.sync.server_ack": "サーバーが確認済み",
