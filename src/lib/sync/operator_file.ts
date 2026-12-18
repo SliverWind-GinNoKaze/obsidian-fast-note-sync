@@ -937,6 +937,7 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
     const localSnapshot = captureLocalFileSnapshot(plugin, normalizedPath);
     const tempKey = `temp_${normalizedPath}`;
     const tempSession: FileDownloadSession = {
+      receipt: data.receipt,
       path: normalizedPath,
       contentHash: data.contentHash,
       ctime: data.ctime,
@@ -1136,6 +1137,7 @@ export const receiveFileSyncChunkDownload = async function (data: FileSyncChunkD
     const targetPath = tempSession.path || normalizedPath;
     session = {
       path: targetPath,
+      receipt: targetPath === normalizedPath && data.contentHash === tempSession.contentHash ? tempSession.receipt : undefined,
       contentHash: data.contentHash ?? tempSession.contentHash,
       ctime: data.ctime,
       mtime: data.mtime,
@@ -1645,6 +1647,7 @@ const handleFileChunkDownloadComplete = async function (session: FileDownloadSes
         plugin.syncState.pendingFileSendSnapshots.delete(normalizedPath);
         plugin.pendingUploadHashes.delete(normalizedPath);
         plugin.localStorageManager.savePending('pendingUploadHashes', plugin.pendingUploadHashes);
+        if (session.contentHash === contentHash) plugin.websocket?.confirmApplied?.(session.receipt);
         dump(`Download complete and hash updated for: ${normalizedPath}`, contentHash);
       } finally {
         window.setTimeout(() => {

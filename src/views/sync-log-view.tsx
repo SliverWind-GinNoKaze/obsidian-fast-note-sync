@@ -462,6 +462,12 @@ const SyncProgressBanner = ({ plugin }: { plugin: FastSync }) => {
 };
 
 function rowTitle(log: SyncLog, developer: boolean) {
+    if (log.action === "ConfigAppliedScan") return $("setting.sync.from_scan");
+    if (log.action === "ConfigAppliedLive") return $("setting.sync.from_live");
+    if (log.action === "PeerApplied") return $("setting.sync.peer_applied");
+    if (log.status === "success" && /^(NoteModify|FileUpload|SettingModify)Ack$/.test(log.action)) {
+        return $("setting.sync.server_ack") + " · " + logActionLabel(log.action, developer);
+    }
     if (!developer) {
         if (log.status === "error" && log.action.endsWith("Ack")) return $("ui.log.failed");
         if (log.action === "FileUpload" || log.action === "FileDownload") {

@@ -30,6 +30,7 @@ export interface PathHashFile {
 }
 
 export interface ReceiveMessage {
+    receipt?: string;
     vault: string;
     path: string;
     pathHash: string;
@@ -55,6 +56,7 @@ export interface SyncMessage {
 }
 
 export interface ReceiveFileSyncUpdateMessage {
+    receipt?: string;
     context?: string;
     path: string;
     vault: string;
@@ -92,6 +94,7 @@ export interface FileSyncChunkDownloadMessage {
 }
 
 export interface FileDownloadSession {
+    receipt?: string;
     context?: string;
     path: string;
     contentHash?: string;

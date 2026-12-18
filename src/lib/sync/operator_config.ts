@@ -306,6 +306,9 @@ export const receiveConfigSyncModify = async function (data: ReceiveMessage, plu
         plugin.pendingConfigModifies.delete(normalizedPath);
         plugin.localStorageManager.savePending('pendingConfigModifies', plugin.pendingConfigModifies);
         plugin.pendingConfigDeleteAcks.delete(normalizedPath);
+        plugin.websocket?.confirmApplied?.(data.receipt);
+        SyncLogManager.getInstance().addLog("receive", data.context ? "ConfigAppliedScan" : "ConfigAppliedLive",
+            undefined, "success", normalizedPath, plugin.settings.vault, { skipPersist: true });
     } catch (e) {
         dumpError("[writeConfigFile] error:", e);
         if (!checkAndNotifyCaseConflict(e, normalizedPath, plugin, 'ConfigModify')) {

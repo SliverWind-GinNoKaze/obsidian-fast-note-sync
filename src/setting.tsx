@@ -112,6 +112,9 @@ export interface PluginSettings {
   /** 移动端消息通知距顶距离（px）/ Mobile toast top offset (px) */
   mobileToastTop: number
   /** 手机端失焦延迟暂停同步 / Mobile blur pause delay */
+  smartSync: boolean
+  backgroundAudit: boolean
+  changeSequence: boolean
   advancedSyncSettings: boolean
   fastMobileResume: boolean
   mobileBlurPauseEnabled: boolean
@@ -194,6 +197,9 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   wsPreProbeEnabled: true,
   // 手机 110，平板 126，与 CSS 硬编码值一致 / Phone 110, tablet 126, matches CSS defaults
   mobileToastTop: Platform.isTablet ? 126 : 110,
+  smartSync: true,
+  backgroundAudit: true,
+  changeSequence: false,
   advancedSyncSettings: false,
   fastMobileResume: false,
   mobileBlurPauseEnabled: true,
@@ -1908,6 +1914,13 @@ export class SettingTab extends PluginSettingTab {
     )
     this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.mobile_blur_pause_desc"))
 
+    new Setting(set).setName($("setting.sync.smart")).setClass("fns-setting-item-checkbox")
+      .setDesc($("setting.sync.smart_desc"))
+      .addToggle(toggle => toggle.setValue(this.plugin.settings.smartSync).onChange(async value => {
+        this.plugin.settings.smartSync = value
+        await this.plugin.saveSettings()
+        this.refresh()
+      }))
     new Setting(set).setName($("setting.sync.advanced")).setClass("fns-setting-item-checkbox")
       .setDesc($("setting.sync.advanced_desc"))
       .addToggle(toggle => toggle.setValue(this.plugin.settings.advancedSyncSettings).onChange(async value => {
@@ -1917,6 +1930,22 @@ export class SettingTab extends PluginSettingTab {
       }))
 
     if (this.plugin.settings.advancedSyncSettings) {
+      if (this.plugin.settings.smartSync) {
+        new Setting(set).setName($("setting.sync.audit")).setClass("fns-setting-item-checkbox")
+          .setDesc($("setting.sync.audit_desc"))
+          .addToggle(toggle => toggle.setValue(this.plugin.settings.backgroundAudit).onChange(async value => {
+            this.plugin.settings.backgroundAudit = value
+            await this.plugin.saveSettings()
+            this.refresh()
+          }))
+      }
+      new Setting(set).setName($("setting.sync.sequence")).setClass("fns-setting-item-checkbox")
+        .setDesc($("setting.sync.sequence_desc"))
+        .addToggle(toggle => toggle.setValue(this.plugin.settings.changeSequence).onChange(async value => {
+          this.plugin.settings.changeSequence = value
+          await this.plugin.saveSettings()
+          this.refresh()
+        }))
       if (Platform.isMobile) {
         new Setting(set).setName($("setting.sync.fast_resume")).setClass("fns-setting-item-checkbox")
           .setDesc($("setting.sync.fast_resume_desc"))

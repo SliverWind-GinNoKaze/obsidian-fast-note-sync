@@ -309,7 +309,9 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
     plugin.fileHashManager?.flush();
     plugin.configHashManager?.flush();
     plugin.folderSnapshotManager?.flush();
-    if (!direction && folderCleanSuccess && plugin.folderSnapshotManager?.isReady()) {
+    const indexed = !direction && plugin.smartSync?.finish(plugin.syncState.activeSyncContext ?? "",
+      totalFailed === 0 && !offlineGuardSkippedThisRound);
+    if (!indexed && !direction && folderCleanSuccess && plugin.folderSnapshotManager?.isReady()) {
       plugin.folderSnapshotManager.reconcileWithVault();
     }
 
@@ -709,7 +711,7 @@ function scanRecovery(plugin: FastSync, context: string, mirror: boolean) {
     if (mirror) miss(kind, path, "超过大小限制 " + limit);
     else SyncLogManager.getInstance().addLog("info", "ScanExcluded", "超出同步大小限制 " + limit + " · " + path, "cancelled", path);
   }
-  return { retry, miss, finish, failed, excluded };
+  return { retry, miss, finish, failed, excluded, hasPending: pending.size > 0 };
 }
 
 /** 启动全量/增量同步 */
@@ -721,6 +723,8 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
   plugin.isSyncing = true;
 
   // Directional deltas compare live inventories, never the two-way sync watermark.
+  if (direction) plugin.smartSync?.invalidate();
+  else if (syncMode === "auto" && plugin.smartSync?.needsInventory()) isLoadLastTime = false;
   const incrementalMirror = !!direction && isLoadLastTime;
   if (direction) {
     isLoadLastTime = false;
@@ -864,7 +868,10 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
       plugin.eventManager?.flushAuthRetries?.();
     }
     const recovery = scanRecovery(plugin, context, !!direction);
-    const vaultList = syncNotesActive ? plugin.app.vault.getAllLoadedFiles() : [];
+    const indexedFiles = !direction && syncNotesActive
+      ? plugin.smartSync?.begin(context, isLoadLastTime && !deepScan, syncMode === "auto", recovery.hasPending) ?? null
+      : null;
+    const vaultList = indexedFiles ?? (syncNotesActive ? plugin.app.vault.getAllLoadedFiles() : []);
     const configDirs = [plugin.app.vault.configDir, ...getConfigSyncCustomDirs(plugin)];
     let configPaths: string[] = [];
     let configScanFailed = false;
@@ -883,7 +890,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
       }
     }
 
-    const willTrackVaultFiles = syncNotesActive && (canSendDeletions(plugin) || isLoadLastTime);
+    const willTrackVaultFiles = !indexedFiles && syncNotesActive && (canSendDeletions(plugin) || isLoadLastTime);
     const trackedPathsTotal = willTrackVaultFiles ? plugin.fileHashManager.getAllPaths().length : 0;
     const trackedFolderPathsTotal = willTrackVaultFiles && plugin.folderSnapshotManager?.isReady()
       ? plugin.folderSnapshotManager.getAllPaths().length : 0;
@@ -1003,7 +1010,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
               // Issue #276: 处于未解决冲突状态的笔记不得在同步扫描期强制推送，防止覆盖其他设备
               if (!direction && plugin.syncState.conflictedPaths.has(file.path)) continue;
 
-              const cachedNoteHash = deepScan || recovery.retry(file.path) || (direction && !incrementalMirror) ? null : plugin.fileHashManager.getValidHash(file.path, file.stat.mtime, file.stat.size);
+              const cachedNoteHash = deepScan || plugin.smartSync?.dirty(context, file.path) || recovery.retry(file.path) || (direction && !incrementalMirror) ? null : plugin.fileHashManager.getValidHash(file.path, file.stat.mtime, file.stat.size);
               // P0-1: 增量跳过要求本地有效缓存哈希与云端同步基准表（syncHashMap）一致
               if (isLoadLastTime
                 && file.stat.mtime < Number(plugin.localStorageManager.getMetadata("lastNoteSyncTime"))
@@ -1076,7 +1083,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
               const skipSync = plugin.settings.cloudPreviewEnabled && (!plugin.settings.cloudPreviewTypeRestricted || FileCloudPreview.isRestrictedType("." + file.extension));
               if (skipSync) continue;
 
-              const cachedFileHash = deepScan || recovery.retry(file.path) || (direction && !incrementalMirror) ? null : plugin.fileHashManager.getValidHash(file.path, file.stat.mtime, file.stat.size);
+              const cachedFileHash = deepScan || plugin.smartSync?.dirty(context, file.path) || recovery.retry(file.path) || (direction && !incrementalMirror) ? null : plugin.fileHashManager.getValidHash(file.path, file.stat.mtime, file.stat.size);
               // P0-1: 增量跳过要求本地有效缓存哈希与云端同步基准表（syncHashMap）一致
               if (isLoadLastTime
                 && file.stat.mtime < Number(plugin.localStorageManager.getMetadata("lastFileSyncTime"))
@@ -1153,7 +1160,8 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
 
       // 检测被删除的文件 (对比哈希表和本地 Vault)
       let trackedProcessed = 0;
-      if (canSendDeletions(plugin)) {
+      // A partial inventory cannot establish absence, even for read-only pulls.
+      if (!indexedFiles && canSendDeletions(plugin)) {
         const trackedPaths = plugin.fileHashManager.getAllPaths();
         const localPathsSet = new Set(list.map(f => f.path)); // 优化：使用 Set 提高查找效率
         let delCount = 0;
@@ -1193,7 +1201,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
             }
           }
         }
-      } else if (isLoadLastTime) {
+      } else if (!indexedFiles && isLoadLastTime) {
         // 增量同步且未开启离线删除同步：检测缺失的文件（哈希表中有但本地不存在）
         const trackedPaths = plugin.fileHashManager.getAllPaths();
         const localPathsSet = new Set(list.map(f => f.path));
