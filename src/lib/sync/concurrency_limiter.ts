@@ -8,7 +8,73 @@ interface QueuedSlotTask {
     isFifo: boolean;
     fifoGroup: FifoGroup;
     priority: number;
+    bulk: boolean;
+    order: number;
     resolve: (acquired: boolean) => void;
+}
+
+// Only the head of each path may compete for admission. A small number of lanes
+// keeps release cost independent of the number of different paths waiting.
+class SlotQueue {
+    private lanes = new Map<string, QueuedSlotTask[]>();
+    private paths = new Map<string, QueuedSlotTask[]>();
+    private sequence = 0;
+    private bypasses = 0;
+    length = 0;
+
+    push(item: Omit<QueuedSlotTask, "order">) {
+        const task = { ...item, order: this.sequence++ };
+        this.length++;
+        const waiting = this.paths.get(task.key);
+        if (waiting) {
+            waiting.push(task);
+            return;
+        }
+        this.paths.set(task.key, [task]);
+        this.enqueueHead(task);
+    }
+
+    private enqueueHead(task: QueuedSlotTask) {
+        const key = task.priority + "/" + task.bulk;
+        const lane = this.lanes.get(key);
+        if (lane) lane.push(task);
+        else this.lanes.set(key, [task]);
+    }
+
+    release(key: string) {
+        const waiting = this.paths.get(key);
+        if (!waiting) return;
+        if (waiting.length) this.enqueueHead(waiting[0]);
+        else this.paths.delete(key);
+    }
+
+    take(allowBulk: boolean) {
+        let oldest: QueuedSlotTask[] | undefined;
+        let best: QueuedSlotTask[] | undefined;
+        for (const lane of this.lanes.values()) {
+            const task = lane[0];
+            if (!task || (!allowBulk && task.bulk)) continue;
+            if (!oldest || task.order < oldest[0].order) oldest = lane;
+            if (!best || task.priority > best[0].priority ||
+                (task.priority === best[0].priority && task.order < best[0].order)) best = lane;
+        }
+        if (!oldest || !best) return;
+        const lane = this.bypasses >= 7 ? oldest : best;
+        this.bypasses = lane === oldest ? 0 : this.bypasses + 1;
+        const task = lane.shift()!;
+        this.paths.get(task.key)!.shift();
+        this.length--;
+        return task;
+    }
+
+    drain(acquired: boolean) {
+        for (const waiting of this.paths.values()) {
+            for (const task of waiting) task.resolve(acquired);
+        }
+        this.paths.clear();
+        this.lanes.clear();
+        this.length = this.bypasses = 0;
+    }
 }
 
 /**
@@ -17,7 +83,8 @@ interface QueuedSlotTask {
  */
 export class ConcurrencyLimiter {
     private plugin: FastSync;
-    private queue: QueuedSlotTask[] = [];
+    private queue = new SlotQueue();
+    private bulkKeys = new Set<string>();
     private activeKeys: Set<string> = new Set();
 
     // 针对 FIFO 类型的 ACK（如重命名消息），按分组记录其对应的 Key 顺序
@@ -41,14 +108,11 @@ export class ConcurrencyLimiter {
         }
         dump(`Concurrency: Control disabled, draining ${this.activeKeys.size} active and ${this.queue.length} queued tasks.`);
         this.activeKeys.clear();
+        this.bulkKeys.clear();
         this.fifoQueues.note = [];
         this.fifoQueues.file = [];
         this.fifoQueues.default = [];
-        const pending = this.queue;
-        this.queue = [];
-        for (const item of pending) {
-            item.resolve(true);
-        }
+        this.queue.drain(true);
     }
 
     /**
@@ -57,13 +121,15 @@ export class ConcurrencyLimiter {
      * @param isFifo 是否是 FIFO 类型的 ACK (ACK 中不带 path)
      * @param priority 优先级（数字越大优先级越高，用于实现先上传后下载等逻辑）
      * @param fifoGroup FIFO 分组，避免笔记与附件重命名 ACK 互相误消费
+     * @param bulk True for attachment transfers sharing the bulk slot limit
      * @returns true 表示成功获取槽位，false 表示等待期间被 clear() 取消
      */
     public async waitForSlot(
         key: string,
         isFifo: boolean = false,
         priority: number = 0,
-        fifoGroup: FifoGroup = "default"
+        fifoGroup: FifoGroup = "default",
+        bulk = false
     ): Promise<boolean> {
         if (!this.plugin.settings.concurrencyControlEnabled) {
             this.drainDisabledState();
@@ -81,8 +147,9 @@ export class ConcurrencyLimiter {
         }
 
         const maxConcurrent = this.getMaxConcurrent();
-        if (this.activeKeys.size < maxConcurrent) {
+        if (!this.queue.length && this.canAdmit(bulk, maxConcurrent)) {
             this.activeKeys.add(key);
+            if (bulk) this.bulkKeys.add(key);
             if (isFifo) this.fifoQueues[fifoGroup].push(key);
             dump(`Concurrency: Slot acquired immediately for ${key} (Priority: ${priority}). Active: ${this.activeKeys.size}`);
             return true;
@@ -95,10 +162,11 @@ export class ConcurrencyLimiter {
                 isFifo,
                 fifoGroup,
                 priority,
+                bulk,
                 resolve,
             });
-            // 按照优先级倒序排序（优先级数值越大的越靠前）
-            this.queue.sort((a, b) => b.priority - a.priority);
+            // Keep arrival order for fairness and same-path ordering.
+            if (this.canAdmit(bulk, maxConcurrent)) this.processQueue();
         });
     }
 
@@ -120,6 +188,8 @@ export class ConcurrencyLimiter {
 
         if (this.activeKeys.has(key)) {
             this.activeKeys.delete(key);
+            this.bulkKeys.delete(key);
+            this.queue.release(key);
             const groups: FifoGroup[] = fifoGroup === "default"
                 ? ["default", "note", "file"]
                 : [fifoGroup, "default", fifoGroup === "note" ? "file" : "note"];
@@ -151,6 +221,8 @@ export class ConcurrencyLimiter {
         }
         if (key) {
             this.activeKeys.delete(key);
+            this.bulkKeys.delete(key);
+            this.queue.release(key);
             dump(`Concurrency: FIFO slot released for ${key} (group: ${fifoGroup}). Remaining active: ${this.activeKeys.size}`);
             this.processQueue();
         }
@@ -159,6 +231,11 @@ export class ConcurrencyLimiter {
     /**
      * 处理等待队列
      */
+    private canAdmit(bulk: boolean, limit: number) {
+        // Keep one slot for short operations on larger pools. Never shrink 1–3 slot pools.
+        return this.activeKeys.size < limit && (!bulk || limit < 4 || this.bulkKeys.size < limit - 1);
+    }
+
     private processQueue(): void {
         const maxConcurrent = this.getMaxConcurrent();
         const activeCount = this.activeKeys.size;
@@ -167,9 +244,10 @@ export class ConcurrencyLimiter {
             dump(`Concurrency: Processing queue. Active: ${activeCount}, Queued: ${queueCount}`);
         }
         while (this.activeKeys.size < maxConcurrent && this.queue.length > 0) {
-            const next = this.queue.shift();
+            const next = this.queue.take(this.canAdmit(true, maxConcurrent));
             if (!next) break;
             this.activeKeys.add(next.key);
+            if (next.bulk) this.bulkKeys.add(next.key);
             if (next.isFifo && !this.fifoQueues[next.fifoGroup].includes(next.key)) {
                 this.fifoQueues[next.fifoGroup].push(next.key);
             }
@@ -185,13 +263,10 @@ export class ConcurrencyLimiter {
     public clear(): void {
         dump(`Concurrency: Clearing all ${this.activeKeys.size} active tasks and ${this.queue.length} queued tasks.`);
         this.activeKeys.clear();
+        this.bulkKeys.clear();
         this.fifoQueues.note = [];
         this.fifoQueues.file = [];
         this.fifoQueues.default = [];
-        const pending = this.queue;
-        this.queue = [];
-        for (const item of pending) {
-            item.resolve(false);
-        }
+        this.queue.drain(false);
     }
 }

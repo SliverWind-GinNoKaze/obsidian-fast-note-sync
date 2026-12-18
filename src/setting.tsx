@@ -112,6 +112,8 @@ export interface PluginSettings {
   /** 移动端消息通知距顶距离（px）/ Mobile toast top offset (px) */
   mobileToastTop: number
   /** 手机端失焦延迟暂停同步 / Mobile blur pause delay */
+  advancedSyncSettings: boolean
+  fastMobileResume: boolean
   mobileBlurPauseEnabled: boolean
   /** 是否启用 128MB 二进制文件同步限制 / Enable 128MB binary sync limit */
   binarySyncLimitEnabled: boolean
@@ -192,6 +194,8 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   wsPreProbeEnabled: true,
   // 手机 110，平板 126，与 CSS 硬编码值一致 / Phone 110, tablet 126, matches CSS defaults
   mobileToastTop: Platform.isTablet ? 126 : 110,
+  advancedSyncSettings: false,
+  fastMobileResume: false,
   mobileBlurPauseEnabled: true,
   binarySyncLimitEnabled: true,
   protobufEnabled: true,
@@ -1844,33 +1848,6 @@ export class SettingTab extends PluginSettingTab {
     )
     this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.note_limit_desc"))
 
-    new Setting(set).setName($("setting.sync.hash_limit_toggle")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
-      toggle.setValue(this.plugin.settings.hashSyncLimitEnabled === true).onChange(async (value) => {
-        if (value != this.plugin.settings.hashSyncLimitEnabled) {
-          this.plugin.settings.hashSyncLimitEnabled = value
-          this.refresh()
-          await this.plugin.saveAndReloadServices()
-        }
-      }),
-    )
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.hash_limit_toggle_desc"))
-
-    if (this.plugin.settings.hashSyncLimitEnabled === true) {
-      new Setting(set).setName($("setting.sync.hash_limit")).addText((text) =>
-        text
-          .setPlaceholder("50000")
-          .setValue((this.plugin.settings.hashSyncLimit ?? 50000).toString())
-          .onChange(async (value) => {
-            const numValue = parseInt(value)
-            if (!isNaN(numValue) && numValue >= 0) {
-              this.plugin.settings.hashSyncLimit = numValue
-              await this.plugin.saveAndReloadServices()
-            }
-          }),
-      )
-      this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.hash_limit_desc"))
-    }
-
     new Setting(set).setName($("setting.sync.pdf_state")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
       toggle.setValue(this.plugin.settings.pdfSyncEnabled).onChange(async (value) => {
         if (value != this.plugin.settings.pdfSyncEnabled) {
@@ -1880,65 +1857,6 @@ export class SettingTab extends PluginSettingTab {
       }),
     )
     this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.pdf_state_desc"))
-
-    new Setting(set).setName($("setting.sync.concurrency_control")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
-      toggle.setValue(this.plugin.settings.concurrencyControlEnabled).onChange(async (value) => {
-        if (value != this.plugin.settings.concurrencyControlEnabled) {
-          this.plugin.settings.concurrencyControlEnabled = value
-          this.plugin.menuManager.refreshConcurrencyIndicator()
-          this.refresh()
-          await this.plugin.saveAndReloadServices("concurrencyControlEnabled")
-        }
-      }),
-    )
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.concurrency_control_desc"))
-
-    if (this.plugin.settings.concurrencyControlEnabled) {
-      let concurrencySlider: SliderComponent | null = null
-      let concurrencyText: TextComponent | null = null
-      new Setting(set)
-        .setName($("setting.sync.max_concurrency"))
-        .addSlider((slider) => {
-          concurrencySlider = slider
-          slider
-            .setLimits(1, 200, 1)
-            .setValue(this.plugin.settings.maxConcurrentUploads)
-            .onChange(async (value) => {
-              if (concurrencyText && concurrencyText.getValue() !== String(value)) {
-                concurrencyText.setValue(String(value))
-              }
-              if (value != this.plugin.settings.maxConcurrentUploads) {
-                this.plugin.settings.maxConcurrentUploads = value
-                this.plugin.menuManager.refreshConcurrencyIndicator()
-                await this.plugin.saveAndReloadServices("maxConcurrentUploads")
-              }
-            })
-        })
-        .addText((text) => {
-          concurrencyText = text
-          text.inputEl.type = "number"
-          text.inputEl.min = "1"
-          text.inputEl.max = "200"
-          text.inputEl.addClass("fns-concurrency-number-input")
-          text
-            .setPlaceholder("20")
-            .setValue(String(this.plugin.settings.maxConcurrentUploads))
-            .onChange(async (value) => {
-              const parsed = parseInt(value, 10)
-              if (!isNaN(parsed) && parsed >= 1 && parsed <= 200) {
-                if (concurrencySlider && concurrencySlider.getValue() !== parsed) {
-                  concurrencySlider.setValue(parsed)
-                }
-                if (parsed !== this.plugin.settings.maxConcurrentUploads) {
-                  this.plugin.settings.maxConcurrentUploads = parsed
-                  this.plugin.menuManager.refreshConcurrencyIndicator()
-                  await this.plugin.saveAndReloadServices("maxConcurrentUploads")
-                }
-              }
-            })
-        })
-      this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.max_concurrency_desc"))
-    }
 
     new Setting(set).setName($("setting.sync.offline_delete")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
       toggle.setValue(this.plugin.settings.offlineDeleteSyncEnabled).onChange(async (value) => {
@@ -1989,6 +1907,110 @@ export class SettingTab extends PluginSettingTab {
       }),
     )
     this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.mobile_blur_pause_desc"))
+
+    new Setting(set).setName($("setting.sync.advanced")).setClass("fns-setting-item-checkbox")
+      .setDesc($("setting.sync.advanced_desc"))
+      .addToggle(toggle => toggle.setValue(this.plugin.settings.advancedSyncSettings).onChange(async value => {
+        this.plugin.settings.advancedSyncSettings = value
+        await this.plugin.saveSettings()
+        this.refresh()
+      }))
+
+    if (this.plugin.settings.advancedSyncSettings) {
+      if (Platform.isMobile) {
+        new Setting(set).setName($("setting.sync.fast_resume")).setClass("fns-setting-item-checkbox")
+          .setDesc($("setting.sync.fast_resume_desc"))
+          .addToggle(toggle => toggle.setValue(this.plugin.settings.fastMobileResume).onChange(async value => {
+            this.plugin.settings.fastMobileResume = value
+            await this.plugin.saveSettings()
+          }))
+      }
+      new Setting(set).setName($("setting.sync.hash_limit_toggle")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.hashSyncLimitEnabled === true).onChange(async (value) => {
+          if (value != this.plugin.settings.hashSyncLimitEnabled) {
+            this.plugin.settings.hashSyncLimitEnabled = value
+            this.refresh()
+            await this.plugin.saveAndReloadServices()
+          }
+        }),
+      )
+      this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.hash_limit_toggle_desc"))
+
+      if (this.plugin.settings.hashSyncLimitEnabled === true) {
+        new Setting(set).setName($("setting.sync.hash_limit")).addText((text) =>
+          text
+            .setPlaceholder("50000")
+            .setValue((this.plugin.settings.hashSyncLimit ?? 50000).toString())
+            .onChange(async (value) => {
+              const numValue = parseInt(value)
+              if (!isNaN(numValue) && numValue >= 0) {
+                this.plugin.settings.hashSyncLimit = numValue
+                await this.plugin.saveAndReloadServices()
+              }
+            }),
+        )
+        this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.hash_limit_desc"))
+      }
+
+      new Setting(set).setName($("setting.sync.concurrency_control")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.concurrencyControlEnabled).onChange(async (value) => {
+          if (value != this.plugin.settings.concurrencyControlEnabled) {
+            this.plugin.settings.concurrencyControlEnabled = value
+            this.plugin.menuManager.refreshConcurrencyIndicator()
+            this.refresh()
+            await this.plugin.saveAndReloadServices("concurrencyControlEnabled")
+          }
+        }),
+      )
+      this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.concurrency_control_desc"))
+
+      if (this.plugin.settings.concurrencyControlEnabled) {
+        let concurrencySlider: SliderComponent | null = null
+        let concurrencyText: TextComponent | null = null
+        new Setting(set)
+          .setName($("setting.sync.max_concurrency"))
+          .addSlider((slider) => {
+            concurrencySlider = slider
+            slider
+              .setLimits(1, 200, 1)
+              .setValue(this.plugin.settings.maxConcurrentUploads)
+              .onChange(async (value) => {
+                if (concurrencyText && concurrencyText.getValue() !== String(value)) {
+                  concurrencyText.setValue(String(value))
+                }
+                if (value != this.plugin.settings.maxConcurrentUploads) {
+                  this.plugin.settings.maxConcurrentUploads = value
+                  this.plugin.menuManager.refreshConcurrencyIndicator()
+                  await this.plugin.saveAndReloadServices("maxConcurrentUploads")
+                }
+              })
+          })
+          .addText((text) => {
+            concurrencyText = text
+            text.inputEl.type = "number"
+            text.inputEl.min = "1"
+            text.inputEl.max = "200"
+            text.inputEl.addClass("fns-concurrency-number-input")
+            text
+              .setPlaceholder("20")
+              .setValue(String(this.plugin.settings.maxConcurrentUploads))
+              .onChange(async (value) => {
+                const parsed = parseInt(value, 10)
+                if (!isNaN(parsed) && parsed >= 1 && parsed <= 200) {
+                  if (concurrencySlider && concurrencySlider.getValue() !== parsed) {
+                    concurrencySlider.setValue(parsed)
+                  }
+                  if (parsed !== this.plugin.settings.maxConcurrentUploads) {
+                    this.plugin.settings.maxConcurrentUploads = parsed
+                    this.plugin.menuManager.refreshConcurrencyIndicator()
+                    await this.plugin.saveAndReloadServices("maxConcurrentUploads")
+                  }
+                }
+              })
+          })
+        this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.max_concurrency_desc"))
+      }
+    }
 
     this.addRuleSetting(
       set,

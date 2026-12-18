@@ -137,6 +137,10 @@ export default {
   "setting.sync.readonly_sync_desc": "활성화하면 이 장치는 서버 업데이트만 수신하고 로컬 수정을 업로드하지 않습니다. <b>수동 동기화 모드보다 우선순위가 높습니다.</b>",
   "setting.sync.auto_pause_minimized": "최소화 시 자동 동기화 일시중지",
   "setting.sync.auto_pause_minimized_desc": "활성화하면 Obsidian 창이 최소화될 때 로컬 파일 변경으로 인한 자동 동기화가 자동으로 일시중지됩니다. 기본값은 비활성화입니다.",
+  "setting.sync.advanced": "고급 동기화 설정",
+  "setting.sync.advanced_desc": "파일 검사 수와 동시 전송 설정을 표시합니다. 숨겨도 설정은 유지됩니다.",
+  "setting.sync.fast_resume": "빠른 동기화 재개(실험 기능)",
+  "setting.sync.fast_resume_desc": "앱으로 돌아올 때 더 빨리 재연결합니다. 앱을 자주 전환하면 네트워크 요청이 늘어날 수 있습니다.",
   "setting.sync.mobile_blur_pause": "모바일 포커스 손실 시 동기화 일시 중지 지연",
   "setting.sync.mobile_blur_pause_desc": "활성화하면 모바일 Obsidian에서 포커스가 손실될 때(예: 다른 앱 전환) 동기화 일시 중지를 위해 30 초를 대기합니다. 이를 통해 연결을 빈번하게 끊고 재연결하는 것을 방지할 수 있습니다. 비활성화하면 포커스 손실 시 자동으로 동기화가 일시 중지되지 않습니다.",
 

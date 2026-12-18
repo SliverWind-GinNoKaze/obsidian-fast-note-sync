@@ -137,6 +137,10 @@ export default {
   "setting.sync.readonly_sync_desc": "有効にすると、本端末はサーバーからの更新のみを受け取り、ローカルの変更をアップロードしません。<b>手動同期モードよりも優先度が高いです。</b>",
   "setting.sync.auto_pause_minimized": "最小化時の自動同期一時停止",
   "setting.sync.auto_pause_minimized_desc": "有効にすると、Obsidian ウィンドウが最小化された際に、ローカルファイルの変更による自動同期が自動的に一時停止されます。デフォルトは無効です。",
+  "setting.sync.advanced": "同期の詳細設定",
+  "setting.sync.advanced_desc": "ファイルの確認件数や同時転送の設定を表示します。非表示にしても設定は保持されます。",
+  "setting.sync.fast_resume": "同期の高速再開（試験機能）",
+  "setting.sync.fast_resume_desc": "アプリに戻った時に再接続を早めます。頻繁に切り替えると通信回数が増える場合があります。",
   "setting.sync.mobile_blur_pause": "モバイルで非アクティブ時の同期停止遅延",
   "setting.sync.mobile_blur_pause_desc": "有効にすると、Obsidian がモバイルで非アクティブ（アプリの切り替えなど）の際、同期の一時停止を 30 秒待ってから行います。これにより、接続の頻繁な切替を回避できます。無効にすると、非アクティブになっても自動的に同期が一時停止されなくなります。",
 

@@ -333,7 +333,7 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
       ...(baseHash !== null ? { baseHash } : { baseHashMissing: true }),
     };
 
-    const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedPath);
+    const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedPath, false, 0, "default", true);
     if (!acquired) return;
 
     const earlier = plugin.syncState.pendingFileSendSnapshots.get(normalizedPath);
@@ -619,7 +619,7 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
     const checkpointKey = `fns-${vaultName}-uploadSession-${data.pathHash}`;
 
     try {
-      const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedPath, false, 10);
+      const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedPath, false, 10, "default", true);
       if (!acquired) {
         plugin.totalChunksToUpload = Math.max(0, plugin.totalChunksToUpload - actualTotalChunks);
         plugin.syncState.pendingFilePushPaths.delete(normalizedPath);
@@ -904,7 +904,7 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
   }
 
   const slotKey = `download_${normalizedPath}`;
-  const acquired = await plugin.concurrencyLimiter.waitForSlot(slotKey, false, -10);
+  const acquired = await plugin.concurrencyLimiter.waitForSlot(slotKey, false, -10, "default", true);
   if (!acquired) {
     dump(`File download aborted (concurrency slot cancelled): ${normalizedPath}`);
     return;

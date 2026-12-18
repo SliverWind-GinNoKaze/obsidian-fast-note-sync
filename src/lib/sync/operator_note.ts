@@ -73,7 +73,7 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
     };
 
     // Issue #304: 等待槽位期间绝不持有 ignoredFiles，避免队列等待期间的本地二次编辑被吞掉
-    const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedPath);
+    const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedPath, false, 20);
     if (!acquired) {
       dump(`Note modify aborted (concurrency slot cancelled): ${normalizedPath}`);
       return;
@@ -130,7 +130,7 @@ export const noteDelete = async function (file: TAbstractFile, plugin: FastSync,
     plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
     plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
 
-    const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedPath);
+    const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedPath, false, 20);
     if (!acquired) return;
 
     const data = {
@@ -167,7 +167,7 @@ export const noteDeleteByPath = async function (filePath: string, plugin: FastSy
     plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
     plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
 
-    const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedPath);
+    const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedPath, false, 20);
     if (!acquired) return;
 
     const sent = await plugin.websocket.SendMessage("NoteDelete", {
@@ -236,7 +236,7 @@ export const noteRename = async function (file: TAbstractFile, oldfile: string, 
       oldPathHash: hashContent(normalizedOldPath),
     };
 
-    const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedNewPath, true, 0, "note");
+    const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedNewPath, true, 20, "note");
     if (!acquired) return;
 
     // 将重命名信息存入 Map（key 为 newPath），等待服务端 NoteRenameAck 按 path 精确匹配后再更新 hashManager
