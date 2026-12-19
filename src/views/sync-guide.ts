@@ -1,4 +1,3 @@
-import servicePatch from "./service-health.patch";
 import { resourceAdvice } from "../lib/sync/resource_advice";
 import { setIcon, getLanguage, Modal, Notice, requestUrl, Setting } from "obsidian";
 import type FastSync from "../main";
@@ -7,7 +6,7 @@ import { parseRules, stringifyRules } from "../lib/utils/helpers";
 export const tr = (zh: string, en: string) => getLanguage().startsWith("zh") ? zh : en;
 
 const serviceRepo = "https://github.com/SliverWind-GinNoKaze/fast-note-sync-service";
-const sourceArchive = "https://codeload.github.com/SliverWind-GinNoKaze/fast-note-sync-service/tar.gz/802e3d7f3cd8aa266230f2e3e39924490616cc35";
+const sourceArchive = "https://codeload.github.com/SliverWind-GinNoKaze/fast-note-sync-service/tar.gz/b95eb321b8c4b73e72f128b79384f057f88d2ad2";
 export const closeRegistration = "sed -i 's/register-is-enable: true/register-is-enable: false/' fns-server/data/config.yaml && docker restart fns-local";
 
 // Build the exact service version paired with this client. Never overwrite a
@@ -19,16 +18,12 @@ command -v docker
 command -v openssl
 command -v curl
 command -v tar
-command -v patch
 mkdir fns-server
 cd fns-server
 mkdir src data
 curl -fLsS ${sourceArchive} -o service.tar.gz
 tar -xzf service.tar.gz -C src --strip-components=1
-patch --batch -d src -p1 <<'FNS_HEALTH'
-${servicePatch.trimEnd()}
-FNS_HEALTH
-docker build -t fns-local:802e3d7-hints -f - src <<'BUILD'
+docker build -t fns-local:3.8.0-hints -f - src <<'BUILD'
 FROM golang:1.26-bookworm AS builder
 WORKDIR /src
 COPY . .
@@ -50,7 +45,7 @@ security:
 user:
   register-is-enable: true
 CONFIG
-docker run -d --restart unless-stopped --name fns-local -p 127.0.0.1:9000:9000 --user "$(id -u):$(id -g)" -v "$PWD/data:/srv" fns-local:802e3d7-hints
+docker run -d --restart unless-stopped --name fns-local -p 127.0.0.1:9000:9000 --user "$(id -u):$(id -g)" -v "$PWD/data:/srv" fns-local:3.8.0-hints
 )`;
 
 export function endpoint(raw: string, local = false) {
@@ -191,8 +186,8 @@ export class SyncGuide extends Modal {
     const note=(text:string)=>el.createEl("p",{text});
     const link=(href:string)=>el.createEl("a",{text:href,href,attr:{target:"_blank",rel:"noopener noreferrer"}});
     if(index===0) {
-      el.createEl("strong",{text:"fast-note-sync-service · 3.7.255 · 802e3d7"});
-      note(tr("在 Linux 服务器上准备 Docker、curl、tar、patch 和 OpenSSL。安装命令会为基础源码添加资源检测。进入空目录，复制下方命令到终端运行。构建需要联网，可能耗时几分钟。","On a Linux server with Docker, curl, tar, patch and OpenSSL, run the following in an empty directory. The installer adds resource detection. The build needs internet access and may take several minutes."));
+      el.createEl("strong",{text:"fast-note-sync-service · 3.8.0 · b95eb32"});
+      note(tr("在 Linux 服务器上准备 Docker、curl、tar 和 OpenSSL。进入空目录，复制下方命令到终端运行。构建需要联网，可能耗时几分钟。","On a Linux server with Docker, curl, tar and OpenSSL, run the following in an empty directory. The build needs internet access and may take several minutes."));
       copy(el,tr("复制安装命令","Copy install commands"),setupScript);
       note(tr("将创建 fns-server/data 和容器 fns-local。仅监听 127.0.0.1:9000。已有服务可直接跳过安装。","Creates fns-server/data and container fns-local. Only 127.0.0.1:9000 is published. Skip installation for an existing service."));
     } else if(index===1) {

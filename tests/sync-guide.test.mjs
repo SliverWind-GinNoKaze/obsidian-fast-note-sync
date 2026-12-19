@@ -63,7 +63,7 @@ function harness(requestUrl, fetch) {
     saveAndReloadServices:async key=>saves.push(key),settingTab:{refresh(){}}
   };
   const stub={...resources(),Modal,Setting,setIcon(){},Notice:class{},getLanguage:()=>"en",requestUrl,parseRules:JSON.parse,stringifyRules:JSON.stringify};
-  runInNewContext(code,{exports,require:id=>id.endsWith(".patch")?{default:readFileSync(new URL("../src/views/service-health.patch",import.meta.url),"utf8")}:stub,URL,AbortController,fetch,
+  runInNewContext(code,{exports,require:()=>stub,URL,AbortController,fetch,
     window:{setTimeout,clearTimeout,setInterval:()=>1,clearInterval(){}}});
   const click = key=>buttons.get(key).click();
   function setup() {
