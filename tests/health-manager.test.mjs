@@ -1,3 +1,4 @@
+import { resources } from "./resource-harness.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
@@ -5,6 +6,7 @@ import ts from "typescript";
 
 const notices = [];
 const modules = {
+  "./resource_advice":resources(),
   "../../main": {},
   "../../i18n/lang": { $: key => key },
   "../utils/helpers": {
@@ -118,3 +120,25 @@ const health = (events, status = events.length ? "risk" : "healthy") => ({
 }
 
 console.log("Health manager state, dedupe, and read persistence passed");
+
+{
+  const {resourceAdvice} = resources();
+  assert.equal(resourceAdvice(),null);
+  assert.equal(resourceAdvice({cpuLimited:"false"}),null);
+  assert.match(resources({hardwareConcurrency:2}).resourceAdvice().text,/this device/);
+  assert.match(resources({deviceMemory:2}).resourceAdvice().text,/this device/);
+  assert.match(resourceAdvice({},true).text,/network/);
+  const storage = new Map();
+  const before = notices.length;
+  const get = async()=>({resourceHints:{cpuLimited:true,memoryLimited:true}});
+  const {manager} = setup(storage,get);
+  await manager.refresh(true);
+  await manager.refresh(true);
+  await setup(storage,get).manager.refresh(true);
+  assert.equal(notices.length,before+1);
+  assert.match(notices.at(-1).message,/server CPU.*server memory/);
+  const imported=setup(new Map(),get);
+  imported.plugin.importedConnection={};
+  await imported.manager.refresh(true);
+  assert.equal(notices.length,before+1);
+}

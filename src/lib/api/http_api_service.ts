@@ -124,6 +124,7 @@ export interface ServerHealthIntegrityDTO {
 }
 
 export interface ServerHealthDTO {
+    resourceHints?: import("../sync/resource_advice").ResourceHints;
     status: string;
     version: string;
     uptime: number;

@@ -1,3 +1,4 @@
+import { resourceAdvice } from "./resource_advice";
 import type FastSync from "../../main";
 import { $ } from "../../i18n/lang";
 import { showSyncNotice, dumpError } from "../utils/helpers";
@@ -72,6 +73,9 @@ export class HealthManager {
   private inflight: Promise<void> | null = null;
   private disposed = false;
 
+  private slowChecks = 0;
+  private lastAdvice = "";
+
   constructor(private plugin: FastSync) {}
 
   private scopeKey(): string {
@@ -119,6 +123,7 @@ export class HealthManager {
       this.pending = undefined;
       this.inflight = null;
       this.scope = scope;
+      this.slowChecks = 0;
       this.current = null;
       this.loaded = false;
       this.failed = false;
@@ -140,14 +145,29 @@ export class HealthManager {
     this.pending = controller;
     const promise = (async () => {
       try {
+        const started = Date.now();
         const health = await this.plugin.api.getServerHealth(controller.signal);
         if (this.disposed || controller.signal.aborted || this.scope !== scope) return;
         this.loaded = true;
         this.lastFetchAt = Date.now();
         if (!health) {
+          this.slowChecks = 0;
           this.failed = true;
           this.unsupported = false;
           return;
+        }
+        this.slowChecks = Date.now() - started >= 2000 ? this.slowChecks + 1 : 0;
+        const advice = resourceAdvice(health.resourceHints, this.slowChecks >= 2);
+        if (advice && this.plugin.settings.apiToken && !this.plugin.importedConnection) {
+          const key = "fns-performance-" + advice.key;
+          try {
+            const last = Number(this.plugin.app.loadLocalStorage(key));
+            if (this.lastAdvice !== key && !(last > Date.now() - 86400000 && last <= Date.now())) {
+              this.lastAdvice = key;
+              showSyncNotice(advice.text, 10000, {tone:"warning",icon:"alert-triangle"});
+              this.plugin.app.saveLocalStorage(key, String(Date.now()));
+            }
+          } catch (error) { dumpError("[HealthManager] Performance notice", error); }
         }
         if (health.integrity && typeof health.integrity === "object") {
           const integrity = health.integrity;

@@ -1,3 +1,5 @@
+import servicePatch from "./service-health.patch";
+import { resourceAdvice } from "../lib/sync/resource_advice";
 import { setIcon, getLanguage, Modal, Notice, requestUrl, Setting } from "obsidian";
 import type FastSync from "../main";
 import { parseRules, stringifyRules } from "../lib/utils/helpers";
@@ -17,12 +19,16 @@ command -v docker
 command -v openssl
 command -v curl
 command -v tar
+command -v patch
 mkdir fns-server
 cd fns-server
 mkdir src data
 curl -fLsS ${sourceArchive} -o service.tar.gz
 tar -xzf service.tar.gz -C src --strip-components=1
-docker build -t fns-local:802e3d7 -f - src <<'BUILD'
+patch --batch -d src -p1 <<'FNS_HEALTH'
+${servicePatch.trimEnd()}
+FNS_HEALTH
+docker build -t fns-local:802e3d7-hints -f - src <<'BUILD'
 FROM golang:1.26-bookworm AS builder
 WORKDIR /src
 COPY . .
@@ -44,7 +50,7 @@ security:
 user:
   register-is-enable: true
 CONFIG
-docker run -d --restart unless-stopped --name fns-local -p 127.0.0.1:9000:9000 --user "$(id -u):$(id -g)" -v "$PWD/data:/srv" fns-local:802e3d7
+docker run -d --restart unless-stopped --name fns-local -p 127.0.0.1:9000:9000 --user "$(id -u):$(id -g)" -v "$PWD/data:/srv" fns-local:802e3d7-hints
 )`;
 
 export function endpoint(raw: string, local = false) {
@@ -92,12 +98,15 @@ async function checkConnection(api: string, token: string, current: () => boolea
     timer = window.setTimeout(() => reject(Error("timeout")), 12000);
   });
   try {
+    const started = Date.now();
     const health = await Promise.race([requestUrl({url:api+"/api/health", throw:false}), timeout]);
     if (!current()) throw Error("cancelled");
     if (health.status !== 200 || (health.json as {data?:{status?:string}} | null)?.data?.status !== "healthy") throw Error("health");
-    return readVaults(await Promise.race([requestUrl({
+    const advice = resourceAdvice(health.json.data.resourceHints, Date.now() - started >= 2000);
+    const list = readVaults(await Promise.race([requestUrl({
       url: api+"/api/vault", throw:false, headers: {"x-client": "ObsidianPlugin", Authorization: "Bearer "+token}
     }), timeout]));
+    return {list, advice};
   } finally { window.clearTimeout(timer); }
 }
 
@@ -113,6 +122,7 @@ export class SyncGuide extends Modal {
   private remotes: RemoteVault[] = [];
   private direction?: "pull" | "push";
   private saving = false;
+  private advice = resourceAdvice();
 
   constructor(private plugin: FastSync, private readonly deployFirst=false) {
     super(plugin.app);
@@ -156,7 +166,7 @@ export class SyncGuide extends Modal {
     const row = el.createDiv({cls:"fns-service-links"});
     for (const [label, href] of [
       [tr("服务端仓库","Service repository"), serviceRepo+"/tree/deploy/directional-sync"],
-      [tr("下载配套源码","Download source"), sourceArchive],
+      [tr("下载基础源码","Download base source"), sourceArchive],
     ]) {
       row.createEl("a",{text:label, href, attr:{target:"_blank",rel:"noopener noreferrer"}});
     }
@@ -182,7 +192,7 @@ export class SyncGuide extends Modal {
     const link=(href:string)=>el.createEl("a",{text:href,href,attr:{target:"_blank",rel:"noopener noreferrer"}});
     if(index===0) {
       el.createEl("strong",{text:"fast-note-sync-service · 3.7.255 · 802e3d7"});
-      note(tr("在 Linux 服务器上准备 Docker、curl、tar 和 OpenSSL。进入空目录，复制下方命令到终端运行。构建需要联网，可能耗时几分钟。","On a Linux server with Docker, curl, tar and OpenSSL, run the following in an empty directory. The build needs internet access and may take several minutes."));
+      note(tr("在 Linux 服务器上准备 Docker、curl、tar、patch 和 OpenSSL。安装命令会为基础源码添加资源检测。进入空目录，复制下方命令到终端运行。构建需要联网，可能耗时几分钟。","On a Linux server with Docker, curl, tar, patch and OpenSSL, run the following in an empty directory. The installer adds resource detection. The build needs internet access and may take several minutes."));
       copy(el,tr("复制安装命令","Copy install commands"),setupScript);
       note(tr("将创建 fns-server/data 和容器 fns-local。仅监听 127.0.0.1:9000。已有服务可直接跳过安装。","Creates fns-server/data and container fns-local. Only 127.0.0.1:9000 is published. Skip installation for an existing service."));
     } else if(index===1) {
@@ -231,10 +241,17 @@ export class SyncGuide extends Modal {
         if (primary) b.setCta();
       });
     const note = (text: string) => el.createEl("p", {text});
+    const warn = (advice: ReturnType<typeof resourceAdvice>) => {
+      if (!advice) return;
+      const message = note(advice.text);
+      message.addClass("fns-setup-warning");
+      message.setAttribute("role","alert");
+    };
     const configured = !!(p.settings.api && p.settings.apiToken);
     const imported = !!p.importedConnection;
     if (page === 0) {
       this.heading(1,tr("准备同步","Set up sync"));
+      warn(resourceAdvice());
       note(tr("先将笔记库和隐藏配置复制到同步目录外。首次传输前，你还可以核对方向。","Back up your vault and hidden settings outside the sync folder. You’ll review the direction before transferring files."));
       if (configured) {
         const status=note("");
@@ -243,8 +260,9 @@ export class SyncGuide extends Modal {
           const {api,apiToken,vault}=p.settings;
           check.disabled=true;
           status.setText(tr("正在核对远端库…","Checking the remote vault…"));
-          void Promise.resolve().then(()=>checkConnection(endpoint(api,true),apiToken,active)).then(list=>{
+          void Promise.resolve().then(()=>checkConnection(endpoint(api,true),apiToken,active)).then(({list,advice})=>{
             if (!active() || vault!==p.settings.vault || api!==p.settings.api || apiToken!==p.settings.apiToken) return;
+            this.advice=advice;
             const direction=firstDirection(list,vault);
             this.direction=direction==="choose"?undefined:direction;
             this.show(3);
@@ -264,6 +282,7 @@ export class SyncGuide extends Modal {
     }
     if (page === 2 && !configured) {
       this.heading(imported?0:2,imported?tr("验证此设备","Verify this device"):tr("连接服务器","Connect to your server"));
+      warn(resourceAdvice());
       if (imported) note(tr("发现随库带入的连接配置。此设备尚未同步。请核对服务器地址，并为本机创建独立令牌。关闭窗口将保持暂停，可在命令面板重新验证。","Imported settings found. Sync is paused. Check the address and create a separate token for this device. Reopen verification from the command palette if you close this window."));
       else note(tr("为每台设备创建独立令牌，允许 ObsidianPlugin 使用 REST 和 WebSocket。","Use a separate token for each device with REST and WebSocket access for ObsidianPlugin."));
       const help=el.createDiv({cls:"fns-service-links"});
@@ -291,10 +310,10 @@ export class SyncGuide extends Modal {
           }
           if (!active() || raw!==this.api || token!==this.token.trim()) return;
           status.setText(tr("正在验证服务和令牌…","Checking service and token…"));
-          const remotes=await checkConnection(api,token,()=>active() && raw===this.api && token===this.token.trim());
+          const {list:remotes,advice}=await checkConnection(api,token,()=>active() && raw===this.api && token===this.token.trim());
           if (!active()) return;
           if (raw!==this.api || token!==this.token.trim()) {status.setText(tr("内容已更改，请重新验证。","Details changed. Verify again."));return;}
-          this.api=api;this.token=token;this.remotes=remotes;
+          this.api=api;this.token=token;this.remotes=remotes;this.advice=advice;
           if (remotes.length===1) this.vault=remotes[0].vault;
           this.show(6);
         } catch {
@@ -304,6 +323,7 @@ export class SyncGuide extends Modal {
       if(imported) return;
     } else if(page===6) {
       this.heading(3,tr("选择远端库","Choose a remote vault"));
+      warn(this.advice);
       note(this.remotes.length?tr("已找到授权访问的远端库。接入新设备时，优先选择已有库并单向拉取。","Choose an existing vault to pull onto this device."):tr("当前令牌下未发现已有库。建议从本机单向推送。","No vaults visible to this token. Start by pushing from this device."));
       let approvedNewName="";
       const choices=el.createDiv({cls:"fns-setup-vaults"});
@@ -361,6 +381,7 @@ export class SyncGuide extends Modal {
       return;
     } else if(page===3) {
       this.heading(4,tr("核对首次传输方向","Review first transfer"));
+      warn(this.advice);
       const target=p.settings.vault, local=p.app.vault.getName(), server=p.settings.api, credential=p.settings.apiToken;
       const unchanged=()=>target===p.settings.vault && server===p.settings.api && credential===p.settings.apiToken;
       const status=note("");

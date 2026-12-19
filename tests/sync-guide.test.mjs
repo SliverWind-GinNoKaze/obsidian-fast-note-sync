@@ -1,3 +1,4 @@
+import { resources } from "./resource-harness.mjs";
 import {test} from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
@@ -9,10 +10,12 @@ const code = ts.transpileModule(readFileSync(new URL("../src/views/sync-guide.ts
   compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}
 }).outputText;
 function harness(requestUrl, fetch) {
+  const messages = [];
   const controls = [], buttons = new Map(), saves = [], exports = {};
   class Element {
     isConnected = true;
     createEl(tag,options={}){
+      if(tag==="p") messages.push(options.text);
       const child=new Element();
       child.parent=this;
       if(tag==="strong" || tag==="button")buttons.set(options.text,{click:()=> (tag==="strong"?this.parent:child).onclick()});
@@ -59,8 +62,8 @@ function harness(requestUrl, fetch) {
     setSetupHold(enabled){this.hold=enabled;},
     saveAndReloadServices:async key=>saves.push(key),settingTab:{refresh(){}}
   };
-  const stub={Modal,Setting,setIcon(){},Notice:class{},getLanguage:()=>"en",requestUrl,parseRules:JSON.parse,stringifyRules:JSON.stringify};
-  runInNewContext(code,{exports,require:()=>stub,URL,AbortController,fetch,
+  const stub={...resources(),Modal,Setting,setIcon(){},Notice:class{},getLanguage:()=>"en",requestUrl,parseRules:JSON.parse,stringifyRules:JSON.stringify};
+  runInNewContext(code,{exports,require:id=>id.endsWith(".patch")?{default:readFileSync(new URL("../src/views/service-health.patch",import.meta.url),"utf8")}:stub,URL,AbortController,fetch,
     window:{setTimeout,clearTimeout,setInterval:()=>1,clearInterval(){}}});
   const click = key=>buttons.get(key).click();
   function setup() {
@@ -70,7 +73,7 @@ function harness(requestUrl, fetch) {
     ["https://sync.example","private-token"].forEach((v,i)=>controls[i].change(v));
     return m;
   }
-  return {plugin,click,setup,controls,saves,...exports};
+  return {plugin,click,setup,controls,saves,messages,...exports};
 }
 
 test("new vault connects only after health check, on manual sync",async()=>{
@@ -203,4 +206,14 @@ test("deployment guide stays accessible before verification and after configurat
   assert.match(h.setupScript,/codeload.github.com\/SliverWind-GinNoKaze\/fast-note-sync-service\/tar.gz\/[a-f0-9]{40}/);
   assert.match(h.setupScript,/127\.0\.0\.1:9000:9000/);
   assert.equal(spawnSync("bash",["-n"],{input:h.closeRegistration}).status,0);
+});
+
+test("limited server is flagged before any settings are saved",async()=>{
+  const h=harness(async ({url})=>url.endsWith("/health")
+    ? {status:200,json:{data:{status:"healthy",resourceHints:{memoryLimited:true}}}}
+    : {status:200,json:{status:true,code:1,data:null}});
+  h.setup();
+  await h.click("Verify and find vaults");
+  assert.ok(h.messages.some(text=>text?.includes("Limited server memory")));
+  assert.equal(h.saves.length,0);
 });
