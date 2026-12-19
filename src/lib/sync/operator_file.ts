@@ -757,7 +757,9 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
         return;
       }
       // Never stream new bytes into a session negotiated for a different file.
-      if (previous && (previous.size !== content.byteLength || previous.hash !== contentHash)) {
+      const declared = previous ? undefined : plugin.syncState.declaredFileSnapshots.get(normalizedPath);
+      if ((previous && (previous.size !== content.byteLength || previous.hash !== contentHash)) ||
+          (declared && (declared.size !== content.byteLength || declared.contentHash !== contentHash))) {
         plugin.totalChunksToUpload = Math.max(0, plugin.totalChunksToUpload - actualTotalChunks);
         plugin.app.saveLocalStorage(checkpointKey, null);
         // Invalidate the stale local cache without changing the last acknowledged hash.

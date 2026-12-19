@@ -1117,6 +1117,12 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
                       })
                     ]);
                     if (plugin.syncState.activeSyncContext !== context || isPluginUnloading) return;
+                    // 文件在读取期间被改写时不要把旧快照发给服务端，否则会话大小与实际分片不一致
+                    const after = await plugin.app.vault.adapter.stat(attPath);
+                    if (!after || after.type !== "file" || after.size !== attSize || after.mtime !== attMtime) {
+                      plugin.smartSync?.retryTransfer(attPath);
+                      return;
+                    }
                     plugin.scannedFileHashes.set(attPath, { hash: contentHash, mtime: attMtime, size: attSize });
                     const baseHash = plugin.fileHashManager.getPathHash(attPath);
                     files.push({
@@ -1448,6 +1454,9 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
       : plugin.syncState.mirror?.allowed.has(item.path);
     const noteData: NoteSyncData = { lastTime: noteTime, notes: direction ? notes.filter(included) : notes, delNotes, missingNotes };
     const fileData: FileSyncData = { lastTime: fileTime, files: direction ? files.filter(included) : files, delFiles, missingFiles };
+    for (const item of fileData.files) {
+      plugin.syncState.declaredFileSnapshots.set(item.path, { contentHash: item.contentHash, size: item.size, mtime: item.mtime });
+    }
     const configData: ConfigSyncData = { lastTime: configTime, configs, delConfigs, missingConfigs };
     // The server creates missing folders directly from this inventory.
     const folderData: FolderSyncData = { lastTime: folderTime, folders: direction === "pull" ? [] : direction ? folders.filter(included) : folders, delFolders, missingFolders };

@@ -86,6 +86,8 @@ export class SyncState {
   /** 发送 NoteModify 前捕获的本地文件快照，用于 NoteModifyAck 时检测在途编辑（Issue #304） */
   public pendingNoteSendSnapshots = new Map<string, UploadSnapshot>();
   public pendingFileSendSnapshots = new Map<string, UploadSnapshot>();
+  /** 本轮 FileSync 声明的本地附件快照，用于校验服务端按声明大小创建的上传会话 / Snapshots declared in this round's FileSync inventory */
+  public declaredFileSnapshots = new Map<string, { contentHash: string; size: number; mtime: number }>();
   /** SyncEnd 暂存各类型时间戳，待该类型无失败完成后再推进 last*SyncTime */
   public pendingSyncEndTimestamps: Partial<Record<"note" | "file" | "folder" | "setting", number>> = {};
 
@@ -279,6 +281,7 @@ export class SyncState {
       for (const [path, snapshot] of snapshots) if (snapshot.context) snapshots.delete(path);
     }
     this.pendingSyncEndTimestamps = {};
+    this.declaredFileSnapshots.clear();
     this.pendingNotePushPaths.clear();
     this.pendingFilePushPaths.clear();
     this.pendingConfigPushPaths.clear();
