@@ -385,11 +385,12 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
         notifyLargeFileSkipped(plugin, normalizedPath, size, `Fast Note Sync skipped large file: ${normalizedPath}`);
         return;
       }
-      const cached = size > 0 ? plugin.fileHashManager.getValidHash(normalizedPath, mtime, size) : null;
+      const cachedEntry = plugin.fileHashManager.getValidHashEntry(normalizedPath, mtime, size);
       let contentHash: string;
       let actualSize = size;
-      if (cached !== null) {
-        contentHash = cached;
+      if (cachedEntry) {
+        contentHash = cachedEntry.hash;
+        actualSize = cachedEntry.size > 0 ? cachedEntry.size : size;
       } else {
         const hashed = await hashFileWithSize(plugin.app, normalizedPath);
         contentHash = hashed.hash;
@@ -1220,7 +1221,7 @@ export const receiveFileSyncMtime = async function (data: ReceiveMtimeMessage, p
       }
       const snapshot = plugin.syncState.pendingFileSendSnapshots.get(normalizedPath);
       plugin.syncState.pendingFileSendSnapshots.delete(normalizedPath);
-      if (snapshot && (snapshot.dirty || snapshot.mtime !== file.stat.mtime || snapshot.size !== file.stat.size)) {
+      if (snapshot && (snapshot.dirty || snapshot.mtime !== file.stat.mtime || (file.stat.size > 0 && snapshot.size !== file.stat.size))) {
         plugin.fileHashManager.setFileHash(normalizedPath, snapshot.hash, -1, snapshot.size);
         void fileModify(file, plugin, false);
         return;
@@ -1999,7 +2000,8 @@ export const receiveFileUploadAck = function (data: { lastTime?: number; path?: 
     if (plugin.pendingUploadHashes.has(normalizedPath)) {
       const file = plugin.app.vault.getFileByPath(normalizedPath);
       if (snapshot) {
-        const changed = snapshot.dirty || snapshot.mtime !== file?.stat.mtime || snapshot.size !== file?.stat.size;
+        const statSize = file?.stat.size ?? 0;
+        const changed = snapshot.dirty || snapshot.mtime !== file?.stat.mtime || (statSize > 0 && snapshot.size !== statSize);
         plugin.fileHashManager.setFileHash(normalizedPath, snapshot.hash, changed ? -1 : snapshot.mtime, snapshot.size);
         if (changed && file instanceof TFile) void fileModify(file, plugin, false);
       }

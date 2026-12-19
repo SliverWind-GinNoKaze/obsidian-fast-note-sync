@@ -1081,7 +1081,8 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
               const skipSync = plugin.settings.cloudPreviewEnabled && (!plugin.settings.cloudPreviewTypeRestricted || FileCloudPreview.isRestrictedType("." + file.extension));
               if (skipSync) continue;
 
-              const cachedFileHash = deepScan || plugin.smartSync?.dirty(context, file.path) || recovery.retry(file.path) || (direction && !incrementalMirror) || file.stat.size === 0 ? null : plugin.fileHashManager.getValidHash(file.path, file.stat.mtime, file.stat.size);
+              const cachedFileEntry = deepScan || plugin.smartSync?.dirty(context, file.path) || recovery.retry(file.path) || (direction && !incrementalMirror) ? null : plugin.fileHashManager.getValidHashEntry(file.path, file.stat.mtime, file.stat.size);
+              const cachedFileHash = cachedFileEntry?.hash ?? null;
               // P0-1: 增量跳过要求本地有效缓存哈希与云端同步基准表（syncHashMap）一致
               if (isLoadLastTime
                 && file.stat.mtime < Number(plugin.localStorageManager.getMetadata("lastFileSyncTime"))
@@ -1097,7 +1098,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
                   contentHash: cachedFileHash,
                   mtime: file.stat.mtime,
                   ctime: file.stat.ctime,
-                  size: file.stat.size,
+                  size: cachedFileEntry?.size ?? file.stat.size,
                   ...(baseHash !== null ? { baseHash } : { baseHashMissing: true }),
                 });
               } else {

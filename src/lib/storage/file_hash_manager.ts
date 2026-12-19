@@ -468,9 +468,14 @@ export class FileHashManager {
    * 如果缓存存在且 mtime/size 匹配，则返回缓存的哈希，否则返回 null
    */
   getValidHash(path: string, mtime: number, size: number): string | null {
+    return this.getValidHashEntry(path, mtime, size)?.hash ?? null;
+  }
+
+  // 部分 Android 文件系统对个别文件报 stat.size=0 但内容可读；同一 mtime 且缓存记录了真实大小视为有效
+  getValidHashEntry(path: string, mtime: number, size: number): HashCache | null {
     const cache = this.hashMap.get(path);
-    if (cache && cache.mtime === mtime && cache.size === size) {
-      return cache.hash;
+    if (cache && cache.mtime === mtime && (cache.size === size || (size === 0 && cache.size > 0))) {
+      return cache;
     }
     return null;
   }
