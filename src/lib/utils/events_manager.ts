@@ -34,7 +34,7 @@ export class EventManager {
 
   private plugin: FastSync
   private rawEventTimers: Map<string, number> = new Map()
-  private authRetryTimers: Map<string, number> = new Map()
+  private authRetryTimers = new Map<string, { timer: number; retry: () => void }>()
   // 保存待处理的重命名文件的路径，用于跳过同时触发的 modify 事件
   private pendingRenamePaths: Set<string> = new Set()
   // 追踪链式重命名的原始路径映射 (newPath -> originalOldPath)，用于 A -> B -> C 折叠为 A -> C
@@ -149,7 +149,7 @@ export class EventManager {
   public clearPendingEvents() {
     this.rawEventTimers.forEach((timer) => window.clearTimeout(timer))
     this.rawEventTimers.clear()
-    this.authRetryTimers.forEach((timer) => window.clearTimeout(timer))
+    this.authRetryTimers.forEach(({ timer }) => window.clearTimeout(timer))
     this.authRetryTimers.clear()
     this.pendingRenamePaths.clear()
     this.pendingRenameOrigin.clear()
@@ -177,9 +177,9 @@ export class EventManager {
 
   /**
    * 回到前台后的重连：focus 与 visibilitychange 通常会连着各触发一次，
-   * 这里做 1s 去抖并只在连接确实断开时才重连，避免一次切前台触发两轮同步。
+   * 默认等待 1 秒，移动端实验模式等待 80 毫秒，只在连接断开时重连，避免一次切前台触发两轮同步。
    * Foreground resume reconnect: focus and visibilitychange usually both fire, so debounce
-   * for 1s and only reconnect when the socket is actually down — one resume, one sync.
+   * for 1s (80ms on mobile with fast resume enabled) and only reconnect when the socket is actually down — one resume, one sync.
    */
   private scheduleResumeReconnect(source: string) {
     if (this.blurTimer !== null) {
@@ -194,7 +194,7 @@ export class EventManager {
         return
       }
       this.plugin.websocket?.triggerReconnect()
-    }, 1000)
+    }, Platform.isMobile && this.plugin.settings.fastMobileResume ? 80 : 1000)
   }
 
   private onOnline = () => {
@@ -261,10 +261,18 @@ export class EventManager {
     }
   }
 
+  public flushAuthRetries() {
+    // Snapshot only this connection's pending events. A retry can replace another key.
+    for (const { timer, retry } of Array.from(this.authRetryTimers.values())) {
+      window.clearTimeout(timer)
+      try { retry() } catch (error) { dump("Auth retry failed", error) }
+    }
+  }
+
   private clearAuthRetryTimer(key: string) {
     const existing = this.authRetryTimers.get(key)
     if (existing !== undefined) {
-      window.clearTimeout(existing)
+      window.clearTimeout(existing.timer)
       this.authRetryTimers.delete(key)
     }
   }
@@ -276,20 +284,22 @@ export class EventManager {
       this.pendingRenameOrigin.delete(key)
       return
     }
-    const timer = window.setTimeout(() => {
+    const retry = () => {
+      if (this.authRetryTimers.get(key)?.retry !== retry) return
       this.authRetryTimers.delete(key)
       // 重试时重新校验同步模式设置
       if (this.plugin.settings.manualSyncEnabled || this.plugin.settings.readonlySyncEnabled) {
         this.pendingRenameOrigin.delete(key)
         return
       }
-      if (!this.plugin.websocket || !this.plugin.websocket.isAuth) {
+      if (!this.plugin.websocket?.isAuth || this.plugin.websocket.oneWayPending || this.plugin.syncState.direction) {
         this.scheduleAuthRetry(key, action, attempt + 1)
         return
       }
       action()
-    }, EventManager.AUTH_RETRY_INTERVAL_MS)
-    this.authRetryTimers.set(key, timer)
+    }
+    const timer = window.setTimeout(retry, EventManager.AUTH_RETRY_INTERVAL_MS)
+    this.authRetryTimers.set(key, { timer, retry })
   }
 
   private isMarkdownPath(path: string): boolean {

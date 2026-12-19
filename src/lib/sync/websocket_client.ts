@@ -486,6 +486,9 @@ export class WebSocketClient {
     }
   }
 
+  // Serialize only binary admission. A promise per socket keeps reconnects independent.
+  private binaryLanes = new WeakMap<WebSocket, { tail: Promise<void>; budget: number }>();
+
   /**
    * 发送二进制分片。返回值细化为三态，避免"连接已断开未发送"和"发送成功"
    * 都返回 false 而无法区分（分片假成功问题）：
@@ -507,18 +510,37 @@ export class WebSocketClient {
       return 'cancelled';
     }
 
-    await this.waitForBufferDrain(ws);
-
-    // 等待缓冲区排空期间连接可能已断开或被取消，发送前再次确认
-    // Re-check socket state and cancellation after awaiting buffer drain
-    if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) {
-      return 'closed';
+    let lane = this.binaryLanes.get(ws);
+    if (!lane) {
+      lane = { tail: Promise.resolve(), budget: 256 * 1024 };
+      this.binaryLanes.set(ws, lane);
     }
-
-    if (before && before()) {
-      return 'cancelled';
+    const previous = lane.tail;
+    let release!: () => void;
+    lane.tail = new Promise<void>(resolve => { release = resolve; });
+    await previous;
+    try {
+      // Target about 60 ms of queued payload. bufferedAmount estimates local drain,
+      // not remote receipt. Text and control messages bypass this binary lane.
+      while (this.ws === ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount > lane.budget) {
+        if (before?.()) return 'cancelled';
+        const bytes = ws.bufferedAmount;
+        const start = performance.now();
+        await new Promise(resolve => window.setTimeout(resolve, 16));
+        const elapsed = Math.max(1, performance.now() - start);
+        const drained = Math.max(0, bytes - ws.bufferedAmount);
+        const target = Math.min(2 * 1024 * 1024, Math.max(64 * 1024, drained * 60 / elapsed));
+        lane.budget = (lane.budget + target) / 2;
+      }
+      if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return 'closed';
+      if (before?.()) return 'cancelled';
+      return this.sendBinaryFrame(ws, data, prefix, after);
+    } finally {
+      release();
     }
+  }
 
+  private sendBinaryFrame(ws: WebSocket, data: ArrayBuffer | Uint8Array, prefix: string, after?: () => void): 'sent' | 'closed' {
     const prefixBytes = new TextEncoder().encode(prefix);
     let dataToSend: Uint8Array;
 

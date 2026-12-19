@@ -169,6 +169,10 @@ export default {
   "setting.sync.readonly_sync_desc": "開啟後，本裝置僅接收服務端更新，不上傳任何本地修改。<b>優先級高於手動同步模式。</b>",
   "setting.sync.auto_pause_minimized": "最小化自動暫停同步",
   "setting.sync.auto_pause_minimized_desc": "開啟後，當 Obsidian 視窗最小化時，將自動暫停本地檔案變更引發的自動同步，預設關閉。",
+  "setting.sync.advanced": "進階同步設定",
+  "setting.sync.advanced_desc": "顯示單次檔案檢查數量、並行傳輸等選項。收合後仍保留設定。",
+  "setting.sync.fast_resume": "快速恢復同步（實驗性）",
+  "setting.sync.fast_resume_desc": "切回應用程式時更快嘗試重新連線。頻繁切換可能增加網路請求。",
   "setting.sync.mobile_blur_pause": "手機端失焦延遲暫停同步",
   "setting.sync.mobile_blur_pause_desc": "開啟後，手機端 Obsidian 失焦（如切換 App）時將等待 30 秒再暫停同步，避免頻繁開關連接。關閉後將不再因失焦而自動暫停。",
 

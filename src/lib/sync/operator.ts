@@ -859,6 +859,10 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
 
     const syncNotesActive = plugin.settings.syncEnabled && shouldSyncNotes;
     const syncConfigsActive = plugin.settings.configSyncEnabled && shouldSyncConfigs;
+    // Wake reconnect edits only after the round reset above, which clears rename/delete ACK state.
+    if (syncNotesActive && !direction && plugin.websocket?.isAuth && plugin.fileHashManager?.isReady()) {
+      plugin.eventManager?.flushAuthRetries?.();
+    }
     const recovery = scanRecovery(plugin, context, !!direction);
     const vaultList = syncNotesActive ? plugin.app.vault.getAllLoadedFiles() : [];
     const configDirs = [plugin.app.vault.configDir, ...getConfigSyncCustomDirs(plugin)];

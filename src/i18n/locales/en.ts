@@ -181,6 +181,10 @@ export default {
   "setting.sync.readonly_sync_desc": "When enabled, this device will only receive updates from the server and will not upload any local changes. <b>Priority is higher than Manual Sync Mode.</b>",
   "setting.sync.auto_pause_minimized": "Auto Pause Sync When Minimized",
   "setting.sync.auto_pause_minimized_desc": "When enabled, automatic sync triggered by local file changes will be paused when the Obsidian window is minimized. Disabled by default.",
+  "setting.sync.advanced": "Advanced sync settings",
+  "setting.sync.advanced_desc": "Show file scan limits and parallel transfers. Hiding these options preserves your settings.",
+  "setting.sync.fast_resume": "Faster resume (experimental)",
+  "setting.sync.fast_resume_desc": "Try reconnecting sooner when returning to the app. Frequent switching may increase network requests.",
   "setting.sync.mobile_blur_pause": "Delay Sync Pause on Mobile Focus Loss",
   "setting.sync.mobile_blur_pause_desc": "When enabled, Obsidian on mobile will wait 30 seconds before pausing sync after losing focus (e.g., switching apps), to avoid frequent connection toggling. When disabled, sync will not automatically pause due to focus loss.",
 
