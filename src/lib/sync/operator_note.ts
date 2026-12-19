@@ -270,13 +270,14 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
       try {
         if (file) {
           // Fail-safe：写盘前检查本地是否有未推送的编辑，避免服务端推送盲覆盖用户刚做的改动
-          const hasPendingLocalEdit = plugin.pendingNoteModifies.has(normalizedPath);
+          const verify = plugin.fileHashManager?.requiresVerification?.(normalizedPath);
+          const hasPendingLocalEdit = plugin.pendingNoteModifies.has(normalizedPath) || verify;
           let hasDivergedSinceLastSync = false;
           let computedLocalHash: string | null = null;
 
           const getLocalHash = async (): Promise<string> => {
             if (computedLocalHash !== null) return computedLocalHash;
-            const cached = plugin.fileHashManager.getValidHash(normalizedPath, file.stat.mtime, file.stat.size);
+            const cached = verify ? null : plugin.fileHashManager.getValidHash(normalizedPath, file.stat.mtime, file.stat.size);
             if (cached !== null) {
               computedLocalHash = cached;
               return cached;
@@ -610,7 +611,8 @@ export const receiveNoteSyncDelete = async function (data: ReceiveMessage, plugi
       if (file instanceof TFile) {
         // Issue #306 / P1-11: 若本地存在冲突、未同步编辑，或 manualMerge 策略下本地已偏离同步基准，则保护本地文件不静默删除
         const isConflicted = plugin.syncState.conflictedPaths.has(normalizedPath);
-        const hasPendingLocal = plugin.pendingNoteModifies.has(normalizedPath);
+        const hasPendingLocal = plugin.pendingNoteModifies.has(normalizedPath) ||
+          plugin.fileHashManager?.requiresVerification?.(normalizedPath);
         let hasDivergedManualMerge = false;
         if (!isConflicted && !hasPendingLocal && plugin.settings.offlineSyncStrategy === "manualMerge") {
           const knownBaseHash = plugin.fileHashManager.getPathHash(normalizedPath);
@@ -745,6 +747,9 @@ export const receiveNoteSyncRename = async function (data: { path: string, oldPa
                 SyncLogManager.getInstance().addLog('receive', 'NoteRenameConflict', `目标路径存在未同步改动，跳过重命名覆盖: ${normalizedNewPath}`, 'cancelled', normalizedNewPath);
                 return;
               }
+            }
+            if (plugin.fileHashManager?.requiresVerification?.(normalizedNewPath)) {
+              throw new Error("目标笔记尚未核对，已阻止重命名覆盖：" + normalizedNewPath);
             }
             await vaultDelete(plugin.app.vault, targetFile);
           }

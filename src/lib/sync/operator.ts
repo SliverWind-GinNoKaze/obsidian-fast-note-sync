@@ -1171,6 +1171,10 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
           if (isPathExcluded(path, plugin)) continue;
           if (!localPathsSet.has(path) && !plugin.smartSync?.recovering(path)) {
             const item = { path: path, pathHash: hashContent(path) };
+            if (!plugin.syncState?.direction && plugin.fileHashManager.requiresVerification?.(path)) {
+              (path.toLowerCase().endsWith(".md") ? missingNotes : missingFiles).push(item);
+              continue;
+            }
             if (path.toLowerCase().endsWith(".md")) {
               delNotes.push(item);
             } else {
@@ -1193,7 +1197,8 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
             }
             if (isFolderSyncPathExcluded(path, plugin)) continue;
             if (!localFolderPathsSet.has(path)) {
-              delFolders.push({ path: path, pathHash: hashContent(path) });
+              const target = !plugin.syncState?.direction && plugin.smartSync?.interruptedUnder?.(path) ? missingFolders : delFolders;
+              target.push({ path: path, pathHash: hashContent(path) });
             }
           }
         }

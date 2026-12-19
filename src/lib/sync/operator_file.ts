@@ -946,6 +946,18 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
     return;
   }
 
+  // Avoid downloading a large replacement we cannot safely install.
+  // Check again at commit time because a local file can appear in flight.
+  if (plugin.fileHashManager?.requiresVerification?.(normalizedPath) &&
+      plugin.app.vault.getFileByPath(normalizedPath)) {
+    SyncLogManager.getInstance().addLog("receive", "FileDownloadConflict",
+      "上次写入未核实，已保留本地附件。请备份并核对两端版本后重试。", "error", normalizedPath);
+    plugin.fileSyncTasks.failed++;
+    plugin.smartSync?.retryTransfer(normalizedPath);
+    plugin.recordSyncCompleted("file", data.pageIndex, data.context ?? "");
+    return;
+  }
+
   const slotKey = `download_${normalizedPath}`;
   const waiting = waitingDownloads.get(plugin) ?? new Set<{ path: string; deleted: boolean }>();
   waitingDownloads.set(plugin, waiting);
@@ -1075,6 +1087,9 @@ export const receiveFileSyncDelete = async function (data: ReceivePathMessage, p
   await plugin.lockManager.withLock(normalizedPath, async () => {
     const file = plugin.app.vault.getFileByPath(normalizedPath);
     if (file instanceof TFile) {
+      if (plugin.fileHashManager?.requiresVerification?.(normalizedPath)) {
+        throw new Error("附件尚未核对，已阻止远端删除：" + normalizedPath);
+      }
       plugin.addIgnoredFile(normalizedPath);
       plugin.lastSyncPathDeleted.add(normalizedPath);
       try {
@@ -1593,6 +1608,9 @@ export const receiveFileSyncRename = async function (data: { oldPath: string; pa
       try {
         const targetFile = plugin.app.vault.getFileByPath(normalizedNewPath);
         if (targetFile && targetFile !== file) {
+          if (plugin.fileHashManager?.requiresVerification?.(normalizedNewPath)) {
+            throw new Error("目标附件尚未核对，已阻止重命名覆盖：" + normalizedNewPath);
+          }
           await vaultDelete(plugin.app.vault, targetFile);
         }
 
@@ -1783,6 +1801,9 @@ const assembleDownload = async function (session: FileDownloadSession, plugin: F
       plugin.addIgnoredFile(normalizedPath);
       try {
         if (file) {
+          if (plugin.fileHashManager?.requiresVerification?.(normalizedPath)) {
+            throw new Error("附件尚未核对，已保留本地版本：" + normalizedPath);
+          }
           await plugin.app.vault.modifyBinary(file, finalBytes.buffer, { ...(session.ctime > 0 && { ctime: session.ctime }), ...(session.mtime > 0 && { mtime: session.mtime }) });
         } else {
           await ensureParentFolder(plugin, normalizedPath);

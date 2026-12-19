@@ -30,6 +30,10 @@ export class SmartSync {
   private timer?: number;
   private lastEdit = Date.now();
   private editingUntil = 0;
+  private interrupted = new Set<string>();
+  // Cursor is a scheduling hint only. Never use it to infer a deletion.
+  private auditOffset = 0;
+  private auditPhase: "files" | "tracked" = "files";
   private lastAudit = Date.now();
   private auditing = false;
   private observed?: Head;
@@ -69,11 +73,22 @@ export class SmartSync {
     this.rewind = undefined;
     this.applied = this.observed = undefined;
     this.scope = key;
+    this.interrupted.clear();
+    this.auditOffset = 0;
+    this.auditPhase = "files";
     try {
       const saved = this.plugin.app.loadLocalStorage(key);
       const state = typeof saved === "string" ? JSON.parse(saved) : null;
       if (Array.isArray(state?.paths) && state.paths.length <= MAX_DIRTY) {
         for (const path of state.paths) if (typeof path === "string") this.paths.set(path, ++this.version);
+      }
+      if (state?.running || state?.interrupted) {
+        for (const path of this.paths.keys()) this.interrupted.add(path);
+        this.lastAudit = 0;
+      }
+      if (Number.isSafeInteger(state?.offset) && state.offset > 0) {
+        this.auditOffset = state.offset;
+        this.auditPhase = state.phase === "tracked" ? "tracked" : "files";
       }
       if (Array.isArray(state?.configs) && state.configs.length <= MAX_DIRTY) {
         for (const path of state.configs) if (typeof path === "string") this.configPaths.set(path, ++this.version);
@@ -106,7 +121,10 @@ export class SmartSync {
     this.timer = undefined;
     if (!this.scope || this.scope !== this.scopeKey()) return;
     try {
-      this.plugin.app.saveLocalStorage(this.scope, JSON.stringify({ paths: [...this.paths.keys()], configs: [...this.configPaths.keys()], head: this.applied,
+      this.plugin.app.saveLocalStorage(this.scope, JSON.stringify({
+        running: this.started, interrupted: this.interrupted.size > 0,
+        offset: this.auditOffset, phase: this.auditPhase,
+        paths: [...this.paths.keys()], configs: [...this.configPaths.keys()], head: this.applied,
         downloads: this.plugin.syncState.direction || this.plugin.websocket?.oneWayPending ? [] :
           Array.from(this.plugin.fileDownloadSessions.values(), session => session.path),
         configRetries: [...this.configRetries], retries: [...this.retries.keys()], budgets: Object.fromEntries(this.budgets) }));
@@ -141,6 +159,17 @@ export class SmartSync {
     this.invalidate();
     if (this.retries.size === 1 || !this.started) this.save();
     else if (this.timer === undefined) this.timer = window.setTimeout(() => this.save(), 300);
+  }
+
+  interruptedUnder(folder: string) {
+    for (const path of this.interrupted) {
+      if (path === folder || path.startsWith(folder + "/")) return true;
+    }
+    return false;
+  }
+
+  interruptedPath(path: string) {
+    return this.interrupted.has(path);
   }
 
   recovering(path: string) {
@@ -227,6 +256,7 @@ export class SmartSync {
     }));
     p.registerInterval(window.setInterval(() => { void this.idle(); }, 30_000));
     this.started = true;
+    this.save();
   }
 
   stop() {
@@ -351,7 +381,10 @@ export class SmartSync {
         if (round.configInventory) this.configVerifiedAt = Date.now();
       }
       for (const [path, version] of round.paths) {
-        if (this.paths.get(path) === version) this.paths.delete(path);
+        if (round.completeScope && this.paths.get(path) === version) {
+          this.paths.delete(path);
+          this.interrupted.delete(path);
+        }
       }
       for (const [path, version] of round.retries) {
         if (this.retries.get(path) === version && !this.plugin.syncState.conflictedPaths.has(path)) {
@@ -429,8 +462,18 @@ export class SmartSync {
           this.reconcile(false);
         }
       };
-      for (const file of vault.getAllLoadedFiles()) {
-        if (++count % 100 === 0) { await yieldSlice(); if (!current()) return; }
+      const pause = async () => {
+        await yieldSlice();
+        if (current()) return false;
+        if (this.started && generation === this.generation) this.save();
+        return true;
+      };
+      const files = this.auditPhase === "files" ? vault.getAllLoadedFiles() : [];
+      if (this.auditOffset > files.length && this.auditPhase === "files") this.auditOffset = 0;
+      while (this.auditPhase === "files" && this.auditOffset < files.length) {
+        if (count && count % 100 === 0 && await pause()) return;
+        count++;
+        const file = files[this.auditOffset++];
         if (!(file instanceof TFile) || pending.has(file.path) || p.syncState.conflictedPaths.has(file.path) || isPathExcluded(file.path, p)) continue;
         const note = file.extension.toLowerCase() === "md";
         if (note ? file.stat.size > s.noteSyncLimit * 1048576 :
@@ -438,12 +481,23 @@ export class SmartSync {
         const hash = p.fileHashManager.getValidHash(file.path, file.stat.mtime, file.stat.size);
         if (!hash || (!s.readonlySyncEnabled && hash !== p.fileHashManager.getPathHash(file.path))) return repair();
       }
-      for (const path of p.fileHashManager.getAllPaths()) {
-        if (++count % 100 === 0) { await yieldSlice(); if (!current()) return; }
+      if (this.auditPhase === "files") {
+        this.auditPhase = "tracked";
+        this.auditOffset = 0;
+      }
+      const tracked = p.fileHashManager.getAllPaths();
+      if (this.auditOffset > tracked.length) this.auditOffset = 0;
+      while (this.auditOffset < tracked.length) {
+        if (count && count % 100 === 0 && await pause()) return;
+        count++;
+        const path = tracked[this.auditOffset++];
         if (!pending.has(path) && !vault.getFileByPath(path) && !isPathExcluded(path, p) &&
             (!s.cloudPreviewEnabled || path.toLowerCase().endsWith(".md"))) return repair();
       }
+      this.auditPhase = "files";
+      this.auditOffset = 0;
       this.lastAudit = Date.now();
+      this.save();
       if (auditConfigs && current()) this.reconcile(false);
     } catch (e) {
       this.invalidate();

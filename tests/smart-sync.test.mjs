@@ -20,7 +20,7 @@ const code = ts.transpileModule(source, { compilerOptions: {
 function harness(store = new Map()) {
   const exports = {}, events = {}, calls = [], document = { hidden: false };
   let clock = 0;
-  const window = { setTimeout: () => 1, clearTimeout: noop, setInterval: () => 2 };
+  const window = { setTimeout: (fn,ms) => { if(ms===16) queueMicrotask(fn); return 1; }, clearTimeout: noop, setInterval: () => 2 };
   runInNewContext(code, { exports, window, document, Date: { now: () => clock },
     require: () => ({ TFile, dumpError: noop, hashContent: String,
       isPathExcluded: () => false, isLargeBinarySyncRisk: () => false }) });
@@ -362,4 +362,73 @@ test("config inventory expires and retains edits during a successful scan", asyn
   await idle();
   s.begin("d",true,true,false);
   assert.equal(s.configCandidates("d",true),null);
+});
+
+test("audit resumes after input instead of starving the tail",async()=>{
+  const {s,plugin,document,idle,calls}=harness();
+  const files=Array.from({length:240},(_,i)=>new TFile(i+".md"));
+  plugin.app.vault.getAllLoadedFiles=()=>files;
+  plugin.fileHashManager.getAllPaths=()=>[];
+  let visited=0;
+  plugin.fileHashManager.getValidHash=path=>{
+    if(++visited===50) document.hidden=true;
+    return path==="220.md"?null:"h";
+  };
+  await idle();
+  assert.deepEqual(calls,[]);
+  document.hidden=false;
+  await idle();
+  assert.deepEqual(calls,[false]);
+  assert.ok(visited<=222,"should resume from the next unchecked file");
+});
+
+test("abnormal exit keeps dirty paths guarded until a matching round succeeds",()=>{
+  const store=new Map();
+  const a=harness(store);
+  a.events.modify(a.file);
+  a.s.save();
+  const b=harness(store);
+  assert.ok(b.s.interruptedPath("x.md"));
+  b.s.begin("failed",true,true,false);
+  b.s.finish("failed",false);
+  assert.ok(b.s.interruptedPath("x.md"));
+  b.s.begin("done",true,true,false);
+  b.s.finish("done",true);
+  assert.equal(b.s.interruptedPath("x.md"),false);
+});
+
+test("audit resumes in the tracked list across restart, with account isolation",async()=>{
+  const store=new Map();
+  const a=harness(store);
+  a.plugin.app.vault.getAllLoadedFiles=()=>[];
+  const paths=Array.from({length:250},(_,i)=>i+".md");
+  a.plugin.fileHashManager.getAllPaths=()=>paths;
+  a.plugin.app.vault.getFileByPath=path=>{
+    if(path==="55.md") a.document.hidden=true;
+    return a.file;
+  };
+  await a.idle();
+  const b=harness(store), checked=[];
+  b.plugin.fileHashManager.getAllPaths=()=>paths;
+  b.plugin.app.vault.getFileByPath=path=>{
+    checked.push(path);
+    return path==="211.md"?null:b.file;
+  };
+  await b.idle();
+  assert.equal(checked[0],"100.md");
+  assert.deepEqual(b.calls,[false]);
+  b.plugin.settings.vault="new";
+  b.s.watchCursor();
+  assert.equal(b.s.auditOffset,0);
+  assert.equal(b.s.auditPhase,"files");
+});
+
+test("normal close does not put cleanly flushed edits in crash recovery",()=>{
+  const a=harness();
+  a.events.modify(a.file);
+  a.s.stop();
+  const b=harness(a.store);
+  assert.equal(b.s.interruptedPath("x.md"),false);
+  b.s.begin("warm",true,true,false);
+  assert.ok(b.s.dirty("warm","x.md"));
 });

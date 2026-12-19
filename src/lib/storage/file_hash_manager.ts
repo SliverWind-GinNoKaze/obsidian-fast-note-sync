@@ -35,6 +35,36 @@ export class FileHashManager {
   private migratedLegacy = false;
   private buckets?: Set<string>[];
   private changed = new Set<number>();
+  // Record the expected generation BEFORE the debounce window. A crash can
+  // leave both copies parseable but one generation behind. No per-edit journal.
+  private revisions: number[] = Array(64).fill(0);
+  private quarantined = new Set<number>();
+  private warnedRevision = false;
+  private readonly revisionKey = "fns-hash-revisions-v2";
+  requiresVerification(path: string) {
+    if (this.plugin?.syncState?.direction === "pull") return false;
+    if (this.plugin?.smartSync?.interruptedPath?.(path)) return true;
+    return !!this.quarantined?.size && this.quarantined.has(this.bucket(path)) && !this.syncHashMap.has(path);
+  }
+  private reserve(id: number) {
+    if (this.changed.has(id)) return;
+    this.changed.add(id);
+    // -1 means the revision index itself was unreadable. Do not turn
+    // unrelated buckets back into trusted legacy data on the first repair.
+    this.revisions[id] = this.revisions[id] < 0 ? Date.now() : this.revisions[id] + 1;
+    try { this.plugin.app.saveLocalStorage(this.revisionKey, JSON.stringify(this.revisions)); }
+    catch (error) {
+      dump("Cannot mark pending hash partition", error);
+      if (!this.warnedRevision) showSyncNotice("无法保存哈希恢复标记，请检查存储空间", 5000, {tone:"error"});
+      this.warnedRevision = true;
+    }
+  }
+  // FNV-1a over the header and the exact serialized rows (accidental damage).
+  private checksum(data: string) {
+    let h = 2166136261;
+    for (let i=0; i<data.length; i++) h = Math.imul(h ^ data.charCodeAt(i), 16777619);
+    return (h >>> 0).toString(16);
+  }
   private partIds = new Set<number>();
   private bucketMirrors = new Map<number, LocalStateFileMirror>();
   private bucket(path: string) {
@@ -55,7 +85,7 @@ export class FileHashManager {
     const id = this.bucket(path);
     if (this.hashMap.has(path) || this.syncHashMap.has(path)) buckets[id].add(path);
     else buckets[id].delete(path);
-    this.changed.add(id);
+    this.reserve(id);
   }
   private bucketMirror(id: number) {
     let mirror = this.bucketMirrors.get(id);
@@ -68,6 +98,16 @@ export class FileHashManager {
   private async restoreBuckets() {
     const app = this.plugin.app;
     let indexed = false;
+    let invalidIndex = false;
+    try {
+      const saved = app.loadLocalStorage(this.revisionKey);
+      if (saved != null) {
+        const revisions = JSON.parse(saved);
+        if (!Array.isArray(revisions) || revisions.length !== 64 ||
+            !revisions.every(n => Number.isSafeInteger(n) && n >= -1 && n < Number.MAX_SAFE_INTEGER)) throw new Error("Invalid revision index");
+        this.revisions = revisions;
+      }
+    } catch (error) { invalidIndex = true; dump("Invalid hash revisions", error); }
     try {
       const saved = app.loadLocalStorage("fns-hash-parts-v1");
       if (Array.isArray(saved) && saved.length <= 64 &&
@@ -78,7 +118,7 @@ export class FileHashManager {
     } catch (error) { dump("Hash part index unavailable", error); }
     // Only enumerate disk on migration / local storage eviction. Never wait
     // indefinitely for a config directory just to start note sync.
-    if (!indexed && app.vault.adapter.list) {
+    if ((!indexed || invalidIndex) && app.vault.adapter.list) {
       let timer: number | undefined;
       try {
         const listing = await Promise.race([app.vault.adapter.list(getPluginDir(this.plugin)),
@@ -91,10 +131,12 @@ export class FileHashManager {
         // Unverified old snapshots cannot authorize an offline deletion.
         this.syncHashMap.clear();
         this.hashMap.clear();
+        invalidIndex = true;
         showSyncNotice("哈希镜像暂时不可读，本次不沿用旧基准。请检查目录权限并全量核对。", 5000, {tone:"error"});
         dump("Hash part listing failed", error);
       } finally { if (timer !== undefined) window.clearTimeout(timer); }
     }
+    if (invalidIndex) this.revisions.fill(-1);
     const damaged: number[] = [];
     for (let id = 0; id < 64; id++) {
       const key = "fns-hash-part-v1-" + id;
@@ -103,11 +145,27 @@ export class FileHashManager {
       const apply = (value: unknown) => {
         if (typeof value !== "string") return false;
         try {
-          const rows = JSON.parse(value);
+          const expected = this.revisions[id];
+          let revision = 0, guarded = false;
+          let payload = value;
+          if (value.startsWith("v2:")) {
+            const match = /^v2:([0-9a-f]+):(\d+):(\d+):([01]):/.exec(value);
+            if (!match || Number(match[2]) !== id ||
+                this.checksum(value.slice(4 + match[1].length)) !== match[1]) return false;
+            revision = Number(match[3]);
+            if (!Number.isSafeInteger(revision) || revision <= 0) return false;
+            guarded = match[4] === "1";
+            payload = value.slice(match[0].length);
+          }
+          if (expected < 0 || revision < expected) return false;
+          const rows = JSON.parse(payload);
           if (!Array.isArray(rows) || !rows.every(row => Array.isArray(row) && row.length === 3 &&
             typeof row[0] === "string" && this.bucket(row[0]) === id &&
             (row[1] === null || (typeof row[1]?.hash === "string" && Number.isFinite(row[1].mtime) && Number.isFinite(row[1].size))) &&
             (row[2] === null || typeof row[2] === "string"))) return false;
+          if (new Set(rows.map(row => row[0])).size !== rows.length) return false;
+          this.revisions[id] = revision;
+          if (guarded) this.quarantined.add(id);
           const set = (this.buckets ?? this.indexBuckets())[id];
           for (const path of set) { this.hashMap.delete(path); this.syncHashMap.delete(path); }
           set.clear();
@@ -120,18 +178,25 @@ export class FileHashManager {
         } catch { return false; }
       };
       if (apply(local)) { this.partIds.add(id); continue; }
-      if (this.partIds.has(id) || local != null) {
+      if (this.revisions[id] || this.partIds.has(id) || local != null) {
         this.partIds.add(id);
-        const mirror = await this.bucketMirror(id).read();
+        const mirror = this.revisions[id] < 0 ? null : await this.bucketMirror(id).read();
         if (!apply(mirror)) {
-          apply("[]"); // drop the untrusted subset, including stale deletion bases
+          const set = (this.buckets ?? this.indexBuckets())[id];
+          for (const path of set) { this.hashMap.delete(path); this.syncHashMap.delete(path); }
+          set.clear();
+          this.quarantined.add(id);
           damaged.push(id);
           continue;
         }
         try { app.saveLocalStorage(key, mirror); } catch (e) { dump("Hash cache restore failed", e); }
       }
     }
-    if (damaged.length) showSyncNotice("哈希记录损坏，已隔离分片 " + damaged.join(", ") + "，请执行全量核对", 5000, {tone:"error"});
+    if (damaged.length) {
+      showSyncNotice("上次写入中断或记录损坏，已隔离 " + damaged.length + " 个分片，将重新核对相关文件", 5000, {tone:"error"});
+      // Leave the originals untouched until the scan produces replacement
+      // data. A transient read failure must not overwrite a healthy mirror.
+    }
     if (!this.buckets && this.hashMap.size >= 1024) this.indexBuckets();
   }
   private saveBuckets() {
@@ -139,8 +204,10 @@ export class FileHashManager {
     const previousCount = this.partIds.size;
     for (const id of this.changed) {
       this.partIds.add(id);
-      const data = JSON.stringify(Array.from(this.buckets[id], path =>
+      const rows = JSON.stringify(Array.from(this.buckets[id], path =>
         [path, this.hashMap.get(path) ?? null, this.syncHashMap.get(path) ?? null]));
+      const payload = id + ":" + this.revisions[id] + ":" + Number(this.quarantined.has(id)) + ":" + rows;
+      const data = "v2:" + this.checksum(payload) + ":" + payload;
       const key = "fns-hash-part-v1-" + id;
       try {
         this.plugin.app.saveLocalStorage(key, data);
@@ -474,8 +541,10 @@ export class FileHashManager {
   removeFileHashes(paths: Iterable<string>): void {
     let changed = false;
     for (const path of paths) {
-      changed = this.hashMap.delete(path) || changed;
-      changed = this.syncHashMap.delete(path) || changed;
+      const local = this.hashMap.delete(path);
+      const remote = this.syncHashMap.delete(path);
+      if (!local && !remote) continue;
+      changed = true;
       this.touch(path);
     }
     if (changed) this.scheduleSave();
@@ -611,7 +680,7 @@ export class FileHashManager {
   private replaceSnapshot() {
     if (!this.buckets) { this.saveToStorage(); return; }
     this.indexBuckets();
-    for (let i = 0; i < 64; i++) this.changed.add(i);
+    for (let i = 0; i < 64; i++) this.reserve(i);
     this.isDirty = true;
     this.flush();
   }

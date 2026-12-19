@@ -235,3 +235,101 @@ for (const [size, editing, expected] of [[1,false,4],[8,false,2],[20,false,1],[1
   assert.equal(manager.getPathHash("gone.md"),null);
 }
 console.log("file-mirror-restore.test.mjs: all scenarios passed");
+
+// Fault injection: retain an old mirror, tear a valid local row or cut power
+// between the first mutation and its debounced flush. Healthy shards survive.
+{
+  const ls = new Map(), disk = new Map();
+  const p = makeFakePlugin(ls,disk);
+  const m = new FileHashManager(p);
+  await m.initialize();
+  for(let i=0;i<2048;i++) m.setFileHash(i+".md","base",1,1);
+  m.flush();
+  const a="1.md", b="2.md";
+  assert.notEqual(m.bucket(a),m.bucket(b));
+  m.setFileHash(a,"old",2,1);
+  m.setFileHash(b,"good",2,1);
+  m.flush();
+  await sleep(25);
+  const previous = new Map(disk);
+  m.setFileHash(a,"latest",3,1);
+  const interrupted = new Map(ls);
+  m.flush();
+  await sleep(25);
+  const key = "fns-hash-part-v1-"+m.bucket(a);
+  const restart = async (local, files) => {
+    const next = new FileHashManager(makeFakePlugin(new Map(local),new Map(files)));
+    await next.initialize();
+    assert.equal(next.getPathHash(b),"good");
+    return next;
+  };
+  const torn = new Map(ls);
+  torn.set(key,ls.get(key).replace("latest","broken"));
+  assert.equal((await restart(torn,disk)).getPathHash(a),"latest");
+  for (const local of [torn,interrupted]) {
+    const next = await restart(local,previous);
+    assert.equal(next.getPathHash(a),null,"never restore stale ACK");
+    assert.equal(next.getValidHash(a,2,1),null);
+    assert.ok(next.requiresVerification(a));
+    assert.ok(!next.requiresVerification(b));
+    next.setLocalHashCache(a,"scanned",4,1);
+    assert.ok(next.requiresVerification(a));
+    next.setFileHash(a,"verified",4,1);
+    assert.ok(!next.requiresVerification(a));
+    next.flush();
+  }
+}
+
+// A burst of edits reserves one generation and writes one shard. Removing
+// a path that was already gone must not create a phantom interrupted write.
+{
+  const ls = new Map(), disk = new Map(), writes = [];
+  const p = makeFakePlugin(ls,disk);
+  const m = new FileHashManager(p);
+  await m.initialize();
+  for(let i=0;i<2048;i++) m.setFileHash("note-"+i+".md","base",1,1);
+  m.flush();
+  const save = p.app.saveLocalStorage;
+  p.app.saveLocalStorage = (key,value)=>{writes.push(key);save(key,value);};
+  m.removeFileHashes(["nonexistent.md"]);
+  m.flush();
+  assert.equal(writes.length,0);
+  for(let i=0;i<1000;i++) m.setLocalHashCache("note-5.md","edit-"+i,i+2,3);
+  m.flush();
+  assert.equal(writes.filter(k=>k==="fns-hash-revisions-v2").length,1);
+  assert.equal(writes.filter(k=>k.startsWith("fns-hash-part-v1-")).length,1);
+  assert.ok(!writes.includes("fns-fileHashMap"));
+  await sleep(25);
+  for(let i=0;i<3;i++){
+    const next = new FileHashManager(p);
+    await next.initialize();
+    assert.equal(next.getPathHash("note-5.md"),"base");
+    assert.equal(next.getValidHash("note-5.md",1001,3),"edit-999");
+    assert.equal(next.getAllPaths().length,2048);
+  }
+}
+
+// A corrupt revision list must not revive other buckets after the first
+// successful repair followed by another crash.
+{
+  const ls = new Map(), disk = new Map();
+  const p=makeFakePlugin(ls,disk);
+  let m=new FileHashManager(p);
+  await m.initialize();
+  for(let i=0;i<1200;i++) m.setFileHash(i+".md","original",1,1);
+  m.flush();
+  m.setFileHash("2.md","old",2,2);
+  m.flush();
+  await sleep(20);
+  ls.set("fns-hash-revisions-v2","[bad");
+  m=new FileHashManager(p);
+  await m.initialize();
+  assert.equal(m.getPathHash("2.md"),null);
+  m.setFileHash("1.md","new",3,3);
+  m.flush();
+  m=new FileHashManager(p);
+  await m.initialize();
+  assert.equal(m.getPathHash("1.md"),"new");
+  assert.equal(m.getPathHash("2.md"),null);
+  assert.ok(m.requiresVerification("2.md"));
+}
