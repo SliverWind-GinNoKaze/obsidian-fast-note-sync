@@ -238,3 +238,30 @@ test("two large windows leave room for notes and small files even without ordina
     assert.equal(await extra,false);
   }
 });
+
+test("a constrained server limits bulk work while admitting ordinary edits", async () => {
+  const q = limiter(20);
+  q.plugin.healthManager = {cpuLimited:true};
+  for (let i = 0; i < 5; i++) await bulk(q, "busy" + i);
+  const pending = bulk(q, "sixth");
+  assert.equal(q.bulkKeys.size, 5);
+  assert.ok(await q.waitForSlot("edit", false, 30));
+  assert.ok(!q.activeKeys.has("sixth"));
+  q.releaseSlot("busy0");
+  assert.ok(await pending);
+  q.clear();
+});
+
+test("restricted-token upload pacing only applies during recent interactive work under pressure",async()=>{
+  const q=limiter(20);
+  q.plugin.healthManager={memoryLimited:true};
+  await bulk(q,"background");
+  assert.equal(q.uploadDelay(524288),0);
+  await q.waitForSlot("active.md",false,30);
+  assert.equal(q.uploadDelay(524288),125);
+  q.plugin.healthManager.memoryLimited=false;
+  assert.equal(q.uploadDelay(524288),0);
+  q.plugin.healthManager.cpuLimited=true;
+  q.lastInteractiveAt=performance.now()-2100;
+  assert.equal(q.uploadDelay(524288),0);
+});

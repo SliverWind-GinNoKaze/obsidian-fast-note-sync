@@ -37,7 +37,7 @@ function load(file) {
   });
   const exports = {};
   vm.runInNewContext(outputText, {
-    exports, console, require: id => modules[id] ?? {},
+    exports, console, performance, TextEncoder, require: id => modules[id] ?? {},
     window: { setInterval: () => 1, clearInterval: noop, setTimeout: () => 1, clearTimeout: noop },
   }, { filename: file });
   return exports;
@@ -60,7 +60,7 @@ function setup(files = [], settings = {}) {
   const p = Object.assign(state, {
     syncState: state, sent, meta, settings: { syncEnabled: true, vault: "test", concurrencyControlEnabled: true, ...settings },
     app: { vault: {
-      adapter: { exists: async () => false }, configDir: ".obsidian",
+      adapter: { exists: async () => false, stat: async path => { const f = files.find(f => f.path === path); return f ? {type:"file",...f.stat} : null; } }, configDir: ".obsidian",
       getFileByPath: path => files.find(f => f.path === path) ?? null,
       getAllLoadedFiles: () => files, read: async f => f.content,
     } },
@@ -225,4 +225,102 @@ console.log("Read-only, ACK ownership, checkpoints, and scan policy passed");
   await file.receiveFileSyncUpdate({path:"unverified.bin",size:4096,contentHash:"remote"},p);
   assert.equal(p.fileSyncTasks.failed,1);
   assert.equal(p.sent.length,0);
+}
+
+// A burst must leave room for the editor without changing same-path ownership.
+{
+  const files = Array.from({length: 12}, (_, i) => new TFile(i + ".md"));
+  const p = setup(files);
+  p.app.workspace = {getActiveFile: () => files.at(-1)};
+  const requests = [];
+  p.concurrencyLimiter.waitForSlot = async (...args) => {requests.push(args);return false;};
+  await Promise.all(files.map(f => note.noteModify(f,p,true)));
+  assert.equal(requests.find(r=>r[0]==="10.md")[4], true);
+  assert.equal(requests.find(r=>r[0]==="11.md")[2], 30);
+  assert.equal(requests.find(r=>r[0]==="0.md")[2], 20);
+}
+
+// TFile is stale during external writes. Never send a check pairing a newer
+// hash with the size of an empty placeholder or an intermediate version.
+{
+  const f = new TFile("growing.bin", "");
+  const p = setup([f]);
+  let reads = 0;
+  p.app.vault.adapter.stat = async () => {
+    f.content = ++reads === 1 ? "a" : "bbbb";
+    return {type:"file",size:f.content.length,mtime:f.content.length,ctime:1};
+  };
+  await file.fileModify(f,p,true);
+  assert.equal(reads,4);
+  assert.equal(p.sent.length,1);
+  assert.equal(p.sent[0].data.size,4);
+  assert.equal(p.sent[0].data.contentHash,"hash-b");
+}
+{
+  const f = new TFile("unstable.bin");
+  const p = setup([f]);
+  let reads = 0;
+  p.app.vault.adapter.stat = async () => ({type:"file",size:++reads,mtime:1,ctime:1});
+  const retries = [];
+  p.smartSync = {retryTransfer:path=>retries.push(path)};
+  await file.fileModify(f,p,true);
+  assert.deepEqual(retries,[f.path]);
+  assert.equal(p.sent.length,0);
+  assert.equal(p.concurrencyLimiter.activeKeys.size,0);
+}
+
+// A failed read or send cannot leak an early reservation or leave a false ACK owner.
+for (const phase of ["read","send"]) {
+  const f = new TFile("failure.md");
+  const p = setup([f]);
+  const fail = async () => { throw Error("interrupted"); };
+  if (phase === "read") p.app.vault.read = fail;
+  else p.websocket.SendMessage = fail;
+  await assert.rejects(note.noteModify(f,p,true),/interrupted/);
+  assert.equal(p.concurrencyLimiter.activeKeys.size,0);
+  assert.equal(p.pendingNoteSendSnapshots.size,0);
+}
+
+// Waiting notes read the latest bytes, and a removed path does not consume a slot.
+for (const removed of [true,false]) {
+  const f = new TFile("queued.md");
+  const files = [f];
+  const p = setup(files,{maxConcurrentUploads:1});
+  await p.concurrencyLimiter.waitForSlot("busy");
+  let reads = 0;
+  p.app.vault.read = async file => {reads++;return file.content;};
+  const task = note.noteModify(f,p,true);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(reads,0);
+  if (removed) files.pop();
+  else f.content = "b";
+  p.concurrencyLimiter.releaseSlot("busy");
+  await task;
+  if (removed) assert.equal(p.concurrencyLimiter.activeKeys.size,0);
+  else assert.equal(p.sent[0].data.content,"b");
+}
+
+// Six unconfirmed chunks fill the window. Only this session may release it.
+{
+  const f = new TFile("window.bin");
+  const chunk = 1024 * 1024;
+  f.stat.size = 8 * chunk;
+  const p = setup([f]);
+  modules["../utils/helpers"].hashArrayBuffer = async () => "binary-hash";
+  p.app.vault.getName = () => "test";
+  p.app.vault.readBinary = async () => new ArrayBuffer(f.stat.size);
+  p.app.loadLocalStorage = p.app.saveLocalStorage = noop;
+  p.websocket.uploadProgressSupported = true;
+  let sends = 0;
+  p.websocket.SendBinary = async () => { sends++; return "sent"; };
+  await file.receiveFileUpload({path:f.path,pathHash:"k",sessionId:"session",chunkSize:chunk},p);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(sends,6);
+  const confirm = session => file.confirmUploadPrefix(p,{session,path:f.path,pathHash:"k",chunk,next:4});
+  confirm("obsolete");
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(sends,6);
+  confirm("session");
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(sends,8);
 }

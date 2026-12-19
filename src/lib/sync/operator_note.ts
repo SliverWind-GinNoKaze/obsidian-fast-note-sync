@@ -6,6 +6,18 @@ import { SyncLogManager } from "./sync_log_manager";
 import type FastSync from "../../main";
 import { $ } from "../../i18n/lang";
 
+// Classify before async reads so disk latency cannot disguise an import burst.
+// A short gap restores interactive admission even if earlier sends still await ACKs.
+const bursts = new WeakMap<FastSync, {last: number; count: number}>();
+function notePriority(plugin: FastSync, path: string) {
+  if (plugin.app.workspace?.getActiveFile?.()?.path === path) return 30;
+  const now = Date.now();
+  const burst = bursts.get(plugin);
+  const count = burst && now >= burst.last && now - burst.last < 100 ? burst.count + 1 : 1;
+  bursts.set(plugin, {last: now, count});
+  return count > 8 ? 5 : 20;
+}
+
 /**
  * 笔记修改事件处理
  */
@@ -23,6 +35,7 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
     return;
   }
 
+  const priority = notePriority(plugin, normalizedPath);
   await plugin.lockManager.withLock(normalizedPath, async () => {
     const latestFile = plugin.app.vault.getFileByPath(normalizedPath);
     if (!(latestFile instanceof TFile)) return;
@@ -36,74 +49,86 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
       return;
     }
 
-    const baseHash = plugin.fileHashManager.getPathHash(normalizedPath);
-    const lastSyncMtime = plugin.lastSyncMtime.get(normalizedPath);
+    // Admit before reading so a directory import cannot start hundreds of
+    // concurrent reads. Only an accepted send transfers ownership to its ACK.
+    const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedPath, false, priority, "default", priority === 5);
+    if (!acquired) return;
+    let ownedByAck = false;
+    try {
+      if (plugin.app.vault.getFileByPath(normalizedPath) !== latestFile ||
+          plugin.syncState.conflictedPaths.has(normalizedPath) ||
+          latestFile.stat.size > (plugin.settings.noteSyncLimit ?? 20) * 1048576) return;
+      const baseHash = plugin.fileHashManager.getPathHash(normalizedPath);
+      const lastSyncMtime = plugin.lastSyncMtime.get(normalizedPath);
 
-    let sendMtime = latestFile.stat.mtime;
-    let sendSize = latestFile.stat.size;
+      let sendMtime = latestFile.stat.mtime;
+      let sendSize = latestFile.stat.size;
 
-    // 实时修改推送始终读取最新内容并直接计算内容哈希，避免同毫秒同字节长度改动（如切换复选框 - [ ] -> - [x] 或快速连续写入）
-    // 命中 (mtime, size) 缓存导致发送新内容却携带旧哈希
-    let content = await plugin.app.vault.read(latestFile);
-    if (latestFile.stat.mtime !== sendMtime || latestFile.stat.size !== sendSize) {
-      sendMtime = latestFile.stat.mtime;
-      sendSize = latestFile.stat.size;
-      content = await plugin.app.vault.read(latestFile);
+      // 实时修改推送始终读取最新内容并直接计算内容哈希，避免同毫秒同字节长度改动（如切换复选框 - [ ] -> - [x] 或快速连续写入）
+      // 命中 (mtime, size) 缓存导致发送新内容却携带旧哈希
+      let content = await plugin.app.vault.read(latestFile);
+      if (latestFile.stat.mtime !== sendMtime || latestFile.stat.size !== sendSize) {
+        sendMtime = latestFile.stat.mtime;
+        sendSize = latestFile.stat.size;
+        content = await plugin.app.vault.read(latestFile);
+      }
+      const contentHash = await hashContentAsync(content);
+      const finalMtime = sendMtime;
+      const finalSize = sendSize;
+      if (finalSize > (plugin.settings.noteSyncLimit ?? 20) * 1048576) return;
+
+      if (contentHash === baseHash && (lastSyncMtime !== undefined && lastSyncMtime === finalMtime)) {
+        dump(`Note modify intercepted (content hash & mtime match): ${normalizedPath}`);
+        return;
+      }
+
+      const data = {
+        vault: plugin.settings.vault,
+        ctime: getSafeCtime(latestFile.stat),
+        mtime: finalMtime,
+        path: normalizedPath,
+        pathHash: hashContent(normalizedPath),
+        content: content,
+        contentHash: contentHash,
+        // 始终传递 baseHash 信息，如果不可用则标记 baseHashMissing
+        ...(baseHash !== null ? { baseHash } : { baseHashMissing: true }),
+      };
+
+      const earlier = plugin.syncState.pendingNoteSendSnapshots.get(normalizedPath);
+      if (earlier) {
+        earlier.dirty = true;
+        ownedByAck = true;
+        return;
+      }
+      if (contentHash !== baseHash) {
+        // 新建操作覆盖删除意图，清除 pending 防止晚到的 Ack 错误删除新文件 hash
+        plugin.pendingNoteDeleteAcks.delete(normalizedPath);
+        plugin.pendingNoteModifies.set(normalizedPath, contentHash);
+        plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
+      }
+      plugin.syncState.pendingNoteSendSnapshots.set(normalizedPath, {
+        hash: contentHash,
+        mtime: finalMtime,
+        size: finalSize,
+      });
+
+      let sent;
+      try {
+        sent = await plugin.websocket.SendMessage("NoteModify", data);
+      } catch (error) {
+        plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
+        throw error;
+      }
+      if (!sent) {
+        plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
+        dump(`Note modify send failed (not connected/cancelled): ${normalizedPath}`);
+        return;
+      }
+      dump(`Note modify send`, data.path, data.contentHash, data.mtime, data.pathHash);
+      ownedByAck = true;
+    } finally {
+      if (!ownedByAck) plugin.concurrencyLimiter.releaseSlot(normalizedPath);
     }
-    const contentHash = await hashContentAsync(content);
-    const finalMtime = sendMtime;
-    const finalSize = sendSize;
-    if (finalSize > (plugin.settings.noteSyncLimit ?? 20) * 1048576) return;
-
-    if (contentHash === baseHash && (lastSyncMtime !== undefined && lastSyncMtime === finalMtime)) {
-      dump(`Note modify intercepted (content hash & mtime match): ${normalizedPath}`);
-      return;
-    }
-
-    const data = {
-      vault: plugin.settings.vault,
-      ctime: getSafeCtime(latestFile.stat),
-      mtime: finalMtime,
-      path: normalizedPath,
-      pathHash: hashContent(normalizedPath),
-      content: content,
-      contentHash: contentHash,
-      // 始终传递 baseHash 信息，如果不可用则标记 baseHashMissing
-      ...(baseHash !== null ? { baseHash } : { baseHashMissing: true }),
-    };
-
-    // Issue #304: 等待槽位期间绝不持有 ignoredFiles，避免队列等待期间的本地二次编辑被吞掉
-    const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedPath, false, 20);
-    if (!acquired) {
-      dump(`Note modify aborted (concurrency slot cancelled): ${normalizedPath}`);
-      return;
-    }
-
-    const earlier = plugin.syncState.pendingNoteSendSnapshots.get(normalizedPath);
-    if (earlier) {
-      earlier.dirty = true;
-      return;
-    }
-    if (contentHash !== baseHash) {
-      // 新建操作覆盖删除意图，清除 pending 防止晚到的 Ack 错误删除新文件 hash
-      plugin.pendingNoteDeleteAcks.delete(normalizedPath);
-      plugin.pendingNoteModifies.set(normalizedPath, contentHash);
-      plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
-    }
-    plugin.syncState.pendingNoteSendSnapshots.set(normalizedPath, {
-      hash: contentHash,
-      mtime: finalMtime,
-      size: finalSize,
-    });
-
-    const sent = await plugin.websocket.SendMessage("NoteModify", data);
-    if (!sent) {
-      plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
-      plugin.concurrencyLimiter.releaseSlot(normalizedPath);
-      dump(`Note modify send failed (not connected/cancelled): ${normalizedPath}`);
-      return;
-    }
-    dump(`Note modify send`, data.path, data.contentHash, data.mtime, data.pathHash);
   }, { maxRetries: 5, retryInterval: 50 });
 };
 

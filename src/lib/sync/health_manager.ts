@@ -73,6 +73,8 @@ export class HealthManager {
   private inflight: Promise<void> | null = null;
   private disposed = false;
 
+  public cpuLimited = false;
+  public memoryLimited = false;
   private slowChecks = 0;
   private lastAdvice = "";
 
@@ -123,6 +125,7 @@ export class HealthManager {
       this.pending = undefined;
       this.inflight = null;
       this.scope = scope;
+      this.cpuLimited = this.memoryLimited = false;
       this.slowChecks = 0;
       this.current = null;
       this.loaded = false;
@@ -156,6 +159,8 @@ export class HealthManager {
           this.unsupported = false;
           return;
         }
+        this.cpuLimited = health.resourceHints?.cpuLimited === true;
+        this.memoryLimited = health.resourceHints?.memoryLimited === true;
         this.slowChecks = Date.now() - started >= 2000 ? this.slowChecks + 1 : 0;
         const advice = resourceAdvice(health.resourceHints, this.slowChecks >= 2);
         if (advice && this.plugin.settings.apiToken && !this.plugin.importedConnection) {

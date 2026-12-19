@@ -85,6 +85,16 @@ export class ConcurrencyLimiter {
     private plugin: FastSync;
     private queue = new SlotQueue();
     private bulkKeys = new Set<string>();
+    private lastInteractiveAt = -Infinity;
+
+    // Restricted tokens do not receive server progress. Avoid flooding the
+    // shared socket during edits on a constrained connection, then resume.
+    public uploadDelay(bytes: number): number {
+        const health = this.plugin.healthManager;
+        if (!(health?.cpuLimited || health?.memoryLimited) ||
+            performance.now() - this.lastInteractiveAt >= 2000) return 0;
+        return Math.min(250, Math.ceil(bytes * 1000 / (4 * 1024 * 1024)));
+    }
     private activeKeys: Set<string> = new Set();
 
     // 针对 FIFO 类型的 ACK（如重命名消息），按分组记录其对应的 Key 顺序
@@ -175,6 +185,7 @@ export class ConcurrencyLimiter {
             return true;
         }
 
+        if (!bulk && priority >= 20) this.lastInteractiveAt = performance.now();
         const maxConcurrent = this.getMaxConcurrent();
         if (!this.queue.length && this.canAdmit(bulk, maxConcurrent)) {
             this.activeKeys.add(key);
@@ -277,7 +288,10 @@ export class ConcurrencyLimiter {
      */
     private canAdmit(bulk: boolean, limit: number) {
         // Keep one slot for short operations on larger pools. Never shrink 1–3 slot pools.
-        return this.activeKeys.size < limit && (!bulk || limit < 4 || this.bulkKeys.size < limit - 1);
+        // Do not build a long server-side backlog ahead of interactive traffic.
+        const health = this.plugin.healthManager;
+        const bulkLimit = Math.min(limit - 1, health?.cpuLimited ? 5 : health?.memoryLimited ? 10 : limit);
+        return this.activeKeys.size < limit && (!bulk || limit < 4 || this.bulkKeys.size < bulkLimit);
     }
 
     private processQueue(): void {

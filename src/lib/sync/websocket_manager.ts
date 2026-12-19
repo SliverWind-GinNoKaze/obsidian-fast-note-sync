@@ -99,6 +99,7 @@ export function formatAuthorizationError(data: StructuredMessageData): string {
 }
 
 export class WebSocketManager {
+  public uploadProgressSupported = false;
   public client: WebSocketClient;
   private plugin: FastSync;
   private currentStartHandleId = 0;
@@ -486,6 +487,7 @@ export class WebSocketManager {
           }
         }
 
+        this.uploadProgressSupported = !this.temporary && data.data?.syncWindow === true;
         dump("Service authorization success");
         void this.plugin.healthManager?.refresh(true);
         this.client.notifyStatusChange(true);

@@ -16,7 +16,18 @@ const LARGE_TRANSFER = 8 * 1024 * 1024;
 const MAX_DOWNLOAD_BUFFER_BYTES = 20 * 1024 * 1024;
 
 // 上传中的文件追踪，用于删除/重命名/463 时取消上传
-const activeUploadsMap = new Map<string, { cancelled: boolean }>();
+interface UploadHandle {
+  cancelled: boolean;
+  session: string;
+  chunk: number;
+  confirmed: number;
+  wake?: () => void;
+}
+const activeUploadsMap = new Map<string, UploadHandle>();
+function cancelUpload(upload: UploadHandle) {
+  upload.cancelled = true;
+  upload.wake?.();
+}
 
 // 全局中止信号，用于插件卸载时
 export let isPluginUnloading = false;
@@ -308,7 +319,7 @@ export const clearAllTempChunks = async (plugin: FastSync) => {
 };
 
 export const clearUploadQueue = () => {
-  for (const upload of activeUploadsMap.values()) upload.cancelled = true;
+  for (const upload of activeUploadsMap.values()) cancelUpload(upload);
   activeUploadsMap.clear();
   sessionIdToPathMap.clear();
 };
@@ -319,7 +330,7 @@ export const clearUploadQueue = () => {
 export const abortAllFileOperations = () => {
   isPluginUnloading = true;
   for (const upload of activeUploadsMap.values()) {
-    upload.cancelled = true;
+    cancelUpload(upload);
   }
   dump("All file operations aborted.");
 };
@@ -359,21 +370,35 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
       inFlight.dirty = true;
       return;
     }
-    const { mtime, size } = latestFile.stat;
+    // Vault create events can refer to a zero-byte placeholder. Pair the
+    // hash with adapter metadata from the same stable version, not TFile.stat.
     const baseHash = plugin.fileHashManager.getPathHash(normalizedPath);
     const lastSyncMtime = plugin.lastSyncMtime.get(normalizedPath);
-
-    let contentHash = plugin.fileHashManager.getValidHash(normalizedPath, latestFile.stat.mtime, latestFile.stat.size);
-
-    if (contentHash !== null) {
-      if (contentHash === baseHash && (lastSyncMtime !== undefined && lastSyncMtime === latestFile.stat.mtime)) {
-        dump(`File modify intercepted (cache match): ${normalizedPath}`);
+    const adapter = plugin.app.vault.adapter;
+    let snapshot: {mtime: number; size: number; contentHash: string} | undefined;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt || latestFile.stat.size === 0) await sleep(100);
+      const before = await adapter.stat(normalizedPath);
+      if (!before || before.type !== "file" || latestFile.path !== normalizedPath) return;
+      const {mtime, size} = before;
+      if (isLargeBinarySyncRisk(size, plugin)) {
+        notifyLargeFileSkipped(plugin, normalizedPath, size, `Fast Note Sync skipped large file: ${normalizedPath}`);
         return;
       }
-    } else {
-      contentHash = await hashFileAsync(plugin.app, normalizedPath);
-      logMemorySnapshot(`after modify hash ${normalizedPath}`);
+      const cached = plugin.fileHashManager.getValidHash(normalizedPath, mtime, size);
+      const contentHash = cached ?? await hashFileAsync(plugin.app, normalizedPath);
+      const after = await adapter.stat(normalizedPath);
+      if (after?.type === "file" && after.size === size && after.mtime === mtime) {
+        snapshot = {mtime, size, contentHash};
+        break;
+      }
     }
+    if (!snapshot) {
+      plugin.smartSync?.retryTransfer(normalizedPath);
+      return;
+    }
+    const {mtime, size, contentHash} = snapshot;
+    if (contentHash === baseHash && lastSyncMtime === mtime) return;
 
     const data = {
       vault: plugin.settings.vault,
@@ -399,12 +424,17 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
     plugin.pendingUploadHashes.set(normalizedPath, contentHash);
     plugin.localStorageManager.savePending('pendingUploadHashes', plugin.pendingUploadHashes);
 
-    const sent = await plugin.websocket.SendMessage("FileUploadCheck", data);
-    if (!sent) {
-      plugin.syncState.pendingFileSendSnapshots.delete(normalizedPath);
-      plugin.concurrencyLimiter.releaseSlot(normalizedPath);
-      return;
+    let sent = false;
+    try {
+      sent = await plugin.websocket.SendMessage("FileUploadCheck", data);
+    } finally {
+      if (!sent) {
+        plugin.syncState.pendingFileSendSnapshots.delete(normalizedPath);
+        plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+        plugin.smartSync?.retryTransfer(normalizedPath);
+      }
     }
+    if (!sent) return;
     dump(`File modify check sent`, data.path, data.contentHash);
   }, { maxRetries: 5, retryInterval: 50 });
 };
@@ -430,7 +460,7 @@ export const fileDelete = async function (file: TAbstractFile, plugin: FastSync,
     const existsOnServer = plugin.fileHashManager.getPathHash(normalizedPath) !== null;
 
     if (activeUploadsMap.has(normalizedPath)) {
-      activeUploadsMap.get(normalizedPath)!.cancelled = true;
+      cancelUpload(activeUploadsMap.get(normalizedPath)!);
       dump(`Upload cancelled due to file deletion: ${normalizedPath}`);
       plugin.pendingUploadHashes.delete(normalizedPath);
       plugin.localStorageManager.savePending('pendingUploadHashes', plugin.pendingUploadHashes);
@@ -479,7 +509,7 @@ export const fileDeleteByPath = async function (filePath: string, plugin: FastSy
     const existsOnServer = plugin.fileHashManager.getPathHash(normalizedPath) !== null;
 
     if (activeUploadsMap.has(normalizedPath)) {
-      activeUploadsMap.get(normalizedPath)!.cancelled = true;
+      cancelUpload(activeUploadsMap.get(normalizedPath)!);
       plugin.pendingUploadHashes.delete(normalizedPath);
       plugin.localStorageManager.savePending('pendingUploadHashes', plugin.pendingUploadHashes);
       if (!existsOnServer) {
@@ -545,7 +575,7 @@ export const fileRename = async function (file: TAbstractFile, oldfile: string, 
 
     if (activeUploadsMap.has(normalizedOldPath)) {
       const oldExistsOnServer = plugin.fileHashManager.getPathHash(normalizedOldPath) !== null;
-      activeUploadsMap.get(normalizedOldPath)!.cancelled = true;
+      cancelUpload(activeUploadsMap.get(normalizedOldPath)!);
       dump(`Upload cancelled due to file rename: ${normalizedOldPath}`);
       if (oldExistsOnServer) {
         // 旧路径已在服务端存在：删除旧路径并重新上传新路径，防止服务端保留僵尸旧文件
@@ -614,7 +644,7 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
     plugin.recordSyncCompleted('file', data.pageIndex, data.context ?? "");
     return;
   }
-  const uploadHandle = { cancelled: false };
+  const uploadHandle: UploadHandle = { cancelled: false, session: data.sessionId, chunk: data.chunkSize || 1024 * 1024, confirmed: 0 };
   const completeSyncPush = (failed = false) => {
     if (uploadHandle.cancelled && activeUploadsMap.get(normalizedPath) !== uploadHandle) return;
     plugin.syncState.pendingFileSendSnapshots.delete(normalizedPath);
@@ -726,6 +756,19 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
         completeSyncPush(false);
         return;
       }
+      // Never stream new bytes into a session negotiated for a different file.
+      if (previous && (previous.size !== content.byteLength || previous.hash !== contentHash)) {
+        plugin.totalChunksToUpload = Math.max(0, plugin.totalChunksToUpload - actualTotalChunks);
+        plugin.app.saveLocalStorage(checkpointKey, null);
+        // Invalidate the stale local cache without changing the last acknowledged hash.
+        plugin.fileHashManager.setLocalHashCache(normalizedPath, contentHash, -1, content.byteLength);
+        completeSyncPush(true);
+        if (!isSyncRoundUpload && !directionalUpload && !plugin.settings.manualSyncEnabled &&
+            plugin.websocket.isAuth && file.path === normalizedPath) {
+          void fileModify(file, plugin, true).catch(error => dumpError("Upload recheck failed", error));
+        }
+        return;
+      }
       logMemorySnapshot(`after upload hash ${normalizedPath}`);
 
       // 将 hash 暂存到 pending map，等待服务端 FileUploadAck 后再写入 syncHashMap；
@@ -775,7 +818,25 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
       const sleepTime = Platform.isMobile ? 10 : 2;
       const sessionIdBytes = new TextEncoder().encode(data.sessionId);
 
+      // A local socket can drain into a proxy long before the server receives
+      // the bytes. The server confirms chunk 1 and every fourth chunk thereafter.
+      let pace = plugin.websocket.uploadProgressSupported && content.byteLength >= LARGE_TRANSFER;
+      uploadHandle.confirmed = Math.max(uploadHandle.confirmed, startChunkIndex);
       for (let i = startChunkIndex; i < actualTotalChunks; i++) {
+        if (pace && i - uploadHandle.confirmed >= 6 && !uploadHandle.cancelled && !isPluginUnloading) {
+          // Progress is optional. A lost receipt must never deadlock this transfer.
+          pace = await new Promise<boolean>(resolve => {
+            const timer = window.setTimeout(() => {
+              uploadHandle.wake = undefined;
+              resolve(false);
+            }, 1500);
+            uploadHandle.wake = () => {
+              window.clearTimeout(timer);
+              uploadHandle.wake = undefined;
+              resolve(true);
+            };
+          });
+        }
         const start = i * chunkSize;
         const end = Math.min(start + chunkSize, content.byteLength);
         const length = end - start;
@@ -839,7 +900,9 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
           return;
         }
 
-        await sleep(sleepTime);
+        const delay = !pace && content.byteLength >= LARGE_TRANSFER && i + 1 < actualTotalChunks
+          ? plugin.concurrencyLimiter.uploadDelay(length) : 0;
+        await sleep(Math.max(sleepTime, delay));
       }
 
       // An error can arrive while the final chunk yields back to the UI.
@@ -1896,6 +1959,11 @@ export function confirmUploadPrefix(plugin: FastSync, data: Record<string, unkno
       typeof chunk !== "number" || !Number.isSafeInteger(chunk) || chunk <= 0) return;
   const snapshot = plugin.syncState.pendingFileSendSnapshots.get(normalizePath(path));
   if (!snapshot || snapshot.sessionId !== session || next >= Math.ceil(snapshot.size/chunk)) return;
+  const upload = activeUploadsMap.get(normalizePath(path));
+  if (upload && upload.session === session && upload.chunk === chunk && next > upload.confirmed) {
+    upload.confirmed = next;
+    upload.wake?.();
+  }
   const key = `fns-${plugin.app.vault.getName()}-uploadSession-${pathHash}`;
   try {
     const saved = plugin.app.loadLocalStorage(key);
@@ -1973,7 +2041,7 @@ export const receiveFileUploadSessionNotFound = function (sessionId: string, plu
   const active = activeUploadsMap.get(path);
   if (active) {
     // 仅标记取消：由 receiveFileUpload 的取消分支统一清理 checkpoint、释放槽位并按归属记录一次 completed
-    active.cancelled = true;
+    cancelUpload(active);
     if (isSyncPush) {
       plugin.fileSyncTasks.failed++;
     }
