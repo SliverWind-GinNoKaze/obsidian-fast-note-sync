@@ -716,7 +716,7 @@ export const configShouldSyncFile = function (path: string, plugin: FastSync): b
 
 // The vault adapter has no abort signal. Bound only the read, so a late
 // result can never trigger a delete or update a newer sync session.
-export async function configRead<T>(path: string, read: () => Promise<T>, ms = 350): Promise<T> {
+export async function configRead<T>(path: string, read: () => Promise<T>, ms = 3000): Promise<T> {
     let timer: number | undefined;
     try {
         return await Promise.race([read(), new Promise<T>((_, reject) => {
@@ -729,7 +729,7 @@ export async function verifyConfigRoot(plugin: FastSync, root: string) {
     for (let attempt = 0; attempt < 2; attempt++) {
         if (attempt) await new Promise<void>(resolve => window.setTimeout(resolve, 24));
         try {
-            if (await configRead(root, () => plugin.app.vault.adapter.exists(root), 180)) return;
+            if (await configRead(root, () => plugin.app.vault.adapter.exists(root), 1000)) return;
         } catch { /* allow a short mount recovery */ }
     }
     throw new Error(`配置目录暂时不可用，未发送删除。请检查存储权限后重新同步：${root}`);

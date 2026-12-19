@@ -731,7 +731,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
 
   // Directional deltas compare live inventories, never the two-way sync watermark.
   if (direction) plugin.smartSync?.invalidate();
-  else if (syncMode === "auto" && plugin.smartSync?.needsInventory()) isLoadLastTime = false;
+  else if (syncMode === "auto" && plugin.smartSync?.requiresFullScan()) isLoadLastTime = false;
   const incrementalMirror = !!direction && isLoadLastTime;
   if (direction) {
     isLoadLastTime = false;

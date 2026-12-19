@@ -184,6 +184,7 @@ test("receipt metadata belongs to live envelopes only and never crosses vaults o
   }}).outputText;
   const exports = {}, logs = [], applied = [], received = [];
   const stubs = { dump: noop, dumpError: noop, $: String,
+    isPathExcluded: () => false, isFolderSyncPathExcluded: () => false, configIsPathExcluded: () => false,
     SyncLogManager: {getInstance: () => ({addLog: (...args) => logs.push(args), logReceivedMessage: noop})},
     receiveOperators:new Map([["NoteSyncModify", d => received.push(d)]]) };
   runInNewContext(js,{exports, require: () => stubs});
@@ -233,6 +234,17 @@ test("failed transfers survive reload, partial rounds and a second failure while
   assert.equal(s.needsInventory(),false);
 });
 
+test("retry paths are resolved in quick rounds instead of forcing a full scan", () => {
+  const { s, warm } = harness();
+  warm();
+  s.retryTransfer("x.md");
+  assert.equal(s.requiresFullScan(), false);
+  assert.equal(s.begin("q", true, true, false), null);
+  assert.equal(s.dirty("q", "x.md"), true);
+  s.finish("q", true);
+  assert.equal(s.recovering("x.md"), false);
+});
+
 test("an interrupted download survives a hard stop, a finished download and a mirror do not", () => {
   const {s,plugin,store} = harness();
   plugin.fileDownloadSessions.set("temp", {path:"a.pdf"});
@@ -259,7 +271,7 @@ test("manual mode prevents retry, automatic attempts back off and stop without l
   plugin.settings.manualSyncEnabled=false;
   for(let i=0;i<6;i++){
     await idle();await idle();await idle();
-    assert.ok(calls.at(-1));
+    assert.equal(calls.at(-1), false);
     s.begin(String(i),false,true,false);
     s.finish(String(i),false);
   }
@@ -331,7 +343,7 @@ test("an exhausted attachment cannot starve probes, audits or a new note after r
   assert.ok(probes>=4);
   s.retryTransfer("fresh.md");
   await idle();
-  assert.deepEqual(calls,[false,true,true]);
+  assert.deepEqual(calls,[false,true,false]);
   assert.deepEqual([...s.pausedTransfers()],[]);
   assert.ok(s.recovering("stuck.pdf"));
 });

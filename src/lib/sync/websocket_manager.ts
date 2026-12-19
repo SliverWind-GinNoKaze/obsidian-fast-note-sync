@@ -1,7 +1,7 @@
 import { moment, Platform, normalizePath } from "obsidian";
 
 import { confirmUploadPrefix, failWindowDownload, handleFileChunkDownload, BINARY_PREFIX_FILE_SYNC, clearUploadQueue, receiveFileUploadSessionNotFound, resetFileDownloadSessions } from "./operator_file";
-import { dump, dumpError, addRandomParam, showSyncNotice, safeStringify, conflictDirectory, conflictScope, ensureConflictDirectory, conflictBackupStem } from "../utils/helpers";
+import { dump, dumpError, addRandomParam, showSyncNotice, safeStringify, conflictDirectory, conflictScope, ensureConflictDirectory, conflictBackupStem, isPathExcluded, isFolderSyncPathExcluded, configIsPathExcluded } from "../utils/helpers";
 import { enSendDTOToProtobuf, deReceivePacket } from "../../pb/protobuf_mapper";
 import { cancelSync, handleSync, receiveOperators, startupSync, startupFullSync, startupInventorySync, settleAllBatchSendSessionsOnClose } from "./operator";
 import { SyncLogManager } from "./sync_log_manager";
@@ -434,9 +434,17 @@ export class WebSocketManager {
       }
       return;
     }
-    // 记录接收到的消息
+    // 记录接收到的消息（先按当前排除规则过滤，避免服务器遗留数据刷屏）
     if (msgAction) {
-      SyncLogManager.getInstance().logReceivedMessage(msgAction, data, this.plugin.currentSyncType);
+      const messagePath = typeof data.data === "object" && data.data !== null
+        ? ((data.data as { path?: string; Path?: string }).path ?? (data.data as { Path?: string }).Path)
+        : undefined;
+      const normalized = typeof messagePath === "string" && messagePath !== "" ? messagePath.replace(/\\/g, "/") : "";
+      const excluded = normalized !== "" && (
+        /^(Setting|Config)/.test(msgAction) ? configIsPathExcluded(normalized, this.plugin) :
+        /^Folder/.test(msgAction) ? isFolderSyncPathExcluded(normalized, this.plugin) :
+        /^(Note|File)/.test(msgAction) ? isPathExcluded(normalized, this.plugin) : false);
+      if (!excluded) SyncLogManager.getInstance().logReceivedMessage(msgAction, data, this.plugin.currentSyncType);
     }
 
     if (msgAction === WSAction.ClientReceiveAuth) {

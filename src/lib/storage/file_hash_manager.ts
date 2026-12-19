@@ -122,7 +122,7 @@ export class FileHashManager {
       let timer: number | undefined;
       try {
         const listing = await Promise.race([app.vault.adapter.list(getPluginDir(this.plugin)),
-          new Promise<never>((_, reject) => { timer = window.setTimeout(reject, 350); })]);
+          new Promise<never>((_, reject) => { timer = window.setTimeout(reject, 3000); })]);
         for (const file of listing.files) {
           const n = /(?:^|\/)hash-part-(\d{1,2})\.json$/.exec(file);
           if (n && Number(n[1]) < 64) this.partIds.add(Number(n[1]));

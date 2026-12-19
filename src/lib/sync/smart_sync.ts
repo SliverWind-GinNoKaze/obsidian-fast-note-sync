@@ -321,12 +321,20 @@ export class SmartSync {
     }
   }
 
-  needsInventory() {
+  // 协议级全量条件（冷启动缺基准、服务端序号/epoch 变化）；普通失败重试只走快速轮次。
+  requiresFullScan() {
     this.ensureScope();
     const head = this.observed;
-    return [...this.enabledRetries().keys()].some(path => (this.budgets.get(path)?.attempts ?? 0) < 6) || !!(this.plugin.settings.changeSequence && this.inventory) ||
+    return !!(this.plugin.settings.changeSequence && this.inventory) ||
       !!(this.plugin.settings.changeSequence && head && this.applied &&
       (head.epoch !== this.applied.epoch || head.seq < this.applied.seq));
+  }
+
+  // 兼容语义：仍需核对时要求 inventory（含失败重试），供审计/跳过索引使用。
+  needsInventory() {
+    this.ensureScope();
+    return [...this.enabledRetries().keys()].some(path => (this.budgets.get(path)?.attempts ?? 0) < 6) ||
+      this.requiresFullScan();
   }
 
   begin(context: string, quick: boolean, completeScope: boolean, retry: boolean) {
@@ -335,7 +343,8 @@ export class SmartSync {
     if (this.round) this.invalidate(); // previous scan was cancelled or superseded
     const paths = p.settings.syncEnabled ? new Map(this.paths) : new Map<string, number>();
     const candidates: TFile[] = [];
-    let indexed = p.settings.syncEnabled && completeScope && quick && !this.needsInventory() && p.settings.smartSync && this.started && this.trusted && !retry &&
+    const retries = completeScope ? this.enabledRetries() : new Map<string, number>();
+    let indexed = p.settings.syncEnabled && completeScope && quick && !retries.size && !this.requiresFullScan() && p.settings.smartSync && this.started && this.trusted && !retry &&
       !p.settings.cloudPreviewEnabled && !p.syncState.conflictedPaths.size && !p.pendingNoteModifies.size && !p.pendingUploadHashes.size &&
       !p.pendingNoteDeleteAcks.size && !p.pendingFileDeleteAcks.size &&
       p.fileHashManager.isReady() && p.folderSnapshotManager.isReady();
@@ -347,7 +356,6 @@ export class SmartSync {
       }
     }
     this.trusted = false;
-    const retries = completeScope && !quick ? this.enabledRetries() : new Map<string, number>();
     if (retries.size) {
       for (const path of retries.keys()) {
         const budget = this.budgets.get(path);
@@ -359,7 +367,7 @@ export class SmartSync {
     }
     this.round = { retries,
       rewind: completeScope && p.settings.changeSequence ? this.rewind : undefined, context, scope: this.scope, paths, generation: this.generation, indexed,
-      head: p.settings.changeSequence && !(quick && this.needsInventory()) ? this.observed : undefined, completeScope };
+      head: p.settings.changeSequence && !(quick && this.requiresFullScan()) ? this.observed : undefined, completeScope };
     return indexed ? candidates : null;
   }
 
@@ -421,7 +429,7 @@ export class SmartSync {
     if (!head || (head.epoch === this.applied?.epoch && head.seq === this.applied.seq)) return false;
     if (pending.size && this.lastProbeRepair?.epoch === head.epoch && this.lastProbeRepair.seq === head.seq) return false;
     this.lastProbeRepair = head;
-    this.reconcile(this.needsInventory());
+    this.reconcile(this.requiresFullScan());
     return true;
   }
 
@@ -437,7 +445,7 @@ export class SmartSync {
         const budget = this.budgets.get(path);
         if (!budget || (budget.attempts < 6 && Date.now() >= budget.next)) {
           this.lastProbeRepair = this.observed;
-          this.reconcile(true);
+          this.reconcile(false);
           return;
         }
       }
