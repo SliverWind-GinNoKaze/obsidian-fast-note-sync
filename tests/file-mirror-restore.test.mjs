@@ -347,3 +347,88 @@ console.log("file-mirror-restore.test.mjs: all scenarios passed");
   assert.equal(m.getValidHash("old.md", 1, 2), null);
   assert.equal(ls.get("fns-hash-schema"), "2");
 }
+
+// A guarded shard clears its quarantine only after every known path has a sync base.
+{
+  const fnv = (data) => {
+    let h = 2166136261;
+    for (let i = 0; i < data.length; i++) h = Math.imul(h ^ data.charCodeAt(i), 16777619);
+    return (h >>> 0).toString(16);
+  };
+  const shardData = (id, revision, guarded, rows) => {
+    const payload = `${id}:${revision}:${guarded ? 1 : 0}:${JSON.stringify(rows)}`;
+    return `v2:${fnv(payload)}:${payload}`;
+  };
+  const ls = new Map(), disk = new Map();
+  const p = makeFakePlugin(ls, disk);
+  let m = new FileHashManager(p);
+  await m.initialize();
+  for (let i = 0; i < 1200; i++) m.setFileHash(i + ".md", "base", 1, 1);
+  m.flush();
+  await sleep(25);
+  m.setLocalHashCache("1.md", "cache", 2, 2);
+  m.flush();
+  await sleep(25);
+  const target = "1.md";
+  const id = m.bucket(target);
+  const key = "fns-hash-part-v1-" + id;
+  const mirrorKey = `.obsidian/plugins/fast-note-sync/hash-part-${id}.json`;
+  const raw = ls.get(key);
+  const header = /^v2:[0-9a-f]+:(\d+):(\d+):([01]):/.exec(raw);
+  assert.equal(Number(header[1]), id);
+  const revision = Number(header[2]);
+  const rows = JSON.parse(raw.slice(header[0].length));
+  const guardedRows = rows.map(row => row[0] === target ? [row[0], row[1], null] : row);
+  const guarded = shardData(id, revision, true, guardedRows);
+  ls.set(key, guarded);
+  disk.set(mirrorKey, guarded);
+
+  m = new FileHashManager(makeFakePlugin(ls, disk));
+  await m.initialize();
+  assert.ok(m.quarantined.has(id));
+  assert.equal(m.requiresVerification(target), true);
+  assert.equal(new RegExp(`^v2:[0-9a-f]+:${id}:${revision}:([01]):`).exec(ls.get(key))[1], "1");
+
+  m.setFileHash(target, "verified", 2, 2);
+  assert.equal(m.quarantined.has(id), false);
+  assert.equal(m.requiresVerification(target), false);
+  m.flush();
+  await sleep(25);
+  assert.equal(new RegExp(`^v2:[0-9a-f]+:${id}:(\\d+):([01]):`).exec(ls.get(key))[2], "0");
+  assert.equal(new RegExp(`^v2:[0-9a-f]+:${id}:\\d+:([01]):`).exec(disk.get(mirrorKey))[1], "0");
+}
+
+// Guarded shard whose paths all have sync bases is cleared during restore.
+{
+  const fnv = (data) => {
+    let h = 2166136261;
+    for (let i = 0; i < data.length; i++) h = Math.imul(h ^ data.charCodeAt(i), 16777619);
+    return (h >>> 0).toString(16);
+  };
+  const ls = new Map(), disk = new Map();
+  const p = makeFakePlugin(ls, disk);
+  let m = new FileHashManager(p);
+  await m.initialize();
+  for (let i = 0; i < 1200; i++) m.setFileHash(i + ".md", "base", 1, 1);
+  m.flush();
+  await sleep(25);
+  m.setLocalHashCache("1.md", "cache", 2, 2);
+  m.flush();
+  await sleep(25);
+  const id = m.bucket("1.md");
+  const key = "fns-hash-part-v1-" + id;
+  const mirrorKey = `.obsidian/plugins/fast-note-sync/hash-part-${id}.json`;
+  const raw = ls.get(key);
+  const header = /^v2:[0-9a-f]+:(\d+):(\d+):([01]):/.exec(raw);
+  const match = /^v2:[0-9a-f]+:\d+:(\d+):[01]:(.*)$/s.exec(raw);
+  const payload = `${id}:${match[1]}:1:${match[2]}`;
+  const guarded = `v2:${fnv(payload)}:${payload}`;
+  ls.set(key, guarded);
+  disk.set(mirrorKey, guarded);
+
+  m = new FileHashManager(makeFakePlugin(ls, disk));
+  await m.initialize();
+  assert.equal(m.quarantined.has(id), false);
+  assert.equal(new RegExp(`^v2:[0-9a-f]+:${id}:\\d+:([01]):`).exec(ls.get(key))[1], "0");
+  assert.equal(new RegExp(`^v2:[0-9a-f]+:${id}:\\d+:([01]):`).exec(disk.get(mirrorKey))[1], "0");
+}

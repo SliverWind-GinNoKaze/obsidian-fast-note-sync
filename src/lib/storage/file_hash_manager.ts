@@ -133,6 +133,21 @@ export class FileHashManager {
     }
     return mirror;
   }
+  /**
+   * Clear a quarantine once every known path in the bucket has a confirmed sync base.
+   * 当分片内所有已知路径都有同步基准后，清除残留隔离标记。
+   */
+  private resolveQuarantine(id: number): boolean {
+    if (!this.quarantined?.has(id) || !this.buckets) return false;
+    const paths = this.buckets[id];
+    if (!paths) return false;
+    for (const path of paths) {
+      if (!this.syncHashMap.has(path)) return false;
+    }
+    this.quarantined.delete(id);
+    this.changed.add(id);
+    return true;
+  }
   private async restoreBuckets() {
     const app = this.plugin.app;
     let indexed = false;
@@ -236,6 +251,13 @@ export class FileHashManager {
       // data. A transient read failure must not overwrite a healthy mirror.
     }
     if (!this.buckets && this.hashMap.size >= 1024) this.indexBuckets();
+    // A previously guarded shard whose paths are all verified no longer needs isolation.
+    let cleared = false;
+    for (const id of Array.from(this.quarantined)) {
+      if (damaged.includes(id)) continue;
+      if (this.resolveQuarantine(id)) cleared = true;
+    }
+    if (cleared) this.saveBuckets();
   }
   private saveBuckets() {
     if (!this.buckets) return;
@@ -556,6 +578,7 @@ export class FileHashManager {
     this.hashMap.set(path, { hash, mtime, size });
     this.syncHashMap.set(path, hash);
     this.touch(path);
+    this.resolveQuarantine(this.bucket(path));
     this.scheduleSave();
   }
 
@@ -593,20 +616,26 @@ export class FileHashManager {
     const deleted2 = this.syncHashMap.delete(path);
     if (deleted1 || deleted2) {
       this.touch(path);
+      this.resolveQuarantine(this.bucket(path));
       this.scheduleSave();
     }
   }
 
   removeFileHashes(paths: Iterable<string>): void {
     let changed = false;
+    const touched = new Set<number>();
     for (const path of paths) {
       const local = this.hashMap.delete(path);
       const remote = this.syncHashMap.delete(path);
       if (!local && !remote) continue;
       changed = true;
       this.touch(path);
+      touched.add(this.bucket(path));
     }
-    if (changed) this.scheduleSave();
+    if (changed) {
+      for (const id of touched) this.resolveQuarantine(id);
+      this.scheduleSave();
+    }
   }
 
   /**
