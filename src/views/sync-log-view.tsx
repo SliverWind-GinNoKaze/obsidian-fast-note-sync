@@ -7,7 +7,7 @@ const safeMoment = moment as unknown as (inp?: unknown) => { format(format: stri
 
 import { SyncLogManager, SyncLog, type LogFilterRequest } from "../lib/sync/sync_log_manager";
 import { MenuItemWithDom, MenuItemWithInternal } from "../lib/utils/types";
-import { logRows } from "../lib/ui/log_rows";
+import { groupAutomatic, LogGroup, logRows } from "../lib/ui/log_rows";
 import { $, logActionLabel } from "../i18n/lang";
 import { LucideIcon } from "./note-history/lucide-icon";
 import { NoteHistoryModal, SettingHistoryModal } from "./note-history/history-modal";
@@ -63,6 +63,7 @@ interface SyncSummaryStats {
     direction?: "push" | "pull";
     syncType?: string;
     hasChanges?: boolean;
+    failed?: number;
     foldersDeleted?: number;
     note?: { upload: number; modify: number; delete: number };
     file?: { upload: number; modify: number; delete: number };
@@ -297,6 +298,8 @@ const SyncSummaryCard = ({ log }: { log: SyncLog }) => {
 
     const timeStr = safeMoment(log.timestamp).format("HH:mm:ss");
     const isCancelled = log.status === 'cancelled';
+    const isFailed = log.status === "error" || !!stats.failed;
+    const failureText = stats.failed ? $("ui.log.failed_count", {count: String(stats.failed)}) : $("ui.status.failed");
     const titleText = isCancelled
         ? (syncType === 'full' 
             ? ($("ui.log.summary.title_cancelled_full") || "同步已取消 (全量)") 
@@ -306,19 +309,19 @@ const SyncSummaryCard = ({ log }: { log: SyncLog }) => {
             : ($("ui.log.summary.title_inc") || "同步完成 (增量)"));
 
     return (
-        <div data-log-id={log.id} className={`fns-sync-summary-card ${isCancelled ? 'is-cancelled-card' : ''} ${(!hasChanges || isCancelled) ? 'no-changes-card' : ''}`}>
+        <div data-log-id={log.id} className={`fns-sync-summary-card ${isFailed ? 'is-failed-card' : ''} ${isCancelled ? 'is-cancelled-card' : ''} ${(!hasChanges || isCancelled) ? 'no-changes-card' : ''}`}>
             <div className={`fns-summary-header ${(hasChanges && !isCancelled) ? 'has-border' : ''}`}>
                 <TimelineMarker log={log} />
                 <div className="fns-summary-title">
-                    <span>{stats.direction ? oneWayLabel(stats.direction, syncType === "incremental") + " · " + $(isCancelled ? "ui.status.cancelled" : "ui.status.completed") : titleText}</span>
-                    {!hasChanges && !isCancelled && (
+                    <span>{isFailed ? failureText : stats.direction ? oneWayLabel(stats.direction, syncType === "incremental") + " · " + $(isCancelled ? "ui.status.cancelled" : "ui.status.completed") : titleText}</span>
+                    {!hasChanges && !isCancelled && !isFailed && (
                         <span style={{ fontSize: '11px', color: 'var(--text-muted)', fontWeight: 'normal', marginLeft: '6px' }}>
                             ({$("ui.log.summary.no_changes") || "无内容变更"})
                         </span>
                     )}
                 </div>
                 <div className="fns-summary-meta">
-                    <span className="fns-summary-type-tag">{$(`ui.log.type_${log.type}`)}</span>
+                    <span className="fns-summary-type-tag">{isFailed ? $("ui.log.type_error") : $(`ui.log.type_${log.type}`)}</span>
                     <span>{timeStr}</span>
                 </div>
             </div>
@@ -406,10 +409,10 @@ interface SyncProgressPayload {
     phase: SyncProgressState['phase'];
 }
 
-const SyncProgressBanner = ({ plugin }: { plugin: FastSync }) => {
+const SyncProgressBanner = ({ plugin, online }: { plugin: FastSync; online: boolean }) => {
     const [progress, setProgress] = React.useState<SyncProgressState>({
         pct: plugin.progressTracker.getOverallPct(), detail: plugin.progressTracker.getDetailText(),
-        phase: plugin.progressTracker.getPhase(), visible: plugin.isSyncing
+        phase: plugin.progressTracker.getPhase(), visible: plugin.isSyncing && plugin.manualLogRound
     });
 
     React.useEffect(() => {
@@ -417,6 +420,10 @@ const SyncProgressBanner = ({ plugin }: { plugin: FastSync }) => {
 
         const handler = (data: SyncProgressPayload) => {
             if (hideTimer) window.clearTimeout(hideTimer);
+            if (!plugin.manualLogRound) {
+                setProgress(prev => prev.visible ? { ...prev, visible: false } : prev);
+                return;
+            }
             setProgress({ ...data, visible: data.phase !== "idle" || data.pct === 100 });
 
             if (data.pct === 100) {
@@ -437,7 +444,15 @@ const SyncProgressBanner = ({ plugin }: { plugin: FastSync }) => {
         };
     }, [plugin]);
 
-    if (!progress.visible) return null;
+    if (!progress.visible || !plugin.manualLogRound) {
+        if (!online) return null;
+        return (
+            <div className="fns-log-realtime" role="status">
+                <span aria-hidden="true" />
+                {$("ui.log.realtime_online")}
+            </div>
+        );
+    }
 
     const isComplete = progress.pct === 100;
     const direction = plugin.syncState.direction;
@@ -528,7 +543,9 @@ export const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
 
 
 
-    const [isConnected, setIsConnected] = React.useState<boolean>(plugin.websocket.isConnected());
+    const [isConnected, setIsConnected] = React.useState<boolean>(plugin.websocket.isConnected() && plugin.websocket.isAuth);
+    const autoEnabled = () => !plugin.settings.manualSyncEnabled && (plugin.settings.syncEnabled || plugin.settings.configSyncEnabled);
+    const [automatic, setAutomatic] = React.useState(autoEnabled);
     const [hasUpgrade, setHasUpgrade] = React.useState<boolean>(
         plugin.versionManager.hasNewVersion()
     );
@@ -602,6 +619,7 @@ export const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
     React.useEffect(() => {
         const handleSettingsChange = () => {
             setShowUpgradeBadge(plugin.settings.showUpgradeBadge);
+            setAutomatic(autoEnabled());
         };
         (plugin.app.workspace as unknown as { on: (name: string, cb: () => void) => void }).on('fns:settings-change', handleSettingsChange);
         return () => {
@@ -650,7 +668,7 @@ export const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
 
     React.useEffect(() => {
         const listener = (status: boolean) => {
-            setIsConnected(status);
+            setIsConnected(status && plugin.websocket.isAuth);
         };
 
         plugin.websocket.addStatusListener(listener);
@@ -669,7 +687,7 @@ export const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
     const developer = plugin.settings.developerLogOutput;
     const toggleDeveloper = () => { void plugin.setDeveloperLogOutput(!developer); };
     React.useEffect(() => { if (!developer) setTypeFilter("all"); }, [developer]);
-    const filteredLogs = React.useMemo(() => {
+    const matchingLogs = React.useMemo(() => {
         const list = logRows(logs, developer).filter(log => {
             const matchVault = !log.vault || log.vault === plugin.settings.vault;
             if (!matchVault) return false;
@@ -709,6 +727,10 @@ export const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
     const [query, setQuery] = React.useState("");
     const [target, setTarget] = React.useState<string>();
     const needle = query.trim().toLocaleLowerCase();
+    const filteredLogs = React.useMemo<LogGroup[]>(() =>
+        developer || onlyFailed || needle ? matchingLogs : groupAutomatic(matchingLogs),
+        [matchingLogs, developer, onlyFailed, needle]);
+    const [expanded, setExpanded] = React.useState<Record<string, number>>({});
     const matches = React.useMemo(() => {
         if (!needle) return [];
         const found: { id: string; index: number }[] = [];
@@ -1092,12 +1114,29 @@ export const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
                     </button>
                 ))}
             </div>
-            <SyncProgressBanner plugin={plugin} />
+            <SyncProgressBanner plugin={plugin} online={automatic && isConnected && plugin.websocket.isRegister} />
             <div className="fns-sync-log-list" ref={scrollRef}>
                 {paginatedLogs.length === 0 ? (
                     <div className="fns-sync-log-empty" role="status">{$("ui.log.empty")}</div>
                 ) : (
-                    paginatedLogs.map((log) => {
+                    paginatedLogs.map(function renderRow(log: LogGroup): React.ReactNode {
+                        if (log.entries) {
+                            const limit = expanded[log.id] ?? 0;
+                            const open = limit > 0;
+                            return <div className="fns-log-auto" key={log.id}>
+                                <button type="button" aria-expanded={open} onClick={() =>
+                                    setExpanded(prev => ({...prev, [log.id]: open ? 0 : pageSize}))}>
+                                    <LucideIcon icon={open ? "chevron-down" : "chevron-right"} size={16} />
+                                    <span>{$("ui.log.automatic", {count: String(log.entries.length)})}</span>
+                                    <time>{safeMoment(log.timestamp).format("HH:mm:ss")}</time>
+                                </button>
+                                {open && log.entries.slice(0, limit).map(renderRow)}
+                                {open && limit < log.entries.length && <button type="button" onClick={() =>
+                                    setExpanded(prev => ({...prev, [log.id]: limit + pageSize}))}>
+                                    {$("ui.log.more_entries")} · {limit}/{log.entries.length}
+                                </button>}
+                            </div>;
+                        }
                         // 如果是同步小结卡片，则就地以卡片形式渲染，使其随时间线滚动
                         // If it is a sync summary card, render it as a card in place so it rolls with timeline
                         if (log.category === 'summary') {

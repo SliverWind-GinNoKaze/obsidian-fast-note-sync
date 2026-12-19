@@ -1,4 +1,4 @@
-import { ItemView, WorkspaceLeaf, setIcon, Platform } from "obsidian";
+import { ItemView, WorkspaceLeaf, setIcon, Platform, type Events } from "obsidian";
 import type FastSync from "../main";
 import { $ } from "../i18n/lang";
 import { mountStatusControls, type SyncDisplay } from "../lib/ui/floating";
@@ -730,12 +730,15 @@ export function installDashboard(plugin: FastSync) {
     renderPopup: (el, close) => renderPanel(el, plugin, close),
     onOpen: () => { void plugin.healthManager?.refreshIfStale(); }
   });
-  const refresh = () => {
+  const refresh = (completed = false) => {
     const label = plugin.settings.floatingCustomActionEnabled
       ? floatingActionLabel(plugin.settings.floatingAction)
       : $("ui.tools.popup");
-    controls.update(display(plugin), plugin.settings.floatingStatus, label);
+    controls.update(display(plugin), plugin.settings.floatingStatus, label, completed);
   };
+  plugin.registerEvent((workspace as Events).on("fns:sync-progress", ({phase, pct}: {phase: string; pct: number}) => {
+    if (phase === "idle" && pct === 100) refresh(true);
+  }));
   plugin.register(() => controls.dispose());
   plugin.registerInterval(plugin.app.workspace.containerEl.win.setInterval(refresh, 600));
   refresh();

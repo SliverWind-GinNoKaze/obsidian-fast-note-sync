@@ -472,6 +472,7 @@ export const configIsPathExcluded = function (relativePath: string, plugin: Fast
     normalizedPath === `${pluginSelfDir}/temp-chunks` ||
     normalizedPath.startsWith(`${pluginSelfDir}/temp-chunks/`) ||
     normalizedPath === `${pluginSelfDir}/data.json` ||
+    normalizedPath.startsWith(`${pluginSelfDir}/data.json.bak`) ||
     normalizedPath === `${pluginSelfDir}/configHashMap.json` ||
     normalizedPath.startsWith(`${pluginSelfDir}/hash-part-`) ||
     normalizedPath === `${pluginSelfDir}/fileHashMap.json` ||
@@ -490,6 +491,10 @@ export const configIsPathExcluded = function (relativePath: string, plugin: Fast
       return false
     }
   }
+
+  const ext = normalizedPath.split("/").pop()?.match(/\.([^.]+)$/)?.[1]?.toLowerCase()
+  if (ext && plugin.settings.syncExcludeExtensions && parseRules(plugin.settings.syncExcludeExtensions)
+    .some(rule => rule.pattern.replace(/^\./, "").toLowerCase() === ext)) return true
 
   // 1. 检查内部排除集合 (支持左匹配) - 重要逻辑保留
   if (Array.from(CONFIG_EXCLUDE_SET).some((p) => isPathMatch(normalizedPath, p, false))) {

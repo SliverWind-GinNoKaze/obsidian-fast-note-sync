@@ -216,12 +216,14 @@ export function mountStatusControls(app: App, options: {
 
   const isTerminalTone = (tone: SyncDisplay["tone"]) => tone === "success" || tone === "warning" || tone === "error";
   const clearLogoTransitions = () => {
+    ball.removeClass("is-success-settled");
     if (logoTimer !== undefined) { win.clearTimeout(logoTimer); logoTimer = undefined; }
     if (logoRevealTimer !== undefined) { win.clearTimeout(logoRevealTimer); logoRevealTimer = undefined; }
     ballIcon.removeClass("is-logo-reveal");
   };
   const revealLogo = () => {
     logoTimer = undefined;
+    if (ball.dataset.tone === "success") ball.addClass("is-success-settled");
     setIcon(ballIcon, "fns-logo");
     ballIcon.removeClass("is-logo-reveal");
     ballIcon.addClass("is-logo-reveal");
@@ -243,7 +245,7 @@ export function mountStatusControls(app: App, options: {
 
   let rendered = "";
   return {
-    update(display: SyncDisplay, floating: boolean, floatingLabel: string) {
+    update(display: SyncDisplay, floating: boolean, floatingLabel: string, completed = false) {
       if (ball.hidden === floating) {
         ball.hidden = !floating;
         if (floating) place();
@@ -251,7 +253,10 @@ export function mountStatusControls(app: App, options: {
       }
       if (!popup.hidden) { refreshPopup(); positionPopup(); }
       const signature = display.icon + display.label + display.tone + floatingLabel;
-      if (signature !== rendered) {
+      // A short round can start and finish between two dashboard refreshes.
+      const replay = completed && display.tone === "success";
+      if (replay) logoTimerKey = "";
+      if (signature !== rendered || replay) {
         rendered = signature;
         applyStatusIcon(display);
         ballLabel.setText(display.label);

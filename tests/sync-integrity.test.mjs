@@ -172,3 +172,62 @@ test("a manual resolution is guarded and stays recoverable until the server ackn
   assert.equal(p.syncState.conflictedPaths.has(path),false);
   assert.equal(p.pendingNoteModifies.has(path),false);
 });
+
+test("configuration extensions respect case, whitelist and private backup exclusions",t=>{
+  const p=pluginFor(t);
+  p.settings.syncExcludeExtensions="jsonl";
+  assert.equal(helpers.configIsPathExcluded(".obsidian/plugins/sample/events.JSONL",p),true);
+  p.settings.syncExcludeWhitelist=".obsidian/plugins/sample/events.JSONL";
+  assert.equal(helpers.configIsPathExcluded(".obsidian/plugins/sample/events.JSONL",p),false);
+  assert.equal(helpers.configIsPathExcluded(helpers.getPluginDir(p)+"/data.json.bak-20261219",p),true);
+});
+
+test("305 replies survive protocol suppression and a later successful session",()=>{
+  const logs=load("sync/sync_log_manager").SyncLogManager.getInstance();
+  logs.logReceivedMessage("FileUploadCheck",{code:305,data:{sessionId:"same",path:"example.bin"}},"incremental");
+  logs.logReceivedMessage("FileUploadAck",{code:200,data:{sessionId:"same",path:"example.bin"}},"incremental");
+  logs.logReceivedMessage("SettingSyncPage",{code:200,message:"HTTP 305"},"incremental");
+  logs.logReceivedMessage("SettingSyncPage",{code:200},"incremental");
+  logs.addLog("info","ConfigScan","HTTP/1.1 305");
+  logs.addLog("info","ConfigScan","305 items");
+  const entries=logs.getLogs();
+  assert.equal(entries.filter(x=>x.status==="error").length,3);
+  assert.equal(entries.filter(x=>x.status==="success").length,2);
+  logs.dispose();
+});
+
+test("confirmed configuration survives restart, never a content or peer change", t => {
+  const p = pluginFor(t);
+  Object.assign(p.settings, {api:"https://example.test",apiToken:"test-secret"});
+  const {ConfigHashManager} = load("storage/config_hash_manager");
+  const path = ".obsidian/app.json";
+  let stored;
+  p.app.saveLocalStorage = (_, value) => { stored = value; };
+  const make = () => {
+    const m = Object.create(ConfigHashManager.prototype);
+    return Object.assign(m, {plugin:p, hashMap:new Map(), debouncedFlush:Object.assign(noop, {cancel:noop}),
+      mirror:{scheduleWrite:noop,flush:noop}});
+  };
+  const first = make();
+  first.setFileHash(path,"one",2,4);
+  assert.equal(first.wasConfirmed(path,"one"),false);
+  first.confirm(path,"one");
+  first.bulkSetFromScanned(new Map([[path,{hash:"one",mtime:3,size:4}]]));
+  assert.equal(stored.includes(p.settings.apiToken),false);
+  const next = make();
+  assert.equal(next.parseAndLoad(stored),true);
+  assert.equal(next.wasConfirmed(path,"one"),true);
+  for (const key of ["api","apiToken","vault"]) {
+    const old = p.settings[key];
+    p.settings[key] += "-new";
+    assert.equal(next.wasConfirmed(path,"one"),false);
+    p.settings[key] = old;
+  }
+  next.setFileHash(path,"two",4,4);
+  assert.equal(next.wasConfirmed(path,"two"),false);
+  next.confirm(path,"one");
+  assert.equal(next.wasConfirmed(path,"two"),false);
+  next.confirm(path,"two");
+  next.removeFileHash(path);
+  assert.equal(next.wasConfirmed(path,"two"),false);
+});

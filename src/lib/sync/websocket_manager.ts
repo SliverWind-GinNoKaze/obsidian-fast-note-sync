@@ -444,7 +444,7 @@ export class WebSocketManager {
         /^(Setting|Config)/.test(msgAction) ? configIsPathExcluded(normalized, this.plugin) :
         /^Folder/.test(msgAction) ? isFolderSyncPathExcluded(normalized, this.plugin) :
         /^(Note|File)/.test(msgAction) ? isPathExcluded(normalized, this.plugin) : false);
-      if (!excluded) SyncLogManager.getInstance().logReceivedMessage(msgAction, data, this.plugin.currentSyncType);
+      if (!excluded || data.code <= 0 || data.code >= 300) SyncLogManager.getInstance().logReceivedMessage(msgAction, data, this.plugin.currentSyncType);
     }
 
     if (msgAction === WSAction.ClientReceiveAuth) {
@@ -892,7 +892,7 @@ export class WebSocketManager {
     if (pendingType === "inventory") void startupInventorySync(this.plugin);
     else if (pendingType === "full") void startupFullSync(this.plugin);
     else if (pendingType === "quick" || !this.plugin.settings.manualSyncEnabled)
-      void startupSync(this.plugin);
+      void startupSync(this.plugin, pendingType === "quick");
   }
 
   private async handleConflictError(data: StructuredMessageData) {

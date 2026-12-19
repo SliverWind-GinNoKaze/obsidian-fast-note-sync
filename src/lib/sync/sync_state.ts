@@ -158,6 +158,7 @@ export class SyncState {
   get fileSyncTasks() { return this._fileSyncTasks; }
   set fileSyncTasks(v: SyncTaskStats) { this._fileSyncTasks = this.createStatsProxy("file", v); }
 
+  appliedConfig = {upload: 0, modify: 0, delete: 0};
   private _configSyncTasks = this.createStatsProxy("setting", { needUpload: 0, needModify: 0, needSyncMtime: 0, needDelete: 0, completed: 0, failed: 0 });
   get configSyncTasks() { return this._configSyncTasks; }
   set configSyncTasks(v: SyncTaskStats) { this._configSyncTasks = this.createStatsProxy("setting", v); }
@@ -268,6 +269,7 @@ export class SyncState {
     }
     this.noteSyncTasks = { needUpload: 0, needModify: 0, needSyncMtime: 0, needDelete: 0, completed: 0, failed: 0 };
     this.fileSyncTasks = { needUpload: 0, needModify: 0, needSyncMtime: 0, needDelete: 0, completed: 0, failed: 0 };
+    this.appliedConfig = {upload: 0, modify: 0, delete: 0};
     this.configSyncTasks = { needUpload: 0, needModify: 0, needSyncMtime: 0, needDelete: 0, completed: 0, failed: 0 };
     this.folderSyncTasks = { needUpload: 0, needModify: 0, needSyncMtime: 0, needDelete: 0, completed: 0, failed: 0 };
     this.lastStatusBarPercentage = 0;

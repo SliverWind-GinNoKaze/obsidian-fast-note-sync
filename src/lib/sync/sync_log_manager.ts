@@ -36,12 +36,17 @@ function formatErrorCodeMessage(code: number): string {
 }
 
 
+function failedHttp(message?: string) {
+    return /\bHTTP(?:\/\d(?:\.\d)?)?\s*[:：]?\s*(?:305|[45]\d\d)\b/i.test(message ?? "");
+}
+
 export type LogType = 'send' | 'receive' | 'info' | 'error';
 export type LogStatus = 'success' | 'error' | 'pending' | 'cancelled';
 
 export type LogCategory = 'note' | 'attachment' | 'config' | 'folder' | 'summary' | 'other';
 
 export interface SyncLog {
+    automatic?: boolean;
     id: string;
     timestamp: number;
     type: LogType;
@@ -210,6 +215,9 @@ export class SyncLogManager {
     }
 
     public addOrUpdateLog(log: Partial<SyncLog> & { id: string, action: string, type: LogType }, opts?: { skipPersist?: boolean; clientName?: string }) {
+        if (log.type === "error" || failedHttp(log.message)) {
+            log = {...log, status: "error"};
+        }
         const existingLog = this.logs.get(log.id);
         const category = this.getCategory(log.action);
         const own = log.type === "send" || log.type === "info" || /Ack$/.test(log.action) || log.action === "FileUpload";
@@ -260,6 +268,7 @@ export class SyncLogManager {
             const newLog: SyncLog = {
                 id: log.id,
                 timestamp: log.timestamp || Date.now(),
+                automatic: log.automatic ?? !(this.plugin?.isSyncing && this.plugin.manualLogRound),
                 type: log.type,
                 category,
                 action: log.action,
@@ -422,7 +431,11 @@ export class SyncLogManager {
             "FolderSyncPage", "NoteSyncPage", "FileSyncPage", "SettingSyncPage",
             "FolderSyncPageAck", "NoteSyncPageAck", "FileSyncPageAck", "SettingSyncPageAck"
         ];
-        if (excludedActions.includes(action)) {
+        const envelope = data as {code?:number;status?:boolean;message?:string} | null;
+        const code = envelope?.code;
+        const failed = envelope?.status === false || (code !== undefined && (code <= 0 || code >= 300)) ||
+            failedHttp(envelope?.message);
+        if (!failed && excludedActions.includes(action)) {
             return;
         }
 
@@ -449,22 +462,16 @@ export class SyncLogManager {
         // 提取 sessionId
         const sessionId = msgData.sessionId || msgData.data?.sessionId || msgData.data?.SessionID;
 
+        // Keep failures as separate history even if a later retry of the same session succeeds.
+        if (failed) {
+            const reason = code !== undefined && (code <= 0 || code >= 300) ? formatErrorCodeMessage(code) : "";
+            this.addLog("receive", logAction, [reason, msgData.message].filter(Boolean).join(" · "),
+                "error", logPath, logVault, {clientName});
+            return;
+        }
         if (sessionId) {
-            // 根据 code 判断状态（与 WebSocketManager 对齐：code <= 0 || code >= 300 视为错误）
-            const hasCode = msgData.code !== undefined;
-            const isError = hasCode && ((msgData.code as number) <= 0 || (msgData.code as number) >= 300);
-
-            let targetStatus: LogStatus = 'pending';
-            if (isError) {
-                targetStatus = 'error';
-            } else if (hasCode) {
-                // 对于分片传输类指令,即使有 code 也不立即标记为 success,因为后续还有传输过程
-                if (['FileUpload', 'FileDownload', 'ConfigUpload'].includes(action)) {
-                    targetStatus = 'pending';
-                } else {
-                    targetStatus = 'success';
-                }
-            }
+            const streaming = ["FileUpload", "FileDownload", "ConfigUpload"].includes(action);
+            const targetStatus: LogStatus = code === undefined || streaming ? "pending" : "success";
 
             // 高频数据流消息的成功路径跳过磁盘持久化；错误/pending 状态不受影响，仍照常持久化
             // Success path of high-frequency data-stream messages skips disk persistence;
@@ -477,16 +484,11 @@ export class SyncLogManager {
                 status: targetStatus,
                 path: logPath,
                 vault: logVault, clientName,
-                message: msgData.message || (isError && msgData.code !== undefined ? formatErrorCodeMessage(msgData.code) : undefined)
+                message: msgData.message
             }, { skipPersist });
         } else {
-            // 没有 sessionId 的消息
-            const hasCode = msgData.code !== undefined;
-            const isError = hasCode && ((msgData.code as number) <= 0 || (msgData.code as number) >= 300);
-            const status: LogStatus = isError ? 'error' : 'success';
-            const message = msgData.message || (isError && msgData.code !== undefined ? formatErrorCodeMessage(msgData.code) : undefined);
-            const skipPersist = !this.isUnlimitedLogs() && HIGH_FREQUENCY_RECEIVE_ACTIONS.has(action) && status === 'success';
-            this.addLog('receive', logAction, message, status, logPath, logVault, { skipPersist, clientName });
+            const skipPersist = !this.isUnlimitedLogs() && HIGH_FREQUENCY_RECEIVE_ACTIONS.has(action);
+            this.addLog("receive", logAction, msgData.message, "success", logPath, logVault, { skipPersist, clientName });
         }
     }
 

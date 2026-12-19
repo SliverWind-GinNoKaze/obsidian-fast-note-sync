@@ -18,3 +18,12 @@ assert.equal(logRows([{...ack,action:"NoteModifyAck"},{...start,action:"NoteModi
 assert.equal(logRows([{...ack,action:"NoteModifyAck"},{...start,action:"NoteModify",type:"receive"}],false).length,2);
 assert.equal(logRows([{...start,status:"pending",progress:45}],false)[0].progress,45);
 console.log("Log row checks passed");
+
+const {groupAutomatic} = await import("data:text/javascript;base64," + Buffer.from(outputFiles[0].contents).toString("base64"));
+const auto = {...start,automatic:true};
+const error = {...auto,id:"err",status:"error"};
+const manual = {...start,id:"manual",automatic:false};
+const rows = groupAutomatic([auto,error,{...auto,id:"b"},manual,{...auto,id:"c"}]);
+assert.deepEqual(rows.map(r=>r.entries?.length??r.id),[2,"err","manual",1]);
+assert.equal(logRows([{...start,action:"SettingSyncModify"}],false).length,0);
+assert.equal(logRows([{...error,action:"SettingSyncModify"}],false).length,1);

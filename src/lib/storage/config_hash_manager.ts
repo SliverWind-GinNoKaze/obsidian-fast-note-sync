@@ -1,6 +1,6 @@
 import { normalizePath } from "obsidian";
 
-import { hashContentAsync, dump, dumpError, configIsPathExcluded, getConfigSyncCustomDirs, showSyncNotice, hashFileAsync, debounce, LocalStateFileMirror } from "../utils/helpers";
+import { hashContent, hashContentAsync, dump, dumpError, configIsPathExcluded, getConfigSyncCustomDirs, showSyncNotice, hashFileAsync, debounce, LocalStateFileMirror } from "../utils/helpers";
 import { configAllPaths } from "../sync/operator_config";
 import type FastSync from "../../main";
 
@@ -12,6 +12,7 @@ interface HashCache {
     hash: string;
     mtime: number;
     size: number;
+    confirmedBy?: string;
 }
 
 /**
@@ -21,6 +22,34 @@ interface HashCache {
 export class ConfigHashManager {
     private plugin: FastSync;
     private hashMap: Map<string, HashCache> = new Map();
+    // Only peer-confirmed content can be omitted from an incremental request.
+    // A local inventory (including a cache rebuild) is not an acknowledgement.
+    private peerKey(): string {
+        const {api, apiToken, vault} = this.plugin.settings;
+        // Match the SmartSync scope without storing credentials in the file mirror.
+        return "v1:" + hashContent(JSON.stringify([api, apiToken, vault]));
+    }
+
+    confirm(path: string, hash: string): void {
+        const entry = this.hashMap.get(path);
+        if (!entry || entry.hash !== hash) return;
+        const peer = this.peerKey();
+        if (entry.confirmedBy === peer) return;
+        entry.confirmedBy = peer;
+        this.scheduleSave();
+    }
+
+    wasConfirmed(path: string, hash: string): boolean {
+        const entry = this.hashMap.get(path);
+        return entry?.hash === hash && entry.confirmedBy === this.peerKey();
+    }
+
+    private cacheHash(path: string, hash: string, mtime: number, size: number): void {
+        const previous = this.hashMap.get(path);
+        const confirmedBy = previous?.hash === hash ? previous.confirmedBy : undefined;
+        this.hashMap.set(path, {hash, mtime, size, confirmedBy});
+    }
+
     private storageKey: string;
     private isInitialized: boolean = false;
     // 脏标记 + 防抖落盘：高频单条写入（下载/Ack 路径）不再逐条同步整表 JSON.stringify，
@@ -229,7 +258,7 @@ export class ConfigHashManager {
      * 添加或更新单个配置的哈希
      */
     setFileHash(path: string, hash: string, mtime: number = 0, size: number = 0): void {
-        this.hashMap.set(path, { hash, mtime, size });
+        this.cacheHash(path, hash, mtime, size);
         this.scheduleSave();
     }
 
@@ -237,7 +266,7 @@ export class ConfigHashManager {
         let changed = false;
         for (const [path, hash] of entries) {
             const stat = await getStat?.(path);
-            this.hashMap.set(path, { hash, mtime: stat?.mtime || 0, size: stat?.size || 0 });
+            this.cacheHash(path, hash, stat?.mtime || 0, stat?.size || 0);
             changed = true;
         }
         if (changed) this.saveToStorage();
@@ -252,7 +281,7 @@ export class ConfigHashManager {
         for (const [path, cache] of scanned) {
             const existing = this.hashMap.get(path);
             if (!existing || existing.mtime <= cache.mtime) {
-                this.hashMap.set(path, { hash: cache.hash, mtime: cache.mtime, size: cache.size });
+                this.cacheHash(path, cache.hash, cache.mtime, cache.size);
                 changed = true;
             }
         }
@@ -348,7 +377,8 @@ export class ConfigHashManager {
                         dump("ConfigHashManager: 哈希表条目格式非法", path);
                         return false;
                     }
-                    migratedMap.set(path, { hash: entry.hash, mtime: entry.mtime, size: entry.size });
+                    migratedMap.set(path, { hash: entry.hash, mtime: entry.mtime, size: entry.size,
+                        confirmedBy: typeof entry.confirmedBy === "string" ? entry.confirmedBy : undefined });
                 } else {
                     dump("ConfigHashManager: 哈希表条目值类型非法", path);
                     return false;

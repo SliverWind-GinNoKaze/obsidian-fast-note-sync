@@ -90,9 +90,10 @@ export default class FastSync extends Plugin {
 
   // ─── Aggregated state objects (replaces 30+ scattered fields) ────────────────
   /** 同步会话运行时状态 / Sync-session runtime state */
+  manualLogRound = false
   readonly syncState = new SyncState()
   readonly smartSync = new SmartSync(this, full => {
-    void handleSync(this, !full && this.localStorageManager.getMetadata("isInitSync") === true)
+    void handleSync(this, !full && this.localStorageManager.getMetadata("isInitSync") === true, "auto", undefined, false, false)
   })
 
   // ─── Sync page state tracking ───────────────────────────────────────────────

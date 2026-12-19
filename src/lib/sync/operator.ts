@@ -67,8 +67,8 @@ function canSendDeletions(plugin: FastSync): boolean {
 }
 
 // Quick sync uses the same baseline as automatic sync. The first run builds it.
-export const startupSync = (plugin: FastSync) =>
-  handleSync(plugin, plugin.localStorageManager.getMetadata("isInitSync") === true);
+export const startupSync = (plugin: FastSync, manual = true) =>
+  handleSync(plugin, plugin.localStorageManager.getMetadata("isInitSync") === true, "auto", undefined, false, manual);
 export const startupInventorySync = (plugin: FastSync) => handleSync(plugin, false);
 export const startupFullSync = (plugin: FastSync) => handleSync(plugin, false, "auto", undefined, true);
 
@@ -224,11 +224,8 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
       modify: plugin.fileSyncTasks.needModify + plugin.fileSyncTasks.needSyncMtime,
       delete: plugin.fileSyncTasks.needDelete
     };
-    const configStats = {
-      upload: plugin.configSyncTasks.needUpload,
-      modify: plugin.configSyncTasks.needModify + plugin.configSyncTasks.needSyncMtime,
-      delete: plugin.configSyncTasks.needDelete
-    };
+    // Protocol totals include ignored paths, metadata-only replies and echoes.
+    const configStats = {...plugin.syncState.appliedConfig};
 
     let foldersDeleted = 0;
     if (direction) {
@@ -722,11 +719,12 @@ function scanRecovery(plugin: FastSync, context: string, mirror: boolean) {
 }
 
 /** 启动全量/增量同步 */
-export const handleSync = async function (plugin: FastSync, isLoadLastTime: boolean = true, syncMode: SyncMode = "auto", direction?: "pull" | "push", deepScan = false) {
+export const handleSync = async function (plugin: FastSync, isLoadLastTime: boolean = true, syncMode: SyncMode = "auto", direction?: "pull" | "push", deepScan = false, manual = true) {
   if ((!direction && plugin.websocket?.oneWayPending) || plugin.isSyncing) {
     dump("Sync already in progress, skipping");
     return;
   }
+  plugin.manualLogRound = manual;
   plugin.isSyncing = true;
 
   // Directional deltas compare live inventories, never the two-way sync watermark.
@@ -1256,12 +1254,45 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
       if (trackedProcessed > 0) plugin.progressTracker.recordSearchProgress('tracked', trackedProcessed);
     }
 
+    let fileTime = 0, noteTime = 0, configTime = 0, folderTime = 0;
+    if (isLoadLastTime) {
+      fileTime = Number(plugin.localStorageManager.getMetadata("lastFileSyncTime"));
+      fileTime = plugin.smartSync?.cursor(context, "file", fileTime) ?? fileTime;
+      noteTime = Number(plugin.localStorageManager.getMetadata("lastNoteSyncTime"));
+      noteTime = plugin.smartSync?.cursor(context, "note", noteTime) ?? noteTime;
+      configTime = Number(plugin.localStorageManager.getMetadata("lastConfigSyncTime"));
+      configTime = plugin.smartSync?.cursor(context, "setting", configTime) ?? configTime;
+      folderTime = Number(plugin.localStorageManager.getMetadata("lastFolderSyncTime"));
+      folderTime = plugin.smartSync?.cursor(context, "folder", folderTime) ?? folderTime;
+    }
+
+    // Dispatch the completed vault inventory without waiting for slow settings.
+    // Keep one context and one completion barrier. Mirrors need the full plan.
+    const omitConfirmedConfig = (path: string, hash: string) =>
+      configTime > 0 && configTime === Number(plugin.localStorageManager.getMetadata("lastConfigSyncTime"))
+      && !deepScan && !recovery.retry(path) && !plugin.smartSync?.recovering(path)
+      && !plugin.pendingConfigModifies.has(path) && !plugin.pendingConfigDeleteAcks.has(path)
+      && plugin.configHashManager.wasConfirmed?.(path, hash);
+    let vaultSend: Promise<{error: unknown} | undefined> | undefined;
+    if (!direction && syncNotesActive && syncConfigsActive && syncMode === "auto") {
+      if (plugin.syncState.activeSyncContext !== context || isPluginUnloading) return;
+      plugin.isSyncRequesting = true;
+      for (const item of files) plugin.syncState.declaredFileSnapshots.set(item.path,
+        { contentHash: item.contentHash, size: item.size, mtime: item.mtime });
+      vaultSend = handleRequestSend(plugin, "note",
+        {context, lastTime: noteTime, notes, delNotes, missingNotes},
+        {context, lastTime: fileTime, files, delFiles, missingFiles},
+        {context, lastTime: configTime, configs: [], delConfigs: [], missingConfigs: []},
+        {context, lastTime: folderTime, folders, delFolders, missingFolders})
+        .then(() => undefined, error => ({error}));
+    }
     const scanResult = await configScan;
     if (plugin.syncState.activeSyncContext !== context || isPluginUnloading) return;
     if (scanResult) {
       const e = scanResult.error;
       // P0-2: 配置目录扫描异常仅隔离失败配置同步（跳过 delConfigs/missingConfigs/SettingSync），不中断笔记/附件/文件夹同步
       configScanFailed = true;
+      plugin.smartSync?.retryTransfer(plugin.app.vault.configDir, true);
       dumpError("[FastSync] Config scan failed, isolating failure to config sync only:", e);
       SyncLogManager.getInstance().addLog('info', 'ConfigScan', e instanceof Error ? e.message : String(e), 'error');
       plugin.configSyncTasks.failed++;
@@ -1320,10 +1351,11 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
         let contentHash = deepScan || plugin.smartSync?.configDirty(context, path) || plugin.smartSync?.recovering(path) || recovery.retry(path) ? null : plugin.configHashManager.getValidHash(path, stat.mtime, stat.size);
         if (contentHash === null) {
           try {
-            contentHash = await hashFileAsync(plugin.app, path);
+            contentHash = await configRead(path, () => hashFileAsync(plugin.app, path), 30000);
             if (plugin.syncState.activeSyncContext !== context || isPluginUnloading) return;
             plugin.scannedConfigHashes.set(path, { hash: contentHash, mtime: stat.mtime, size: stat.size });
           } catch (e) {
+            plugin.smartSync?.retryTransfer(path, true);
             recovery.miss("config", path, e);
             continue;
           }
@@ -1331,6 +1363,9 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
           dump(`[HashConfig] [Cache] path=${path} size=${formatFileSize(stat.size)} hash=${contentHash}`);
         }
 
+        // The service requests uploads for advertised paths outside its delta.
+        // Omit only confirmed replays. Preserve retries, rewinds and full scans.
+        if (omitConfirmedConfig(path, contentHash)) continue;
         configs.push({
           path: path,
           pathHash: hashContent(path),
@@ -1340,6 +1375,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
           size: stat.size
         });
       } catch (e) {
+        plugin.smartSync?.retryTransfer(path, true);
         recovery.miss("config", path, e);
         dump(`Error processing config file ${path}:`, e);
       }
@@ -1363,6 +1399,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
       : [];
     for (const sc of storageConfigs) {
       if (configIsPathExcluded(sc.path, plugin)) continue;
+      if (omitConfirmedConfig(sc.path, sc.contentHash)) continue;
       configs.push(sc);
     }
 
@@ -1420,18 +1457,6 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
       }
     }
 
-    let fileTime = 0, noteTime = 0, configTime = 0, folderTime = 0;
-    if (isLoadLastTime) {
-      fileTime = Number(plugin.localStorageManager.getMetadata("lastFileSyncTime"));
-      fileTime = plugin.smartSync?.cursor(context, "file", fileTime) ?? fileTime;
-      noteTime = Number(plugin.localStorageManager.getMetadata("lastNoteSyncTime"));
-      noteTime = plugin.smartSync?.cursor(context, "note", noteTime) ?? noteTime;
-      configTime = Number(plugin.localStorageManager.getMetadata("lastConfigSyncTime"));
-      configTime = plugin.smartSync?.cursor(context, "setting", configTime) ?? configTime;
-      folderTime = Number(plugin.localStorageManager.getMetadata("lastFolderSyncTime"));
-      folderTime = plugin.smartSync?.cursor(context, "folder", folderTime) ?? folderTime;
-    }
-
     // 分批发送方案替代原截断方案：不再对 sync 数组截断，所有数据通过 sendInBatches 分批发送
     // Replaced truncation with batch-send: arrays are no longer capped; sendInBatches handles chunking
     dump(`[Sync] Arrays ready: notes=${notes.length}, files=${files.length}, folders=${folders.length}, configs=${configs.length}`);
@@ -1457,7 +1482,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
       : plugin.syncState.mirror?.allowed.has(item.path);
     const noteData: NoteSyncData = { lastTime: noteTime, notes: direction ? notes.filter(included) : notes, delNotes, missingNotes };
     const fileData: FileSyncData = { lastTime: fileTime, files: direction ? files.filter(included) : files, delFiles, missingFiles };
-    for (const item of fileData.files) {
+    if (!vaultSend) for (const item of fileData.files) {
       plugin.syncState.declaredFileSnapshots.set(item.path, { contentHash: item.contentHash, size: item.size, mtime: item.mtime });
     }
     const configData: ConfigSyncData = { lastTime: configTime, configs, delConfigs, missingConfigs };
@@ -1492,7 +1517,11 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     plugin.isSyncRequesting = true;
 
     try {
-      await handleRequestSend(plugin, syncMode, noteData, fileData, configData, folderData, configScanFailed);
+      const [, vaultResult] = await Promise.all([
+        handleRequestSend(plugin, vaultSend ? "config" : syncMode, noteData, fileData, configData, folderData, configScanFailed),
+        vaultSend
+      ]);
+      if (vaultResult) throw vaultResult.error;
     } finally {
       if (plugin.syncState.activeSyncContext === context) plugin.isSyncRequesting = false;
     }

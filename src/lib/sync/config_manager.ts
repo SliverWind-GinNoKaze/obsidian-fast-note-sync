@@ -147,6 +147,7 @@ export class ConfigManager {
           } catch (error) {
             dumpError("ConfigManager: Failed to process configuration change", path, error);
             // 本轮标记失败并保留待下次触发重试，同时继续处理队列中的其他及并发新到达的路径
+            this.plugin.smartSync?.retryTransfer(path, true);
             failedThisPass.add(path);
             this.pendingChanges.set(path, eventEnter);
           }

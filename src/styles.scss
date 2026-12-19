@@ -769,6 +769,22 @@
 }
 
 // Keep progress visible above the scrolling timeline.
+.fns-log-realtime {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px 8px;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+
+  > span {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--text-success, var(--color-green));
+  }
+}
+
 .fns-mobile-progress-banner {
   padding: 8px 12px 6px;
   border-top: 1px solid var(--background-modifier-border);
@@ -2429,6 +2445,7 @@
       padding: 4px 8px;
     }
 
+    &.is-failed-card,
     &.is-cancelled-card {
       .fns-summary-header {
         .fns-summary-title {
@@ -2459,6 +2476,8 @@
 
       .fns-summary-meta {
         display: flex;
+        white-space: nowrap;
+        flex-shrink: 0;
         align-items: center;
         gap: 8px;
         font-size: 11px;
@@ -6063,7 +6082,18 @@ button.fns-floating-status.is-idle:active { opacity: 1; }
 
 @keyframes fns-ball-spin { to { transform: rotate(1turn); } }
 button.fns-floating-status[data-tone="active"] { --fns-ball-tone: var(--color-blue, #2786cf); }
-button.fns-floating-status[data-tone="success"] { --fns-ball-tone: var(--color-green, #25885f); }
+button.fns-floating-status[data-tone="success"] {
+  --fns-ball-tone: var(--color-green, #25885f);
+  background: linear-gradient(180deg, rgb(255 255 255 / 14%), transparent 58%, rgb(0 0 0 / 14%)) var(--fns-ball-tone);
+
+  &.is-success-settled {
+    --fns-ball-tone: var(--interactive-accent);
+
+    @media (prefers-reduced-motion: no-preference) {
+      transition: background-color 360ms ease, border-color 360ms ease, box-shadow 160ms ease, opacity 160ms ease;
+    }
+  }
+}
 button.fns-floating-status[data-tone="warning"] { --fns-ball-tone: var(--color-orange, #b47720); }
 button.fns-floating-status[data-tone="error"] { --fns-ball-tone: var(--color-red, #ce444e); }
 
@@ -7451,4 +7481,19 @@ button.fns-tool-row-action:hover {
   padding-top: 10px;
   border-top: 1px solid var(--background-modifier-border);
   .setting-item { padding: 0; }
+}
+
+.fns-sync-log-list .fns-log-auto > button {
+  display: flex;
+  width: 100%;
+  gap: var(--size-4-2);
+  align-items: center;
+  justify-content: flex-start;
+  min-height: 40px;
+  background: var(--background-secondary);
+  color: var(--text-normal);
+  border: 1px solid var(--background-modifier-border);
+  box-shadow: none;
+  time { margin-inline-start: auto; color: var(--text-muted); font-size: var(--font-ui-smaller); }
+  &:hover { background: var(--background-modifier-hover); }
 }

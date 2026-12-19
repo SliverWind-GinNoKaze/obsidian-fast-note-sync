@@ -89,12 +89,14 @@ for (const [name, hash, content, pending, expected] of [
   ["identical replay", "h", "same", false, 0],
   ["real change", "new", "changed", false, 1],
   ["matching hash alone is insufficient", "h", "other", false, 1],
+  ["matching hash cannot discard a pending edit with different bytes", "h", "other", true, 0],
   ["unconfirmed local edit", "new", "changed", true, 0]
 ]) test(name, async () => {
   let writes = 0, reloads = 0, completed = 0;
+  const receipts = [];
   const noop = () => {};
   const receive = handler("operator_config", "type ConfigQueue =", "export const receiveConfigUpload =", "receiveConfigSyncModify", {
-    normalizePath: String, isPathInConfigSyncDirs: () => true, configIsPathExcluded: () => false,
+    normalizePath: String, configRead: (_path, read) => read(), configShouldSyncFile: () => true, isPathInConfigSyncDirs: () => true, configIsPathExcluded: () => false, isInWhitelist: () => false,
     hashFileAsync: async () => "h", dump: noop, dumpError: noop, isSyncRulesFilePath: () => false,
     configReload: () => reloads++, showSyncNotice: noop, $: String,
     SyncLogManager: { getInstance: () => ({ addLog: noop }) }
@@ -104,13 +106,15 @@ for (const [name, hash, content, pending, expected] of [
     settings: { configSyncEnabled: true }, ignoredConfigFiles: new Set(),
     addIgnoredConfigFile: noop, removeIgnoredConfigFile: noop, recordSyncCompleted: () => completed++,
     localStorageManager: { syncPathPrefix: "virtual/", savePending: noop },
+    websocket: { confirmApplied: value => receipts.push(value) },
     pendingConfigModifies: new Map(pending ? [[path, "unsent"]] : []), pendingConfigDeleteAcks: new Set(),
     configHashManager: { getPathHash: () => "h", isReady: () => true, setFileHash: noop },
     lastSyncMtime: new Map(), configSyncTasks: { failed: 0 },
-    app: { vault: { adapter: { exists: async () => true, stat: async () => ({ mtime: 5, size: 4 }),
+    app: { vault: { configDir: ".obsidian", adapter: { exists: async () => true, stat: async () => ({ mtime: 5, size: 4 }),
       read: async () => "same", write: async () => writes++ } } }
   };
-  await receive({ path, contentHash: hash, content, mtime: 5 }, plugin);
+  await receive({ path, contentHash: hash, content, mtime: 8, receipt: "ok" }, plugin);
+  assert.deepEqual(receipts, pending ? [] : ["ok"]);
   assert.equal(writes, expected);
   assert.equal(reloads, expected);
   assert.equal(completed, 1);
@@ -156,7 +160,7 @@ const stubs = {
   dump: noop,
   normalizePath: (x) => x,
   isPathInConfigSyncDirs: () => true,
-  configIsPathExcluded: () => false,
+  configIsPathExcluded: () => false, isInWhitelist: () => false,
   isSyncRulesFilePath: () => false,
   checkAndNotifyCaseConflict: () => false,
   hashFileAsync: (app, path) => app.vault.adapter.read(path),
@@ -305,4 +309,68 @@ test("queued changes never cross vault or socket boundaries", async () => {
   await run(1, 2, "Modify", 0, (p) => {
     p.websocket.ws = { readyState: 1 };
   });
+});
+
+test("slow configuration reads retry once and keep the first usable result", async () => {
+  const api = {};
+  runInNewContext(js, {exports:api,window:{setTimeout,clearTimeout},require:()=>stubs});
+  let attempts = 0, late;
+  const result = await api.configRead("dir", () => ++attempts === 1
+    ? new Promise(resolve=>late=resolve) : Promise.resolve("recovered"), 150);
+  assert.equal(result,"recovered");
+  late("obsolete");
+  assert.equal(attempts,2);
+  attempts=0;
+  await assert.rejects(api.configRead("stuck",()=>{attempts++;return new Promise(()=>{});},90),/保留远端文件.*stuck/);
+  assert.equal(attempts,2);
+});
+
+test("settings upload slots cannot block incoming metadata acknowledgements",async()=>{
+  const p={settings:{configSyncEnabled:true},localStorageManager:{syncPathPrefix:"local/"},
+    app:{vault:{configDir:".obsidian",adapter:{exists:async()=>false}}},
+    ignoredConfigFiles:new Set(),addIgnoredConfigFile:noop,removeIgnoredConfigFile:noop,
+    recordSyncCompleted:noop,concurrencyLimiter:{releaseSlot:noop},
+    syncState:{pendingConfigPushPaths:new Set(),pendingConfigPushPageIndex:new Map()}};
+  const api={};
+  runInNewContext(js,{exports:api,window:{setTimeout,clearTimeout},require:()=>stubs});
+  const blocked=[];
+  p.app.vault.adapter.exists=async path=>path.endsWith("m.json")?false:new Promise(resolve=>blocked.push(resolve));
+  p.configSyncTasks={failed:0};
+  const sends=Array.from({length:5},(_,i)=>api.receiveConfigUpload({path:".obsidian/"+i+".json"},p));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(blocked.length,4);
+  await api.receiveConfigSyncMtime({path:".obsidian/m.json"},p);
+  blocked.splice(0).forEach(fn=>fn(false));
+  await new Promise(resolve=>setImmediate(resolve));
+  blocked.splice(0).forEach(fn=>fn(false));
+  await Promise.all(sends);
+});
+
+test("a queued configuration delete rechecks exclusions and the target before sending", async () => {
+  for (const change of ["exclude", "vault", "readonly"]) {
+    const api = {};
+    let excluded = false, released = 0, sent = 0;
+    runInNewContext(js, {exports: api, window: {setTimeout,clearTimeout}, require: () => ({
+      ...stubs, configIsPathExcluded: () => excluded, hashContent: String
+    })});
+    const p = {
+      settings: {configSyncEnabled: true, vault: "old"},
+      localStorageManager: {syncPathPrefix: "local/"},
+      app: {vault: {configDir: ".obsidian"}},
+      websocket: {SendMessage: async () => {sent++;return true;}},
+      lastSyncPathDeleted: new Set(), addIgnoredConfigFile: noop, removeIgnoredConfigFile: noop,
+      concurrencyLimiter: {
+        waitForSlot: async () => {
+          if (change === "exclude") excluded = true;
+          if (change === "vault") p.settings.vault = "new";
+          if (change === "readonly") p.settings.readonlySyncEnabled = true;
+          return true;
+        },
+        releaseSlot: () => released++
+      }
+    };
+    await api.configDelete(".obsidian/test.json", p);
+    assert.equal(sent, 0);
+    assert.equal(released, 1);
+  }
 });
