@@ -1,11 +1,11 @@
 [简体中文](https://github.com/lmce72/obsidian-fast-note-sync/blob/master/docs/README.zh-CN.md) / [English](https://github.com/lmce72/obsidian-fast-note-sync/blob/master/README.md) / [日本語](https://github.com/lmce72/obsidian-fast-note-sync/blob/master/docs/README.ja.md) / [한국어](https://github.com/lmce72/obsidian-fast-note-sync/blob/master/docs/README.ko.md) / [繁體中文](https://github.com/lmce72/obsidian-fast-note-sync/blob/master/docs/README.zh-TW.md)
-
 If you have any questions, please create a new [issue](https://github.com/lmce72/obsidian-fast-note-sync/issues/new), or join the Telegram group for help: [https://t.me/obsidian_users](https://t.me/obsidian_users)
 
-Use Current Service:[Click here](https://github.com/lmce72/fast-note-sync-service)
-
+> YOU MUST USE CURRENT:[Click here](https://github.com/lmce72/fast-note-sync-service)
 > ⚠️ I need to explain that the plugin I've published in Obsidian Community is edited by my coding agent, which is in order to be convenient for installing the plugin online. This version adds one-way upload/download functionality, configuration file rollback, UI interactions (floating ball, log search, version rollback within logs, deletion, illegal filename correction, etc.), and optimizations to the interface's aesthetics. So you also need to use the fast-note-sync-service that I've modified. I haven't found any issues with this plugin in my own use. If you encounter problems, please report them as issues. If you don't trust LLM programming capabilities, I don't recommend putting yourself through the frustration. I stand by my own user experience.
-> LLM Agent Contributor: Gemini 4 Neon & GPT 6.3 Astra (Final Check for plugin version 3.0.255 and service version 3.7.255) & Deepseek-Flash (UI/UX Improvement with my prompts step by step) 
+> LLM Agent Contributor: Gemini 4 Neon & GPT 6.3 Astra (Final Check for plugin version 3.0.255 and service version 3.7.255) & Deepseek-Flash (UI/UX Improvement with my prompts step by step)
+
+> The recent release I've published works stable. We are trying to improve original mechanism to make the sync become more seamless and fast.
 
 <h1 align="center">Fast Note Sync For Obsidian</h1>
 
