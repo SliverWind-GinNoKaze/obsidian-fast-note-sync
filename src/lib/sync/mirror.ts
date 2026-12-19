@@ -31,10 +31,15 @@ function local(p: FastSync): Snapshot {
   return result;
 }
 
-async function remote(p: FastSync, excluded = new Set<string>()): Promise<Snapshot> {
+async function remote(p: FastSync, excluded = new Set<string>(), allowNewVault = false): Promise<Snapshot> {
   const rows = await Promise.all((["note","file","folder"] as const).map(kind => p.api.mirrorInventory(kind)));
   const result: Snapshot = new Map();
+  if (allowNewVault && rows.every(row => row === null)) return result;
+  for (const row of rows) {
+    if (row === null) throw Error("Missing or inconsistent remote vault inventory");
+  }
   for (const item of rows.flat()) {
+    if (!item) throw Error("Invalid mirror inventory");
     if (!inScope(p, item)) { excluded.add(item.path); continue; }
     if (result.has(item.path)) throw Error("Duplicate mirror path: " + item.path);
     result.set(item.path, item);
@@ -65,7 +70,7 @@ export async function prepareMirror(p: FastSync, ctx: string, direction: "push"|
         api !== p.runApi || token !== p.settings.apiToken || (push && p.settings.readonlySyncEnabled)) throw Error("Mirror cancelled");
   }
   const excluded = new Set<string>();
-  const left = local(p), right = await remote(p, excluded);
+  const left = local(p), right = await remote(p, excluded, push && left.size > 0);
   for (const path of left.keys()) {
     if (excluded.has(path)) throw Error("Remote path outside sync scope: " + path);
   }

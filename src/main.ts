@@ -1,4 +1,4 @@
-import { SyncGuide, defaultExclusions } from "./views/sync-guide";
+import { SyncGuide, defaultExclusions, tr } from "./views/sync-guide";
 import { Plugin, Platform, addIcon, normalizePath } from "obsidian";
 
 import { dump, dumpError, checkAndNotifyCaseConflict, setLogEnabled, isPathOrSubPathMatch, clearRegexCache, parseRules, stringifyRules, getPluginDir, getSyncRulesFilePath, showSyncNotice, loadApiToken, saveApiToken, loadApiUrl, saveApiUrl, loadVault, saveVault, loadAutoRedirect, saveAutoRedirect, loadWsPreProbe, saveWsPreProbe, obfuscateToken } from "./lib/utils/helpers";
@@ -409,6 +409,19 @@ export default class FastSync extends Plugin {
     targetBody.setCssProps({ "--fns-toast-top": `${this.settings.mobileToastTop}px` })
   }
 
+  // Only a connection already present in this Obsidian profile is trusted.
+  // A data.json copied by another sync tool is a hint, never a login.
+  importedConnection?: { api: string; vault: string };
+  private waitingForDevice = false;
+
+  // A shared rules file must not opt a new device into automatic sync.
+  setSetupHold(enabled: boolean) {
+    this.app.saveLocalStorage("fns-local-setup-hold", enabled ? "manual" : null);
+  }
+  private get setupHold() {
+    return this.app.loadLocalStorage("fns-local-setup-hold") === "manual";
+  }
+
   async onload() {
     this.isUnloaded = false;
     (window as Window & {
@@ -451,6 +464,48 @@ export default class FastSync extends Plugin {
 
     await this.loadSettings()
 
+    if (this.importedConnection) {
+      this.waitingForDevice = true;
+      let current: SyncGuide | undefined;
+      const verify = () => {
+        if (this.isUnloaded || !this.waitingForDevice) return;
+        current?.close();
+        current = new SyncGuide(this);
+        current.open();
+      };
+      this.register(() => current?.close());
+      this.addCommand({id:"verify-local-device", name:tr("验证此设备","Verify this device"),
+        checkCallback: checking => {
+          if (!this.waitingForDevice) return false;
+          if (!checking) verify();
+          return true;
+        }});
+      this.app.workspace.onLayoutReady(verify);
+      return;
+    }
+    this.startLocalServices();
+  }
+
+  async matchesImportedToken(token: string) {
+    const data = await this.loadData() as LegacySettings | null;
+    return !!data?.apiToken && (data.apiToken === token || data.apiToken === obfuscateToken(this.app, token));
+  }
+
+  async acceptDevice() {
+    if (this.isUnloaded) return;
+    if (!this.waitingForDevice) {
+      await this.saveAndReloadServices("api");
+      this.importedConnection = undefined;
+      return;
+    }
+    await this.saveSettings();
+    if (this.isUnloaded) return;
+    this.importedConnection = undefined;
+    this.waitingForDevice = false;
+    this.startLocalServices();
+  }
+
+  private startLocalServices() {
     // Initialize VersionManager after settings are loaded to avoid reading undefined 'settings.vault'
     // 在加载设置后初始化 VersionManager，避免在 settings 未加载时访问 settings.vault
     this.versionManager = new VersionManager(this)
@@ -566,7 +621,7 @@ export default class FastSync extends Plugin {
       // 防止重复初始化或卸载后执行 (Prevent duplicate or post-unload initialization)
       if (this.isUnloaded || this.menuManagerInitialized) return;
       this.menuManagerInitialized = true;
-      if (!this.settings.api && !this.settings.apiToken) {
+      if (!this.settings.apiToken) {
         try {
           if (!this.app.loadLocalStorage("fns-setup-seen-v1")) {
             const guide = new SyncGuide(this)
@@ -821,12 +876,17 @@ export default class FastSync extends Plugin {
     this.settings.vault = vault || this.app.vault.getName();
 
     // 2. 处理 API URL (LocalStorage 缓存 > data.json 兜底)
-    const api = await loadApiUrl(this.app, this, data?.api);
+    const localApi = await loadApiUrl(this.app, this);
+    const localToken = await loadApiToken(this.app, this);
+    if (data?.apiToken && !(localApi && localToken)) {
+      this.importedConnection = { api: data.api || localApi, vault: this.settings.vault };
+    }
+    const api = this.importedConnection ? "" : localApi || data?.api || "";
     this.settings.api = api;
     this.runtimeConfig.update(api || "");
 
-    // 3. 处理 API Token (LocalStorage 缓存 > data.json 兜底；data.json 里为混淆形式)
-    const apiToken = await loadApiToken(this.app, this, data?.apiToken);
+    // Never authenticate with a token recovered only from the shared vault.
+    const apiToken = this.importedConnection || !localApi ? "" : localToken;
     this.settings.apiToken = apiToken;
 
     // 4. 处理自动重定向设置 (LocalStorage > data.json)
@@ -961,19 +1021,31 @@ export default class FastSync extends Plugin {
       hasMigration = true
     }
 
+    if (this.setupHold) this.settings.manualSyncEnabled = true;
+    if (this.importedConnection) {
+      this.settings.manualSyncEnabled = true;
+      this.settings.configSyncEnabled = false;
+      return;
+    }
     if (hasMigration) {
       await this.saveSettings()
     }
   }
 
   async onExternalSettingsChange() {
-    if (this.applyingExternalSettings || this.isUnloaded) return
+    if (this.applyingExternalSettings || this.isUnloaded || this.waitingForDevice) return
     this.applyingExternalSettings = true
     try {
       dump("onExternalSettingsChange")
       // 仅重载设置（若发生格式迁移 loadSettings 会按需落盘），不再无条件回写 data.json 避免死循环
       // Reload only (loadSettings persists only when migration is needed); avoid unconditional rewrite loops
       await this.loadSettings()
+      if (this.importedConnection) {
+        this.websocket.unRegister();
+        const guide = new SyncGuide(this);
+        this.register(() => guide.close());
+        guide.open();
+      }
       setLogEnabled(this.settings.logEnabled || "off")
       this.applyMobileToastTop()
     } finally {
@@ -1035,6 +1107,7 @@ export default class FastSync extends Plugin {
     let changed = false
     let reloadKey = ""
     for (const [key, value] of Object.entries(fileRules.fields)) {
+      if (key === "manualSyncEnabled" && this.setupHold) continue;
       if (key === "syncExcludeFolders") {
         const externalRules = parseRules(String(value))
           .filter(r => !isPathOrSubPathMatch(r.pattern, pluginSelfDir))
@@ -1157,7 +1230,7 @@ export default class FastSync extends Plugin {
   }
 
   reloadServices(forceRegister: boolean = true, setItem: string = "") {
-    if (this.isUnloaded) return;
+    if (this.isUnloaded || this.waitingForDevice) return;
 
     if (setItem === "api" || !this.runApi) {
       this.runtimeConfig.update(this.settings.api || "");

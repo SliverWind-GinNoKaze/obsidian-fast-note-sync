@@ -7107,3 +7107,248 @@ button.fns-tool-row-action:hover {
 .fns-notice-content.is-info .fns-notice-icon {
   color: var(--color-blue, var(--text-accent));
 }
+
+/* First connection and device verification */
+.modal.fns-setup {
+  width: min(520px, 94vw);
+  max-height: 90dvh;
+  padding: clamp(18px, 4vw, 30px);
+  border-radius: 18px;
+}
+.modal.fns-setup .modal-title {
+  font-size: var(--font-ui-large);
+  line-height: 1.45;
+  font-weight: 650;
+  padding-inline-end: 20px;
+  text-align: start;
+}
+.modal.fns-setup .modal-content {
+  overflow: auto;
+  padding: 1px 3px 4px;
+  font-size: var(--font-ui-medium);
+}
+.modal.fns-setup .fns-setup-hidden {
+  display: none;
+}
+.modal.fns-setup .fns-setup-track {
+  display: flex;
+  gap: 6px;
+  margin: 6px 0 20px;
+}
+.modal.fns-setup .fns-setup-track div {
+  flex: 1;
+  height: 4px;
+  border-radius: 6px;
+  background: var(--background-modifier-border);
+}
+.modal.fns-setup .fns-setup-track .is-filled {
+  background: var(--interactive-accent);
+}
+.modal.fns-setup p {
+  color: var(--text-muted);
+  line-height: 1.6;
+  margin: 12px 0 16px;
+  overflow-wrap: anywhere;
+}
+.modal.fns-setup p:empty {
+  display: none;
+}
+.modal.fns-setup p[role=status] {
+  color: var(--text-normal);
+}
+.modal.fns-setup .fns-setup-warning {
+  background: rgba(var(--color-orange-rgb), 0.1);
+  border-inline-start: 3px solid var(--color-orange);
+  padding: 10px 14px;
+  border-radius: 6px;
+  font-size: var(--font-ui-small);
+  color: var(--text-normal);
+}
+.modal.fns-setup button.fns-setup-choice {
+  width: 100%;
+  display: flex;
+  gap: 14px;
+  padding: 15px;
+  height: auto;
+  white-space: normal;
+  text-align: start;
+  margin: 10px 0;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 12px;
+  box-shadow: none;
+}
+.modal.fns-setup button.fns-setup-choice .fns-setup-icon {
+  display: grid;
+  place-items: center;
+  border-radius: 10px;
+  background: var(--background-secondary);
+  width: 38px;
+  height: 38px;
+  flex: none;
+}
+.modal.fns-setup button.fns-setup-choice .fns-setup-copy {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.modal.fns-setup button.fns-setup-choice strong, .modal.fns-setup button.fns-setup-choice small {
+  display: block;
+  line-height: 1.45;
+}
+.modal.fns-setup button.fns-setup-choice strong {
+  font-size: var(--font-ui-medium);
+}
+.modal.fns-setup button.fns-setup-choice small {
+  margin-top: 4px;
+  font-size: var(--font-ui-small);
+  color: var(--text-muted);
+}
+.modal.fns-setup button.fns-setup-choice .fns-setup-arrow {
+  color: var(--text-muted);
+  display: flex;
+}
+.modal.fns-setup button.fns-setup-choice.is-primary, .modal.fns-setup button.fns-setup-choice:hover:not(:disabled) {
+  background: rgba(var(--interactive-accent-rgb), 0.07);
+  border-color: var(--interactive-accent);
+}
+.modal.fns-setup button.fns-setup-choice.is-primary .fns-setup-icon, .modal.fns-setup button.fns-setup-choice:hover:not(:disabled) .fns-setup-icon {
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+}
+.modal.fns-setup button.fns-setup-choice:disabled {
+  opacity: 0.55;
+}
+.modal.fns-setup .setting-item {
+  border: none;
+  padding: 7px 0;
+}
+.modal.fns-setup .setting-item:has(input[type=text], input[type=password]) {
+  display: block;
+}
+.modal.fns-setup .setting-item:has(input[type=text], input[type=password]) .setting-item-name {
+  font-size: var(--font-ui-small);
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+.modal.fns-setup .setting-item:has(input[type=text], input[type=password]) input {
+  width: 100%;
+  height: 38px;
+}
+.modal.fns-setup .setting-item:has(.setting-item-name:empty) .setting-item-info {
+  display: none;
+}
+.modal.fns-setup .setting-item .setting-item-control {
+  flex-wrap: wrap;
+}
+.modal.fns-setup .setting-item button {
+  min-height: 36px;
+  border-radius: 8px;
+  white-space: normal;
+  height: auto;
+}
+.modal.fns-setup .setting-item button.mod-cta {
+  flex: 1;
+}
+.modal.fns-setup .fns-setup-links, .modal.fns-setup .fns-setup-vaults {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.modal.fns-setup .fns-setup-links button, .modal.fns-setup .fns-setup-vaults button {
+  box-shadow: none;
+  border-radius: 8px;
+  height: auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  padding: 7px 10px;
+}
+.modal.fns-setup .fns-setup-links {
+  justify-content: space-between;
+  border-top: 1px solid var(--background-modifier-border);
+  margin-top: 20px;
+  padding-top: 12px;
+}
+.modal.fns-setup .fns-setup-links button {
+  background: transparent;
+  color: var(--text-muted);
+}
+.modal.fns-setup .fns-setup-links button:hover {
+  background: var(--background-modifier-hover);
+}
+.modal.fns-setup .fns-setup-vaults {
+  max-height: 18vh;
+  overflow: auto;
+}
+.modal.fns-setup .fns-setup-vaults button {
+  background: var(--background-secondary);
+}
+.modal.fns-setup .fns-setup-vaults button[aria-pressed=true] {
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+}
+.modal.fns-setup pre {
+  max-height: 25vh;
+  overflow: auto;
+  font-size: var(--font-ui-small);
+}
+
+.modal.fns-setup .fns-service-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 10px 0 18px;
+  font-size: var(--font-ui-small);
+}
+.modal.fns-setup .fns-service-links a {
+  text-underline-offset: 3px;
+}
+.modal.fns-setup .fns-service-links button {
+  font-weight: 550;
+  min-height: 34px;
+}
+.modal.fns-setup .fns-service-code {
+  margin: 10px 0 0;
+  padding: 10px 12px;
+  background: var(--background-secondary);
+  border-radius: 10px;
+}
+.modal.fns-setup .fns-service-code summary {
+  font-size: var(--font-ui-small);
+  cursor: pointer;
+}
+.modal.fns-setup .fns-service-code pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 15vh;
+  margin: 8px 0 0;
+  user-select: text;
+  background: transparent;
+  padding: 0;
+}
+.modal.fns-setup .fns-service-code pre code {
+  white-space: inherit;
+}
+.modal.fns-setup .fns-service-steps {
+  padding-inline-start: 22px;
+}
+.modal.fns-setup .fns-service-steps li {
+  margin-block: 12px;
+  line-height: 1.55;
+}
+.modal.fns-setup .setting-item-control:has(button.mod-cta) {
+  flex: 1;
+}
+
+.modal.fns-setup .fns-service-nav {
+  flex: none;
+  padding-top: 10px;
+  border-top: 1px solid var(--background-modifier-border);
+}
+.modal.fns-setup .fns-service-nav .setting-item {
+  padding: 0;
+}
+
+/*# sourceMappingURL=styles.css.map */

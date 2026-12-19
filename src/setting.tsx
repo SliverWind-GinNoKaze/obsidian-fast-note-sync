@@ -711,6 +711,7 @@ export class SettingTab extends PluginSettingTab {
   private renderGeneralSettings(set: HTMLElement) {
     new Setting(set).setName(tr("初次配置与恢复", "Setup and recovery"))
       .setDesc(tr("搭建服务器、连接设备、备份和排查同步异常", "Deploy, connect, back up and troubleshoot sync"))
+      .addButton(b => b.setButtonText(tr("部署服务端", "Deploy service")).onClick(() => new SyncGuide(this.plugin, true).open()))
       .addButton(b => b.setButtonText(tr("打开向导", "Open guide")).onClick(() => new SyncGuide(this.plugin).open()))
     new Setting(set).setName($("setting.sync.startup_delay")).addText((text) =>
       text
@@ -1885,6 +1886,7 @@ export class SettingTab extends PluginSettingTab {
         if (value != this.plugin.settings.manualSyncEnabled) {
           this.plugin.settings.manualSyncEnabled = value
           await this.plugin.saveAndReloadServices()
+          if (!value) this.plugin.setSetupHold(false)
         }
       }),
     )

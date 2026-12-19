@@ -721,6 +721,18 @@ const helpers = loadModule("src/lib/utils/helpers.ts", helpersRequireStub, {
         removeMirrorItem: async item => remote.delete(item.path)}, fileHashManager:{removeFileHash() {}},
     };
     const plan = () => prepareMirror(p,"c",direction,[...local.keys()].map(path => ({path,contentHash:"good"})));
+    const existing = p.api.mirrorInventory;
+    p.api.mirrorInventory = async () => null;
+    if (push) {
+      const bootstrap = await plan();
+      assert.equal(bootstrap.changes.has("keep.md"), true);
+      await assert.rejects(bootstrap.finish(),/Missing or inconsistent/);
+    } else {
+      await assert.rejects(plan(),/Missing or inconsistent/);
+    }
+    p.api.mirrorInventory = async kind => kind === "file" ? null : [];
+    await assert.rejects(plan(),/Missing or inconsistent/);
+    p.api.mirrorInventory = existing;
     await assert.rejects(prepareMirror(p,"c",direction,[]),/Incomplete scan/);
     let op = await plan();
     assert.equal(op.changes.size,0);

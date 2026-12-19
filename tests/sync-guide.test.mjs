@@ -12,7 +12,18 @@ function harness(requestUrl, fetch) {
   const controls = [], buttons = new Map(), saves = [], exports = {};
   class Element {
     isConnected = true;
-    createEl(){return new Element();}
+    createEl(tag,options={}){
+      const child=new Element();
+      child.parent=this;
+      if(tag==="strong" || tag==="button")buttons.set(options.text,{click:()=> (tag==="strong"?this.parent:child).onclick()});
+      return child;
+    }
+    createSpan(){return this.createEl("span");}
+    querySelectorAll(){return [];}
+    querySelector(){return null;}
+    focus(){}
+    addClass(){}
+    toggleClass(){}
     createDiv(){return Object.assign(new Element(),{empty(){}});}
     empty(){controls.length=0; buttons.clear();}
     setText(){}
@@ -20,6 +31,8 @@ function harness(requestUrl, fetch) {
   }
   class Modal {
     contentEl = new Element();
+    modalEl = new Element();
+    titleEl = new Element();
     setTitle(){}
     open(){this.onOpen();}
     close(){this.onClose();this.contentEl.isConnected=false;}
@@ -28,6 +41,7 @@ function harness(requestUrl, fetch) {
     inputEl = {};
     setName(){return this;}
     setDesc(){return this;}
+    setClass(){return this;}
     setCta(){return this;}
     setButtonText(text){buttons.set(text,this);return this;}
     setPlaceholder(){return this;}
@@ -42,17 +56,18 @@ function harness(requestUrl, fetch) {
   const plugin = {
     app:{vault:{configDir:".custom",getName:()=>"Private"}},
     settings:{api:"",apiToken:"",syncExcludeFolders:"[]"},
+    setSetupHold(enabled){this.hold=enabled;},
     saveAndReloadServices:async key=>saves.push(key),settingTab:{refresh(){}}
   };
-  const stub={Modal,Setting,Notice:class{},getLanguage:()=>"en",requestUrl,parseRules:JSON.parse,stringifyRules:JSON.stringify};
+  const stub={Modal,Setting,setIcon(){},Notice:class{},getLanguage:()=>"en",requestUrl,parseRules:JSON.parse,stringifyRules:JSON.stringify};
   runInNewContext(code,{exports,require:()=>stub,URL,AbortController,fetch,
     window:{setTimeout,clearTimeout,setInterval:()=>1,clearInterval(){}}});
   const click = key=>buttons.get(key).click();
   function setup() {
     const m = new exports.SyncGuide(plugin);
     m.open();
-    click("Connect to my server");
-    ["https://sync.example","private-token","Private",true].forEach((v,i)=>controls[i].change(v));
+    if(!plugin.importedConnection)click("Connect to my server");
+    ["https://sync.example","private-token"].forEach((v,i)=>controls[i].change(v));
     return m;
   }
   return {plugin,click,setup,controls,saves,...exports};
@@ -60,12 +75,20 @@ function harness(requestUrl, fetch) {
 
 test("new vault connects only after health check, on manual sync",async()=>{
   const h=harness(async options=>{
+    if(options.url==="https://sync.example/api/vault"){
+      assert.equal(options.headers.Authorization,"Bearer private-token");
+      return {status:200,json:{status:true,code:1,data:null}};
+    }
     assert.equal(options.url,"https://sync.example/api/health");
     assert.ok(!JSON.stringify(options).includes("private-token"));
     return {status:200,json:{data:{status:"healthy"}}};
   });
   const m=h.setup();
-  await h.click("Check server and save");
+  await h.click("Verify and find vaults");
+  assert.equal(h.saves.length,0);
+  h.controls[1].change(true);
+  await h.click("Save and review direction");
+  assert.equal(m.direction,"push");
   assert.deepEqual(h.saves,["api"]);
   assert.equal(h.plugin.settings.manualSyncEnabled,true);
   assert.equal(h.plugin.settings.apiToken,"private-token");
@@ -76,7 +99,7 @@ test("failed checks and late success after close cannot save credentials",async(
     let resolve;
     const h=harness(()=>new Promise(r=>{resolve=r;}));
     const m=h.setup();
-    const save=h.click("Check server and save");
+    const save=h.click("Verify and find vaults");
     if(close) m.close();
     resolve({status:200,json:{data:{status:close?"healthy":"unhealthy"}}});
     await save;
@@ -127,4 +150,57 @@ test("AI is opt-in and cannot supply arbitrary paths, preview does not persist s
   await assert.rejects(h.recommend("http://ai.example","key","m",true,new AbortController().signal));
   ids=["../../anything"];
   await assert.rejects(h.recommend("https://ai.example/v1/chat/completions","key","m",true,new AbortController().signal));
+});
+
+test("existing vault recommends pull and a copied token cannot authorize a new device",async()=>{
+  let requests=0;
+  const h=harness(async options=>{
+    requests++;
+    return options.url.endsWith("health")?{status:200,json:{data:{status:"healthy"}}}:
+      {status:200,json:{status:true,code:1,data:[{vault:"Remote"}]}};
+  });
+  h.plugin.importedConnection={api:"https://sync.example",vault:"Old"};
+  h.plugin.matchesImportedToken=async token=>token==="private-token";
+  h.plugin.acceptDevice=async()=>h.saves.push("verified");
+  const m=h.setup();
+  await h.click("Verify and find vaults");
+  assert.equal(requests,0);
+  h.controls[1].change("new-device");
+  await h.click("Verify and find vaults");
+  assert.equal(h.controls[0].value,"Remote");
+  await h.click("Save and review direction");
+  assert.equal(h.saves.length,0);
+  h.controls[1].change(true);
+  await h.click("Save and review direction");
+  assert.equal(m.direction,"pull");
+  assert.equal(h.plugin.hold,true);
+  assert.equal(h.plugin.settings.manualSyncEnabled,true);
+  assert.deepEqual(h.saves,["verified"]);
+  m.close();
+});
+test("denied or malformed listings cannot be treated as an empty server",()=>{
+  const h=harness();
+  for(const json of [{code:315,status:false,data:[]},{status:true,code:1,data:[{}]},{}])
+    assert.throws(()=>h.readVaults({status:200,json}));
+  assert.equal(h.firstDirection([{vault:"A"},{vault:"B"}],"C"),"choose");
+  assert.equal(h.firstDirection([{vault:"A"},{vault:"B"}],"B"),"pull");
+});
+
+test("deployment guide stays accessible before verification and after configuration",()=>{
+  for (const mode of ["new","copied","configured","settings"]) {
+    const h=harness(()=>assert.fail("deployment should not send credentials"));
+    if(mode==="copied")h.plugin.importedConnection={api:"https://copied.example",vault:"Existing"};
+    if(mode==="configured")Object.assign(h.plugin.settings,{api:"https://sync.example",apiToken:"secret"});
+    const m=new h.SyncGuide(h.plugin,mode==="settings");
+    m.open();
+    if(mode!=="settings")h.click(mode==="copied"?"Deploy the service · Instructions":"Deploy the service");
+    for(const title of ["Open the admin console","Create a device token","Close registration and connect"]) h.click("Next · "+title);
+    h.click(mode==="configured"?"Back to setup":"Connect to server");
+    assert.equal(h.saves.length,0);
+    m.close();
+  }
+  const h=harness();
+  assert.match(h.setupScript,/codeload.github.com\/SliverWind-GinNoKaze\/fast-note-sync-service\/tar.gz\/[a-f0-9]{40}/);
+  assert.match(h.setupScript,/127\.0\.0\.1:9000:9000/);
+  assert.equal(spawnSync("bash",["-n"],{input:h.closeRegistration}).status,0);
 });

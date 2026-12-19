@@ -902,9 +902,11 @@ export class HttpApiService {
         return data;
     }
 
-    async mirrorInventory(kind: MirrorKind): Promise<MirrorItem[]> {
+    async mirrorInventory(kind: MirrorKind): Promise<MirrorItem[] | null> {
         const vault = this.plugin.settings.vault;
         const {status,json} = await this.request(`/api/${kind}s?mirror=1&vault=${encodeURIComponent(vault)}`, {method:"GET"});
+        // Only the explicit VaultNotFound reply can bootstrap a new push.
+        if (status === 200 && (json as ApiResponse<unknown> | null)?.code === 420) return null;
         const data = (json as ApiResponse<{mirror:number;vault:string;kind:string;items:MirrorItem[]}> | null)?.data;
         if (status !== 200 || !this.isSuccess(json) || data?.mirror !== 1 || data.vault !== vault ||
             data.kind !== kind || !Array.isArray(data.items)) throw Error("Mirror inventory unavailable: " + kind);
