@@ -231,3 +231,36 @@ test("confirmed configuration survives restart, never a content or peer change",
   next.removeFileHash(path);
   assert.equal(next.wasConfirmed(path,"two"),false);
 });
+
+test("mixed config reconciliation settles only compared and unchanged disconnected writes", t => {
+  const p = pluginFor(t);
+  const previous = stubs["./operator_config"];
+  stubs["./operator_config"] = {configShouldSyncFile: path => path !== "ignored"};
+  const {settleConfigComparisons} = load("sync/operator");
+  stubs["./operator_config"] = previous;
+  p.settings.configSyncEnabled = true;
+  const paths = ["matched","newer","uploading","ignored","deleted","not-advertised","changed-on-disk"];
+  p.pendingConfigModifies = new Map(paths.map(path => [path, "h"]));
+  p.pendingConfigDeleteAcks = new Set(["deleted"]);
+  const confirmed = [];
+  p.configHashManager = {isReady: () => true, getPathHash: path => path === "changed-on-disk" ? "new" : "h",
+    confirm: path => confirmed.push(path)};
+  let saves = 0;
+  p.localStorageManager.syncPathPrefix = "virtual/";
+  p.localStorageManager.savePending = () => saves++;
+  p.syncState.pendingConfigComparisons = new Map(p.pendingConfigModifies);
+  p.syncState.pendingConfigComparisons.delete("not-advertised");
+  p.syncState.pendingConfigPushPaths.add("uploading");
+  p.pendingConfigModifies.set("newer","new");
+  p.configSyncTasks.needUpload = 3;
+  settleConfigComparisons(p);
+  p.configSyncEnd = true;
+  p.configSyncTasks.failed = 1;
+  settleConfigComparisons(p);
+  assert.equal(saves,0);
+  p.configSyncTasks.failed = 0;
+  settleConfigComparisons(p);
+  assert.equal(saves,1);
+  assert.deepEqual(confirmed,["matched"]);
+  assert.deepEqual([...p.pendingConfigModifies.keys()],paths.slice(1));
+});

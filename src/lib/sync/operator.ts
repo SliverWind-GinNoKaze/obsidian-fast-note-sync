@@ -111,6 +111,26 @@ function commitScannedHashes(scanned: ScannedHashMap, commit: (m: ScannedHashMap
 
 
 
+export function settleConfigComparisons(plugin: FastSync) {
+  const state = plugin.syncState;
+  if (!state.pendingConfigComparisons?.size || !plugin.configSyncEnd || plugin.configSyncTasks.failed ||
+      state.direction || state.offlineGuardSkippedThisRound || plugin.settings.readonlySyncEnabled ||
+      !plugin.settings.configSyncEnabled || !plugin.configHashManager?.isReady()) return;
+  let changed = false;
+  for (const [path, hash] of state.pendingConfigComparisons) {
+    if (plugin.pendingConfigModifies.get(path) !== hash || state.pendingConfigPushPaths.has(path) ||
+        plugin.pendingConfigDeleteAcks.has(path) || !configShouldSyncFile(path, plugin)) continue;
+    if (path.startsWith(plugin.localStorageManager.syncPathPrefix)) {
+      plugin.configHashManager.setFileHash(path, hash);
+    }
+    if (plugin.configHashManager.getPathHash(path) !== hash) continue;
+    plugin.configHashManager.confirm(path, hash);
+    plugin.pendingConfigModifies.delete(path);
+    changed = true;
+  }
+  if (changed) plugin.localStorageManager.savePending("pendingConfigModifies", plugin.pendingConfigModifies);
+}
+
 /**
  * 检查同步是否完成
  */
@@ -299,6 +319,7 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
     if (pendingTs.folder && plugin.folderSyncTasks.failed === 0 && pendingTs.folder > Number(plugin.localStorageManager.getMetadata("lastFolderSyncTime"))) {
       plugin.localStorageManager.setMetadata("lastFolderSyncTime", pendingTs.folder);
     }
+    if (pendingTs.setting) settleConfigComparisons(plugin);
     if (pendingTs.setting && plugin.configSyncTasks.failed === 0 && pendingTs.setting > Number(plugin.localStorageManager.getMetadata("lastConfigSyncTime"))) {
       plugin.localStorageManager.setMetadata("lastConfigSyncTime", pendingTs.setting);
     }
@@ -607,23 +628,10 @@ async function receiveSyncEndWrapper(data: unknown, plugin: FastSync, type: "not
     } else if (type === "config") {
       if (plugin.configHashManager && plugin.configHashManager.isReady()) {
         plugin.configHashManager.removeFileHashes(plugin.pendingDeleteConfigPaths);
-        if (trueTotal === 0 && !plugin.configSyncTasks.failed) {
-          await plugin.configHashManager.setFileHashes(plugin.pendingConfigModifies, async (path) => {
-            const isVirtual = path.startsWith(plugin.localStorageManager.syncPathPrefix);
-            if (isVirtual) return { mtime: Date.now(), size: plugin.localStorageManager.getItemValue(plugin.localStorageManager.pathToKey(path) || "")?.length || 0 };
-            try {
-              return await plugin.app.vault.adapter.stat(normalizePath(path));
-            } catch {
-              return null;
-            }
-          });
-        }
       }
       plugin.pendingDeleteConfigPaths.clear();
-      if (trueTotal === 0 && !plugin.configSyncTasks.failed) {
-        plugin.pendingConfigModifies.clear();
-        plugin.localStorageManager.clearPending('pendingConfigModifies');
-      }
+      // Config pages follow SyncEnd. Reconcile interrupted live ACKs only once
+      // the full response is accounted for, including mixed upload rounds.
       commitScannedHashes(plugin.scannedConfigHashes, (m) => plugin.configHashManager.bulkSetFromScanned(m));
       plugin.configHashManager.flush();
     }
@@ -1484,6 +1492,13 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     const fileData: FileSyncData = { lastTime: fileTime, files: direction ? files.filter(included) : files, delFiles, missingFiles };
     if (!vaultSend) for (const item of fileData.files) {
       plugin.syncState.declaredFileSnapshots.set(item.path, { contentHash: item.contentHash, size: item.size, mtime: item.mtime });
+    }
+    if (!configScanFailed && syncConfigsActive && plugin.pendingConfigModifies.size) {
+      for (const item of configs) {
+        if (plugin.pendingConfigModifies.get(item.path) === item.contentHash) {
+          plugin.syncState.pendingConfigComparisons.set(item.path, item.contentHash);
+        }
+      }
     }
     const configData: ConfigSyncData = { lastTime: configTime, configs, delConfigs, missingConfigs };
     // The server creates missing folders directly from this inventory.

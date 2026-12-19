@@ -357,7 +357,7 @@ test("a queued configuration delete rechecks exclusions and the target before se
       settings: {configSyncEnabled: true, vault: "old"},
       localStorageManager: {syncPathPrefix: "local/"},
       app: {vault: {configDir: ".obsidian"}},
-      websocket: {SendMessage: async () => {sent++;return true;}},
+      websocket: {ws:{readyState:1}, SendMessage: async () => {sent++;return true;}},
       lastSyncPathDeleted: new Set(), addIgnoredConfigFile: noop, removeIgnoredConfigFile: noop,
       concurrencyLimiter: {
         waitForSlot: async () => {

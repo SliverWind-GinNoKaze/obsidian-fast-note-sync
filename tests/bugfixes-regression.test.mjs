@@ -496,7 +496,7 @@ const helpers = loadModule("src/lib/utils/helpers.ts", helpersRequireStub, {
     ignoredConfigFiles: new Set(),
     lastSyncPathDeleted: new Set(),
     settings: { configSyncEnabled: true, manualSyncEnabled: false, readonlySyncEnabled: false },
-    websocket: { isAuth: true },
+    websocket: { isAuth: true, ws: {readyState: 1} },
     app: {
       vault: {
         configDir: ".obsidian",
@@ -511,6 +511,12 @@ const helpers = loadModule("src/lib/utils/helpers.ts", helpersRequireStub, {
   cmInstance = new cmMod.ConfigManager(plugin);
   await cmInstance.handleRawEvent(".obsidian/first.json", false);
   assert.deepEqual(processed, [".obsidian/first.json", ".obsidian/second.json"]);
+  plugin.websocket.ws.readyState = 2;
+  await cmInstance.handleRawEvent(".obsidian/closing.json", false);
+  assert.equal(processed.length, 2);
+  plugin.websocket.ws = {readyState: 1};
+  await cmInstance.flushPendingChanges();
+  assert.deepEqual(processed.slice(2), [".obsidian/closing.json"]);
 }
 
 // =========================================================================

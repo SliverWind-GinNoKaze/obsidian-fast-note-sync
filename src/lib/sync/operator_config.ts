@@ -67,7 +67,7 @@ export const cleanupConfigReloadTimer = function (): void {
 function liveConfigGuard(plugin: FastSync, path: string) {
     const {api, apiToken, vault} = plugin.settings;
     const socket = plugin.websocket?.ws;
-    return () => !plugin.unloaded && plugin.websocket?.ws === socket &&
+    return () => !plugin.unloaded && plugin.websocket?.ws === socket && socket?.readyState === 1 &&
         plugin.settings.api === api && plugin.settings.apiToken === apiToken && plugin.settings.vault === vault &&
         plugin.settings.configSyncEnabled && !plugin.settings.readonlySyncEnabled && configShouldSyncFile(path, plugin);
 }
@@ -83,6 +83,7 @@ export const configModify = async function (path: string, plugin: FastSync, even
     // 如果是文件系统事件（无 content），拦截 LocalStorage 虚拟路径
     if (content === undefined && isVirtual) return;
 
+    plugin.syncState?.pendingConfigComparisons?.delete(normalizedPath);
     const canSend = liveConfigGuard(plugin, normalizedPath);
     plugin.addIgnoredConfigFile(normalizedPath);
     try {
@@ -176,6 +177,7 @@ export const configDelete = async function (path: string, plugin: FastSync, even
         return;
     }
 
+    plugin.syncState?.pendingConfigComparisons?.delete(normalizedPath);
     const canSend = liveConfigGuard(plugin, normalizedPath);
     plugin.addIgnoredConfigFile(normalizedPath);
     try {
@@ -234,6 +236,7 @@ function orderedConfigChange<T extends { path: string; context?: string }>(
             queues.set(plugin, queue);
         }
         const q = queue;
+        if (current()) plugin.syncState?.pendingConfigComparisons?.delete(path);
         const previous = q.tails.get(path);
         const work = async () => {
             if (q.available) q.available--;

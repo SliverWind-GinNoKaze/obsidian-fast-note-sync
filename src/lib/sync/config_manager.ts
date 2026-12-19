@@ -128,19 +128,22 @@ export class ConfigManager {
   }
 
   public async flushPendingChanges(): Promise<void> {
-    if (this.flushing || this.plugin.isSyncing || !this.plugin.settings.configSyncEnabled
-      || this.plugin.settings.manualSyncEnabled || this.plugin.settings.readonlySyncEnabled
-      || !this.plugin.websocket?.isAuth) return;
+    // readyState becomes CLOSING before onclose resets isAuth. Leave the
+    // remaining paths queued for the post-reconnect inventory in that window.
+    const canFlush = () => !this.plugin.isSyncing && this.plugin.settings.configSyncEnabled
+      && !this.plugin.settings.manualSyncEnabled && !this.plugin.settings.readonlySyncEnabled
+      && this.plugin.websocket?.isAuth && this.plugin.websocket.ws?.readyState === 1;
+    if (this.flushing || !canFlush()) return;
     this.flushing = true;
     try {
       await this.ensureInitialized();
       const failedThisPass = new Set<string>();
       while (this.pendingChanges.size > 0) {
-        if (this.plugin.isSyncing || !this.plugin.websocket?.isAuth) break;
+        if (!canFlush()) break;
         const entries = Array.from(this.pendingChanges.entries()).filter(([path]) => !failedThisPass.has(path));
         if (entries.length === 0) break;
         for (const [path, eventEnter] of entries) {
-          if (this.plugin.isSyncing || !this.plugin.websocket?.isAuth) break;
+          if (!canFlush()) break;
           this.pendingChanges.delete(path);
           try {
             await this.checkFileChange(path, eventEnter);

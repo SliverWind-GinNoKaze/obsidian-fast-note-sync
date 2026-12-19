@@ -218,6 +218,8 @@ export class SyncState {
    * Pending config upload hash map, update configHashManager only after server SettingModifyAck
    */
   pendingConfigModifies = new Map<string, string>();
+  // Outstanding live writes included in this inventory, without a counter-operation yet.
+  pendingConfigComparisons = new Map<string, string>();
 
   // ─── Pending delete path sets (cleared on SyncEnd) ───────────────────────────
   /**
@@ -287,6 +289,7 @@ export class SyncState {
     this.pendingNotePushPaths.clear();
     this.pendingFilePushPaths.clear();
     this.pendingConfigPushPaths.clear();
+    this.pendingConfigComparisons.clear();
     this.pendingNotePushPageIndex.clear();
     this.pendingFilePushPageIndex.clear();
     this.pendingConfigPushPageIndex.clear();
