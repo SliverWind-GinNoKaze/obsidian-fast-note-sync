@@ -539,6 +539,8 @@ export default {
   "ui.log.more_entries": "Show more entries",
   "ui.log.realtime_online": "Real-time sync online",
   "ui.log.failed_count": "Failed to sync · ${count}",
+  "ui.log.expand_all": "Expand all",
+  "ui.log.collapse_all": "Collapse all",
   "ui.log.automatic": "Automatic sync · ${count} entries",
   "ui.log.action.ConfigScan": "Check settings",
   "ui.log.action.ConfigAppliedLive": "Settings updated",

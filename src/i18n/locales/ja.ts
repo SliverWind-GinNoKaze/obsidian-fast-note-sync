@@ -464,6 +464,8 @@ export default {
   "ui.log.more_entries": "さらに表示",
   "ui.log.realtime_online": "リアルタイム同期 接続中",
   "ui.log.failed_count": "同期失敗 · ${count} 件",
+  "ui.log.expand_all": "すべて展開",
+  "ui.log.collapse_all": "すべて折りたたむ",
   "ui.log.automatic": "自動同期 · ${count} 件",
   "ui.log.action.ConfigScan": "設定の確認",
   "ui.log.action.ConfigAppliedLive": "設定を更新しました",

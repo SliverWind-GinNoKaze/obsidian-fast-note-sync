@@ -611,6 +611,8 @@ export default {
   "ui.log.more_entries": "显示更多记录",
   "ui.log.realtime_online": "实时同步在线",
   "ui.log.failed_count": "${count} 项同步失败",
+  "ui.log.expand_all": "全部展开",
+  "ui.log.collapse_all": "全部收起",
   "ui.log.automatic": "自动同步 · ${count} 条",
   "ui.log.action.ConfigScan": "检查配置",
   "ui.log.action.ConfigAppliedLive": "已更新配置",

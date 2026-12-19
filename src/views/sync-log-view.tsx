@@ -731,6 +731,20 @@ export const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
         developer || onlyFailed || needle ? matchingLogs : groupAutomatic(matchingLogs),
         [matchingLogs, developer, onlyFailed, needle]);
     const [expanded, setExpanded] = React.useState<Record<string, number>>({});
+    const groups = React.useMemo(() => filteredLogs.filter(log => log.entries), [filteredLogs]);
+    const allOpen = groups.length > 0 && groups.every(log => expanded[log.id] > 0);
+    const toggleLabel = $(allOpen ? "ui.log.collapse_all" : "ui.log.expand_all");
+    const toggleGroups = () => {
+        // Apply to every page. Keep long timelines batched on mobile.
+        setExpanded(prev => {
+            const next = {...prev};
+            for (const group of groups) {
+                if (allOpen) delete next[group.id];
+                else next[group.id] = Math.max(prev[group.id] ?? 0, pageSize);
+            }
+            return next;
+        });
+    };
     const matches = React.useMemo(() => {
         if (!needle) return [];
         const found: { id: string; index: number }[] = [];
@@ -1113,6 +1127,11 @@ export const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
                         <LucideIcon icon={step < 0 ? "chevron-up" : "chevron-down"} />
                     </button>
                 ))}
+                <button type="button" className="clickable-icon fns-log-toggle-groups"
+                    disabled={!groups.length} title={toggleLabel} aria-label={toggleLabel}
+                    aria-expanded={allOpen} onClick={toggleGroups}>
+                    <LucideIcon icon={allOpen ? "chevrons-down-up" : "chevrons-up-down"} size={16} />
+                </button>
             </div>
             <SyncProgressBanner plugin={plugin} online={automatic && isConnected && plugin.websocket.isRegister} />
             <div className="fns-sync-log-list" ref={scrollRef}>

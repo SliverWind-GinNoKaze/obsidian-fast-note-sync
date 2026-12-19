@@ -496,6 +496,8 @@ export default {
   "ui.log.more_entries": "顯示更多記錄",
   "ui.log.realtime_online": "即時同步在線",
   "ui.log.failed_count": "${count} 項同步失敗",
+  "ui.log.expand_all": "全部展開",
+  "ui.log.collapse_all": "全部收合",
   "ui.log.automatic": "自動同步 · ${count} 筆",
   "ui.log.action.ConfigScan": "檢查設定",
   "ui.log.action.ConfigAppliedLive": "已更新設定",

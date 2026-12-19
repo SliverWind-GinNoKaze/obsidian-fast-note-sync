@@ -464,6 +464,8 @@ export default {
   "ui.log.more_entries": "더 보기",
   "ui.log.realtime_online": "실시간 동기화 온라인",
   "ui.log.failed_count": "동기화 실패 · ${count}개",
+  "ui.log.expand_all": "모두 펼치기",
+  "ui.log.collapse_all": "모두 접기",
   "ui.log.automatic": "자동 동기화 · ${count}개",
   "ui.log.action.ConfigScan": "설정 확인",
   "ui.log.action.ConfigAppliedLive": "설정 업데이트됨",
