@@ -722,17 +722,33 @@ async function readRange(app: App, path: string, offset: number, length: number)
  * 直接通过文件路径计算哈希 (优化：大文件仅读取头/中/尾，避免 OOM)
  * Calculate hash directly from file path (Optimization: read only head/tail for large files to avoid OOM)
  */
-export const hashFileAsync = async function (app: App, path: string, expectedHash?: string): Promise<string> {
+export const hashFileWithSize = async function (app: App, path: string, expectedHash?: string): Promise<{ hash: string; size: number }> {
   const stat = await app.vault.adapter.stat(path)
-  if (!stat) return "0"
+  if (!stat) return { hash: "0", size: 0 }
 
   const size = stat.size
   let view: Uint8Array
+  let actualSize = size
+
+  const fullViewOf = (bytes: Uint8Array): Uint8Array => {
+    actualSize = bytes.byteLength
+    if (actualSize <= FILE_HASH_THRESHOLD) return bytes
+    const sliced = new Uint8Array(FILE_HASH_SLICE_SIZE * 3)
+    const midOffset = computeMidSliceStart(actualSize)
+    const headLen = Math.min(actualSize, FILE_HASH_SLICE_SIZE)
+    const tailLen = Math.min(actualSize, FILE_HASH_SLICE_SIZE)
+    const tailStart = Math.max(0, actualSize - tailLen)
+    const midLen = Math.min(FILE_HASH_SLICE_SIZE, actualSize - midOffset)
+    sliced.set(bytes.subarray(0, headLen), 0)
+    sliced.set(bytes.subarray(midOffset, midOffset + midLen), FILE_HASH_SLICE_SIZE)
+    sliced.set(bytes.subarray(tailStart, actualSize), FILE_HASH_SLICE_SIZE * 2)
+    return sliced
+  }
 
   if (size <= FILE_HASH_THRESHOLD) {
-    // 小文件直接读取 (Read small files directly)
+    // 小文件直接读取，并以实际读取字节数为准（Android 部分文件 stat.size 报 0 但内容可读）
     const buffer = await app.vault.adapter.readBinary(path)
-    view = new Uint8Array(buffer)
+    view = fullViewOf(new Uint8Array(buffer))
   } else {
     // 大文件优化：优先使用 fetch + Range 仅读取前 5MB、中间 5MB 和后 5MB (Large file optimization: try fetch head/middle/tail 5MB)
     const midOffset = computeMidSliceStart(size)
@@ -755,28 +771,17 @@ export const hashFileAsync = async function (app: App, path: string, expectedHas
       dump(`hashFileAsync: readRange failed or timeout, falling back to full read for ${path}: ${(e as Error).message}`);
       // 兜底方案：加载完整文件内容 (Fallback: read full file)
       const buffer = await app.vault.adapter.readBinary(path)
-      const fullView = new Uint8Array(buffer)
-      const actualSize = fullView.length
-      if (actualSize <= FILE_HASH_THRESHOLD) {
-        view = fullView
-      } else {
-        view = new Uint8Array(FILE_HASH_SLICE_SIZE * 3)
-        const actualMidOffset = computeMidSliceStart(actualSize)
-        const headLen = Math.min(actualSize, FILE_HASH_SLICE_SIZE)
-        const tailLen = Math.min(actualSize, FILE_HASH_SLICE_SIZE)
-        const tailStart = Math.max(0, actualSize - tailLen)
-        const midLen = Math.min(FILE_HASH_SLICE_SIZE, actualSize - actualMidOffset)
-
-        view.set(fullView.subarray(0, headLen), 0)
-        view.set(fullView.subarray(actualMidOffset, actualMidOffset + midLen), FILE_HASH_SLICE_SIZE)
-        view.set(fullView.subarray(tailStart, actualSize), FILE_HASH_SLICE_SIZE * 2)
-      }
+      view = fullViewOf(new Uint8Array(buffer))
     }
   }
 
   const hash = await computeAttachmentHash(view, expectedHash)
-  dump(`[HashFile] [Calc] path=${path} size=${formatFileSize(size)} hash=${hash}`)
-  return hash
+  dump(`[HashFile] [Calc] path=${path} size=${formatFileSize(actualSize)} hash=${hash}`)
+  return { hash, size: actualSize }
+}
+
+export const hashFileAsync = async function (app: App, path: string, expectedHash?: string): Promise<string> {
+  return (await hashFileWithSize(app, path, expectedHash)).hash
 }
 
 /**

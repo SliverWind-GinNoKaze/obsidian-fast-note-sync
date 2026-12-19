@@ -2,7 +2,7 @@ import { prepareMirror } from "./mirror";
 import { TFolder, TFile, normalizePath } from "obsidian";
 
 import { receiveFileUpload, receiveFileSyncUpdate, receiveFileSyncDelete, receiveFileSyncMtime, receiveFileSyncChunkDownload, receiveFileSyncEnd, checkAndUploadAttachments, receiveFileSyncRename, receiveFileRenameAck, receiveFileUploadAck, receiveFileDeleteAck, isPluginUnloading, resetFileDownloadSessions, failStalledFileDownloadSessions } from "./operator_file";
-import { hashQueue, hashContent, hashContentAsync, dump, dumpError, isPathExcluded, isFolderSyncPathExcluded, configIsPathExcluded, getConfigSyncCustomDirs, generateUUID, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, hashFileAsync, formatFileSize, yieldToMain, conflictDirectory, conflictBackupStem, sleep } from "../utils/helpers";
+import { hashQueue, hashContent, hashContentAsync, dump, dumpError, isPathExcluded, isFolderSyncPathExcluded, configIsPathExcluded, getConfigSyncCustomDirs, generateUUID, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, hashFileAsync, hashFileWithSize, formatFileSize, yieldToMain, conflictDirectory, conflictBackupStem, sleep } from "../utils/helpers";
 import { receiveConfigSyncModify, receiveConfigUpload, receiveConfigSyncMtime, receiveConfigSyncDelete, receiveConfigSyncEnd, configRead, configAllPaths, configShouldSyncFile, receiveConfigSyncClear, receiveConfigModifyAck, receiveConfigDeleteAck } from "./operator_config";
 import { receiveNoteSyncModify, receiveNoteUpload, receiveNoteSyncMtime, receiveNoteSyncDelete, receiveNoteSyncEnd, receiveNoteSyncRename, receiveNoteModifyAck, receiveNoteRenameAck, receiveNoteDeleteAck } from "./operator_note";
 import { SyncMode, SnapFile, SnapFolder, SyncEndData, PathHashFile, NoteSyncData, FileSyncData, ConfigSyncData, FolderSyncData } from "../utils/types";
@@ -1081,7 +1081,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
               const skipSync = plugin.settings.cloudPreviewEnabled && (!plugin.settings.cloudPreviewTypeRestricted || FileCloudPreview.isRestrictedType("." + file.extension));
               if (skipSync) continue;
 
-              const cachedFileHash = deepScan || plugin.smartSync?.dirty(context, file.path) || recovery.retry(file.path) || (direction && !incrementalMirror) ? null : plugin.fileHashManager.getValidHash(file.path, file.stat.mtime, file.stat.size);
+              const cachedFileHash = deepScan || plugin.smartSync?.dirty(context, file.path) || recovery.retry(file.path) || (direction && !incrementalMirror) || file.stat.size === 0 ? null : plugin.fileHashManager.getValidHash(file.path, file.stat.mtime, file.stat.size);
               // P0-1: 增量跳过要求本地有效缓存哈希与云端同步基准表（syncHashMap）一致
               if (isLoadLastTime
                 && file.stat.mtime < Number(plugin.localStorageManager.getMetadata("lastFileSyncTime"))
@@ -1106,24 +1106,26 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
                   continue;
                 }
                 hashComputeCount++;
-                const attPath = file.path, attMtime = file.stat.mtime, attCtime = file.stat.ctime, attSize = file.stat.size;
+                const attPath = file.path, attMtime = file.stat.mtime, attCtime = file.stat.ctime;
                 await hashes.schedule(file.stat.size, async () => {
                   let timeoutId: number | null = null;
                   try {
-                    const contentHash = await Promise.race([
-                      hashFileAsync(plugin.app, attPath),
+                    const hashed = await Promise.race([
+                      hashFileWithSize(plugin.app, attPath),
                       new Promise<never>((_, reject) => {
                         timeoutId = window.setTimeout(() => reject(new Error("Hash timeout")), 15000);
                       })
                     ]);
                     if (plugin.syncState.activeSyncContext !== context || isPluginUnloading) return;
+                    const contentHash = hashed.hash;
+                    const actualSize = hashed.size;
                     // 文件在读取期间被改写时不要把旧快照发给服务端，否则会话大小与实际分片不一致
                     const after = await plugin.app.vault.adapter.stat(attPath);
-                    if (!after || after.type !== "file" || after.size !== attSize || after.mtime !== attMtime) {
+                    if (!after || after.type !== "file" || after.mtime !== attMtime || (after.size !== 0 && after.size !== actualSize)) {
                       plugin.smartSync?.retryTransfer(attPath);
                       return;
                     }
-                    plugin.scannedFileHashes.set(attPath, { hash: contentHash, mtime: attMtime, size: attSize });
+                    plugin.scannedFileHashes.set(attPath, { hash: contentHash, mtime: attMtime, size: actualSize });
                     const baseHash = plugin.fileHashManager.getPathHash(attPath);
                     files.push({
                       path: attPath,
@@ -1131,7 +1133,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
                       contentHash: contentHash,
                       mtime: attMtime,
                       ctime: attCtime,
-                      size: attSize,
+                      size: actualSize,
                       ...(baseHash !== null ? { baseHash } : { baseHashMissing: true }),
                     });
                   } catch (error) {

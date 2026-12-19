@@ -27,6 +27,7 @@ const modules = {
     isLargeBinarySyncRisk: (size, p) => p.settings.binarySyncLimitEnabled !== false && size > (p.settings.attachmentSyncLimit ?? 50) * 1048576,
     hashContent: hashes, hashContentAsync: async text => hashes(text),
     hashFileAsync: async (app, path) => hashes(app.vault.getFileByPath(path).content),
+    hashFileWithSize: async (app, path) => { const content = app.vault.getFileByPath(path).content; return { hash: hashes(content), size: content.length }; },
     checkAndNotifyCaseConflict: () => false, ensureParentFolder: noop, sleep: noop,
   },
 };

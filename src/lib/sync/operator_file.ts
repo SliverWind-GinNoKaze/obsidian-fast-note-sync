@@ -2,7 +2,7 @@ import { DownloadWindow, PrivateChunks, cacheLife, cacheName, resumeDirectory } 
 import { TFile, TAbstractFile, normalizePath, Platform } from "obsidian";
 
 import { ReceiveFileSyncUpdateMessage, FileUploadMessage, FileSyncChunkDownloadMessage, FileDownloadSession, ReceiveMtimeMessage, ReceivePathMessage, SyncEndData } from "../utils/types";
-import { hashContent, hashArrayBuffer, getPluginDir, dump, dumpError, sleep, isPathExcluded, getSafeCtime, isLargeBinarySyncRisk, describeBinarySyncLimit, showSyncNotice, checkAndNotifyCaseConflict, logMemorySnapshot, hashFileAsync, vaultDelete, ensureParentFolder } from "../utils/helpers";
+import { hashContent, hashArrayBuffer, getPluginDir, dump, dumpError, sleep, isPathExcluded, getSafeCtime, isLargeBinarySyncRisk, describeBinarySyncLimit, showSyncNotice, checkAndNotifyCaseConflict, logMemorySnapshot, hashFileAsync, hashFileWithSize, vaultDelete, ensureParentFolder } from "../utils/helpers";
 import { FileCloudPreview } from "../storage/file_cloud_preview";
 import { SyncLogManager } from "./sync_log_manager";
 import { HttpApiService } from "../api/http_api_service";
@@ -385,11 +385,23 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
         notifyLargeFileSkipped(plugin, normalizedPath, size, `Fast Note Sync skipped large file: ${normalizedPath}`);
         return;
       }
-      const cached = plugin.fileHashManager.getValidHash(normalizedPath, mtime, size);
-      const contentHash = cached ?? await hashFileAsync(plugin.app, normalizedPath);
+      const cached = size > 0 ? plugin.fileHashManager.getValidHash(normalizedPath, mtime, size) : null;
+      let contentHash: string;
+      let actualSize = size;
+      if (cached !== null) {
+        contentHash = cached;
+      } else {
+        const hashed = await hashFileWithSize(plugin.app, normalizedPath);
+        contentHash = hashed.hash;
+        actualSize = hashed.size;
+      }
       const after = await adapter.stat(normalizedPath);
-      if (after?.type === "file" && after.size === size && after.mtime === mtime) {
-        snapshot = {mtime, size, contentHash};
+      if (after?.type === "file" && after.mtime === mtime && (after.size === actualSize || after.size === 0)) {
+        if (isLargeBinarySyncRisk(actualSize, plugin)) {
+          notifyLargeFileSkipped(plugin, normalizedPath, actualSize, `Fast Note Sync skipped large file: ${normalizedPath}`);
+          return;
+        }
+        snapshot = {mtime, size: actualSize, contentHash};
         break;
       }
     }
