@@ -50,6 +50,7 @@ const { default: FastSync } = load("main");
 const note = modules["./operator_note"] = load("lib/sync/operator_note");
 const file = modules["./operator_file"] = load("lib/sync/operator_file");
 modules["./websocket_action"] = load("lib/sync/websocket_action");
+modules["../utils/helpers"].hashQueue = load("lib/utils/helpers").hashQueue;
 const op = load("lib/sync/operator");
 
 function setup(files = [], settings = {}) {

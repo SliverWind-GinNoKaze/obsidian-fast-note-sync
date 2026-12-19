@@ -95,7 +95,7 @@ function makeFakePlugin(localStorageMap, fileMap, { onGetFiles } = {}) {
       loadLocalStorage: (key) => (localStorageMap.has(key) ? localStorageMap.get(key) : null),
       saveLocalStorage: (key, value) => {
         if (value === null || value === undefined) localStorageMap.delete(key);
-        else localStorageMap.set(key, String(value));
+        else localStorageMap.set(key, value);
       },
       vault: {
         configDir: ".obsidian",
@@ -105,6 +105,7 @@ function makeFakePlugin(localStorageMap, fileMap, { onGetFiles } = {}) {
           return [];
         },
         adapter: {
+          list: async () => ({files:[...fileMap.keys()], folders:[]}),
           exists: async (p) => fileMap.has(p),
           read: async (p) => {
             if (!fileMap.has(p)) throw new Error("ENOENT: " + p);
@@ -178,4 +179,59 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   assert.equal(ls.has("fns-fileHashMap"), true, "旧 key 数据应迁移到稳定 key");
 }
 
+
+
+{
+  const ls = new Map(), disk = new Map();
+  const plugin = makeFakePlugin(ls, disk);
+  let m = new FileHashManager(plugin);
+  await m.initialize();
+  for (let i = 0; i < 2048; i++) m.setFileHash(i + ".md", "old", 1, 1);
+  m.flush();
+  const original = ls.get("fns-fileHashMap");
+  m.setLocalHashCache("1.md", "local", 2, 2);
+  m.removeFileHash("2.md");
+  m.setFileHash("3.md", "acked", 2, 2);
+  m.flush();
+  await sleep(30);
+  assert.equal(ls.get("fns-fileHashMap"), original);
+  const parts = [...ls.keys()].filter(k => k.startsWith("fns-hash-part-"));
+  assert.ok(parts.length > 0 && parts.length <= 3);
+  for (const evict of [false,true]) {
+    if (evict) ls.clear();
+    else ls.set(parts[0], "{");
+    m = new FileHashManager(plugin);
+    await m.initialize();
+    assert.equal(m.getPathHash("1.md"), "old");
+    assert.equal(m.getValidHash("1.md", 2, 2), "local");
+    assert.equal(m.getPathHash("2.md"), null);
+    assert.equal(m.getPathHash("3.md"), "acked");
+    assert.equal(m.getAllPaths().length, 2047);
+  }
+}
+{
+  const ls = new Map([["fns-fileHashMap", JSON.stringify({"x.md":{hash:"local",mtime:1,size:2}})]]);
+  const m = new FileHashManager(makeFakePlugin(ls, new Map()));
+  await m.initialize();
+  assert.equal(m.getPathHash("x.md"), null);
+}
+for (const [size, editing, expected] of [[1,false,4],[8,false,2],[20,false,1],[1,true,1]]) {
+  const queue = helpers.hashQueue({smartSync:{editing:()=>editing}});
+  let active = 0, peak = 0;
+  for (let i=0;i<8;i++) await queue.schedule(size*1048576, async () => {
+    peak = Math.max(peak, ++active);
+    await sleep(1);
+    active--;
+  });
+  await queue.drain();
+  assert.equal(peak, expected);
+}
+
+{
+  const ls = new Map([["fns-syncHashMap","{}"],["fns-fileHashMap","{}"]]);
+  const disk = new Map([[MIRROR_PATH.replace("fileHashMap", "syncHashMap"), '{"gone.md":"stale"}']]);
+  const manager = new FileHashManager(makeFakePlugin(ls,disk));
+  await manager.initialize();
+  assert.equal(manager.getPathHash("gone.md"),null);
+}
 console.log("file-mirror-restore.test.mjs: all scenarios passed");

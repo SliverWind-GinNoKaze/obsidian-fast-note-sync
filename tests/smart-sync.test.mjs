@@ -135,7 +135,8 @@ test("only a successful matching round consumes its starting head, restart requi
   await idle();
   assert.deepEqual(calls,[false,false]);
   s.observe({epoch:"b",seq:0});
-  s.begin("4", true, true, false);
+  assert.deepEqual(calls,[false,false,true]); // reply repairs immediately
+  s.begin("4", false, true, false);
   s.finish("4",true);
   await idle();
   assert.deepEqual(calls,[false,false,true]);
@@ -265,7 +266,8 @@ test("manual mode prevents retry, automatic attempts back off and stop without l
   calls.length=0;
   await idle();await idle();await idle();
   assert.deepEqual(calls,[]);
-  assert.ok(s.needsInventory());
+  assert.equal(s.needsInventory(), false);
+  assert.ok(s.recovering("manual.md"));
 });
 
 test("ordered replay rewinds only the affected types, includes timestamp ties and never advances a cursor", () => {
@@ -342,4 +344,22 @@ test("typing reserves the renderer briefly without treating remote vault writes 
   assert.equal(s.editing(),true);
   await idle();
   assert.equal(s.editing(),false);
+});
+
+test("config inventory expires and retains edits during a successful scan", async () => {
+  const {s, plugin, idle} = harness();
+  plugin.settings.configSyncEnabled = true;
+  s.begin("a",false,true,false);
+  assert.equal(s.configCandidates("a",false), null);
+  s.configChanged(".obsidian/app.json");
+  s.finish("a",true);
+  s.begin("b",true,true,false);
+  assert.deepEqual([...s.configCandidates("b",true)],[".obsidian/app.json"]);
+  s.finish("b",true);
+  s.begin("c",true,true,false);
+  assert.equal(s.configCandidates("c",true).length,0);
+  s.finish("c",true);
+  await idle();
+  s.begin("d",true,true,false);
+  assert.equal(s.configCandidates("d",true),null);
 });

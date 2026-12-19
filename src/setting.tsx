@@ -1,3 +1,4 @@
+import { SyncGuide, IgnoreGuide, defaultExclusions, tr } from "./views/sync-guide";
 import { App, PluginSettingTab, Setting, Platform, SearchComponent, MarkdownRenderer, Component, requestUrl, Modal, setIcon, TextComponent, SliderComponent, Menu } from "obsidian";
 import { createRoot, Root } from "react-dom/client";
 import { unzipSync } from "fflate";
@@ -708,6 +709,9 @@ export class SettingTab extends PluginSettingTab {
   }
 
   private renderGeneralSettings(set: HTMLElement) {
+    new Setting(set).setName(tr("初次配置与恢复", "Setup and recovery"))
+      .setDesc(tr("搭建服务器、连接设备、备份和排查同步异常", "Deploy, connect, back up and troubleshoot sync"))
+      .addButton(b => b.setButtonText(tr("打开向导", "Open guide")).onClick(() => new SyncGuide(this.plugin).open()))
     new Setting(set).setName($("setting.sync.startup_delay")).addText((text) =>
       text
         .setPlaceholder($("setting.sync.startup_delay_placeholder"))
@@ -1045,7 +1049,7 @@ export class SettingTab extends PluginSettingTab {
                 `${getPluginDir(this.plugin)}/configHashMap.json`,
                 `${getPluginDir(this.plugin)}/fileHashMap.json`,
                 `${getPluginDir(this.plugin)}/folderSnapshot.json`,
-                `${this.app.vault.configDir}/community-plugins.json`,
+                ...defaultExclusions(this.app.vault.configDir),
               ]
               this.plugin.settings.syncExcludeFolders = JSON.stringify(defaultExcludes.map((pattern) => ({ pattern, caseSensitive: false })))
 
@@ -2049,6 +2053,10 @@ export class SettingTab extends PluginSettingTab {
         this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.max_concurrency_desc"))
       }
     }
+
+    new Setting(set).setName(tr("忽略建议", "Suggested exclusions"))
+      .setDesc(tr("先预览再选择。可选用 AI 协助，默认离线。", "Review local suggestions. AI assistance is optional."))
+      .addButton(b => b.setButtonText(tr("查看建议", "Review suggestions")).onClick(() => new IgnoreGuide(this.plugin).open()))
 
     this.addRuleSetting(
       set,

@@ -9,6 +9,7 @@ type Kind = "note" | "file" | "folder" | "setting";
 type Replay = Partial<Record<Kind, number>>;
 type Round = {
   retries: Map<string, number>; rewind?: Replay;
+  configs?: Map<string, number>; configInventory?: boolean;
   context: string; generation: number; scope: string; indexed: boolean;
   paths: Map<string, number>; head?: Head; completeScope: boolean;
 };
@@ -19,6 +20,9 @@ export class SmartSync {
   private scope = "";
   private paths = new Map<string, number>();
   private generation = 0;
+  private configPaths = new Map<string, number>();
+  private configVerifiedAt?: number;
+  private idleProbe = false;
   private version = 0;
   private trusted = false;
   private started = false;
@@ -55,6 +59,7 @@ export class SmartSync {
     if (key === this.scope) return;
     this.invalidate();
     this.paths.clear();
+    this.configPaths.clear();
     this.retries.clear();
     this.configRetries.clear();
     this.budgets.clear();
@@ -69,6 +74,9 @@ export class SmartSync {
       const state = typeof saved === "string" ? JSON.parse(saved) : null;
       if (Array.isArray(state?.paths) && state.paths.length <= MAX_DIRTY) {
         for (const path of state.paths) if (typeof path === "string") this.paths.set(path, ++this.version);
+      }
+      if (Array.isArray(state?.configs) && state.configs.length <= MAX_DIRTY) {
+        for (const path of state.configs) if (typeof path === "string") this.configPaths.set(path, ++this.version);
       }
       if (Array.isArray(state?.downloads)) {
         for (const path of state.downloads) if (typeof path === "string") this.retries.set(path, ++this.version);
@@ -98,7 +106,7 @@ export class SmartSync {
     this.timer = undefined;
     if (!this.scope || this.scope !== this.scopeKey()) return;
     try {
-      this.plugin.app.saveLocalStorage(this.scope, JSON.stringify({ paths: [...this.paths.keys()], head: this.applied,
+      this.plugin.app.saveLocalStorage(this.scope, JSON.stringify({ paths: [...this.paths.keys()], configs: [...this.configPaths.keys()], head: this.applied,
         downloads: this.plugin.syncState.direction || this.plugin.websocket?.oneWayPending ? [] :
           Array.from(this.plugin.fileDownloadSessions.values(), session => session.path),
         configRetries: [...this.configRetries], retries: [...this.retries.keys()], budgets: Object.fromEntries(this.budgets) }));
@@ -158,6 +166,7 @@ export class SmartSync {
 
   invalidate() {
     this.trusted = false;
+    this.configVerifiedAt = undefined;
     this.generation++;
   }
 
@@ -172,6 +181,34 @@ export class SmartSync {
     }
     this.paths.set(file.path, ++this.version);
     if (this.timer === undefined) this.timer = window.setTimeout(() => this.save(), 300);
+  }
+
+  configChanged(path: string) {
+    if (!this.started || !this.plugin.settings.configSyncEnabled) return;
+    this.ensureScope();
+    if (this.configPaths.size >= MAX_DIRTY) {
+      this.invalidate();
+      this.configPaths.clear();
+    }
+    this.configPaths.set(path, ++this.version);
+    if (this.timer === undefined) this.timer = window.setTimeout(() => this.save(), 300);
+  }
+
+  configCandidates(context: string, quick: boolean) {
+    const round = this.round;
+    if (!round || round.context !== context || !round.completeScope) return null;
+    round.configs = new Map(this.configPaths);
+    const s = this.plugin.settings;
+    const indexed = quick && s.smartSync && !s.manualSyncEnabled && this.started &&
+      this.configVerifiedAt !== undefined && Date.now() - this.configVerifiedAt < AUDIT_MS &&
+      !this.plugin.pendingConfigModifies?.size && !this.plugin.pendingConfigDeleteAcks?.size &&
+      !this.configRetries.size && !round.rewind?.setting;
+    round.configInventory = !indexed;
+    return indexed ? [...round.configs.keys()] : null;
+  }
+
+  configDirty(context: string, path: string) {
+    return this.round?.context === context && !!this.round.configs?.has(path);
   }
 
   editing() { return Date.now() < this.editingUntil; }
@@ -202,6 +239,7 @@ export class SmartSync {
     this.invalidate();
     this.round = undefined;
     this.checkRemote = undefined;
+    this.idleProbe = false;
     this.lastProbeRepair = undefined;
     this.observed = undefined;
     this.inventory = false;
@@ -247,12 +285,16 @@ export class SmartSync {
       }
     }
     this.observed = { epoch: head.epoch, seq: head.seq };
+    if (this.idleProbe) {
+      this.idleProbe = false;
+      if (!this.auditing && this.available() && !this.round) this.repairRemote(this.enabledRetries());
+    }
   }
 
   needsInventory() {
     this.ensureScope();
     const head = this.observed;
-    return this.enabledRetries().size > 0 || !!(this.plugin.settings.changeSequence && this.inventory) ||
+    return [...this.enabledRetries().keys()].some(path => (this.budgets.get(path)?.attempts ?? 0) < 6) || !!(this.plugin.settings.changeSequence && this.inventory) ||
       !!(this.plugin.settings.changeSequence && head && this.applied &&
       (head.epoch !== this.applied.epoch || head.seq < this.applied.seq));
   }
@@ -302,6 +344,12 @@ export class SmartSync {
     this.round = undefined;
     this.ensureScope();
     if (success && round.scope === this.scope && round.generation === this.generation) {
+      if (round.configs) {
+        for (const [path, version] of round.configs) {
+          if (this.configPaths.get(path) === version) this.configPaths.delete(path);
+        }
+        if (round.configInventory) this.configVerifiedAt = Date.now();
+      }
       for (const [path, version] of round.paths) {
         if (this.paths.get(path) === version) this.paths.delete(path);
       }
@@ -321,7 +369,7 @@ export class SmartSync {
         }
       }
       this.trusted = this.plugin.settings.syncEnabled && round.completeScope && this.started && this.plugin.settings.smartSync;
-      if (round.retries.size || round.paths.size || round.head) this.save();
+      if (round.configs?.size || round.retries.size || round.paths.size || round.head) this.save();
     }
     return round.indexed;
   }
@@ -335,6 +383,15 @@ export class SmartSync {
       Date.now() - this.lastEdit > 15_000;
   }
 
+  private repairRemote(pending: Map<string, number>) {
+    const head = this.observed;
+    if (!head || (head.epoch === this.applied?.epoch && head.seq === this.applied.seq)) return false;
+    if (pending.size && this.lastProbeRepair?.epoch === head.epoch && this.lastProbeRepair.seq === head.seq) return false;
+    this.lastProbeRepair = head;
+    this.reconcile(this.needsInventory());
+    return true;
+  }
+
   private async idle() {
     if (this.auditing || !this.available()) return;
     this.auditing = true;
@@ -342,7 +399,7 @@ export class SmartSync {
       this.ensureScope();
       const p = this.plugin, s = p.settings;
       const pending = this.enabledRetries();
-      if (s.changeSequence) this.checkRemote?.();
+      if (s.changeSequence && this.checkRemote) { this.idleProbe = true; this.checkRemote(); }
       for (const path of pending.keys()) {
         const budget = this.budgets.get(path);
         if (!budget || (budget.attempts < 6 && Date.now() >= budget.next)) {
@@ -351,18 +408,14 @@ export class SmartSync {
           return;
         }
       }
-      if (s.changeSequence && this.checkRemote) {
-        const head = this.observed;
-        // A failed transfer must not turn the same remote head into a 30s full-scan loop.
-        const seen = pending.size && head && this.lastProbeRepair?.epoch === head.epoch &&
-          this.lastProbeRepair.seq === head.seq;
-        if (head && !seen && (head.epoch !== this.applied?.epoch || head.seq !== this.applied.seq)) {
-          this.lastProbeRepair = head;
-          this.reconcile(this.needsInventory());
-          return;
-        }
+      if (s.changeSequence && this.checkRemote && this.repairRemote(pending)) return;
+      if (!s.smartSync || !s.backgroundAudit) return;
+      const auditConfigs = s.configSyncEnabled && this.configVerifiedAt !== undefined &&
+        Date.now() - this.configVerifiedAt >= AUDIT_MS;
+      if (!s.syncEnabled || Date.now() - this.lastAudit < AUDIT_MS) {
+        if (auditConfigs) this.reconcile(false);
+        return;
       }
-      if (!s.syncEnabled || !s.smartSync || !s.backgroundAudit || Date.now() - this.lastAudit < AUDIT_MS) return;
       const generation = this.generation;
       const vault = p.app.vault;
       const current = () => this.available() && generation === this.generation && s === p.settings &&
@@ -391,6 +444,7 @@ export class SmartSync {
             (!s.cloudPreviewEnabled || path.toLowerCase().endsWith(".md"))) return repair();
       }
       this.lastAudit = Date.now();
+      if (auditConfigs && current()) this.reconcile(false);
     } catch (e) {
       this.invalidate();
       dumpError("Smart sync: idle audit failed", e);

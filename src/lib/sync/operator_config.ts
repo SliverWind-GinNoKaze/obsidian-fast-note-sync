@@ -1,6 +1,6 @@
 import { normalizePath, App } from "obsidian";
 
-import { hashContent, dump, dumpError, configIsPathExcluded, getSafeCtime, isPathInConfigSyncDirs, showSyncNotice, isInWhitelist, hashFileAsync, checkAndNotifyCaseConflict, parseRules, isPathMatch, SyncRule, isSyncRulesFilePath, isSyncRulesAncestor } from "../utils/helpers";
+import { getConfigSyncCustomDirs, hashContent, dump, dumpError, configIsPathExcluded, getSafeCtime, isPathInConfigSyncDirs, showSyncNotice, isInWhitelist, hashFileAsync, checkAndNotifyCaseConflict, parseRules, isPathMatch, SyncRule, isSyncRulesFilePath, isSyncRulesAncestor } from "../utils/helpers";
 import { SyncLogManager } from "./sync_log_manager";
 import { ReceiveMessage, ReceiveMtimeMessage, ReceivePathMessage, SyncEndData } from "../utils/types";
 import type FastSync from "../../main";
@@ -714,20 +714,55 @@ export const configShouldSyncFile = function (path: string, plugin: FastSync): b
     return CONFIG_TEXT_EXT_RE.test(relative);
 };
 
-export const configAllPaths = async function (configDirs: string[], plugin: FastSync): Promise<string[]> {
+// The vault adapter has no abort signal. Bound only the read, so a late
+// result can never trigger a delete or update a newer sync session.
+export async function configRead<T>(path: string, read: () => Promise<T>, ms = 350): Promise<T> {
+    let timer: number | undefined;
+    try {
+        return await Promise.race([read(), new Promise<T>((_, reject) => {
+            timer = window.setTimeout(() => reject(new Error(`读取配置超时，已保留远端文件：${path}`)), ms);
+        })]);
+    } finally { if (timer !== undefined) window.clearTimeout(timer); }
+}
+
+export async function verifyConfigRoot(plugin: FastSync, root: string) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+        if (attempt) await new Promise<void>(resolve => window.setTimeout(resolve, 24));
+        try {
+            if (await configRead(root, () => plugin.app.vault.adapter.exists(root), 180)) return;
+        } catch { /* allow a short mount recovery */ }
+    }
+    throw new Error(`配置目录暂时不可用，未发送删除。请检查存储权限后重新同步：${root}`);
+}
+
+export function configRootFor(path: string, plugin: FastSync) {
+    return [plugin.app.vault.configDir, ...getConfigSyncCustomDirs(plugin)]
+        .map(normalizePath).filter(dir => path === dir || path.startsWith(dir + "/"))
+        .sort((a,b) => b.length - a.length)[0];
+}
+
+export const configAllPaths = async function (configDirs: string[], plugin: FastSync, verify = false): Promise<string[]> {
     const paths = new Set<string>();
     const visited = new Set<string>();
     const adapter = plugin.app.vault.adapter;
     const whitelistRules = parseRules(plugin.settings.syncExcludeWhitelist || "");
 
+    const tracked = verify ? plugin.configHashManager?.getAllPaths() ?? [] : [];
+    const roots = new Set(configDirs.map(normalizePath));
     const scan = async (rawDir: string): Promise<void> => {
         const dir = normalizePath(rawDir);
         if (visited.has(dir) || dir.split('/').includes('.git')) return;
         visited.add(dir);
-        if (!(await adapter.exists(dir))) return;
-        // Do not return a partial inventory on errors: callers also use it for deletions.
-        // 扫描错误必须中止，不能把不完整清单误判为远端应删除的文件。
-        const result = await adapter.list(dir);
+        const required = verify && (dir === normalizePath(plugin.app.vault.configDir) ||
+            (roots.has(dir) && tracked.some(path => path.startsWith(dir + "/"))));
+        if (required) await verifyConfigRoot(plugin, dir);
+        else if (roots.has(dir) && !(await configRead(dir, () => adapter.exists(dir)))) return;
+        // A listed child disappearing is an incomplete inventory, never a deletion.
+        const result = await configRead(dir, () => adapter.list(dir));
+        if (required && !result.files.length && !result.folders.length &&
+            tracked.some(path => path.startsWith(dir + "/") && configShouldSyncFile(path, plugin))) {
+            throw new Error(`配置目录意外为空，请核对权限及备份后重试：${dir}`);
+        }
         for (const file of result.files) {
             if (configShouldSyncFile(file, plugin)) paths.add(normalizePath(file));
             else dump('Config scan excluded unsupported or filtered file:', file);
@@ -744,6 +779,19 @@ export const configAllPaths = async function (configDirs: string[], plugin: Fast
         }
     };
     for (const dir of configDirs) await scan(dir);
+    if (verify && plugin.settings.offlineDeleteSyncEnabled) {
+        const checkRoots = new Set<string>();
+        for (const path of tracked) {
+            if (paths.has(path) || !configShouldSyncFile(path, plugin)) continue;
+            const root = configRootFor(path, plugin);
+            if (!root) continue;
+            if (await configRead(path, () => adapter.exists(path))) {
+                throw new Error(`配置清单不完整，未发送删除：${path}`);
+            }
+            checkRoots.add(root);
+        }
+        for (const root of checkRoots) await verifyConfigRoot(plugin, root);
+    }
     return Array.from(paths);
 };
 

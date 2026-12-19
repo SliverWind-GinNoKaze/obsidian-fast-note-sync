@@ -374,6 +374,22 @@ const helpers = loadModule("src/lib/utils/helpers.ts", helpersRequireStub, {
   assert.equal(opConfig.configShouldSyncFile(".agents/rules.md", fakePlugin), true);
   assert.equal(opConfig.configShouldSyncFile(".agents/image.png", fakePlugin), false, "binary files must not be sent via UTF-8 SettingSync");
   assert.equal(opConfig.configShouldSyncFile(".obsidian/plugins/fast-note-sync/data.json", fakePlugin), false);
+  const adapter = fakePlugin.app.vault.adapter;
+  fakePlugin.configHashManager = {getAllPaths: () => [".obsidian/app.json"]};
+  fakePlugin.settings.offlineDeleteSyncEnabled = true;
+  let tries = 0;
+  adapter.exists = async () => ++tries > 1;
+  adapter.list = async () => ({files:[".obsidian/app.json"],folders:[]});
+  const inventory = () => opConfig.configAllPaths([".obsidian"], fakePlugin, true);
+  assert.equal((await inventory()).length,1);
+  assert.equal(tries,2);
+  adapter.list = async () => ({files:[],folders:[]});
+  await assert.rejects(inventory(),/意外为空/);
+  adapter.list = async () => ({files:[".obsidian/other.json"],folders:[]});
+  await assert.rejects(inventory(),/清单不完整/);
+  adapter.exists = async () => new Promise(()=>{});
+  await assert.rejects(inventory(),/未发送删除/);
+
 }
 
 // =========================================================================
@@ -458,6 +474,7 @@ const helpers = loadModule("src/lib/utils/helpers.ts", helpersRequireStub, {
         };
       case "./operator_config":
         return {
+          configRead: (_path, read) => read(),
           configModify: async (p) => {
             processed.push(p);
             if (!injectedSecond) {

@@ -1,3 +1,4 @@
+import { SyncGuide, defaultExclusions } from "./views/sync-guide";
 import { Plugin, Platform, addIcon, normalizePath } from "obsidian";
 
 import { dump, dumpError, checkAndNotifyCaseConflict, setLogEnabled, isPathOrSubPathMatch, clearRegexCache, parseRules, stringifyRules, getPluginDir, getSyncRulesFilePath, showSyncNotice, loadApiToken, saveApiToken, loadApiUrl, saveApiUrl, loadVault, saveVault, loadAutoRedirect, saveAutoRedirect, loadWsPreProbe, saveWsPreProbe, obfuscateToken } from "./lib/utils/helpers";
@@ -565,6 +566,16 @@ export default class FastSync extends Plugin {
       // 防止重复初始化或卸载后执行 (Prevent duplicate or post-unload initialization)
       if (this.isUnloaded || this.menuManagerInitialized) return;
       this.menuManagerInitialized = true;
+      if (!this.settings.api && !this.settings.apiToken) {
+        try {
+          if (!this.app.loadLocalStorage("fns-setup-seen-v1")) {
+            const guide = new SyncGuide(this)
+            this.register(() => guide.close())
+            guide.open()
+            this.app.saveLocalStorage("fns-setup-seen-v1", true)
+          }
+        } catch (error) { dumpError("Setup guide unavailable", error) }
+      }
 
       // 校验与清洗陈旧的版本元数据标记 (Validate and clean up redundant version badges)
       this.versionManager.validateAndRefreshTags();
@@ -883,7 +894,7 @@ export default class FastSync extends Plugin {
         `${pluginSelfDir}/configHashMap.json`,
         `${pluginSelfDir}/fileHashMap.json`,
         `${pluginSelfDir}/folderSnapshot.json`,
-        `${this.app.vault.configDir}/community-plugins.json`,
+        ...defaultExclusions(this.app.vault.configDir),
       ];
       defaultExcludes.forEach(pattern => {
         if (!folderRules.some(r => r.pattern === pattern)) {
