@@ -5,6 +5,12 @@ import { hashContent, dump, dumpError, isFolderSyncPathExcluded, waitForFolderEm
 import { SyncLogManager } from "./sync_log_manager";
 import type FastSync from "../../main";
 
+// Local folder events must win against any server/client clock skew until the
+// next server-confirmed FolderSync round replaces this marker with the watermark.
+const DIRTY_FOLDER_MTIME = Number.MAX_SAFE_INTEGER;
+// Remote folders are already known to the server; never echo them back as local changes.
+const RECEIVED_FOLDER_MTIME = 1;
+
 function isNotFoundError(error: unknown): boolean {
     if (!error) return false;
     if (typeof error === "object" && "code" in error) {
@@ -29,14 +35,14 @@ export const folderModify = async function (folder: TFolder, plugin: FastSync, e
     await plugin.lockManager.withLock(normalizedPath, async () => {
         plugin.addIgnoredFile(normalizedPath);
         try {
-            const now = Date.now();
+            const dirtyMarker = DIRTY_FOLDER_MTIME;
             const data = {
                 vault: plugin.settings.vault,
                 path: normalizedPath,
                 pathHash: hashContent(normalizedPath),
             };
             void plugin.websocket.SendMessage("FolderModify", data, undefined, () => {
-                plugin.folderSnapshotManager.setFolderMtime(normalizedPath, now);
+                plugin.folderSnapshotManager.setFolderMtime(normalizedPath, dirtyMarker);
             });
             dump(`Folder modify send`, data.path, data.pathHash);
         } finally {
@@ -146,7 +152,7 @@ export const folderRename = async function (folder: TFolder, oldPath: string, pl
     await plugin.lockManager.withLock(normalizedNewPath, async () => {
         plugin.addIgnoredFile(normalizedNewPath);
         try {
-            const now = Date.now();
+            const dirtyMarker = DIRTY_FOLDER_MTIME;
             const data = {
                 vault: plugin.settings.vault,
                 path: normalizedNewPath,
@@ -156,7 +162,7 @@ export const folderRename = async function (folder: TFolder, oldPath: string, pl
             };
             void plugin.websocket.SendMessage("FolderRename", data, undefined, () => {
                 plugin.folderSnapshotManager.removeFolder(normalizedOldPath);
-                plugin.folderSnapshotManager.setFolderMtime(normalizedNewPath, now);
+                plugin.folderSnapshotManager.setFolderMtime(normalizedNewPath, dirtyMarker);
             });
             dump(`Folder rename send`, data.path, data.pathHash);
         } finally {
@@ -196,7 +202,7 @@ export const receiveFolderSyncModify = async function (data: { path: string, mti
                         dump(`Folder create ignored (already exists): ${normalizedPath}`, e);
                     }
                 }
-                plugin.folderSnapshotManager.setFolderMtime(normalizedPath, data.mtime || Date.now());
+                plugin.folderSnapshotManager.setFolderMtime(normalizedPath, RECEIVED_FOLDER_MTIME);
             } finally {
                 window.setTimeout(() => {
                     plugin.removeIgnoredFile(normalizedPath);
@@ -328,7 +334,7 @@ export const receiveFolderSyncRename = async function (data: FolderSyncRenameMes
                     await ensureParentFolder(plugin, normalizedNewPath);
                     await plugin.app.vault.rename(folder, normalizedNewPath);
                     plugin.folderSnapshotManager.removeFolder(normalizedOldPath);
-                    plugin.folderSnapshotManager.setFolderMtime(normalizedNewPath, data.mtime || Date.now());
+                    plugin.folderSnapshotManager.setFolderMtime(normalizedNewPath, RECEIVED_FOLDER_MTIME);
                 } finally {
                     window.setTimeout(() => {
                         plugin.removeIgnoredFile(normalizedNewPath);
@@ -354,7 +360,7 @@ export const receiveFolderSyncRename = async function (data: FolderSyncRenameMes
                         }
                     }
                     plugin.folderSnapshotManager.removeFolder(normalizedOldPath);
-                    plugin.folderSnapshotManager.setFolderMtime(normalizedNewPath, data.mtime || Date.now());
+                    plugin.folderSnapshotManager.setFolderMtime(normalizedNewPath, RECEIVED_FOLDER_MTIME);
                 } finally {
                     window.setTimeout(() => {
                         plugin.removeIgnoredFile(normalizedNewPath);

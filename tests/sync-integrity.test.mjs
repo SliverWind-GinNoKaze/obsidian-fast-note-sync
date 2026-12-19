@@ -264,3 +264,61 @@ test("mixed config reconciliation settles only compared and unchanged disconnect
   assert.deepEqual(confirmed,["matched"]);
   assert.deepEqual([...p.pendingConfigModifies.keys()],paths.slice(1));
 });
+
+test("config hash schema rejects legacy shape and tolerates Android zero-size cache", t => {
+  const p=pluginFor(t);
+  const {ConfigHashManager}=load("storage/config_hash_manager");
+  let saved;
+  p.app.saveLocalStorage=(_,value)=>{saved=value;};
+  const m=Object.create(ConfigHashManager.prototype);
+  Object.assign(m,{plugin:p,hashMap:new Map(),storageKey:"fns-configHashMap",isDirty:false,
+    debouncedFlush:Object.assign(noop,{cancel:noop}),mirror:{scheduleWrite:noop,flush:noop}});
+  assert.equal(m.parseAndLoad(JSON.stringify({".obsidian/app.json":{hash:"legacy",mtime:1,size:2}})),false);
+  assert.equal(m.parseAndLoad(JSON.stringify({schema:2,entries:{".obsidian/app.json":{hash:"h",mtime:5,size:12}}})),true);
+  assert.equal(m.getValidHash(".obsidian/app.json",5,0),"h");
+  assert.equal(m.getValidHashEntry(".obsidian/app.json",5,0).size,12);
+  assert.equal(m.getValidHash(".obsidian/app.json",6,0),null);
+  m.setFileHash(".obsidian/app.json","next",6,12);
+  m.saveToStorage();
+  assert.match(saved,/"schema":2/);
+});
+
+test("303 path errors use deferred retry while 305/403 are not retried", t => {
+  const p=pluginFor(t);
+  p.settings.vault="v";
+  p.concurrencyLimiter={clear:noop,releaseSlot:noop};
+  p.smartSync={calls:[],retryTransfer(...args){this.calls.push(args);},noteRateLimit(){this.calls.push(["global"]);}};
+  const logs=[]; const oldAdd=log.addLog; log.addLog=(...a)=>logs.push(a);
+  t.after(()=>{log.addLog=oldAdd;});
+  const ws=new WebSocketManager(p);
+  ws.handleStructuredMessage("SettingModifyAck",{code:303,vault:"v",data:{path:".obsidian/app.json"}});
+  assert.deepEqual(JSON.parse(JSON.stringify(p.smartSync.calls)),[[".obsidian/app.json",true,303]]);
+  assert.ok(logs.some(a=>a[1]==="RateLimited"));
+  p.smartSync.calls.length=0; logs.length=0;
+  for (const code of [305,403]) {
+    ws.handleStructuredMessage("SettingModifyAck",{code,vault:"v",data:{path:".obsidian/app.json"}});
+  }
+  assert.deepEqual(p.smartSync.calls,[]);
+  ws.handleStructuredMessage("NoteSync",{code:303,vault:"v"});
+  assert.deepEqual(JSON.parse(JSON.stringify(p.smartSync.calls)),[["global"]]);
+});
+
+test("old server auth response without pv2 negotiation falls back to stop-and-wait defaults", t => {
+  const p=pluginFor(t);
+  p.settings={vault:"v",api:"http://old.invalid",apiToken:"t",syncEnabled:true,protobufEnabled:true};
+  p.manifest={id:"test",version:"3.2.5"};
+  p.app.vault.configDir=".obsidian";
+  p.localStorageManager={getMetadata:()=>undefined,setMetadata:noop,savePending:noop};
+  p.getClientName=()=>"test";
+  p.shareIndicatorManager=undefined; p.healthManager=undefined; p.versionManager=undefined;
+  p.progressTracker={dispose:noop};
+  const ws=new WebSocketManager(p);
+  Object.assign(ws.client,{isAuth:false,useProtobuf:false,ws:{readyState:1},notifyStatusChange:noop,Send:noop});
+  ws.StartHandle=async()=>{};
+  ws.handleStructuredMessage("Authorization",{code:200,vault:"v",data:{version:"3.7.255",syncWindow:false,syncReceipts:false,syncSequence:false,syncReplay:false}});
+  assert.equal(ws.isAuth,true);
+  assert.equal(p.syncState.negotiated,false);
+  assert.equal(p.syncState.pipelineWindowUp,0);
+  assert.equal(p.syncState.syncUpChunkNum,100);
+  assert.equal(p.syncState.syncDownChunkNum,50);
+});

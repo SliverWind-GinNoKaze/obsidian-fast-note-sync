@@ -857,7 +857,8 @@ export default class FastSync extends Plugin {
       for (const [key, value] of Object.entries(fileRules.fields)) {
         (this.settings as unknown as Record<string, unknown>)[key] = value
       }
-      if (fileRules.version < SYNC_RULES_FILE_VERSION || Object.keys(fileRules.fields).length < SYNC_CONTROL_KEYS.length) {
+      if (fileRules.version < SYNC_RULES_FILE_VERSION || fileRules.schemaVersion !== SYNC_RULES_FILE_VERSION ||
+          Object.keys(fileRules.fields).length < SYNC_CONTROL_KEYS.length) {
         hasMigration = true
       }
     } else {
@@ -1060,6 +1061,7 @@ export default class FastSync extends Plugin {
    */
   async readSyncRulesFile(): Promise<{
     version: number;
+    schemaVersion: number;
     fields: Partial<Record<SyncControlKey, string | number | boolean>>;
   } | null> {
     const path = getSyncRulesFilePath(this)

@@ -444,3 +444,42 @@ test("normal close does not put cleanly flushed edits in crash recovery",()=>{
   b.s.begin("warm",true,true,false);
   assert.ok(b.s.dirty("warm","x.md"));
 });
+
+test("incompatible smart-sync state is discarded instead of inheriting dirty/retry flags",()=>{
+  const store=new Map();
+  const a=harness(store);
+  a.events.modify(a.file);
+  a.s.save();
+  const key=[...store.keys()][0];
+  store.set(key, JSON.stringify({
+    running:true, interrupted:true, paths:["x.md"], retries:["x.md"],
+    configs:["x.json"], downloads:["d.pdf"], attempts:2
+  }));
+  const b=harness(store);
+  assert.equal(b.s.recovering("x.md"),false);
+  assert.equal(b.s.needsInventory(),false);
+  assert.equal(b.s.interruptedPath("x.md"),false);
+  assert.equal(b.s.begin("cold",true,true,false),null);
+  assert.equal(b.s.dirty("cold","x.md"),false);
+  assert.equal(JSON.parse(store.get(key)).schema,2);
+});
+
+test("303 rate limits defer retries with exponential backoff and promote them after idle",async()=>{
+  const {s,plugin,calls,idle,store}=harness();
+  plugin.settings.backgroundAudit=false;
+  s.retryTransfer("throttle.md", false, 303);
+  assert.equal(s.recovering("throttle.md"),false);
+  assert.equal(s.needsInventory(),false);
+  const key=[...store.keys()][0];
+  const first=JSON.parse(store.get(key));
+  const firstAt=first.delayed.find(item=>item.path==="throttle.md").at;
+  assert.ok(firstAt>0);
+  s.retryTransfer("throttle.md", false, 303);
+  const second=JSON.parse(store.get(key));
+  const secondAt=second.delayed.find(item=>item.path==="throttle.md").at;
+  assert.ok(secondAt>firstAt,"repeated 303 should extend the cooldown");
+  await idle();
+  assert.deepEqual(calls,[false]);
+  assert.equal(s.recovering("throttle.md"),true);
+  assert.equal(JSON.parse(store.get(key)).delayed.length,0);
+});

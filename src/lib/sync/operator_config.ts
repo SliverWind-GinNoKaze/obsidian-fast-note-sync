@@ -1,6 +1,6 @@
 import { normalizePath, App } from "obsidian";
 
-import { getConfigSyncCustomDirs, hashArrayBuffer, hashContent, dump, dumpError, configIsPathExcluded, getSafeCtime, isPathInConfigSyncDirs, showSyncNotice, isInWhitelist, hashFileAsync, checkAndNotifyCaseConflict, parseRules, isPathMatch, SyncRule, isSyncRulesFilePath, isSyncRulesAncestor } from "../utils/helpers";
+import { getConfigSyncCustomDirs, hashContent, dump, dumpError, configIsPathExcluded, isPathInConfigSyncDirs, showSyncNotice, isInWhitelist, readFileSnapshot, checkAndNotifyCaseConflict, parseRules, isPathMatch, SyncRule, isSyncRulesFilePath, isSyncRulesAncestor } from "../utils/helpers";
 import { SyncLogManager } from "./sync_log_manager";
 import { ReceiveMessage, ReceiveMtimeMessage, ReceivePathMessage, SyncEndData } from "../utils/types";
 import type FastSync from "../../main";
@@ -98,18 +98,14 @@ export const configModify = async function (path: string, plugin: FastSync, even
             mtime = Date.now();
             ctime = Date.now();
         } else {
-            // 从文件系统读取
+            // 从文件系统读取；统一快照以真实读取字节处理 Android stat.size=0
             try {
-                const exists = await configRead(normalizedPath, () => plugin.app.vault.adapter.exists(normalizedPath));
-                if (exists) {
-                    const stat = await configRead(normalizedPath, () => plugin.app.vault.adapter.stat(normalizedPath));
-                    if (stat) {
-                        const contentBuf = await configRead(normalizedPath, () => plugin.app.vault.adapter.readBinary(normalizedPath));
-                        contentHash = await hashArrayBuffer(contentBuf);
-                        contentStr = new TextDecoder("utf-8", { fatal: true }).decode(contentBuf);
-                        mtime = stat.mtime;
-                        ctime = getSafeCtime(stat);
-                    }
+                const snapshot = await configRead(normalizedPath, () => readFileSnapshot(plugin.app, normalizedPath, { includeContent: true }));
+                if (snapshot) {
+                    contentHash = snapshot.hash;
+                    contentStr = snapshot.text ?? "";
+                    mtime = snapshot.mtime;
+                    ctime = snapshot.ctime;
                 }
             } catch (error) {
                 plugin.smartSync?.retryTransfer(normalizedPath, true);
@@ -311,12 +307,14 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
         const hasPendingLocalEdit = plugin.pendingConfigModifies.has(normalizedPath);
         let hasDivergedSinceLastSync = false;
         let localContentHash: string | null = null;
+        let localSnapshot: Awaited<ReturnType<typeof readFileSnapshot>> = null;
         const existingStat = await configRead(normalizedPath, () => plugin.app.vault.adapter.stat(normalizedPath));
 
         if (!hasPendingLocalEdit && existingStat) {
             const knownBaseHash = plugin.configHashManager.getPathHash(normalizedPath);
             if (knownBaseHash !== null) {
-                localContentHash = await configRead(normalizedPath, () => hashFileAsync(plugin.app, normalizedPath), 30000);
+                localSnapshot = await configRead(normalizedPath, () => readFileSnapshot(plugin.app, normalizedPath, { includeContent: true }), 30000);
+                localContentHash = localSnapshot?.hash ?? null;
                 hasDivergedSinceLastSync = localContentHash !== knownBaseHash;
             }
         }
@@ -325,9 +323,9 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
         // Do not rewrite/reload an unchanged file. A sampled hash alone is insufficient.
         if (!hasPendingLocalEdit && !hasDivergedSinceLastSync && existingStat &&
             data.contentHash && localContentHash === data.contentHash &&
-            typeof data.content === "string" && await configRead(normalizedPath, () => plugin.app.vault.adapter.read(normalizedPath)) === data.content) {
+            typeof data.content === "string" && localSnapshot?.text === data.content) {
             if (!current()) return;
-            plugin.configHashManager.setFileHash(normalizedPath, data.contentHash, existingStat.mtime, existingStat.size);
+            plugin.configHashManager.setFileHash(normalizedPath, data.contentHash, existingStat.mtime, localSnapshot?.size ?? existingStat.size);
             plugin.configHashManager.confirm?.(normalizedPath, data.contentHash);
             plugin.configManager?.updateFileState(normalizedPath, existingStat.mtime);
             plugin.websocket?.confirmApplied?.(data.receipt);
@@ -339,17 +337,18 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
         if (hasPendingLocalEdit || hasDivergedSinceLastSync) {
             // P1-10: 若本地内容哈希与服务端一致，说明已收敛，直接更新状态而不产生误报冲突
             if (existingStat) {
-                if (localContentHash === null) {
-                    localContentHash = await configRead(normalizedPath, () => hashFileAsync(plugin.app, normalizedPath), 30000);
+                if (localContentHash === null || localSnapshot === null) {
+                    localSnapshot = await configRead(normalizedPath, () => readFileSnapshot(plugin.app, normalizedPath, { includeContent: true }), 30000);
+                    localContentHash = localSnapshot?.hash ?? null;
                 }
                 if (!current()) return;
                 if (data.contentHash && localContentHash === data.contentHash &&
-                    await configRead(normalizedPath, () => plugin.app.vault.adapter.read(normalizedPath)) === data.content) {
+                    localSnapshot?.text === data.content) {
                     if (!current()) return;
                     dump(`[FastSync] Config already matches server hash, converging cleanly: ${normalizedPath}`);
                     const effectiveMtime = existingStat.mtime || data.mtime || 0;
                     if (plugin.configHashManager && plugin.configHashManager.isReady()) {
-                        plugin.configHashManager.setFileHash(normalizedPath, data.contentHash, effectiveMtime, existingStat.size || 0);
+                        plugin.configHashManager.setFileHash(normalizedPath, data.contentHash, effectiveMtime, localSnapshot?.size ?? existingStat.size ?? 0);
                         plugin.configHashManager.confirm?.(normalizedPath, data.contentHash);
                         plugin.lastSyncMtime.set(normalizedPath, effectiveMtime);
                     }
@@ -384,7 +383,11 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
         const stat = await configRead(normalizedPath, () => plugin.app.vault.adapter.stat(normalizedPath));
         if (!current()) return;
         const effectiveMtime = stat?.mtime || data.mtime || 0;
-        const effectiveSize = stat?.size || 0;
+        // Android 个别文件 stat.size=0；刚写入的正文长度是可靠的真实大小兜底。
+        const contentBytes = data.content
+            ? (typeof TextEncoder !== "undefined" ? new TextEncoder().encode(data.content).byteLength : data.content.length)
+            : 0;
+        const effectiveSize = stat?.size || contentBytes;
 
         if (plugin.configManager) {
             plugin.configManager.updateFileState(normalizedPath, effectiveMtime);
@@ -446,22 +449,18 @@ export const receiveConfigUpload = orderedConfigChange(async function (data: Rec
 
     let contentStr = "";
     let contentHash = "";
-    let contentBuf: ArrayBuffer | null = null;
     let mtime = 0;
     let ctime = 0;
+    let found = false;
 
     try {
-        const exists = await configRead(normalizedPath, () => plugin.app.vault.adapter.exists(normalizedPath));
-        if (exists) {
-            const stat = await configRead(normalizedPath, () => plugin.app.vault.adapter.stat(normalizedPath));
-            if (stat) {
-                const contentBufRead = await configRead(normalizedPath, () => plugin.app.vault.adapter.readBinary(normalizedPath));
-                contentHash = await hashArrayBuffer(contentBufRead);
-                contentStr = new TextDecoder("utf-8", { fatal: true }).decode(contentBufRead);
-                contentBuf = contentBufRead;
-                mtime = stat.mtime;
-                ctime = getSafeCtime(stat);
-            }
+        const snapshot = await configRead(normalizedPath, () => readFileSnapshot(plugin.app, normalizedPath, { includeContent: true }));
+        if (snapshot) {
+            contentStr = snapshot.text ?? "";
+            contentHash = snapshot.hash;
+            mtime = snapshot.mtime;
+            ctime = snapshot.ctime;
+            found = true;
         }
     } catch (error) {
         if (!current()) return;
@@ -474,7 +473,7 @@ export const receiveConfigUpload = orderedConfigChange(async function (data: Rec
     }
 
     if (!current()) return;
-    if (!contentBuf || mtime === 0) {
+    if (!found || mtime === 0) {
         plugin.smartSync?.retryTransfer(normalizedPath, true);
         plugin.configSyncTasks.failed++;
         plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
@@ -551,7 +550,7 @@ export const receiveConfigSyncMtime = orderedConfigChange(async function (data: 
             const stat = await configRead(normalizedPath, () => plugin.app.vault.adapter.stat(normalizedPath));
             if (!current()) return;
             const effectiveMtime = stat?.mtime || data.mtime || 0;
-            const effectiveSize = stat?.size || 0;
+            const effectiveSize = stat?.size || content.byteLength;
 
             plugin.configManager?.updateFileState(normalizedPath, effectiveMtime);
             plugin.lastSyncMtime.set(normalizedPath, effectiveMtime);

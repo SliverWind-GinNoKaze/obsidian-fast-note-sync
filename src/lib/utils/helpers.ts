@@ -789,6 +789,57 @@ export const hashFileAsync = async function (app: App, path: string, expectedHas
   return (await hashFileWithSize(app, path, expectedHash)).hash
 }
 
+export interface FileSnapshot {
+  hash: string;
+  size: number;
+  mtime: number;
+  ctime: number;
+  text?: string;
+}
+
+export interface ReadFileSnapshotOptions {
+  expectedHash?: string;
+  includeContent?: boolean;
+  cached?: { hash: string; mtime: number; size: number } | null;
+}
+
+/**
+ * Unified file metadata/hash snapshot.
+ * Handles Android FUSE stat.size=0 by using the actual bytes read, and can reuse a
+ * validated cache entry without reading the file again.
+ * 统一的文件元数据/哈希快照；处理 Android stat.size=0（以实际读取字节为准），并复用已验证缓存。
+ */
+export const readFileSnapshot = async function (
+  app: App,
+  path: string,
+  options: ReadFileSnapshotOptions = {}
+): Promise<FileSnapshot | null> {
+  const stat = await app.vault.adapter.stat(path)
+  if (!stat) return null
+
+  const mtime = stat.mtime
+  const ctime = stat.ctime && stat.ctime > 0 ? stat.ctime : stat.mtime || Date.now()
+  const cached = options.cached
+  if (cached && cached.mtime === mtime && (cached.size === stat.size || (stat.size === 0 && cached.size > 0))) {
+    return { hash: cached.hash, size: cached.size, mtime, ctime }
+  }
+
+  const fullRead = options.includeContent || stat.size <= FILE_HASH_THRESHOLD || stat.size === 0
+  if (fullRead) {
+    const buffer = await app.vault.adapter.readBinary(path)
+    const actualSize = buffer.byteLength
+    const hash = await hashArrayBuffer(buffer, options.expectedHash)
+    if (options.includeContent) {
+      const text = new TextDecoder("utf-8", { fatal: true }).decode(buffer)
+      return { hash, size: actualSize, mtime, ctime, text }
+    }
+    return { hash, size: actualSize, mtime, ctime }
+  }
+
+  const hashed = await hashFileWithSize(app, path, options.expectedHash)
+  return { hash: hashed.hash, size: hashed.size, mtime, ctime }
+}
+
 /**
  * 内部统一哈希计算逻辑 (Internal unified hashing logic)
  */

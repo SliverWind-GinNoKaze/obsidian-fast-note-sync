@@ -333,3 +333,17 @@ console.log("file-mirror-restore.test.mjs: all scenarios passed");
   assert.equal(m.getPathHash("2.md"),null);
   assert.ok(m.requiresVerification("2.md"));
 }
+
+// D3-A: an incompatible persisted hash schema is discarded instead of reused.
+{
+  const ls = new Map([
+    ["fns-hash-schema", "3"],
+    ["fns-fileHashMap", JSON.stringify({ "old.md": { hash: "old", mtime: 1, size: 2 } })],
+    ["fns-syncHashMap", JSON.stringify({ "old.md": "old" })],
+  ]);
+  const m = new FileHashManager(makeFakePlugin(ls, new Map()));
+  await m.initialize();
+  assert.equal(m.getPathHash("old.md"), null);
+  assert.equal(m.getValidHash("old.md", 1, 2), null);
+  assert.equal(ls.get("fns-hash-schema"), "2");
+}

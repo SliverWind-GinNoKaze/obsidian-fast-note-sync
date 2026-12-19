@@ -2,7 +2,7 @@ import { prepareMirror } from "./mirror";
 import { TFolder, TFile, normalizePath } from "obsidian";
 
 import { receiveFileUpload, receiveFileSyncUpdate, receiveFileSyncDelete, receiveFileSyncMtime, receiveFileSyncChunkDownload, receiveFileSyncEnd, checkAndUploadAttachments, receiveFileSyncRename, receiveFileRenameAck, receiveFileUploadAck, receiveFileDeleteAck, isPluginUnloading, resetFileDownloadSessions, failStalledFileDownloadSessions } from "./operator_file";
-import { hashQueue, hashContent, hashContentAsync, dump, dumpError, isPathExcluded, isFolderSyncPathExcluded, configIsPathExcluded, getConfigSyncCustomDirs, generateUUID, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, hashFileAsync, hashFileWithSize, formatFileSize, yieldToMain, conflictDirectory, conflictBackupStem, sleep } from "../utils/helpers";
+import { hashQueue, hashContent, hashContentAsync, dump, dumpError, isPathExcluded, isFolderSyncPathExcluded, configIsPathExcluded, getConfigSyncCustomDirs, generateUUID, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, hashFileWithSize, readFileSnapshot, formatFileSize, yieldToMain, conflictDirectory, conflictBackupStem, sleep } from "../utils/helpers";
 import { receiveConfigSyncModify, receiveConfigUpload, receiveConfigSyncMtime, receiveConfigSyncDelete, receiveConfigSyncEnd, configRead, configAllPaths, configShouldSyncFile, receiveConfigSyncClear, receiveConfigModifyAck, receiveConfigDeleteAck } from "./operator_config";
 import { receiveNoteSyncModify, receiveNoteUpload, receiveNoteSyncMtime, receiveNoteSyncDelete, receiveNoteSyncEnd, receiveNoteSyncRename, receiveNoteModifyAck, receiveNoteRenameAck, receiveNoteDeleteAck } from "./operator_note";
 import { SyncMode, SnapFile, SnapFolder, SyncEndData, PathHashFile, NoteSyncData, FileSyncData, ConfigSyncData, FolderSyncData } from "../utils/types";
@@ -316,8 +316,15 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
     if (pendingTs.file && plugin.fileSyncTasks.failed === 0 && pendingTs.file > Number(plugin.localStorageManager.getMetadata("lastFileSyncTime"))) {
       plugin.localStorageManager.setMetadata("lastFileSyncTime", pendingTs.file);
     }
-    if (pendingTs.folder && plugin.folderSyncTasks.failed === 0 && pendingTs.folder > Number(plugin.localStorageManager.getMetadata("lastFolderSyncTime"))) {
-      plugin.localStorageManager.setMetadata("lastFolderSyncTime", pendingTs.folder);
+    if (pendingTs.folder && plugin.folderSyncTasks.failed === 0) {
+      if (pendingTs.folder > Number(plugin.localStorageManager.getMetadata("lastFolderSyncTime"))) {
+        plugin.localStorageManager.setMetadata("lastFolderSyncTime", pendingTs.folder);
+      }
+      const pendingFolderPaths = plugin.syncState.pendingFolderSnapshotPaths;
+      if (pendingFolderPaths?.size && plugin.folderSnapshotManager?.setFolderMtimes) {
+        plugin.folderSnapshotManager.setFolderMtimes(Array.from(pendingFolderPaths), pendingTs.folder);
+        pendingFolderPaths.clear();
+      }
     }
     if (pendingTs.setting) settleConfigComparisons(plugin);
     if (pendingTs.setting && plugin.configSyncTasks.failed === 0 && pendingTs.setting > Number(plugin.localStorageManager.getMetadata("lastConfigSyncTime"))) {
@@ -889,6 +896,8 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     let configPaths: string[] = [];
     let configScanFailed = false;
     let indexedConfigs = false;
+    const configScanStartedAt = Date.now();
+    let configScanEndedAt = 0;
     // Start at idle priority and overlap the probes with the vault scan.
     const configScan = (async () => {
       if (!syncConfigsActive) return;
@@ -913,6 +922,8 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
         }
       } catch (e) {
         return { error: e };
+      } finally {
+        configScanEndedAt = Date.now();
       }
     })();
 
@@ -999,8 +1010,11 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
           if (file instanceof TFolder) {
             if (file.path === "/") continue;
             if (isFolderSyncPathExcluded(file.path, plugin)) continue;
-            let mtime = plugin.folderSnapshotManager.getMtime(file.path) || Date.now();
-            if (isLoadLastTime && mtime < Number(plugin.localStorageManager.getMetadata("lastFolderSyncTime")) && plugin.folderSnapshotManager.getMtime(file.path) !== undefined) continue;
+            const snapshotMtime = plugin.folderSnapshotManager.getMtime(file.path);
+            const lastFolderSyncTime = Number(plugin.localStorageManager.getMetadata("lastFolderSyncTime"));
+            // Without a prior watermark or snapshot this folder must be reported.
+            // A snapshot set to the server-confirmed watermark is already accounted for (inclusive).
+            if (isLoadLastTime && lastFolderSyncTime > 0 && snapshotMtime !== null && snapshotMtime <= lastFolderSyncTime) continue;
             folders.push({
               path: file.path,
               pathHash: hashContent(file.path),
@@ -1309,6 +1323,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
       plugin.progressTracker.recordUploadComplete('setting', 0);
     }
     let configCount = 0;
+    const configLoopStartedAt = Date.now();
     const totalConfigs = configPaths.length;
 
     for (const path of configPaths) {
@@ -1338,37 +1353,47 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
         const fullPath = normalizePath(path);
         const stat = await configRead(path, () => plugin.app.vault.adapter.stat(fullPath));
         if (!stat) throw new Error("配置文件在检索期间消失或无法读取");
-        if (isLargeBinarySyncRisk(stat.size, plugin)) {
+        const forceRead = deepScan || plugin.smartSync?.configDirty(context, path) || plugin.smartSync?.recovering(path) || recovery.retry(path);
+        let cachedEntry: { hash: string; mtime: number; size: number } | null = null;
+        if (!forceRead) {
+          const cachedHash = plugin.configHashManager.getValidHash(path, stat.mtime, stat.size);
+          if (cachedHash !== null) {
+            cachedEntry = plugin.configHashManager.getValidHashEntry?.(path, stat.mtime, stat.size)
+              ?? { hash: cachedHash, mtime: stat.mtime, size: stat.size };
+          }
+        }
+        if (cachedEntry && isLoadLastTime
+          && stat.mtime < Number(plugin.localStorageManager.getMetadata("lastConfigSyncTime"))
+          && !plugin.pendingConfigModifies.has(path)) continue;
+
+        const snapshot = await configRead(path, () => readFileSnapshot(plugin.app, fullPath, { cached: cachedEntry }), 30000);
+        if (!snapshot) throw new Error("配置文件在检索期间消失或无法读取");
+        if (isLargeBinarySyncRisk(snapshot.size, plugin)) {
           recovery.excluded("config", path, describeBinarySyncLimit(plugin));
           continue;
         }
-        if (isLoadLastTime && !deepScan && !plugin.smartSync?.configDirty(context, path) && !plugin.smartSync?.recovering(path) && !recovery.retry(path)
-          && stat.mtime < Number(plugin.localStorageManager.getMetadata("lastConfigSyncTime"))
-          && plugin.configHashManager.getValidHash(path, stat.mtime, stat.size) !== null
-          && !plugin.pendingConfigModifies.has(path)) continue;
-
-        if (stat.size > 2 * 1024 * 1024) {
+        if (snapshot.size > 2 * 1024 * 1024) {
           SyncLogManager.getInstance().addOrUpdateLog({
             id: hashingLogId,
             type: 'info',
             action: `VaultScanning_${plugin.currentSyncType}`,
-            message: `正在检查设置文件: ${path.split('/').pop()} (${formatFileSize(stat.size)})`
+            message: `正在检查设置文件: ${path.split('/').pop()} (${formatFileSize(snapshot.size)})`
           });
         }
 
-        let contentHash = deepScan || plugin.smartSync?.configDirty(context, path) || plugin.smartSync?.recovering(path) || recovery.retry(path) ? null : plugin.configHashManager.getValidHash(path, stat.mtime, stat.size);
+        let contentHash = cachedEntry?.hash ?? null;
         if (contentHash === null) {
           try {
-            contentHash = await configRead(path, () => hashFileAsync(plugin.app, path), 30000);
+            contentHash = snapshot.hash;
             if (plugin.syncState.activeSyncContext !== context || isPluginUnloading) return;
-            plugin.scannedConfigHashes.set(path, { hash: contentHash, mtime: stat.mtime, size: stat.size });
+            plugin.scannedConfigHashes.set(path, { hash: contentHash, mtime: snapshot.mtime, size: snapshot.size });
           } catch (e) {
             plugin.smartSync?.retryTransfer(path, true);
             recovery.miss("config", path, e);
             continue;
           }
         } else {
-          dump(`[HashConfig] [Cache] path=${path} size=${formatFileSize(stat.size)} hash=${contentHash}`);
+          dump(`[HashConfig] [Cache] path=${path} size=${formatFileSize(snapshot.size)} hash=${contentHash}`);
         }
 
         // The service requests uploads for advertised paths outside its delta.
@@ -1378,9 +1403,9 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
           path: path,
           pathHash: hashContent(path),
           contentHash: contentHash,
-          mtime: stat.mtime,
-          ctime: stat.ctime,
-          size: stat.size
+          mtime: snapshot.mtime,
+          ctime: snapshot.ctime,
+          size: snapshot.size
         });
       } catch (e) {
         plugin.smartSync?.retryTransfer(path, true);
@@ -1388,7 +1413,26 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
         dump(`Error processing config file ${path}:`, e);
       }
     }
-    if (syncConfigsActive) plugin.progressTracker.recordSearchProgress('config', 100);
+    const configLoopEndedAt = Date.now();
+    if (syncConfigsActive) {
+      plugin.progressTracker.recordSearchProgress('config', 100);
+      plugin.syncState.lastConfigScanStats = {
+        elapsedMs: Math.max(0, (configScanEndedAt || configLoopEndedAt) - configScanStartedAt) +
+          Math.max(0, configLoopEndedAt - configLoopStartedAt),
+        paths: configPaths.length,
+        advertised: configs.length,
+        indexed: indexedConfigs,
+        failed: plugin.configSyncTasks?.failed ?? 0,
+      };
+      const stats = plugin.syncState.lastConfigScanStats;
+      SyncLogManager.getInstance().addOrUpdateLog({
+        id: `config-scan-stats-${context}`,
+        type: 'info',
+        action: 'ConfigScanStats',
+        status: configScanFailed ? 'error' : 'success',
+        message: `配置扫描 ${stats.elapsedMs}ms · 路径 ${stats.paths} · 待发送 ${stats.advertised} · 索引 ${stats.indexed ? '命中' : '全量'} · 失败 ${stats.failed}`
+      });
+    }
 
     if (plugin.syncState.activeSyncContext !== context || isPluginUnloading) return;
     recovery.finish(syncNotesActive, syncConfigsActive && !configScanFailed);
@@ -2033,7 +2077,11 @@ export const handleRequestSend = async function (
       () => {
         if (plugin.settings.readonlySyncEnabled) return;
         const paths = folderData.folders.map(f => f.path);
-        plugin.folderSnapshotManager.setFolderMtimes(paths, Date.now());
+        const state = plugin.syncState;
+        if (!state) return;
+        if (!state.pendingFolderSnapshotPaths) state.pendingFolderSnapshotPaths = new Set();
+        state.pendingFolderSnapshotPaths.clear();
+        for (const path of paths) state.pendingFolderSnapshotPaths.add(path);
       }
     ));
 

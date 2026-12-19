@@ -1,9 +1,11 @@
 import { normalizePath } from "obsidian";
 
-import { hashContent, hashContentAsync, dump, dumpError, configIsPathExcluded, getConfigSyncCustomDirs, showSyncNotice, hashFileAsync, debounce, LocalStateFileMirror } from "../utils/helpers";
+import { hashContent, hashContentAsync, dump, dumpError, configIsPathExcluded, getConfigSyncCustomDirs, showSyncNotice, readFileSnapshot, debounce, LocalStateFileMirror } from "../utils/helpers";
 import { configAllPaths } from "../sync/operator_config";
 import type FastSync from "../../main";
 
+/** Persisted config hash cache schema; incompatible/old formats are discarded and rebuilt. */
+export const CONFIG_HASH_SCHEMA_VERSION = 2;
 
 /**
  * 哈希缓存结构
@@ -185,10 +187,10 @@ export class ConfigHashManager {
                         // 注意：configAllPaths 返回的已经是相对于 Vault 的路径，无需再拼接 configDir
                         const filePath = normalizePath(path);
                         try {
-                            const stat = await this.plugin.app.vault.adapter.stat(filePath);
-                            if (stat) {
-                                contentHash = await hashFileAsync(this.plugin.app, filePath);
-                                nextHashMap.set(path, { hash: contentHash, mtime: stat.mtime, size: stat.size });
+                            const snapshot = await readFileSnapshot(this.plugin.app, filePath);
+                            if (snapshot) {
+                                contentHash = snapshot.hash;
+                                nextHashMap.set(path, { hash: contentHash, mtime: snapshot.mtime, size: snapshot.size });
                             }
                         } catch (error) {
                             dumpError("读取配置文件出错:", error);
@@ -229,15 +231,22 @@ export class ConfigHashManager {
     }
 
     /**
+     * 获取有效的哈希缓存条目；容忍 Android stat.size=0 命中已记录真实大小的缓存。
+     */
+    getValidHashEntry(path: string, mtime: number, size: number): HashCache | null {
+        const cache = this.hashMap.get(path);
+        if (cache && mtime !== 0 && cache.mtime === mtime &&
+            (cache.size === size || (size === 0 && cache.size > 0))) {
+            return cache;
+        }
+        return null;
+    }
+
+    /**
      * 获取有效的哈希值
      */
     getValidHash(path: string, mtime: number, size: number): string | null {
-        const cache = this.hashMap.get(path);
-        // 如果 mtime 和 size 为 0，通常是虚拟路径或旧数据，强制重新校验
-        if (cache && cache.mtime === mtime && cache.size === size && mtime !== 0) {
-            return cache.hash;
-        }
-        return null;
+        return this.getValidHashEntry(path, mtime, size)?.hash ?? null;
     }
 
     /**
@@ -358,10 +367,16 @@ export class ConfigHashManager {
                 dump("ConfigHashManager: 哈希表数据格式非法（非对象）");
                 return false;
             }
+            const envelope = parsed as Record<string, unknown>;
+            if (envelope.schema !== CONFIG_HASH_SCHEMA_VERSION ||
+                envelope.entries === null || typeof envelope.entries !== "object" || Array.isArray(envelope.entries)) {
+                dump(`ConfigHashManager: 不兼容的配置哈希 schema，已丢弃并重新构建 (expected ${CONFIG_HASH_SCHEMA_VERSION})`);
+                return false;
+            }
             const migratedMap = new Map<string, HashCache>();
             let needsSave = false;
 
-            for (const [path, value] of Object.entries(parsed as Record<string, unknown>)) {
+            for (const [path, value] of Object.entries(envelope.entries as Record<string, unknown>)) {
                 if (typeof value === "string") {
                     migratedMap.set(path, { hash: value, mtime: 0, size: 0 });
                     needsSave = true;
@@ -404,7 +419,7 @@ export class ConfigHashManager {
         let data: string;
         try {
             const obj = Object.fromEntries(this.hashMap);
-            data = JSON.stringify(obj);
+            data = JSON.stringify({ schema: CONFIG_HASH_SCHEMA_VERSION, entries: obj });
         } catch (error) {
             dump("ConfigHashManager: 序列化哈希表失败", error);
             return;

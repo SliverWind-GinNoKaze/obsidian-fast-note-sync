@@ -613,9 +613,19 @@ export class WebSocketManager {
     const rawPathStr = typeof rawPath === "string" && rawPath !== "" ? rawPath : null;
     const normalizedPath = rawPathStr ? normalizePath(rawPathStr) : null;
 
-    if (normalizedPath && data.code !== ERROR_SYNC_CONFLICT &&
+    const isRateLimited = data.code === 303;
+    const nonRetryable = data.code === 305 || data.code === 401 || data.code === 403;
+    if (normalizedPath && data.code !== ERROR_SYNC_CONFLICT && !nonRetryable &&
         /^(Note|File|Setting)(Modify|Upload|ChunkDownload|SyncChunkDownload|UploadCheck|SyncUpdate)(Ack)?$/.test(msgAction)) {
-      this.plugin.smartSync?.retryTransfer(normalizedPath, msgAction.startsWith("Setting"));
+      this.plugin.smartSync?.retryTransfer(normalizedPath, msgAction.startsWith("Setting"), isRateLimited ? 303 : undefined);
+      if (isRateLimited) {
+        SyncLogManager.getInstance().addLog("receive", "RateLimited",
+          `服务端限流（303）· ${msgAction} · 延迟重试`, "error", normalizedPath, this.plugin.settings.vault);
+      }
+    } else if (isRateLimited) {
+      this.plugin.smartSync?.noteRateLimit?.();
+      SyncLogManager.getInstance().addLog("receive", "RateLimited",
+        `服务端限流（303）· ${msgAction} · 全局冷却`, "error");
     }
     // 处理冲突相关错误码
     if (data.code === ERROR_SYNC_CONFLICT) {

@@ -83,6 +83,19 @@ export class SyncState {
   public pendingNotePushPaths: Set<string> = new Set();
   public pendingFilePushPaths: Set<string> = new Set();
   public pendingConfigPushPaths: Set<string> = new Set();
+  /**
+   * 本轮 FolderSync 已发送的目录路径；仅在服务确认本轮结束后以服务端 watermark 写回快照。
+   * Folders sent in this round; snapshot watermark is applied only after the server confirms the round.
+   */
+  public pendingFolderSnapshotPaths: Set<string> = new Set();
+  /** 最近一次配置扫描的可观测指标 / Latest configuration scan metrics */
+  public lastConfigScanStats: {
+    elapsedMs: number;
+    paths: number;
+    advertised: number;
+    indexed: boolean;
+    failed: number;
+  } | null = null;
   /** 发送 NoteModify 前捕获的本地文件快照，用于 NoteModifyAck 时检测在途编辑（Issue #304） */
   public pendingNoteSendSnapshots = new Map<string, UploadSnapshot>();
   public pendingFileSendSnapshots = new Map<string, UploadSnapshot>();
@@ -289,6 +302,7 @@ export class SyncState {
     this.pendingNotePushPaths.clear();
     this.pendingFilePushPaths.clear();
     this.pendingConfigPushPaths.clear();
+    this.pendingFolderSnapshotPaths.clear();
     this.pendingConfigComparisons.clear();
     this.pendingNotePushPageIndex.clear();
     this.pendingFilePushPageIndex.clear();

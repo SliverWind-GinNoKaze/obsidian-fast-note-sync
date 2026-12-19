@@ -1,5 +1,8 @@
-import { getPluginDir, hashQueue, hashContentAsync, dump, isPathExcluded, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, logMemorySnapshot, hashFileAsync, debounce, LocalStateFileMirror } from "../utils/helpers";
+import { getPluginDir, hashQueue, hashContentAsync, dump, isPathExcluded, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, logMemorySnapshot, readFileSnapshot, debounce, LocalStateFileMirror } from "../utils/helpers";
 import type FastSync from "../../main";
+
+/** Persisted hash partition schema version; incompatible versions are discarded. */
+const HASH_SCHEMA_VERSION = 2;
 
 
 /**
@@ -41,6 +44,41 @@ export class FileHashManager {
   private quarantined = new Set<number>();
   private warnedRevision = false;
   private readonly revisionKey = "fns-hash-revisions-v2";
+  private readonly schemaKey = "fns-hash-schema";
+  private ensureSchemaVersion(): boolean {
+    try {
+      const saved = this.plugin.app.loadLocalStorage(this.schemaKey);
+      if (saved == null) {
+        this.plugin.app.saveLocalStorage(this.schemaKey, String(HASH_SCHEMA_VERSION));
+        return true;
+      }
+      return Number(saved) === HASH_SCHEMA_VERSION;
+    } catch {
+      return false;
+    }
+  }
+  private discardIncompatibleState(): void {
+    this.hashMap.clear();
+    this.syncHashMap.clear();
+    this.partIds.clear();
+    this.buckets = undefined;
+    this.changed.clear();
+    this.revisions.fill(-1);
+    this.quarantined.clear();
+    this.migratedLegacy = false;
+    try {
+      for (let i = 0; i < 64; i++) this.plugin.app.saveLocalStorage("fns-hash-part-v1-" + i, null);
+      this.plugin.app.saveLocalStorage("fns-hash-parts-v1", null);
+      this.plugin.app.saveLocalStorage(this.storageKey, null);
+      this.plugin.app.saveLocalStorage(this.syncStorageKey, null);
+      this.plugin.app.saveLocalStorage(this.revisionKey, null);
+      this.plugin.app.saveLocalStorage(this.schemaKey, String(HASH_SCHEMA_VERSION));
+    } catch { /* schema marker will make the next start reject stale data again */ }
+    this.mirror.scheduleWrite("{}");
+    this.mirror.flush();
+    this.syncMirror.scheduleWrite("{}");
+    this.syncMirror.flush();
+  }
   requiresVerification(path: string) {
     if (this.plugin?.syncState?.direction === "pull") return false;
     if (this.plugin?.smartSync?.interruptedPath?.(path)) return true;
@@ -273,6 +311,16 @@ export class FileHashManager {
   async initialize(): Promise<void> {
     dump("FileHashManager: 开始初始化");
 
+    if (!this.ensureSchemaVersion()) {
+      dump(`FileHashManager: 不兼容的缓存 schema，已丢弃旧状态并重建 (expected ${HASH_SCHEMA_VERSION})`);
+      this.discardIncompatibleState();
+      await this.buildFileHashMap();
+      this.saveSyncToStorage();
+      if (this.hashMap.size >= 1024) this.indexBuckets();
+      this.isInitialized = true;
+      return;
+    }
+
     // 1. 先恢复云端确认同步基准表 (syncHashMap)，防止后续保存 hashMap 时把空的 syncHashMap 写覆盖掉
     const loadedSync = this.loadSyncFromStorage();
     let hasRestoredSync = loadedSync;
@@ -412,16 +460,22 @@ export class FileHashManager {
               let content: string | null = await this.plugin.app.vault.read(file);
               contentHash = await hashContentAsync(content);
               content = null; // 显式释放引用 (Explicitly release reference)
+              buildTarget.set(file.path, {
+                hash: contentHash,
+                mtime: file.stat.mtime,
+                size: file.stat.size
+              });
             } else {
-              contentHash = await hashFileAsync(this.plugin.app, file.path);
+              const snapshot = await readFileSnapshot(this.plugin.app, file.path);
+              if (!snapshot) return;
+              contentHash = snapshot.hash;
               logMemorySnapshot(`after hash ${file.path}`);
+              buildTarget.set(file.path, {
+                hash: contentHash,
+                mtime: snapshot.mtime,
+                size: snapshot.size
+              });
             }
-
-            buildTarget.set(file.path, {
-              hash: contentHash,
-              mtime: file.stat.mtime,
-              size: file.stat.size
-            });
           } catch (error) {
             // 单个文件哈希计算失败不应中断整个构建过程
             const msg = error instanceof Error ? error.message : String(error);

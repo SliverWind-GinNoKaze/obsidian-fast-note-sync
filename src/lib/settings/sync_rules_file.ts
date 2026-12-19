@@ -80,6 +80,7 @@ function normalizeRuleField(value: unknown): string | null {
  */
 export function parseSyncRulesFileContent(raw: string): {
   version: number;
+  schemaVersion: number;
   fields: Partial<Record<SyncControlKey, string | number | boolean>>;
 } | null {
   let parsed: unknown;
@@ -108,8 +109,10 @@ export function parseSyncRulesFileContent(raw: string): {
   }
 
   if (Object.keys(fields).length === 0) return null;
+  const version = typeof obj.version === "number" ? obj.version : 1;
   return {
-    version: typeof obj.version === "number" ? obj.version : 1,
+    version,
+    schemaVersion: typeof obj.schemaVersion === "number" ? obj.schemaVersion : version,
     fields,
   };
 }
@@ -124,6 +127,7 @@ export function buildSyncRulesFilePayload(
 ): Record<string, unknown> {
   return {
     version: SYNC_RULES_FILE_VERSION,
+    schemaVersion: SYNC_RULES_FILE_VERSION,
     syncEnabled: !!settings.syncEnabled,
     configSyncEnabled: !!settings.configSyncEnabled,
     binarySyncLimitEnabled: !!settings.binarySyncLimitEnabled,

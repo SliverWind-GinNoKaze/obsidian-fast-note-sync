@@ -98,6 +98,13 @@ for (const [name, hash, content, pending, expected] of [
   const receive = handler("operator_config", "type ConfigQueue =", "export const receiveConfigUpload =", "receiveConfigSyncModify", {
     normalizePath: String, configRead: (_path, read) => read(), configShouldSyncFile: () => true, isPathInConfigSyncDirs: () => true, configIsPathExcluded: () => false, isInWhitelist: () => false,
     hashFileAsync: async () => "h", dump: noop, dumpError: noop, isSyncRulesFilePath: () => false,
+    checkAndNotifyCaseConflict: () => false,
+    readFileSnapshot: async (app, _path, options = {}) => {
+      const stat = await app.vault.adapter.stat(_path);
+      if (!stat) return null;
+      const text = options.includeContent ? await app.vault.adapter.read(_path) : undefined;
+      return { hash: "h", size: stat.size, mtime: stat.mtime, ctime: stat.mtime, ...(text !== undefined ? { text } : {}) };
+    },
     configReload: () => reloads++, showSyncNotice: noop, $: String,
     SyncLogManager: { getInstance: () => ({ addLog: noop }) }
   });
@@ -164,6 +171,18 @@ const stubs = {
   isSyncRulesFilePath: () => false,
   checkAndNotifyCaseConflict: () => false,
   hashFileAsync: (app, path) => app.vault.adapter.read(path),
+  readFileSnapshot: async (app, path, options = {}) => {
+    const stat = await app.vault.adapter.stat(path);
+    if (!stat) return null;
+    const text = options.includeContent ? await app.vault.adapter.read(path) : undefined;
+    return {
+      hash: await stubs.hashFileAsync(app, path),
+      size: text !== undefined ? text.length : stat.size,
+      mtime: stat.mtime,
+      ctime: stat.mtime,
+      ...(text !== undefined ? { text } : {}),
+    };
+  },
   SyncLogManager: { getInstance: () => ({ addLog: noop }) },
 };
 const lib = {};
@@ -334,7 +353,9 @@ test("settings upload slots cannot block incoming metadata acknowledgements",asy
   const api={};
   runInNewContext(js,{exports:api,window:{setTimeout,clearTimeout},require:()=>stubs});
   const blocked=[];
-  p.app.vault.adapter.exists=async path=>path.endsWith("m.json")?false:new Promise(resolve=>blocked.push(resolve));
+  const delayed = path => path.endsWith("m.json") ? null : new Promise(resolve => blocked.push(resolve));
+  p.app.vault.adapter.exists = async path => path.endsWith("m.json") ? false : new Promise(resolve => blocked.push(resolve));
+  p.app.vault.adapter.stat = delayed;
   p.configSyncTasks={failed:0};
   const sends=Array.from({length:5},(_,i)=>api.receiveConfigUpload({path:".obsidian/"+i+".json"},p));
   await new Promise(resolve=>setImmediate(resolve));
