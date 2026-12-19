@@ -469,8 +469,11 @@ export const configIsPathExcluded = function (relativePath: string, plugin: Fast
   // Hard exclude the plugin's own database and cache files; do not sync them under any circumstances
   const pluginSelfDir = getPluginDir(plugin)
   if (
+    normalizedPath === `${pluginSelfDir}/temp-chunks` ||
+    normalizedPath.startsWith(`${pluginSelfDir}/temp-chunks/`) ||
     normalizedPath === `${pluginSelfDir}/data.json` ||
     normalizedPath === `${pluginSelfDir}/configHashMap.json` ||
+    normalizedPath.startsWith(`${pluginSelfDir}/hash-part-`) ||
     normalizedPath === `${pluginSelfDir}/fileHashMap.json` ||
     normalizedPath === `${pluginSelfDir}/syncHashMap.json` ||
     normalizedPath === `${pluginSelfDir}/folderSnapshot.json` ||
@@ -1581,4 +1584,29 @@ export const checkAndNotifyCaseConflict = function (
     }
   }
   return false;
+}
+
+// Bound both read count and estimated bytes. A single oversized item can
+// progress alone, including when a range read needs the full-read fallback.
+export function hashQueue(plugin: FastSync) {
+  const running = new Set<Promise<void>>();
+  let bytes = 0, slowUntil = 0;
+  const nav = globalThis.navigator as Navigator & { deviceMemory?: number };
+  const small = Platform.isMobile || (nav?.hardwareConcurrency ?? 8) <= 2 || (nav?.deviceMemory ?? 8) <= 4;
+  const budget = (small ? 6 : 16) * 1024 * 1024;
+  async function schedule(size: number, work: () => Promise<void>) {
+    const cost = Math.max(1, size);
+    const limit = () => plugin.smartSync?.editing() || Date.now() < slowUntil ? 1 : small ? 2 : 4;
+    while (running.size && (running.size >= limit() || bytes + cost > budget)) await Promise.race(running);
+    const start = Date.now();
+    bytes += cost;
+    const task = work().finally(() => {
+      if (Date.now() - start > 250) slowUntil = Date.now() + 1000;
+      running.delete(task);
+      bytes -= cost;
+    });
+    running.add(task);
+    if (running.size >= limit() || bytes >= budget) await Promise.race(running);
+  }
+  return { schedule, drain: () => Promise.all(running) };
 }

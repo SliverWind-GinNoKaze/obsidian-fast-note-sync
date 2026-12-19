@@ -1,3 +1,4 @@
+import { SyncGuide, IgnoreGuide, defaultExclusions, tr } from "./views/sync-guide";
 import { App, PluginSettingTab, Setting, Platform, SearchComponent, MarkdownRenderer, Component, requestUrl, Modal, setIcon, TextComponent, SliderComponent, Menu } from "obsidian";
 import { createRoot, Root } from "react-dom/client";
 import { unzipSync } from "fflate";
@@ -112,6 +113,10 @@ export interface PluginSettings {
   /** 移动端消息通知距顶距离（px）/ Mobile toast top offset (px) */
   mobileToastTop: number
   /** 手机端失焦延迟暂停同步 / Mobile blur pause delay */
+  smartSync: boolean
+  backgroundAudit: boolean
+  privateChunks: boolean
+  changeSequence: boolean
   advancedSyncSettings: boolean
   fastMobileResume: boolean
   mobileBlurPauseEnabled: boolean
@@ -194,6 +199,10 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   wsPreProbeEnabled: true,
   // 手机 110，平板 126，与 CSS 硬编码值一致 / Phone 110, tablet 126, matches CSS defaults
   mobileToastTop: Platform.isTablet ? 126 : 110,
+  smartSync: true,
+  backgroundAudit: true,
+  privateChunks: false,
+  changeSequence: false,
   advancedSyncSettings: false,
   fastMobileResume: false,
   mobileBlurPauseEnabled: true,
@@ -700,6 +709,9 @@ export class SettingTab extends PluginSettingTab {
   }
 
   private renderGeneralSettings(set: HTMLElement) {
+    new Setting(set).setName(tr("初次配置与恢复", "Setup and recovery"))
+      .setDesc(tr("搭建服务器、连接设备、备份和排查同步异常", "Deploy, connect, back up and troubleshoot sync"))
+      .addButton(b => b.setButtonText(tr("打开向导", "Open guide")).onClick(() => new SyncGuide(this.plugin).open()))
     new Setting(set).setName($("setting.sync.startup_delay")).addText((text) =>
       text
         .setPlaceholder($("setting.sync.startup_delay_placeholder"))
@@ -1037,7 +1049,7 @@ export class SettingTab extends PluginSettingTab {
                 `${getPluginDir(this.plugin)}/configHashMap.json`,
                 `${getPluginDir(this.plugin)}/fileHashMap.json`,
                 `${getPluginDir(this.plugin)}/folderSnapshot.json`,
-                `${this.app.vault.configDir}/community-plugins.json`,
+                ...defaultExclusions(this.app.vault.configDir),
               ]
               this.plugin.settings.syncExcludeFolders = JSON.stringify(defaultExcludes.map((pattern) => ({ pattern, caseSensitive: false })))
 
@@ -1908,6 +1920,13 @@ export class SettingTab extends PluginSettingTab {
     )
     this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.mobile_blur_pause_desc"))
 
+    new Setting(set).setName($("setting.sync.smart")).setClass("fns-setting-item-checkbox")
+      .setDesc($("setting.sync.smart_desc"))
+      .addToggle(toggle => toggle.setValue(this.plugin.settings.smartSync).onChange(async value => {
+        this.plugin.settings.smartSync = value
+        await this.plugin.saveSettings()
+        this.refresh()
+      }))
     new Setting(set).setName($("setting.sync.advanced")).setClass("fns-setting-item-checkbox")
       .setDesc($("setting.sync.advanced_desc"))
       .addToggle(toggle => toggle.setValue(this.plugin.settings.advancedSyncSettings).onChange(async value => {
@@ -1917,6 +1936,29 @@ export class SettingTab extends PluginSettingTab {
       }))
 
     if (this.plugin.settings.advancedSyncSettings) {
+      if (this.plugin.settings.smartSync) {
+        new Setting(set).setName($("setting.sync.audit")).setClass("fns-setting-item-checkbox")
+          .setDesc($("setting.sync.audit_desc"))
+          .addToggle(toggle => toggle.setValue(this.plugin.settings.backgroundAudit).onChange(async value => {
+            this.plugin.settings.backgroundAudit = value
+            await this.plugin.saveSettings()
+            this.refresh()
+          }))
+      }
+      new Setting(set).setName($("setting.sync.sequence")).setClass("fns-setting-item-checkbox")
+        .setDesc($("setting.sync.sequence_desc"))
+        .addToggle(toggle => toggle.setValue(this.plugin.settings.changeSequence).onChange(async value => {
+          this.plugin.settings.changeSequence = value
+          await this.plugin.saveSettings()
+          this.refresh()
+        }))
+      new Setting(set).setName($("setting.sync.private_chunks")).setClass("fns-setting-item-checkbox")
+        .setDesc($("setting.sync.private_chunks_desc"))
+        .addToggle(toggle => toggle.setValue(this.plugin.settings.privateChunks).onChange(async value => {
+          this.plugin.settings.privateChunks = value
+          await this.plugin.saveSettings()
+          this.refresh()
+        }))
       if (Platform.isMobile) {
         new Setting(set).setName($("setting.sync.fast_resume")).setClass("fns-setting-item-checkbox")
           .setDesc($("setting.sync.fast_resume_desc"))
@@ -2011,6 +2053,10 @@ export class SettingTab extends PluginSettingTab {
         this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.max_concurrency_desc"))
       }
     }
+
+    new Setting(set).setName(tr("忽略建议", "Suggested exclusions"))
+      .setDesc(tr("先预览再选择。可选用 AI 协助，默认离线。", "Review local suggestions. AI assistance is optional."))
+      .addButton(b => b.setButtonText(tr("查看建议", "Review suggestions")).onClick(() => new IgnoreGuide(this.plugin).open()))
 
     this.addRuleSetting(
       set,

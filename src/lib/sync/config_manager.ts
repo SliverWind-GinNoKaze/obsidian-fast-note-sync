@@ -1,10 +1,11 @@
 import { normalizePath } from "obsidian";
-import { dump, dumpError, configAddPathExcluded, configIsPathExcluded, isPathInConfigSyncDirs, getConfigSyncCustomDirs, getPluginDir, isSyncRulesFilePath } from "../utils/helpers";
-import { configModify, configDelete, configAllPaths, configShouldSyncFile } from "./operator_config";
+import { showSyncNotice, dump, dumpError, configAddPathExcluded, configIsPathExcluded, isPathInConfigSyncDirs, getConfigSyncCustomDirs, getPluginDir, isSyncRulesFilePath } from "../utils/helpers";
+import { configRead, configRootFor, verifyConfigRoot, configModify, configDelete, configAllPaths, configShouldSyncFile } from "./operator_config";
 import type FastSync from "../../main";
 
 export class ConfigManager {
   private plugin: FastSync;
+  private lastWarning = new Map<string, number>();
   private fileStates: Map<string, number> = new Map();
   private pendingChanges: Map<string, boolean> = new Map();
   private initialization: Promise<void> | null = null;
@@ -172,11 +173,33 @@ export class ConfigManager {
 
   private async checkFileChange(path: string, eventEnter: boolean): Promise<void> {
     const normalized = normalizePath(path);
-    const stat = await this.plugin.app.vault.adapter.stat(normalized);
+    const stat = await configRead(normalized, () => this.plugin.app.vault.adapter.stat(normalized));
     if (!stat) {
+      const root = configRootFor(normalized, this.plugin);
+      if (!root) return;
+      const socket = this.plugin.websocket.ws;
+      const vault = this.plugin.settings.vault;
+      try {
+        await verifyConfigRoot(this.plugin, root);
+        if (await configRead(normalized, () => this.plugin.app.vault.adapter.exists(normalized))) {
+          this.plugin.smartSync?.configChanged(normalized);
+          return;
+        }
+      } catch (error) {
+        if (this.plugin.websocket.ws === socket && vault === this.plugin.settings.vault) {
+          this.plugin.smartSync?.retryTransfer(normalized, true);
+          if (Date.now() - (this.lastWarning.get(root) ?? 0) > 30000) {
+            this.lastWarning.set(root, Date.now());
+            showSyncNotice(String(error), 5000, {tone:"error"});
+          }
+        }
+        throw error;
+      }
       const knownPaths = new Set([...this.fileStates.keys(), ...(this.plugin.configHashManager?.getAllPaths() ?? [])]);
       for (const cachedPath of knownPaths) {
         if ((cachedPath === normalized || cachedPath.startsWith(normalized + "/")) && configShouldSyncFile(cachedPath, this.plugin)) {
+          if (socket !== this.plugin.websocket.ws || vault !== this.plugin.settings.vault ||
+              !this.plugin.websocket.isAuth || this.plugin.settings.manualSyncEnabled || this.plugin.unloaded) return;
           await configDelete(cachedPath, this.plugin, eventEnter);
           this.fileStates.delete(cachedPath);
         }

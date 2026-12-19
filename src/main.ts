@@ -1,3 +1,4 @@
+import { SyncGuide, defaultExclusions } from "./views/sync-guide";
 import { Plugin, Platform, addIcon, normalizePath } from "obsidian";
 
 import { dump, dumpError, checkAndNotifyCaseConflict, setLogEnabled, isPathOrSubPathMatch, clearRegexCache, parseRules, stringifyRules, getPluginDir, getSyncRulesFilePath, showSyncNotice, loadApiToken, saveApiToken, loadApiUrl, saveApiUrl, loadVault, saveVault, loadAutoRedirect, saveAutoRedirect, loadWsPreProbe, saveWsPreProbe, obfuscateToken } from "./lib/utils/helpers";
@@ -23,6 +24,7 @@ import { EventManager } from "./lib/utils/events_manager";
 import { WebSocketManager } from "./lib/sync/websocket_manager";
 import { MenuManager } from "./lib/ui/menu_manager";
 import { LockManager } from "./lib/sync/lock_manager";
+import { SmartSync } from "./lib/sync/smart_sync";
 import { handleSync, cancelSync } from "./lib/sync/operator";
 import { cleanupConfigReloadTimer } from "./lib/sync/operator_config";
 import { HttpApiService } from "./lib/api/http_api_service";
@@ -89,6 +91,9 @@ export default class FastSync extends Plugin {
   // ─── Aggregated state objects (replaces 30+ scattered fields) ────────────────
   /** 同步会话运行时状态 / Sync-session runtime state */
   readonly syncState = new SyncState()
+  readonly smartSync = new SmartSync(this, full => {
+    void handleSync(this, !full && this.localStorageManager.getMetadata("isInitSync") === true)
+  })
 
   // ─── Sync page state tracking ───────────────────────────────────────────────
   /**
@@ -561,12 +566,22 @@ export default class FastSync extends Plugin {
       // 防止重复初始化或卸载后执行 (Prevent duplicate or post-unload initialization)
       if (this.isUnloaded || this.menuManagerInitialized) return;
       this.menuManagerInitialized = true;
+      if (!this.settings.api && !this.settings.apiToken) {
+        try {
+          if (!this.app.loadLocalStorage("fns-setup-seen-v1")) {
+            const guide = new SyncGuide(this)
+            this.register(() => guide.close())
+            guide.open()
+            this.app.saveLocalStorage("fns-setup-seen-v1", true)
+          }
+        } catch (error) { dumpError("Setup guide unavailable", error) }
+      }
 
       // 校验与清洗陈旧的版本元数据标记 (Validate and clean up redundant version badges)
       this.versionManager.validateAndRefreshTags();
 
       // 0. 清理残留的临时下载目录 (Cleanup residual temp download dirs)
-      void clearAllTempChunks(this)
+      void clearAllTempChunks(this).catch(e => dumpError("Temporary download cleanup failed",e))
 
       // 1. 初始化统计和日志 (UI)
       void SyncLogManager.getInstance().init(this)
@@ -697,6 +712,7 @@ export default class FastSync extends Plugin {
       // 总是实例化 EventManager；若 fileHashManager 尚未就绪，其内部会安全轮询重试注册
       // Always instantiate EventManager; registerEvents() retries safely if fileHashManager is not ready yet
       this.eventManager = new EventManager(this)
+      this.smartSync.start()
       void this.eventManager.registerEvents()
 
       // 7. 刷新运行时设置 (包含网络探测，不阻塞主流程)
@@ -729,6 +745,7 @@ export default class FastSync extends Plugin {
   }
 
   onunload() {
+    this.smartSync.stop()
     this.isUnloaded = true
     if (this.syncTimer) {
       window.clearTimeout(this.syncTimer)
@@ -740,7 +757,7 @@ export default class FastSync extends Plugin {
     }
     // 静默取消当前正在进行的同步并清理全部运行时状态，不写伪造取消日志或挂新的 10s 定时器
     // Silently cancel any active sync and release all runtime resources without spawning new timers
-    cancelSync(this, true)
+    cancelSync(this, true, true)
     abortAllFileOperations()
     resetFileDownloadSessions(this)
     this.progressTracker.dispose()
@@ -877,7 +894,7 @@ export default class FastSync extends Plugin {
         `${pluginSelfDir}/configHashMap.json`,
         `${pluginSelfDir}/fileHashMap.json`,
         `${pluginSelfDir}/folderSnapshot.json`,
-        `${this.app.vault.configDir}/community-plugins.json`,
+        ...defaultExclusions(this.app.vault.configDir),
       ];
       defaultExcludes.forEach(pattern => {
         if (!folderRules.some(r => r.pattern === pattern)) {
@@ -1047,6 +1064,7 @@ export default class FastSync extends Plugin {
       }
     }
     if (!changed) return
+    this.smartSync.invalidate()
     this.fileHashManager?.cleanupExcludedHashes()
     this.configHashManager?.cleanupExcludedHashes()
     this.reloadServices(true, reloadKey)
@@ -1062,6 +1080,7 @@ export default class FastSync extends Plugin {
   }
 
   async saveSettings() {
+    this.smartSync.invalidate()
     if (this.settings.api && this.settings.apiToken) {
       this.settings.api = this.settings.api.replace(/\/+$/, "") // 去除尾部斜杠
     }

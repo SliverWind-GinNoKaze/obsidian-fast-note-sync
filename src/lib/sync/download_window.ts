@@ -1,0 +1,202 @@
+import type FastSync from "../../main";
+import type { FileDownloadSession } from "../utils/types";
+
+const MiB = 1024 * 1024;
+export const cacheLife = 24 * 60 * 60 * 1000;
+export const cacheName = /^resume-[0-9a-f]{64}-(\d{13})-[0-9a-f-]{36}$/;
+const toHex = (data: ArrayBuffer) => Array.from(new Uint8Array(data), b => b.toString(16).padStart(2,"0")).join("");
+const digest = async (data: ArrayBuffer) => toHex(await crypto.subtle.digest("SHA-256", data));
+
+// Unique per run. A late write from an abandoned session cannot overwrite
+// the replacement's files. The name is a lookup hint, never proof of content.
+export async function resumeDirectory(p: FastSync, s: FileDownloadSession, base: string, chunkSize: number) {
+  if (!globalThis.crypto?.subtle || !s.contentHash || !/^[0-9a-f-]{36}$/.test(s.sessionId)) return;
+  const {api,apiToken,vault} = p.settings;
+  const hash = await digest(new TextEncoder().encode(JSON.stringify([api,apiToken,vault,s.path,s.contentHash,s.size,chunkSize])).buffer);
+  const prefix = base + "/resume-" + hash + "-";
+  const now = Date.now(), target = prefix + now + "-" + s.sessionId;
+  const adapter = p.app.vault.adapter;
+  if (!(await adapter.exists(base))) await adapter.mkdir(base);
+  const old = (await adapter.list(base)).folders.filter(path => {
+    const match = cacheName.exec(path.slice(base.length + 1));
+    return match && path.startsWith(prefix) && now - Number(match[1]) < cacheLife &&
+      !p.fileDownloadSessions.has(path.slice(-36));
+  }).sort().pop();
+  if (p.fileDownloadSessions.get(s.sessionId) !== s) return;
+  if (old) await adapter.rename(old,target);
+  return {target, reused: !!old};
+}
+
+// A key lives only in this session. Bind every disk chunk to its index.
+export class PrivateChunks {
+  private key?: Promise<CryptoKey>;
+  private getKey() {
+    return this.key ??= crypto.subtle.generateKey({name:"AES-GCM",length:256},false,["encrypt","decrypt"]);
+  }
+  async seal(index: number, bytes: ArrayBuffer) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const cipher = await crypto.subtle.encrypt({name:"AES-GCM",iv,additionalData:new TextEncoder().encode(String(index))},await this.getKey(),bytes);
+    const result = new Uint8Array(12+cipher.byteLength);
+    result.set(iv); result.set(new Uint8Array(cipher),12);
+    return result.buffer;
+  }
+  async open(index: number, bytes: ArrayBuffer) {
+    return crypto.subtle.decrypt({name:"AES-GCM",iv:bytes.slice(0,12),additionalData:new TextEncoder().encode(String(index))},await this.getKey(),bytes.slice(12));
+  }
+}
+
+type Pending = { start: number; cached?: ArrayBuffer };
+type Connection = { saveData?: boolean; effectiveType?: string };
+
+// All downloads share the renderer thread. Sample while replenishing credits
+// only, with at most one outstanding timer and no session references.
+let sampling = false;
+let busyUntil = 0;
+function sampleRenderer() {
+  if (sampling || typeof setTimeout !== "function") return;
+  sampling = true;
+  const due = performance.now() + 16;
+  setTimeout(() => {
+    sampling = false;
+    const now = performance.now();
+    if (now - due > 16) busyUntil = now + 1000;
+  }, 16);
+}
+
+export class DownloadWindow {
+  private pending = new Map<number,Pending>();
+  private next = 0;
+  private width = 2;
+  private pumping = false;
+  private sampleStart?: number;
+  private samples = 0;
+  private previousRate = 0;
+  private holdUntil = 0;
+  private baseline = Infinity;
+  private stopped = false;
+  private slowWrites = 0;
+  private slowUntil = 0;
+
+  constructor(private size: number, private chunk: number, private mobile: boolean,
+    private load: (index:number) => Promise<ArrayBuffer | undefined>,
+    private send: (index:number,hash?:string) => boolean,
+    private fail: (e:unknown) => void,
+    private pressure: () => boolean,
+    private active: () => number = () => 1) {}
+
+  private limit() {
+    const nav = globalThis.navigator as (Navigator & { connection?: Connection; deviceMemory?: number }) | undefined;
+    const connection = nav?.connection;
+    if (this.pressure() || connection?.saveData || /2g/.test(connection?.effectiveType ?? "")) return 1;
+    const small = this.mobile || (nav?.deviceMemory ?? 8) <= 4 || (nav?.hardwareConcurrency ?? 8) <= 2;
+    // Divide credits and bytes fairly, keeping one chunk for forward progress.
+    // Existing requests drain normally when a new file joins.
+    const count = Math.max(1, this.active());
+    const now = performance.now();
+    if (now < busyUntil) return 1;
+    return Math.max(1, Math.floor(Math.min(
+      now < this.slowUntil ? 2 : (small ? 3 : 4),
+      (small ? 4 : 6) / count,
+      (small ? 4 : 6) * MiB / (this.chunk * count)
+    )));
+  }
+
+  stop() { this.stopped = true; this.pending.clear(); }
+
+  async pump() {
+    if (this.pumping || this.stopped) return;
+    sampleRenderer();
+    this.pumping = true;
+    try {
+      while (!this.stopped && this.next < Math.ceil(this.size / this.chunk) &&
+          this.pending.size < Math.min(this.width,this.limit())) {
+        const index = this.next++;
+        let cached: ArrayBuffer | undefined, hash: string | undefined;
+        try {
+          cached = await this.load(index);
+          if (cached && cached.byteLength === this.length(index)) hash = await digest(cached);
+          else cached = undefined;
+        } catch { cached = undefined; }
+        if (this.stopped) return;
+        this.pending.set(index,{start:performance.now(),cached});
+        if (!this.send(index,hash)) throw new Error("Download request interrupted");
+      }
+    } catch (e) { this.stop(); this.fail(e); }
+    finally { this.pumping = false; }
+  }
+
+  private length(i:number) { return Math.min(this.chunk,this.size-i*this.chunk); }
+
+  resolve(index:number, bytes:ArrayBuffer) {
+    const entry = this.pending.get(index);
+    if (!entry) throw new Error("Unexpected chunk " + index);
+    // Empty payload is an explicit SHA-256 match from a negotiated server.
+    const result = bytes.byteLength ? bytes : entry.cached;
+    if (!result || result.byteLength !== this.length(index)) throw new Error("Invalid chunk length " + index);
+    entry.cached = undefined;
+    return result;
+  }
+
+  private resetSample() {
+    this.samples = 0;
+    this.sampleStart = undefined;
+    this.previousRate = 0;
+  }
+
+  // Compare two complete windows at each width. More bytes queued on the same
+  // socket are only worthwhile if the completed full chunks arrive faster.
+  private probe(now: number, limit: number) {
+    if (this.width === 1) {
+      this.width = Math.min(2, limit);
+      return;
+    }
+    if (now < this.holdUntil) return;
+    if (this.sampleStart === undefined) {
+      this.sampleStart = now;
+      return;
+    }
+    if (++this.samples < 2 * this.width) return;
+    const duration = now - this.sampleStart;
+    const rate = this.samples / Math.max(1, duration);
+    this.samples = 0;
+    this.sampleStart = now;
+    if (this.previousRate && rate < this.previousRate * 1.1) {
+      this.width--;
+      this.holdUntil = now + 4000;
+      this.resetSample();
+    } else if (this.width < limit) {
+      this.previousRate = rate;
+      this.width++;
+    } else {
+      this.previousRate = 0;
+    }
+  }
+
+  // Replenish only after disk commit. Back off on slow storage, congestion
+  // or UI pressure; probe one extra slot after a clean window.
+  committed(index:number, writeMs:number, reused = false) {
+    const entry = this.pending.get(index);
+    if (!entry || this.stopped) return;
+    this.pending.delete(index);
+    const now = performance.now();
+    const elapsed = Math.max(1,now-entry.start);
+    // Two credits overlap the next request with a moderately slow write.
+    // Avoid growing an unproductive queue behind the per-file writer.
+    this.slowWrites = writeMs > 32 ? this.slowWrites + 1 : 0;
+    if (this.slowWrites >= 2) this.slowUntil = now + 1000;
+    this.baseline = Math.min(elapsed,this.baseline*1.05);
+    const limit = this.limit();
+    if (writeMs > 120 || elapsed > Math.max(450,this.baseline*3)) {
+      this.width = Math.min(limit, Math.max(1, Math.floor(this.width / 2)));
+      this.resetSample();
+    } else if (this.width > limit || this.pending.size >= this.width) {
+      this.width = Math.min(limit, this.width);
+      this.resetSample();
+    } else if (reused || this.length(index) !== this.chunk) {
+      this.resetSample();
+    } else {
+      this.probe(now, limit);
+    }
+    void this.pump();
+  }
+}

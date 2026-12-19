@@ -270,13 +270,14 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
       try {
         if (file) {
           // Fail-safe：写盘前检查本地是否有未推送的编辑，避免服务端推送盲覆盖用户刚做的改动
-          const hasPendingLocalEdit = plugin.pendingNoteModifies.has(normalizedPath);
+          const verify = plugin.fileHashManager?.requiresVerification?.(normalizedPath);
+          const hasPendingLocalEdit = plugin.pendingNoteModifies.has(normalizedPath) || verify;
           let hasDivergedSinceLastSync = false;
           let computedLocalHash: string | null = null;
 
           const getLocalHash = async (): Promise<string> => {
             if (computedLocalHash !== null) return computedLocalHash;
-            const cached = plugin.fileHashManager.getValidHash(normalizedPath, file.stat.mtime, file.stat.size);
+            const cached = verify ? null : plugin.fileHashManager.getValidHash(normalizedPath, file.stat.mtime, file.stat.size);
             if (cached !== null) {
               computedLocalHash = cached;
               return cached;
@@ -377,6 +378,7 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
         plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
         // 服务端推送新内容说明该路径已被创建/更新，清理可能残留的 deleteAck pending
         plugin.pendingNoteDeleteAcks.delete(normalizedPath);
+        plugin.websocket?.confirmApplied?.(data.receipt);
       } finally {
         window.setTimeout(() => {
           plugin.removeIgnoredFile(normalizedPath);
@@ -388,6 +390,7 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
     if (!checkAndNotifyCaseConflict(e, normalizedPath, plugin, 'NoteModify')) {
       SyncLogManager.getInstance().addLog('receive', 'NoteModify', e instanceof Error ? e.message : String(e), 'error', normalizedPath);
     }
+    plugin.smartSync?.retryTransfer(normalizedPath);
     plugin.noteSyncTasks.failed++;
   } finally {
     plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
@@ -461,6 +464,7 @@ export const receiveNoteUpload = async function (data: ReceivePathMessage, plugi
       // An overlapping live write already owns the ACK. Keep the page retryable.
       if (inFlight.context !== data.context || inFlight.hash !== contentHash) {
         inFlight.dirty = true;
+        plugin.smartSync?.retryTransfer(normalizedPath);
         plugin.noteSyncTasks.failed++;
         plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
       }
@@ -490,6 +494,7 @@ export const receiveNoteUpload = async function (data: ReceivePathMessage, plugi
       plugin.syncState.pendingNotePushPaths.delete(normalizedPath);
       plugin.syncState.pendingNotePushPageIndex.delete(normalizedPath);
       plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
+      plugin.smartSync?.retryTransfer(normalizedPath);
       plugin.noteSyncTasks.failed++;
       plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
       dump(`Note upload failed to send: ${normalizedPath}`);
@@ -505,6 +510,7 @@ export const receiveNoteUpload = async function (data: ReceivePathMessage, plugi
     plugin.syncState.pendingNotePushPageIndex.delete(normalizedPath);
     plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
     SyncLogManager.getInstance().addLog('send', 'NoteModify', e instanceof Error ? e.message : String(e), 'error', normalizedPath);
+    plugin.smartSync?.retryTransfer(normalizedPath);
     plugin.noteSyncTasks.failed++;
     plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
   }
@@ -566,6 +572,7 @@ export const receiveNoteSyncMtime = async function (data: ReceiveMtimeMessage & 
     if (!checkAndNotifyCaseConflict(e, normalizedPath, plugin, 'NoteMtime')) {
       SyncLogManager.getInstance().addLog('receive', 'NoteMtime', e instanceof Error ? e.message : String(e), 'error', normalizedPath);
     }
+    plugin.smartSync?.retryTransfer(normalizedPath);
     plugin.noteSyncTasks.failed++;
   } finally {
     // Issue #279 / P1-7: 服务端对 NoteModify 回复 NoteSyncMtime 时必须释放并发槽位
@@ -604,7 +611,8 @@ export const receiveNoteSyncDelete = async function (data: ReceiveMessage, plugi
       if (file instanceof TFile) {
         // Issue #306 / P1-11: 若本地存在冲突、未同步编辑，或 manualMerge 策略下本地已偏离同步基准，则保护本地文件不静默删除
         const isConflicted = plugin.syncState.conflictedPaths.has(normalizedPath);
-        const hasPendingLocal = plugin.pendingNoteModifies.has(normalizedPath);
+        const hasPendingLocal = plugin.pendingNoteModifies.has(normalizedPath) ||
+          plugin.fileHashManager?.requiresVerification?.(normalizedPath);
         let hasDivergedManualMerge = false;
         if (!isConflicted && !hasPendingLocal && plugin.settings.offlineSyncStrategy === "manualMerge") {
           const knownBaseHash = plugin.fileHashManager.getPathHash(normalizedPath);
@@ -658,6 +666,7 @@ export const receiveNoteSyncDelete = async function (data: ReceiveMessage, plugi
   } catch (e) {
     dumpError(`[FastSync] Failed to receiveNoteSyncDelete: ${normalizedPath}`, e);
     SyncLogManager.getInstance().addLog('receive', 'NoteDelete', e instanceof Error ? e.message : String(e), 'error', normalizedPath);
+    plugin.smartSync?.retryTransfer(normalizedPath);
     plugin.noteSyncTasks.failed++;
   } finally {
     plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
@@ -739,6 +748,9 @@ export const receiveNoteSyncRename = async function (data: { path: string, oldPa
                 return;
               }
             }
+            if (plugin.fileHashManager?.requiresVerification?.(normalizedNewPath)) {
+              throw new Error("目标笔记尚未核对，已阻止重命名覆盖：" + normalizedNewPath);
+            }
             await vaultDelete(plugin.app.vault, targetFile);
           }
 
@@ -804,6 +816,7 @@ export const receiveNoteSyncRename = async function (data: { path: string, oldPa
     if (!checkAndNotifyCaseConflict(e, normalizedNewPath, plugin, 'NoteRename')) {
       SyncLogManager.getInstance().addLog('receive', 'NoteRename', e instanceof Error ? e.message : String(e), 'error', normalizedNewPath);
     }
+    plugin.smartSync?.retryTransfer(normalizedNewPath);
     plugin.noteSyncTasks.failed++;
   } finally {
     plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");

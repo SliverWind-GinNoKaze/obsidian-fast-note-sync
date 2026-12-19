@@ -276,12 +276,19 @@ export class WebSocketClient {
           msgData = fullMsg.slice(index + 1);
           msgAction = fullMsg.slice(0, index);
         }
-        try {
-          const data: unknown = JSON.parse(msgData);
-          this.options.onMessage?.(this, msgAction, data);
-        } catch (err) {
-          dumpError("Failed to parse incoming JSON message:", err);
-        }
+        const deliver = () => {
+          if (this.ws !== ws) return;
+          try {
+            const data: unknown = JSON.parse(msgData);
+            this.options.onMessage?.(this, msgAction, data);
+          } catch (err) {
+            dumpError("Failed to parse incoming JSON message:", err);
+          }
+        };
+        // Negotiated receipts are text even on protobuf sockets. Keep wire order
+        // when an older binary Blob is still being converted.
+        if (this.useProtobuf) this.incomingBinaryChain = this.incomingBinaryChain.then(deliver);
+        else deliver();
       };
     }
   }
@@ -439,7 +446,7 @@ export class WebSocketClient {
     }
 
     let protoPayload: Uint8Array | null = null;
-    if (this.useProtobuf && this.options.serializeMessage) {
+    if (this.useProtobuf && this.options.serializeMessage && action !== "SyncWatch" && action !== "SyncApplied" && action !== "SyncChunk") {
       try {
         let payloadObj: unknown = data;
         if (typeof data === "string") {

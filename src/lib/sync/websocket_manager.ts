@@ -1,7 +1,7 @@
 import { moment, Platform, normalizePath } from "obsidian";
 
-import { handleFileChunkDownload, BINARY_PREFIX_FILE_SYNC, clearUploadQueue, receiveFileUploadSessionNotFound, resetFileDownloadSessions } from "./operator_file";
-import { dump, addRandomParam, showSyncNotice, safeStringify, conflictDirectory, conflictScope, ensureConflictDirectory, conflictBackupStem } from "../utils/helpers";
+import { confirmUploadPrefix, failWindowDownload, handleFileChunkDownload, BINARY_PREFIX_FILE_SYNC, clearUploadQueue, receiveFileUploadSessionNotFound, resetFileDownloadSessions } from "./operator_file";
+import { dump, dumpError, addRandomParam, showSyncNotice, safeStringify, conflictDirectory, conflictScope, ensureConflictDirectory, conflictBackupStem } from "../utils/helpers";
 import { enSendDTOToProtobuf, deReceivePacket } from "../../pb/protobuf_mapper";
 import { cancelSync, handleSync, receiveOperators, startupSync, startupFullSync, startupInventorySync, settleAllBatchSendSessionsOnClose } from "./operator";
 import { SyncLogManager } from "./sync_log_manager";
@@ -51,6 +51,7 @@ const AUTH_ERROR_FALLBACK_MESSAGES: Record<number, string> = {
 };
 
 export interface StructuredMessageData {
+  receipt?: string;
   code: number;
   status?: boolean;
   message?: string;
@@ -254,6 +255,12 @@ export class WebSocketManager {
    * 防止残留的同步上下文、下载会话、并发槽位、批发送会话或旧 pv2 协商参数污染下次连接。
    */
   private resetConnectionRuntimeState(): void {
+    if (this.plugin.smartSync) {
+      for (const path of this.plugin.syncState.pendingFileSendSnapshots.keys()) this.plugin.smartSync.retryTransfer(path);
+      for (const path of this.plugin.syncState.pendingNoteSendSnapshots.keys()) this.plugin.smartSync.retryTransfer(path);
+      for (const path of this.plugin.syncState.pendingConfigPushPaths) this.plugin.smartSync.retryTransfer(path, true);
+      this.plugin.smartSync.disconnect();
+    }
     this.currentStartHandleId++;
     this.plugin.isSyncing = false;
     this.plugin.isSyncRequesting = false;
@@ -405,6 +412,27 @@ export class WebSocketManager {
       return;
     }
 
+    if (msgAction === "SyncUploadPrefix") {
+      if (this.isAuth && data.code === 200 && data.vault === this.plugin.settings.vault && data.data)
+        confirmUploadPrefix(this.plugin,data.data);
+      return;
+    }
+    if (msgAction === "SyncChunkError") {
+      if (this.isAuth && data.vault === this.plugin.settings.vault && typeof data.data?.session === "string")
+        void failWindowDownload(this.plugin, data.data.session, "Server could not finish the download");
+      return;
+    }
+    if (msgAction === "SyncHead" || msgAction === "SyncApplied") {
+      if (this.temporary || !this.isAuth || data.code !== 200 || !data.data ||
+          data.vault !== this.plugin.settings.vault) return;
+      if (msgAction === "SyncHead") this.plugin.smartSync?.observe(data.data);
+      else if (typeof data.data.path === "string") {
+        const clientName = typeof data.data.clientName === "string" ? data.data.clientName : undefined;
+        SyncLogManager.getInstance().addLog("receive", "PeerApplied", $("setting.sync.peer_applied"),
+          "success", data.data.path, data.vault, { clientName });
+      }
+      return;
+    }
     // 记录接收到的消息
     if (msgAction) {
       SyncLogManager.getInstance().logReceivedMessage(msgAction, data, this.plugin.currentSyncType);
@@ -463,6 +491,17 @@ export class WebSocketManager {
         this.client.notifyStatusChange(true);
 
         this.sendClientInfo();
+        if (!this.temporary) {
+          const watch = (sequence: boolean) => {
+            try { this.client.Send("SyncWatch", { vault: this.plugin.settings.vault, sequence,
+              window: data.data?.syncWindow === true,
+              ...(sequence && data.data?.syncReplay === true ? this.plugin.smartSync?.watchCursor() : {}) }); }
+            catch (error) { dumpError("SyncWatch", error); }
+          };
+          const probe = data.data?.syncSequence === true ? () => watch(true) : undefined;
+          if ((data.data?.syncReceipts === true || data.data?.syncWindow === true) && !(probe && this.plugin.settings.changeSequence)) watch(false);
+          this.plugin.smartSync?.connect(probe);
+        }
         void this.StartHandle();
       }
       return;
@@ -540,6 +579,8 @@ export class WebSocketManager {
       let payload: unknown = data.data;
       if (typeof data.data === 'object' && data.data !== null) {
         const merged = { ...data.data };
+        delete merged.receipt;
+        if (!incomingContext && typeof data.receipt === "string") merged.receipt = data.receipt;
         if (data.context) merged.context = data.context;
         if (pageIndex !== undefined) merged.pageIndex = pageIndex;
         payload = merged;
@@ -562,6 +603,10 @@ export class WebSocketManager {
     const rawPathStr = typeof rawPath === "string" && rawPath !== "" ? rawPath : null;
     const normalizedPath = rawPathStr ? normalizePath(rawPathStr) : null;
 
+    if (normalizedPath && data.code !== ERROR_SYNC_CONFLICT &&
+        /^(Note|File|Setting)(Modify|Upload|ChunkDownload|SyncChunkDownload|UploadCheck|SyncUpdate)(Ack)?$/.test(msgAction)) {
+      this.plugin.smartSync?.retryTransfer(normalizedPath, msgAction.startsWith("Setting"));
+    }
     // 处理冲突相关错误码
     if (data.code === ERROR_SYNC_CONFLICT) {
       void this.handleConflictError(data);
@@ -703,6 +748,19 @@ export class WebSocketManager {
 
     // 未知动作兜底仅释放可能占用的并发槽位，不污染特定类型任务计数
     this.plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+  }
+
+  public requestChunk(session: string, index: number, digest?: string) {
+    if (!this.isAuth) return false;
+    try {
+      return this.client.Send("SyncChunk", { vault: this.plugin.settings.vault, session, index, digest, cancel: index < 0 });
+    } catch (e) { dumpError("SyncChunk",e); return false; }
+  }
+
+  public confirmApplied(receipt?: string) {
+    if (!receipt || !this.isAuth || this.temporary || this.plugin.syncState.direction) return;
+    try { this.client.Send("SyncApplied", { vault: this.plugin.settings.vault, receipt }); }
+    catch (error) { dumpError("SyncApplied", error); }
   }
 
   public sendClientInfo() {

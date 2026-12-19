@@ -4,7 +4,7 @@ import { noteModify, noteDelete, noteRename, noteDeleteByPath } from "../sync/op
 import { fileModify, fileDelete, fileRename, fileDeleteByPath } from "../sync/operator_file";
 import { folderModify, folderDelete, folderRename } from "../sync/operator_folder";
 import { NoteHistoryModal } from "../../views/note-history/history-modal";
-import { dump, getConfigSyncCustomDirs, isPathInConfigSyncDirs } from "./helpers";
+import { dump, configIsPathExcluded, getConfigSyncCustomDirs, isPathInConfigSyncDirs } from "./helpers";
 import { ShareModal } from "../../views/share-modal";
 import type FastSync from "../../main";
 import { $ } from "../../i18n/lang";
@@ -479,6 +479,8 @@ export class EventManager {
     // 路径安全性校验
     if (!isPathInConfigSyncDirs(path, this.plugin)) return
 
+    if (configIsPathExcluded(path, this.plugin)) return
+    this.plugin.smartSync?.configChanged(normalizePath(path))
     this.runWithDelay(
       path,
       async () => {

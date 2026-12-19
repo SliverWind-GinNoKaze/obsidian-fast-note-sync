@@ -2,8 +2,8 @@ import { prepareMirror } from "./mirror";
 import { TFolder, TFile, normalizePath } from "obsidian";
 
 import { receiveFileUpload, receiveFileSyncUpdate, receiveFileSyncDelete, receiveFileSyncMtime, receiveFileSyncChunkDownload, receiveFileSyncEnd, checkAndUploadAttachments, receiveFileSyncRename, receiveFileRenameAck, receiveFileUploadAck, receiveFileDeleteAck, isPluginUnloading, resetFileDownloadSessions, failStalledFileDownloadSessions } from "./operator_file";
-import { hashContent, hashContentAsync, dump, dumpError, isPathExcluded, isFolderSyncPathExcluded, configIsPathExcluded, getConfigSyncCustomDirs, generateUUID, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, hashFileAsync, formatFileSize, yieldToMain, conflictDirectory, conflictBackupStem, sleep } from "../utils/helpers";
-import { receiveConfigSyncModify, receiveConfigUpload, receiveConfigSyncMtime, receiveConfigSyncDelete, receiveConfigSyncEnd, configAllPaths, configShouldSyncFile, receiveConfigSyncClear, receiveConfigModifyAck, receiveConfigDeleteAck } from "./operator_config";
+import { hashQueue, hashContent, hashContentAsync, dump, dumpError, isPathExcluded, isFolderSyncPathExcluded, configIsPathExcluded, getConfigSyncCustomDirs, generateUUID, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, hashFileAsync, formatFileSize, yieldToMain, conflictDirectory, conflictBackupStem, sleep } from "../utils/helpers";
+import { receiveConfigSyncModify, receiveConfigUpload, receiveConfigSyncMtime, receiveConfigSyncDelete, receiveConfigSyncEnd, configRead, configAllPaths, configShouldSyncFile, receiveConfigSyncClear, receiveConfigModifyAck, receiveConfigDeleteAck } from "./operator_config";
 import { receiveNoteSyncModify, receiveNoteUpload, receiveNoteSyncMtime, receiveNoteSyncDelete, receiveNoteSyncEnd, receiveNoteSyncRename, receiveNoteModifyAck, receiveNoteRenameAck, receiveNoteDeleteAck } from "./operator_note";
 import { SyncMode, SnapFile, SnapFolder, SyncEndData, PathHashFile, NoteSyncData, FileSyncData, ConfigSyncData, FolderSyncData } from "../utils/types";
 import { receiveFolderSyncModify, receiveFolderSyncDelete, receiveFolderSyncRename, receiveFolderSyncEnd, receiveFolderModifyAck, receiveFolderRenameAck, receiveFolderDeleteAck } from "./operator_folder";
@@ -309,7 +309,16 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
     plugin.fileHashManager?.flush();
     plugin.configHashManager?.flush();
     plugin.folderSnapshotManager?.flush();
-    if (!direction && folderCleanSuccess && plugin.folderSnapshotManager?.isReady()) {
+    const indexed = !direction && plugin.smartSync?.finish(plugin.syncState.activeSyncContext ?? "",
+      totalFailed === 0 && !offlineGuardSkippedThisRound);
+    if (!direction) {
+      const paused = plugin.smartSync?.pausedTransfers() ?? [];
+      for (let i = 0; i < paused.length; i += 50) {
+        SyncLogManager.getInstance().addLog("info", "TransferRetry",
+          "自动重试已暂停，下次同步时重新核对 · " + paused.slice(i, i + 50).join("\n"), "error", paused[i]);
+      }
+    }
+    if (!indexed && !direction && folderCleanSuccess && plugin.folderSnapshotManager?.isReady()) {
       plugin.folderSnapshotManager.reconcileWithVault();
     }
 
@@ -709,7 +718,7 @@ function scanRecovery(plugin: FastSync, context: string, mirror: boolean) {
     if (mirror) miss(kind, path, "超过大小限制 " + limit);
     else SyncLogManager.getInstance().addLog("info", "ScanExcluded", "超出同步大小限制 " + limit + " · " + path, "cancelled", path);
   }
-  return { retry, miss, finish, failed, excluded };
+  return { retry, miss, finish, failed, excluded, hasPending: pending.size > 0 };
 }
 
 /** 启动全量/增量同步 */
@@ -721,6 +730,8 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
   plugin.isSyncing = true;
 
   // Directional deltas compare live inventories, never the two-way sync watermark.
+  if (direction) plugin.smartSync?.invalidate();
+  else if (syncMode === "auto" && plugin.smartSync?.needsInventory()) isLoadLastTime = false;
   const incrementalMirror = !!direction && isLoadLastTime;
   if (direction) {
     isLoadLastTime = false;
@@ -864,38 +875,49 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
       plugin.eventManager?.flushAuthRetries?.();
     }
     const recovery = scanRecovery(plugin, context, !!direction);
-    const vaultList = syncNotesActive ? plugin.app.vault.getAllLoadedFiles() : [];
+    const indexedFiles = !direction && (syncNotesActive || (syncMode === "auto" && syncConfigsActive))
+      ? plugin.smartSync?.begin(context, isLoadLastTime && !deepScan, syncMode === "auto", recovery.hasPending) ?? null
+      : null;
+    const vaultList = indexedFiles ?? (syncNotesActive ? plugin.app.vault.getAllLoadedFiles() : []);
     const configDirs = [plugin.app.vault.configDir, ...getConfigSyncCustomDirs(plugin)];
     let configPaths: string[] = [];
     let configScanFailed = false;
-    if (syncConfigsActive) {
+    let indexedConfigs = false;
+    // Start at idle priority and overlap the probes with the vault scan.
+    const configScan = (async () => {
+      if (!syncConfigsActive) return;
       try {
-        configPaths = await configAllPaths(configDirs, plugin);
+        const changed = !direction ? plugin.smartSync?.configCandidates(context,
+          isLoadLastTime && !deepScan && !recovery.hasPending && Number(plugin.localStorageManager.getMetadata("lastConfigSyncTime")) > 0) : null;
+        if (changed && changed.every(path => configShouldSyncFile(path, plugin) &&
+            plugin.configHashManager.getPathHash(path) !== null)) {
+          indexedConfigs = true;
+          for (const path of changed) {
+            if (!(await configRead(path, () => plugin.app.vault.adapter.exists(path)))) { indexedConfigs = false; break; }
+          }
+        }
+        if (indexedConfigs && changed) configPaths = changed;
+        else {
+          await new Promise<void>(resolve => {
+            if (typeof window.requestIdleCallback === "function") window.requestIdleCallback(() => resolve(), { timeout: 32 });
+            else window.setTimeout(resolve, 0);
+          });
+          if (plugin.syncState.activeSyncContext !== context) return;
+          configPaths = await configAllPaths(configDirs, plugin, true);
+        }
       } catch (e) {
-        // P0-2: 配置目录扫描异常仅隔离失败配置同步（跳过 delConfigs/missingConfigs/SettingSync），不中断笔记/附件/文件夹同步
-        configScanFailed = true;
-        dumpError("[FastSync] Config scan failed, isolating failure to config sync only:", e);
-        SyncLogManager.getInstance().addLog('info', 'ConfigScan', e instanceof Error ? e.message : String(e), 'error');
-        plugin.configSyncTasks.failed++;
-        plugin.configSyncEnd = true;
-        plugin.progressTracker.setDownloadTotal('setting', 0, plugin.syncState.syncDownChunkNum);
-        plugin.progressTracker.recordUploadComplete('setting', 0);
+        return { error: e };
       }
-    }
+    })();
 
-    const willTrackVaultFiles = syncNotesActive && (canSendDeletions(plugin) || isLoadLastTime);
+    const willTrackVaultFiles = !indexedFiles && syncNotesActive && (canSendDeletions(plugin) || isLoadLastTime);
     const trackedPathsTotal = willTrackVaultFiles ? plugin.fileHashManager.getAllPaths().length : 0;
     const trackedFolderPathsTotal = willTrackVaultFiles && plugin.folderSnapshotManager?.isReady()
       ? plugin.folderSnapshotManager.getAllPaths().length : 0;
-    const willTrackConfig = syncConfigsActive && !configScanFailed &&
-      (canSendDeletions(plugin) || isLoadLastTime) &&
-      !!plugin.configHashManager?.isReady();
-    const trackedConfigPathsTotal = willTrackConfig ? plugin.configHashManager.getAllPaths().length : 0;
     const searchTasks: Array<{ id: string; total: number }> = [];
     if (syncNotesActive) searchTasks.push({ id: 'vault', total: vaultList.length });
     if (trackedPathsTotal + trackedFolderPathsTotal > 0) searchTasks.push({ id: 'tracked', total: trackedPathsTotal + trackedFolderPathsTotal });
-    if (syncConfigsActive && !configScanFailed) searchTasks.push({ id: 'config', total: configPaths.length });
-    if (trackedConfigPathsTotal > 0) searchTasks.push({ id: 'configTracked', total: trackedConfigPathsTotal });
+    if (syncConfigsActive) searchTasks.push({ id: 'config', total: 100 });
     plugin.progressTracker.beginSearch(searchTasks);
 
     // --- 新增：初始化哈希扫描日志 ---
@@ -938,24 +960,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
       const MAX_HASH_PER_CYCLE = isLoadLastTime && !direction && plugin.settings.hashSyncLimitEnabled !== false ? (plugin.settings.hashSyncLimit ?? 20000) : Infinity;
       let hashComputeCount = 0;
 
-      // --- PERF: bounded concurrency for cache-miss hash computation ---
-      // 哈希缓存未命中的文件原先完全串行 read+hash，大库首次/全量扫描时很慢；
-      // 改为有限并发（6 路）：结果 push 顺序对 notes/files 数组无影响（下游按 path 分批处理），
-      // hashComputeCount 的自增仍在主循环同步完成，MAX_HASH_PER_CYCLE 预算不受并发影响。
-      // Cache-miss read+hash used to run fully serially, which is slow on large vaults' first/full
-      // scan; switched to bounded concurrency (6-way). Result push order doesn't matter (downstream
-      // batches by path). hashComputeCount is still incremented synchronously in the main loop, so
-      // the MAX_HASH_PER_CYCLE budget is unaffected by concurrency.
-      const MAX_CONCURRENT_HASH = 6;
-      const hashInFlight = new Set<Promise<void>>();
-      const scheduleHashTask = async (task: () => Promise<void>) => {
-        let p: Promise<void>;
-        p = task().finally(() => hashInFlight.delete(p));
-        hashInFlight.add(p);
-        if (hashInFlight.size >= MAX_CONCURRENT_HASH) {
-          await Promise.race(hashInFlight);
-        }
-      };
+      const hashes = hashQueue(plugin);
 
       for (const file of list) {
         if (++processedCount % 20 === 0) {
@@ -1003,7 +1008,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
               // Issue #276: 处于未解决冲突状态的笔记不得在同步扫描期强制推送，防止覆盖其他设备
               if (!direction && plugin.syncState.conflictedPaths.has(file.path)) continue;
 
-              const cachedNoteHash = deepScan || recovery.retry(file.path) || (direction && !incrementalMirror) ? null : plugin.fileHashManager.getValidHash(file.path, file.stat.mtime, file.stat.size);
+              const cachedNoteHash = deepScan || plugin.smartSync?.dirty(context, file.path) || recovery.retry(file.path) || (direction && !incrementalMirror) ? null : plugin.fileHashManager.getValidHash(file.path, file.stat.mtime, file.stat.size);
               // P0-1: 增量跳过要求本地有效缓存哈希与云端同步基准表（syncHashMap）一致
               if (isLoadLastTime
                 && file.stat.mtime < Number(plugin.localStorageManager.getMetadata("lastNoteSyncTime"))
@@ -1036,7 +1041,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
                 }
                 hashComputeCount++;
                 const notePath = file.path, noteMtime = file.stat.mtime, noteCtime = file.stat.ctime, noteSize = file.stat.size;
-                await scheduleHashTask(async () => {
+                await hashes.schedule(file.stat.size, async () => {
                   let timeoutId: number | null = null;
                   try {
                     // PR #281 / P2-8: 将 vault.read 与 hashContentAsync 一并纳入超时竞速，并在 finally 释放定时器
@@ -1076,7 +1081,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
               const skipSync = plugin.settings.cloudPreviewEnabled && (!plugin.settings.cloudPreviewTypeRestricted || FileCloudPreview.isRestrictedType("." + file.extension));
               if (skipSync) continue;
 
-              const cachedFileHash = deepScan || recovery.retry(file.path) || (direction && !incrementalMirror) ? null : plugin.fileHashManager.getValidHash(file.path, file.stat.mtime, file.stat.size);
+              const cachedFileHash = deepScan || plugin.smartSync?.dirty(context, file.path) || recovery.retry(file.path) || (direction && !incrementalMirror) ? null : plugin.fileHashManager.getValidHash(file.path, file.stat.mtime, file.stat.size);
               // P0-1: 增量跳过要求本地有效缓存哈希与云端同步基准表（syncHashMap）一致
               if (isLoadLastTime
                 && file.stat.mtime < Number(plugin.localStorageManager.getMetadata("lastFileSyncTime"))
@@ -1102,7 +1107,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
                 }
                 hashComputeCount++;
                 const attPath = file.path, attMtime = file.stat.mtime, attCtime = file.stat.ctime, attSize = file.stat.size;
-                await scheduleHashTask(async () => {
+                await hashes.schedule(file.stat.size, async () => {
                   let timeoutId: number | null = null;
                   try {
                     const contentHash = await Promise.race([
@@ -1140,9 +1145,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
 
       // 等待所有并发哈希任务收尾，确保后续的落盘/统计基于完整结果
       // Drain remaining in-flight concurrent hash tasks before persisting/reporting stats
-      if (hashInFlight.size > 0) {
-        await Promise.all(Array.from(hashInFlight));
-      }
+      await hashes.drain();
 
       if (plugin.syncState.activeSyncContext !== context || isPluginUnloading) return;
       // Persist any newly computed hashes (breaks the Catch-22)
@@ -1153,7 +1156,8 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
 
       // 检测被删除的文件 (对比哈希表和本地 Vault)
       let trackedProcessed = 0;
-      if (canSendDeletions(plugin)) {
+      // A partial inventory cannot establish absence, even for read-only pulls.
+      if (!indexedFiles && canSendDeletions(plugin)) {
         const trackedPaths = plugin.fileHashManager.getAllPaths();
         const localPathsSet = new Set(list.map(f => f.path)); // 优化：使用 Set 提高查找效率
         let delCount = 0;
@@ -1165,8 +1169,12 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
             plugin.progressTracker.recordSearchProgress('tracked', trackedProcessed);
           }
           if (isPathExcluded(path, plugin)) continue;
-          if (!localPathsSet.has(path)) {
+          if (!localPathsSet.has(path) && !plugin.smartSync?.recovering(path)) {
             const item = { path: path, pathHash: hashContent(path) };
+            if (!plugin.syncState?.direction && plugin.fileHashManager.requiresVerification?.(path)) {
+              (path.toLowerCase().endsWith(".md") ? missingNotes : missingFiles).push(item);
+              continue;
+            }
             if (path.toLowerCase().endsWith(".md")) {
               delNotes.push(item);
             } else {
@@ -1189,11 +1197,12 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
             }
             if (isFolderSyncPathExcluded(path, plugin)) continue;
             if (!localFolderPathsSet.has(path)) {
-              delFolders.push({ path: path, pathHash: hashContent(path) });
+              const target = !plugin.syncState?.direction && plugin.smartSync?.interruptedUnder?.(path) ? missingFolders : delFolders;
+              target.push({ path: path, pathHash: hashContent(path) });
             }
           }
         }
-      } else if (isLoadLastTime) {
+      } else if (!indexedFiles && isLoadLastTime) {
         // 增量同步且未开启离线删除同步：检测缺失的文件（哈希表中有但本地不存在）
         const trackedPaths = plugin.fileHashManager.getAllPaths();
         const localPathsSet = new Set(list.map(f => f.path));
@@ -1238,6 +1247,19 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
       if (trackedProcessed > 0) plugin.progressTracker.recordSearchProgress('tracked', trackedProcessed);
     }
 
+    const scanResult = await configScan;
+    if (plugin.syncState.activeSyncContext !== context || isPluginUnloading) return;
+    if (scanResult) {
+      const e = scanResult.error;
+      // P0-2: 配置目录扫描异常仅隔离失败配置同步（跳过 delConfigs/missingConfigs/SettingSync），不中断笔记/附件/文件夹同步
+      configScanFailed = true;
+      dumpError("[FastSync] Config scan failed, isolating failure to config sync only:", e);
+      SyncLogManager.getInstance().addLog('info', 'ConfigScan', e instanceof Error ? e.message : String(e), 'error');
+      plugin.configSyncTasks.failed++;
+      plugin.configSyncEnd = true;
+      plugin.progressTracker.setDownloadTotal('setting', 0, plugin.syncState.syncDownChunkNum);
+      plugin.progressTracker.recordUploadComplete('setting', 0);
+    }
     let configCount = 0;
     const totalConfigs = configPaths.length;
 
@@ -1252,7 +1274,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
           dump(`[SyncContext] Scan (context=${context}) superseded, aborting config scan.`);
           return;
         }
-        plugin.progressTracker.recordSearchProgress('config', configCount);
+        plugin.progressTracker.recordSearchProgress('config', 100 * configCount / totalConfigs);
         SyncLogManager.getInstance().addOrUpdateLog({
           id: hashingLogId,
           type: 'info',
@@ -1266,13 +1288,13 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
       try {
         if (configIsPathExcluded(path, plugin)) continue;
         const fullPath = normalizePath(path);
-        const stat = await plugin.app.vault.adapter.stat(fullPath);
+        const stat = await configRead(path, () => plugin.app.vault.adapter.stat(fullPath));
         if (!stat) throw new Error("配置文件在检索期间消失或无法读取");
         if (isLargeBinarySyncRisk(stat.size, plugin)) {
           recovery.excluded("config", path, describeBinarySyncLimit(plugin));
           continue;
         }
-        if (isLoadLastTime && !recovery.retry(path)
+        if (isLoadLastTime && !deepScan && !plugin.smartSync?.configDirty(context, path) && !plugin.smartSync?.recovering(path) && !recovery.retry(path)
           && stat.mtime < Number(plugin.localStorageManager.getMetadata("lastConfigSyncTime"))
           && plugin.configHashManager.getValidHash(path, stat.mtime, stat.size) !== null
           && !plugin.pendingConfigModifies.has(path)) continue;
@@ -1286,7 +1308,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
           });
         }
 
-        let contentHash = deepScan || recovery.retry(path) ? null : plugin.configHashManager.getValidHash(path, stat.mtime, stat.size);
+        let contentHash = deepScan || plugin.smartSync?.configDirty(context, path) || plugin.smartSync?.recovering(path) || recovery.retry(path) ? null : plugin.configHashManager.getValidHash(path, stat.mtime, stat.size);
         if (contentHash === null) {
           try {
             contentHash = await hashFileAsync(plugin.app, path);
@@ -1313,7 +1335,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
         dump(`Error processing config file ${path}:`, e);
       }
     }
-    if (syncConfigsActive && !configScanFailed) plugin.progressTracker.recordSearchProgress('config', totalConfigs);
+    if (syncConfigsActive) plugin.progressTracker.recordSearchProgress('config', 100);
 
     if (plugin.syncState.activeSyncContext !== context || isPluginUnloading) return;
     recovery.finish(syncNotesActive, syncConfigsActive && !configScanFailed);
@@ -1336,7 +1358,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     }
 
     // 检测被删除/缺失的配置文件（P0-2: 过滤未启用的虚拟键及不符合 configShouldSyncFile 的路径）
-    if (plugin.settings.configSyncEnabled && shouldSyncConfigs && !configScanFailed) {
+    if (!indexedConfigs && plugin.settings.configSyncEnabled && shouldSyncConfigs && !configScanFailed) {
       const enabledVirtualKeys = new Set(plugin.localStorageManager.getKeys());
       const shouldCheckTrackedConfig = (trackedPath: string): boolean => {
         if (configIsPathExcluded(trackedPath, plugin)) return false;
@@ -1360,10 +1382,9 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
             trackedConfigProcessed++;
             if (trackedConfigProcessed % 100 === 0) {
               await yieldToMain();
-              plugin.progressTracker.recordSearchProgress('configTracked', trackedConfigProcessed);
             }
             if (!shouldCheckTrackedConfig(path)) continue;
-            if (!localConfigPathsSet.has(path)) {
+            if (!localConfigPathsSet.has(path) && !plugin.smartSync?.recovering(path)) {
               delConfigs.push({ path: path, pathHash: hashContent(path) });
             }
           }
@@ -1380,7 +1401,6 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
             trackedConfigProcessed++;
             if (trackedConfigProcessed % 100 === 0) {
               await yieldToMain();
-              plugin.progressTracker.recordSearchProgress('configTracked', trackedConfigProcessed);
             }
             if (!shouldCheckTrackedConfig(path)) continue;
             if (!localConfigPathsSet.has(path)) {
@@ -1389,15 +1409,18 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
           }
         }
       }
-      if (trackedConfigProcessed > 0) plugin.progressTracker.recordSearchProgress('configTracked', trackedConfigProcessed);
     }
 
     let fileTime = 0, noteTime = 0, configTime = 0, folderTime = 0;
     if (isLoadLastTime) {
       fileTime = Number(plugin.localStorageManager.getMetadata("lastFileSyncTime"));
+      fileTime = plugin.smartSync?.cursor(context, "file", fileTime) ?? fileTime;
       noteTime = Number(plugin.localStorageManager.getMetadata("lastNoteSyncTime"));
+      noteTime = plugin.smartSync?.cursor(context, "note", noteTime) ?? noteTime;
       configTime = Number(plugin.localStorageManager.getMetadata("lastConfigSyncTime"));
+      configTime = plugin.smartSync?.cursor(context, "setting", configTime) ?? configTime;
       folderTime = Number(plugin.localStorageManager.getMetadata("lastFolderSyncTime"));
+      folderTime = plugin.smartSync?.cursor(context, "folder", folderTime) ?? folderTime;
     }
 
     // 分批发送方案替代原截断方案：不再对 sync 数组截断，所有数据通过 sendInBatches 分批发送
@@ -1514,7 +1537,7 @@ export function cancelSync(plugin: FastSync, silent = false, preservePending = f
   plugin.syncTypeCompleteCount = 0;
 
   // 清理下载会话、批发送窗口会话与并发槽位（P0-6 / P1-5）
-  resetFileDownloadSessions(plugin);
+  resetFileDownloadSessions(plugin, preservePending);
   settleAllBatchSendSessionsOnClose();
   plugin.concurrencyLimiter.clear();
 

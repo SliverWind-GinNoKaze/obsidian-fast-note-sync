@@ -50,6 +50,7 @@ const { default: FastSync } = load("main");
 const note = modules["./operator_note"] = load("lib/sync/operator_note");
 const file = modules["./operator_file"] = load("lib/sync/operator_file");
 modules["./websocket_action"] = load("lib/sync/websocket_action");
+modules["../utils/helpers"].hashQueue = load("lib/utils/helpers").hashQueue;
 const op = load("lib/sync/operator");
 
 function setup(files = [], settings = {}) {
@@ -187,3 +188,41 @@ for (const [path, change, ack] of [
 }
 
 console.log("Read-only, ACK ownership, checkpoints, and scan policy passed");
+
+// During recovery, even a stale cache with matching size and mtime must
+// not let a remote update overwrite a local edit or erase a local file.
+{
+  const p = setup([new TFile("note.md","b"),new TFile("delete.md","b"),new TFile("asset.bin","b")]);
+  p.localStorageManager.setConflictedPaths = noop;
+  p.statusBarManager = {updateConflictBadge:noop};
+  let writes=0;
+  modules["../utils/helpers"].vaultDelete=async()=>{writes++;};
+  p.app.vault.modify=async()=>{writes++;};
+  p.fileHashManager.requiresVerification=()=>true;
+  p.fileHashManager.setLocalHashCache("note.md","hash-a",10,1);
+  await note.receiveNoteSyncModify({path:"note.md",content:"a",contentHash:"hash-a"},p);
+  assert.ok(p.conflictedPaths.has("note.md"));
+  await note.receiveNoteSyncDelete({path:"delete.md"},p);
+  assert.ok(p.conflictedPaths.has("delete.md"));
+  await file.receiveFileSyncDelete({path:"asset.bin"},p);
+  assert.equal(p.fileSyncTasks.failed,1);
+  assert.equal(writes,0);
+}
+{
+  const p=setup([],{offlineDeleteSyncEnabled:true});
+  p.fileHashManager.setFileHash("gone.md","hash-a");
+  p.fileHashManager.requiresVerification=()=>true;
+  await op.handleSync(p,true);
+  const request=p.sent.find(m=>m.action==="NoteSync").data;
+  assert.equal(request.delNotes?.length??0,0);
+  assert.equal(request.missingNotes[0].path,"gone.md");
+}
+
+{
+  const p=setup([new TFile("unverified.bin")]);
+  p.fileHashManager.requiresVerification=()=>true;
+  p.concurrencyLimiter.waitForDownload=async()=>assert.fail("must guard before occupying a download slot");
+  await file.receiveFileSyncUpdate({path:"unverified.bin",size:4096,contentHash:"remote"},p);
+  assert.equal(p.fileSyncTasks.failed,1);
+  assert.equal(p.sent.length,0);
+}
