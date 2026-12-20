@@ -454,9 +454,9 @@ export const receiveOperators: Map<WSAction.WSReceiveAction, OperatorHandler> = 
   [WSAction.FolderSyncModify, receiveFolderSyncModify],
   [WSAction.FolderSyncDelete, receiveFolderSyncDelete],
   [WSAction.FolderSyncRename, receiveFolderSyncRename],
-  [WSAction.FolderModifyAck, receiveFolderModifyAck],
-  [WSAction.FolderRenameAck, receiveFolderRenameAck],
-  [WSAction.FolderDeleteAck, receiveFolderDeleteAck],
+  [WSAction.FolderModifyAck, (data, plugin) => receiveFolderModifyAck(data as { lastTime?: number; path?: string }, plugin)],
+  [WSAction.FolderRenameAck, (data, plugin) => receiveFolderRenameAck(data as { lastTime?: number; path?: string }, plugin)],
+  [WSAction.FolderDeleteAck, (data, plugin) => receiveFolderDeleteAck(data as { lastTime?: number; path?: string }, plugin)],
   [WSAction.FolderSyncEnd, (data, plugin) => receiveSyncEndWrapper(data, plugin, "folder")],
   // --- 分批同步确认 BatchAck handlers ---
   // Each handler emits the event on the websocket bus so sendInBatches can unblock the await.

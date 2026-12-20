@@ -1,4 +1,4 @@
-import { TFile, TFolder, type TAbstractFile } from "obsidian";
+import { TFile, TFolder, normalizePath, type TAbstractFile } from "obsidian";
 import type FastSync from "../../main";
 import { dumpError, hashContent, hashContentAsync, hashFileWithSize, isFolderSyncPathExcluded, isPathExcluded, isLargeBinarySyncRisk } from "../utils/helpers";
 
@@ -11,8 +11,9 @@ type Replay = Partial<Record<Kind, number>>;
 type Round = {
   retries: Map<string, number>; rewind?: Replay;
   configs?: Map<string, number>; configInventory?: boolean;
-  context: string; generation: number; scope: string; indexed: boolean;
+  context: string; generation: number; vaultGeneration: number; scope: string; indexed: boolean;
   paths: Map<string, number>; head?: Head; completeScope: boolean;
+  structuralPaths: Map<string, number>; structuralOverflow: boolean;
 };
 
 // A path is a hint to read local state, never a delete instruction or proof of delivery.
@@ -20,7 +21,10 @@ export class SmartSync {
   private plugin: FastSync;
   private scope = "";
   private paths = new Map<string, number>();
+  private structuralPaths = new Map<string, number>();
+  private structuralOverflow = false;
   private generation = 0;
+  private vaultGeneration = 0;
   private configPaths = new Map<string, number>();
   private configVerifiedAt?: number;
   private idleProbe = false;
@@ -187,6 +191,14 @@ export class SmartSync {
       if (Array.isArray(state?.paths) && state.paths.length <= MAX_DIRTY) {
         for (const path of state.paths) if (typeof path === "string") this.paths.set(path, ++this.version);
       }
+      if (state?.structuralOverflow === true) this.structuralOverflow = true;
+      if (Array.isArray(state?.structuralPaths)) {
+        if (state.structuralPaths.length > MAX_DIRTY || !state.structuralPaths.every((x: unknown) => typeof x === "string")) {
+          this.structuralOverflow = true;
+        } else {
+          for (const path of state.structuralPaths) this.structuralPaths.set(path, ++this.version);
+        }
+      }
       if (state?.running || state?.interrupted) {
         for (const path of this.paths.keys()) this.interrupted.add(path);
         this.lastAudit = 0;
@@ -242,6 +254,7 @@ export class SmartSync {
         running: this.started, interrupted: this.interrupted.size > 0,
         offset: this.auditOffset, phase: this.auditPhase,
         paths: [...this.paths.keys()], configs: [...this.configPaths.keys()], head: this.applied,
+        structuralPaths: [...this.structuralPaths.keys()], structuralOverflow: this.structuralOverflow,
         downloads: this.plugin.syncState.direction || this.plugin.websocket?.oneWayPending ? [] :
           Array.from(this.plugin.fileDownloadSessions.values(), session => session.path),
         configRetries: [...this.configRetries], retries: [...this.retries.keys()], budgets: Object.fromEntries(this.budgets),
@@ -365,20 +378,123 @@ export class SmartSync {
     this.configsDue = this.auditDue = false;
     this.trusted = false;
     this.configVerifiedAt = undefined;
+    this.structuralPaths.clear();
+    this.structuralOverflow = false;
     this.generation++;
+    this.vaultGeneration++;
   }
 
-  private changed(file: TAbstractFile, structural = false) {
+  /**
+   * Scoped vault invalidation: forces the next vault round onto a verified full
+   * inventory without disturbing unrelated `.obsidian` config baseline state.
+   */
+  invalidateVault() {
+    this.contentPaths = undefined;
+    this.contentCheckedAt = this.contentOffset = 0;
+    this.structuralOverflow = true;
+    this.trusted = false;
+    this.vaultGeneration++;
+  }
+
+  private normalize(path: string) {
+    if (!path) return "";
+    return typeof normalizePath === "function" ? normalizePath(path) : path.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  }
+
+  private isStructuralExcluded(path: string, isFolder: boolean) {
+    if (!path || path === "/") return true;
+    if (isFolder) {
+      return typeof isFolderSyncPathExcluded === "function" ? isFolderSyncPathExcluded(path, this.plugin) : false;
+    }
+    return isPathExcluded(path, this.plugin);
+  }
+
+  private hasPendingStructural() {
+    return this.structuralOverflow || this.structuralPaths.size > 0;
+  }
+
+  private scheduleSave() {
+    if (this.timer === undefined) this.timer = window.setTimeout(() => this.save(), 300);
+  }
+
+  private noteStructural(...rawPaths: Array<string | undefined>) {
+    let touched = false;
+    for (const raw of rawPaths) {
+      if (!raw) continue;
+      const path = this.normalize(raw);
+      if (!path || path === "/") continue;
+      if (this.structuralPaths.size >= MAX_DIRTY && !this.structuralPaths.has(path)) {
+        this.structuralOverflow = true;
+      } else {
+        this.structuralPaths.set(path, ++this.version);
+      }
+      touched = true;
+    }
+    if (touched) {
+      this.vaultGeneration++;
+      this.scheduleSave();
+    }
+  }
+
+  ackStructural(...rawPaths: Array<string | undefined>) {
+    if (this.scope && this.scope !== this.scopeKey()) return;
+    this.ensureScope();
+    if (!this.structuralPaths.size) return;
+    let changed = false;
+    for (const raw of rawPaths) {
+      if (!raw) continue;
+      const path = this.normalize(raw);
+      if (!path) continue;
+      if (this.plugin.pendingNoteDeleteAcks?.has(path) || this.plugin.pendingFileDeleteAcks?.has(path)) continue;
+      if (this.structuralPaths.delete(path)) changed = true;
+      if (this.interrupted.delete(path)) changed = true;
+    }
+    if (changed) this.scheduleSave();
+  }
+
+  private changed(file: TAbstractFile, structural = false, oldPath?: string) {
     this.lastEdit = Date.now();
     if (!this.plugin.settings.smartSync) { this.invalidate(); return; }
     this.ensureScope();
-    if (structural || !(file instanceof TFile)) this.invalidate();
+    const isFolder = !(file instanceof TFile);
+    const path = this.normalize(file.path);
+    if (structural || isFolder) {
+      const prev = typeof oldPath === "string" && oldPath ? this.normalize(oldPath) : "";
+      if (prev) {
+        if (this.plugin.lastSyncPathRenamed?.has(path) ||
+            (this.plugin.isIgnoredFile?.(path) && this.plugin.isIgnoredFile?.(prev))) return;
+        const trackNew = !!path && !this.isStructuralExcluded(path, isFolder);
+        const trackOld = prev !== path && !this.isStructuralExcluded(prev, isFolder);
+        if (!trackNew && !trackOld) return;
+        if (this.paths.has(prev)) {
+          this.paths.delete(prev);
+          if (!isFolder && trackNew) {
+            if (this.paths.size >= MAX_DIRTY) {
+              this.paths.clear();
+              this.invalidateVault();
+            }
+            this.paths.set(path, ++this.version);
+          }
+        }
+        this.noteStructural(trackOld ? prev : undefined, trackNew ? path : undefined);
+        return;
+      }
+      if (this.isStructuralExcluded(path, isFolder)) return;
+      if (structural
+          ? (this.plugin.lastSyncPathDeleted?.has(path) || this.plugin.lastSyncPathRenamed?.has(path) || this.plugin.isIgnoredFile?.(path))
+          : this.plugin.isIgnoredFile?.(path)) {
+        return;
+      }
+      this.paths.delete(path);
+      this.noteStructural(path);
+      return;
+    }
     if (this.paths.size >= MAX_DIRTY) {
       this.paths.clear();
-      this.invalidate();
+      this.invalidateVault();
     }
     this.paths.set(file.path, ++this.version);
-    if (this.timer === undefined) this.timer = window.setTimeout(() => this.save(), 300);
+    this.scheduleSave();
   }
 
   auditConfigChanged(path: string) {
@@ -427,7 +543,7 @@ export class SmartSync {
     p.registerEvent(vault.on("create", f => this.changed(f)));
     p.registerEvent(vault.on("modify", f => this.changed(f)));
     p.registerEvent(vault.on("delete", f => this.changed(f, true)));
-    p.registerEvent(vault.on("rename", f => this.changed(f, true)));
+    p.registerEvent(vault.on("rename", (f, oldPath) => this.changed(f, true, oldPath)));
     p.registerEvent(p.app.workspace.on("editor-change", () => {
       this.lastEdit = Date.now();
       this.editingUntil = this.lastEdit + 1200;
@@ -543,7 +659,8 @@ export class SmartSync {
     if (resume) for (const path of retries.keys()) {
       if (!this.configRetries.has(path) && !paths.has(path)) paths.set(path, -1);
     }
-    let indexed = p.settings.syncEnabled && completeScope && quick && (!retries.size || resume) && !this.requiresFullScan() && p.settings.smartSync && this.started && (this.trusted || resume) && !retry &&
+    const hasStructural = this.hasPendingStructural();
+    let indexed = p.settings.syncEnabled && completeScope && quick && !hasStructural && (!retries.size || resume) && !this.requiresFullScan() && p.settings.smartSync && this.started && (this.trusted || resume) && !retry &&
       !p.settings.cloudPreviewEnabled && !p.syncState.conflictedPaths.size && !p.pendingNoteModifies.size && !p.pendingUploadHashes.size &&
       !p.pendingNoteDeleteAcks.size && !p.pendingFileDeleteAcks.size &&
       p.fileHashManager.isReady() && p.folderSnapshotManager.isReady();
@@ -565,8 +682,9 @@ export class SmartSync {
       this.save();
     }
     this.round = { retries,
-      rewind: completeScope && p.settings.changeSequence ? this.rewind : undefined, context, scope: this.scope, paths, generation: this.generation, indexed,
-      head: p.settings.changeSequence && !(quick && this.requiresFullScan()) ? this.observed : undefined, completeScope };
+      rewind: completeScope && p.settings.changeSequence ? this.rewind : undefined, context, scope: this.scope, paths, generation: this.generation, vaultGeneration: this.vaultGeneration, indexed,
+      head: p.settings.changeSequence && !(quick && this.requiresFullScan()) ? this.observed : undefined, completeScope,
+      structuralPaths: new Map(this.structuralPaths), structuralOverflow: this.structuralOverflow };
     return indexed ? candidates : null;
   }
 
@@ -592,10 +710,24 @@ export class SmartSync {
           this.configOffset = 0;
         }
       }
+      const vaultFresh = round.vaultGeneration === this.vaultGeneration;
       for (const [path, version] of round.paths) {
         if (!this.held.has(path) && round.completeScope && this.paths.get(path) === version) {
           this.paths.delete(path);
           this.interrupted.delete(path);
+        }
+      }
+      let clearedStructural = false;
+      if (round.completeScope && !round.indexed && this.plugin.settings.syncEnabled && vaultFresh) {
+        for (const [path, version] of round.structuralPaths) {
+          if (!this.held.has(path) && this.structuralPaths.get(path) === version) {
+            this.structuralPaths.delete(path);
+            clearedStructural = true;
+          }
+        }
+        if (round.structuralOverflow && this.structuralOverflow) {
+          this.structuralOverflow = false;
+          clearedStructural = true;
         }
       }
       for (const [path, version] of round.retries) {
@@ -608,8 +740,8 @@ export class SmartSync {
       }
       // Only a successful complete inventory covers an overdue local audit.
       // Changes arriving mid-scan, failures and sequence gaps stay actionable.
-      if (round.completeScope && !round.indexed && this.plugin.settings.syncEnabled &&
-          !this.interrupted.size && !this.paths.size && !this.retries.size) {
+      if (round.completeScope && !round.indexed && this.plugin.settings.syncEnabled && vaultFresh &&
+          !this.hasPendingStructural() && !this.interrupted.size && !this.paths.size && !this.retries.size) {
         this.lastAudit = Date.now();
         this.auditDue = false;
         this.auditOffset = 0;
@@ -617,17 +749,19 @@ export class SmartSync {
       }
       const replayed = round.completeScope && this.plugin.settings.syncEnabled && this.replayAfterRepair;
       if (replayed) this.replayAfterRepair = false;
-      if (round.completeScope && round.head && !this.held.size) {
+      if (round.completeScope && round.head && !this.held.size && vaultFresh) {
         this.applied = round.head;
         if (this.observed?.epoch === round.head.epoch && this.observed.seq === round.head.seq) {
           this.inventory = false;
           this.rewind = undefined;
         }
       }
-      this.trusted = this.plugin.settings.syncEnabled && round.completeScope && this.started && this.plugin.settings.smartSync;
-      const established = !round.indexed && this.trusted && !this.plugin.settings.manualSyncEnabled;
+      if (vaultFresh) {
+        this.trusted = this.plugin.settings.syncEnabled && round.completeScope && this.started && this.plugin.settings.smartSync;
+      }
+      const established = !round.indexed && this.trusted && !this.plugin.settings.manualSyncEnabled && !this.hasPendingStructural();
       if (established) this.baseline = this.policy();
-      if (established || replayed || this.held.size || round.configInventory || round.configs?.size || round.retries.size ||
+      if (established || clearedStructural || replayed || this.held.size || round.configInventory || round.configs?.size || round.retries.size ||
           round.paths.size || round.head || this.delayed.size) this.save();
     }
     return round.indexed;
@@ -760,7 +894,7 @@ export class SmartSync {
       }
       const current = () => owner() && s.backgroundAudit && s.smartSync;
       const due = () => count > 0 && (count % 100 === 0 || Date.now() - slice >= 3);
-      const interval = this.canResume() ? 6 * 60 * 60_000 : AUDIT_MS;
+      const interval = this.canResume() && !this.hasPendingStructural() ? 6 * 60 * 60_000 : AUDIT_MS;
       if (s.syncEnabled && (this.auditDue || Date.now() - this.lastAudit >= interval)) {
         this.checking = this.auditDue = true;
         const changed: string[] = [];
@@ -817,7 +951,8 @@ export class SmartSync {
         if (structural) {
           // An incomplete walk is never authority to delete. Only the
           // verified inventory path can decide whether this is an absence.
-          this.invalidate();
+          this.invalidateVault();
+          this.save();
           if (this.available()) this.reconcile(false);
           return;
         }
