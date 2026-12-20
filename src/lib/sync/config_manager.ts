@@ -4,6 +4,7 @@ import { configRead, configRootFor, verifyConfigRoot, configModify, configDelete
 import type FastSync from "../../main";
 
 export class ConfigManager {
+  private static readonly AUDIT_SNAPSHOT_TTL_MS = 10 * 60_000;
   private plugin: FastSync;
   private lastWarning = new Map<string, number>();
   private fileStates: Map<string, number> = new Map();
@@ -11,6 +12,9 @@ export class ConfigManager {
   private initialization: Promise<void> | null = null;
   private initialized = false;
   private flushing = false;
+  private auditSnapshotPaths: string[] | null = null;
+  private auditSnapshotAt = 0;
+  private auditSnapshotKey = "";
   public enabledPlugins: Set<string> = new Set();
 
   constructor(plugin: FastSync) {
@@ -47,13 +51,34 @@ export class ConfigManager {
     this.initialized = true;
   }
 
+  public clearAuditSnapshot(): void {
+    this.auditSnapshotPaths = null;
+    this.auditSnapshotAt = 0;
+    this.auditSnapshotKey = "";
+  }
+
   // Routine verification is read-only. Even a missing path here can only
   // request a verified inventory; it never becomes a delete instruction.
   async auditInventory(offset: number, current: () => boolean, pause: () => Promise<boolean>,
       checkpoint: (offset: number) => void) {
     const p = this.plugin;
-    const paths = await configAllPaths([p.app.vault.configDir, ...getConfigSyncCustomDirs(p)], p, false, current);
-    if (!current()) return;
+    const roots = [p.app.vault.configDir, ...getConfigSyncCustomDirs(p)];
+    const snapshotKey = `${p.settings.vault ?? ""}\0${roots.join("\0")}`;
+    const canReuse = offset > 0 &&
+      this.auditSnapshotPaths !== null &&
+      this.auditSnapshotKey === snapshotKey &&
+      Date.now() - this.auditSnapshotAt < ConfigManager.AUDIT_SNAPSHOT_TTL_MS;
+    let paths: string[];
+    if (canReuse) {
+      paths = this.auditSnapshotPaths!;
+    } else {
+      this.clearAuditSnapshot();
+      paths = await configAllPaths(roots, p, false, current);
+      if (!current()) return;
+      this.auditSnapshotPaths = paths;
+      this.auditSnapshotAt = Date.now();
+      this.auditSnapshotKey = snapshotKey;
+    }
     const seen = new Set(paths);
     const changed: string[] = [];
     let slice = Date.now();
@@ -63,7 +88,10 @@ export class ConfigManager {
       const path = paths[i];
       const stat = await configRead(path, () => p.app.vault.adapter.stat(path));
       if (!current()) return;
-      if (!stat) return {changed, missing:true, complete:false};
+      if (!stat) {
+        this.clearAuditSnapshot();
+        return {changed, missing:true, complete:false};
+      }
       if (p.configHashManager.getValidHash(path, stat.mtime, stat.size) === null) {
         // Persist discoveries before advancing a resumable cursor.
         p.smartSync.auditConfigChanged(path);
@@ -79,6 +107,7 @@ export class ConfigManager {
     }
     const missing = p.configHashManager.getAllPaths().some(path =>
       !seen.has(path) && !path.startsWith(p.localStorageManager.syncPathPrefix) && configShouldSyncFile(path, p));
+    this.clearAuditSnapshot();
     if (!missing) this.markInventoryReady();
     return {changed, missing, complete:true};
   }
@@ -165,6 +194,7 @@ export class ConfigManager {
   public clearPendingChanges(): void {
     this.pendingChanges.clear();
     this.fileStates.clear();
+    this.clearAuditSnapshot();
     this.initialized = false;
   }
 
