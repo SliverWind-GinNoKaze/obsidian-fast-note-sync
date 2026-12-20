@@ -6471,7 +6471,9 @@ button.fns-floating-status[data-tone=error] {
   height: 20px;
 }
 
-.fns-floating-popup .fns-popup-actions button.fns-ball-action[hidden] {
+.fns-floating-popup .fns-popup-actions button.fns-ball-action[hidden],
+.fns-floating-popup .fns-popup-actions button.fns-ball-action.fns-hidden,
+.fns-dashboard .fns-popup-actions button.fns-ball-action.fns-hidden {
   display: none;
 }
 
@@ -6606,7 +6608,8 @@ button.fns-floating-status[data-tone=error] {
   height: auto;
   min-height: var(--input-height);
 }
-.fns-ball-action[hidden] {
+.fns-ball-action[hidden],
+.fns-ball-action.fns-hidden {
   display: none;
 }
 .fns-ball-action span:first-child {

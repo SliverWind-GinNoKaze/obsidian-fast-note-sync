@@ -6799,7 +6799,9 @@ button.fns-floating-status[data-tone="error"] { --fns-ball-tone: var(--color-red
   height: 20px;
 }
 
-.fns-floating-popup .fns-popup-actions button.fns-ball-action[hidden] { display: none; }
+.fns-floating-popup .fns-popup-actions button.fns-ball-action[hidden],
+.fns-floating-popup .fns-popup-actions button.fns-ball-action.fns-hidden,
+.fns-dashboard .fns-popup-actions button.fns-ball-action.fns-hidden { display: none; }
 
 .fns-floating-popup .fns-popup-actions button.fns-ball-action:hover {
   background: var(--background-modifier-hover);
