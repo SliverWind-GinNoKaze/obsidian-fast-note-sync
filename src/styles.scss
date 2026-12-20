@@ -7687,11 +7687,17 @@ button.fns-tool-row-action:hover {
   border-radius: 18px;
 
   .modal-title {
-    font-size: var(--font-ui-large);
+    // 移动端标题允许换行并随视口缩小字号，避免长标题被省略号截断
+    // Allow wrapping and scale the title down on narrow screens so long titles are never truncated
+    font-size: clamp(15px, 4.2vw, var(--font-ui-large));
     line-height: 1.45;
     font-weight: 650;
     padding-inline-end: 20px;
     text-align: start;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
   }
   .modal-content {
     overflow: auto;

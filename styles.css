@@ -7476,11 +7476,15 @@ button.fns-tool-row-action:hover {
   border-radius: 18px;
 }
 .modal.fns-setup .modal-title {
-  font-size: var(--font-ui-large);
+  font-size: clamp(15px, 4.2vw, var(--font-ui-large));
   line-height: 1.45;
   font-weight: 650;
   padding-inline-end: 20px;
   text-align: start;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
 }
 .modal.fns-setup .modal-content {
   overflow: auto;
