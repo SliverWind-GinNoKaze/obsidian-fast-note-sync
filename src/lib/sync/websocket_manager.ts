@@ -486,6 +486,7 @@ export class WebSocketManager {
           const serverChangelog = (data.data["changelog"] as string) ?? this.plugin.localStorageManager.getMetadata("serverChangelog");
           this.plugin.localStorageManager.setMetadata("serverVersion", serverVersion);
           this.plugin.localStorageManager.setMetadata("serverChangelog", serverChangelog);
+          this.plugin.versionManager?.notifyOutdatedServerIfNeeded?.(serverVersion);
         }
 
         // 握手合并（设计稿 §5.2）：pv>=2 的服务端在 auth 响应追加协商块，此处必须在 StartHandle() 之前

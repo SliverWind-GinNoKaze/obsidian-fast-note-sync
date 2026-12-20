@@ -4,16 +4,55 @@ import { unzipSync } from "fflate";
 import { dump, getPluginDir, isVersionNew, showSyncNotice } from "./helpers";
 import { AppWithInternal } from "./types";
 import type FastSync from "../../main";
-import { $ } from "../../i18n/lang";
+import { $, getLocale } from "../../i18n/lang";
+
+export const MIN_COMPANION_SERVER_VERSION = "3.9.0";
+export const ALTERED_SERVICE_RELEASES_URL = "https://github.com/SliverWind-GinNoKaze/fast-note-sync-service/releases";
 
 
 /**
  * 版本提示与自动升级管理器
  */
 export class VersionManager {
+    private warnedOutdatedServerVersion = "";
+
     constructor(private plugin: FastSync) {
         // 在实例化时立即对版本进行校验与清洗，确保插件升级重载后红点能第一时间消除
         this.validateAndRefreshTags();
+    }
+
+    /**
+     * 判断当前连接的服务端版本是否低于本插件配套版本
+     */
+    public isServerBelowCompanion(current?: string): boolean {
+        const ver = (current ?? (this.plugin.localStorageManager.getMetadata("serverVersion") as string) ?? "").trim();
+        return !!(ver && isVersionNew(ver, MIN_COMPANION_SERVER_VERSION));
+    }
+
+    /**
+     * 当已连接的服务端版本低于配套版本时，在会话内提醒一次升级并点亮更新角标
+     */
+    public notifyOutdatedServerIfNeeded(serverVersion?: string): boolean {
+        const ver = (serverVersion ?? (this.plugin.localStorageManager.getMetadata("serverVersion") as string) ?? "").trim();
+        if (!ver) return false;
+        if (!this.isServerBelowCompanion(ver)) {
+            this.warnedOutdatedServerVersion = "";
+            this.plugin.menuManager?.refreshUpgradeBadge?.();
+            return false;
+        }
+        this.plugin.menuManager?.refreshUpgradeBadge?.();
+        if (this.warnedOutdatedServerVersion === ver) return false;
+        this.warnedOutdatedServerVersion = ver;
+        const cleanVer = ver.replace(/^v/i, "");
+        const isZh = (getLocale?.() || "").toLowerCase().startsWith("zh");
+        showSyncNotice(
+            isZh
+                ? `当前后端版本 v${cleanVer} 低于本插件配套版本 v${MIN_COMPANION_SERVER_VERSION}，建议更新服务端以获得完整同步加速与自愈体验。`
+                : `Your server (v${cleanVer}) is older than companion v${MIN_COMPANION_SERVER_VERSION}. Update your backend service for full sync speed and self-healing.`,
+            12000,
+            { tone: "warning", icon: "arrow-up-circle" }
+        );
+        return true;
     }
 
     /**
@@ -31,6 +70,7 @@ export class VersionManager {
     public isServerNew(): boolean {
         const current = this.plugin.localStorageManager.getMetadata("serverVersion") as string;
         const latest = this.plugin.localStorageManager.getMetadata("serverVersionNewName") as string;
+        if (current && this.isServerBelowCompanion(current)) return true;
         return !!(current && latest && isVersionNew(current, latest));
     }
 
@@ -88,12 +128,26 @@ export class VersionManager {
             },
             server: {
                 current: plugin.localStorageManager.getMetadata("serverVersion") as string,
-                latest: plugin.localStorageManager.getMetadata("serverVersionNewName") as string,
+                latest: (() => {
+                    const current = (plugin.localStorageManager.getMetadata("serverVersion") as string) || "";
+                    const latest = (plugin.localStorageManager.getMetadata("serverVersionNewName") as string) || "";
+                    if (this.isServerBelowCompanion(current) && (!latest || isVersionNew(latest, MIN_COMPANION_SERVER_VERSION))) {
+                        return MIN_COMPANION_SERVER_VERSION;
+                    }
+                    return latest;
+                })(),
                 isNew: this.isServerNew(),
                 newChangelog: plugin.localStorageManager.getMetadata("serverVersionNewChangelogContent") as string,
                 currentChangelog: plugin.localStorageManager.getMetadata("serverVersionChangelogContent") as string,
                 baseChangelog: plugin.localStorageManager.getMetadata("serverChangelog") as string,
-                link: plugin.localStorageManager.getMetadata("serverVersionNewLink") as string,
+                link: (() => {
+                    const current = (plugin.localStorageManager.getMetadata("serverVersion") as string) || "";
+                    const existing = (plugin.localStorageManager.getMetadata("serverVersionNewLink") as string) || "";
+                    if (this.isServerBelowCompanion(current) && !existing) {
+                        return ALTERED_SERVICE_RELEASES_URL;
+                    }
+                    return existing;
+                })(),
                 history: parseHistory("serverVersionHistory") as { version: string; changelogContent: string }[],
             }
         };
@@ -153,6 +207,7 @@ export class VersionManager {
             plugin.localStorageManager.setMetadata("pluginVersionHistory", JSON.stringify(data.pluginVersionHistory || []));
         }
 
+        this.notifyOutdatedServerIfNeeded(serverCurrent);
         plugin.menuManager?.refreshUpgradeBadge();
     }
 

@@ -253,3 +253,46 @@ test("M9: receiveNoteSyncModify defers to smartSync.requestMerge under ignoreTim
   assert.deepEqual(c2.mergeRequests, [], "manualMerge must not invoke auto-merge");
   assert.equal(c2.plugin.syncState.conflictedPaths.has("m9.md"), true, "manualMerge must record conflict");
 });
+
+test("Server outdated reminder: existing users on <3.9.0 get warned once per session and badge lights up until upgraded", () => {
+  const notices = [];
+  let badgeRefreshes = 0;
+  const meta = new Map([["serverVersion", "3.7.255"]]);
+  const isVersionNew = (cur, target) => {
+    const p = (s) => String(s).replace(/^v/i, "").split(".").map((n) => parseInt(n, 10) || 0);
+    const a = p(cur), b = p(target);
+    for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] < b[i];
+    return false;
+  };
+  const { VersionManager, MIN_COMPANION_SERVER_VERSION } = loadTsModule("src/lib/utils/version_manager.ts", {
+    fflate: { unzipSync: () => ({}) },
+    "./helpers": {
+      dump: noop,
+      getPluginDir: () => ".obsidian/plugins/fast-note-sync-rev",
+      isVersionNew,
+      showSyncNotice: (msg) => notices.push(msg),
+    },
+    "../../i18n/lang": { $: (k) => k, getLocale: () => "zh-CN" },
+  });
+  const plugin = {
+    manifest: { version: "3.2.8" },
+    localStorageManager: {
+      getMetadata: (k) => meta.get(k),
+      setMetadata: (k, v) => meta.set(k, v),
+    },
+    menuManager: { refreshUpgradeBadge: () => { badgeRefreshes++; } },
+    syncState: {},
+  };
+  const vmInst = new VersionManager(plugin);
+  assert.equal(vmInst.isServerNew(), true, "3.7.255 must be flagged as needing upgrade");
+  assert.equal(vmInst.getVersionData().server.latest, MIN_COMPANION_SERVER_VERSION);
+  assert.equal(vmInst.notifyOutdatedServerIfNeeded("3.7.255"), true, "first connect must show reminder");
+  assert.equal(notices.length, 1);
+  assert.match(notices[0], /3\.7\.255.*3\.9\.0/);
+  assert.equal(vmInst.notifyOutdatedServerIfNeeded("3.7.255"), false, "reconnect on same outdated version must not spam");
+  assert.equal(notices.length, 1);
+  meta.set("serverVersion", "3.9.0");
+  assert.equal(vmInst.notifyOutdatedServerIfNeeded("3.9.0"), false);
+  assert.equal(vmInst.isServerNew(), false, "3.9.0 clears outdated server badge");
+  assert.ok(badgeRefreshes >= 2);
+});
