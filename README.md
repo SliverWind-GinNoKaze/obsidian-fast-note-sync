@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  Companion server: <a href="https://github.com/SliverWind-GinNoKaze/fast-note-sync-service">Fast Note Sync Service (Altered v3.9.0)</a> · Based on upstream <a href="https://github.com/haierkeys/obsidian-fast-note-sync">haierkeys/obsidian-fast-note-sync</a>
+  Companion server: <a href="https://github.com/SliverWind-GinNoKaze/fast-note-sync-service">Fast Note Sync Service (Altered v3.9.0)</a> · Derived from Fast Note Sync by <a href="https://github.com/haierkeys">haierkeys</a>
 </p>
 
 > **Getting Started & Switching Between Versions**
@@ -64,14 +64,14 @@ Fast Note Sync Altered focuses on four everyday goals: **fast startup, smooth ty
 
 ## License, Attribution & Support
 
-This project is a derivative work of [haierkeys/obsidian-fast-note-sync](https://github.com/haierkeys/obsidian-fast-note-sync) under the **Apache-2.0 License**. Because the original project has been updated infrequently, this Altered fork was created to keep improving daily usability. Every change is personally evaluated by the maintainer, both the plugin and backend service have gone through multiple rounds of real-vault and edge-case testing, and all test reports, mechanism design notes, and architecture diagrams are published openly in this repository.
+This project is a derivative work of Fast Note Sync by [haierkeys](https://github.com/haierkeys) under the **Apache-2.0 License**. Because the original project has been updated infrequently, this Altered fork was created to keep improving daily usability. Every change is personally evaluated by the maintainer, both the plugin and backend service have gone through multiple rounds of real-vault and edge-case testing, and all test reports, mechanism design notes, and architecture diagrams are published openly in this repository.
 
 ### Altered Fork Maintainer (`SliverWind-GinNoKaze`)
+- **Maintainer Profile**: [SliverWind-GinNoKaze](https://github.com/SliverWind-GinNoKaze)
 - **Repository & Contributions**: [SliverWind-GinNoKaze/obsidian-fast-note-sync](https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync) · [Issues & PRs Welcome](https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/issues)
-- **Support / Sponsor**: *(Link or QR code placeholder — coming soon)*
 
 ### Original Author (`haierkeys`)
-Thank you to [haierkeys](https://github.com/haierkeys/obsidian-fast-note-sync) for creating Fast Note Sync.
+Thank you to [haierkeys](https://github.com/haierkeys) for creating the original Fast Note Sync project.
 
 | Ko-fi *(International)* | | WeChat Pay *(Mainland China)* |
 | :--- | :---: | :--- |

@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  配套服务端：<a href="https://github.com/SliverWind-GinNoKaze/fast-note-sync-service">Fast Note Sync Service（Altered v3.9.0）</a> · 基于上游 <a href="https://github.com/haierkeys/obsidian-fast-note-sync">haierkeys/obsidian-fast-note-sync</a>
+  配套服务端：<a href="https://github.com/SliverWind-GinNoKaze/fast-note-sync-service">Fast Note Sync Service（Altered v3.9.0）</a> · 基于 <a href="https://github.com/haierkeys">haierkeys</a> 的 Fast Note Sync 衍生
 </p>
 
 > **开始使用与版本过渡说明**
@@ -64,14 +64,14 @@
 
 ## 开源协议、原作者署名与支持
 
-本项目遵循 **Apache-2.0 开源协议**，基于原作者 [haierkeys/obsidian-fast-note-sync](https://github.com/haierkeys/obsidian-fast-note-sync) 衍生。由于原项目近期不常维护，故发起了这个 Altered 分支：由当前维护者亲自评估并持续优化日常使用体验，配套后端服务与插件均经过多重实机与极端边界测试，测试报告、机制设计说明和修改后的架构图已全部公开在本仓库中。
+本项目遵循 **Apache-2.0 开源协议**，基于原作者 [haierkeys](https://github.com/haierkeys) 的 Fast Note Sync 衍生。由于原项目近期不常维护，故发起了这个 Altered 分支：由当前维护者亲自评估并持续优化日常使用体验，配套后端服务与插件均经过多重实机与极端边界测试，测试报告、机制设计说明和修改后的架构图已全部公开在本仓库中。
 
 ### Altered 分支维护者（`SliverWind-GinNoKaze`）
+- **维护者主页**：[SliverWind-GinNoKaze](https://github.com/SliverWind-GinNoKaze)
 - **仓库与贡献**：[SliverWind-GinNoKaze/obsidian-fast-note-sync](https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync) · 欢迎提交 [Issue / PR](https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/issues)
-- **赞助 / 支持**：*（维护者赞助链接 / 二维码图片待补充）*
 
 ### 原作者贡献（`haierkeys`）
-感谢原作者 [haierkeys](https://github.com/haierkeys/obsidian-fast-note-sync) 打造了 Fast Note Sync 的原始基础。
+感谢原作者 [haierkeys](https://github.com/haierkeys) 打造了 Fast Note Sync 的原始基础。
 
 | Ko-fi *非中国大陆地区* | | 微信扫码打赏 *中国大陆地区* |
 | :--- | :---: | :--- |

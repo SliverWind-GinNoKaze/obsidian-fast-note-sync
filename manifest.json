@@ -4,7 +4,7 @@
   "version": "3.2.8",
   "minAppVersion": "1.8.7",
   "description": "Altered fork of Fast Note Sync: real-time vault sync across server, mobile, and web, with modified one-way mirror sync; supports REST and MCP integrations.",
-  "author": "SliverWind-GinNoKaze (fork of haierkeys)",
-  "authorUrl": "https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync",
+  "author": "SliverWind-GinNoKaze",
+  "authorUrl": "https://github.com/SliverWind-GinNoKaze",
   "isDesktopOnly": false
 }
