@@ -8301,12 +8301,12 @@ button.fns-tool-row-action:hover {
   .setting-item {
     border: none;
     padding: 7px 0;
-    &:has(input[type="text"],input[type="password"]) {
+    &.fns-setup-has-input {
       display: block;
       .setting-item-name { font-size: var(--font-ui-small); font-weight: 600; margin-bottom: 6px; }
       input { width: 100%; height: 38px; }
     }
-    &:has(.setting-item-name:empty) .setting-item-info { display: none; }
+    &.fns-setup-empty-name .setting-item-info { display: none; }
     .setting-item-control { flex-wrap: wrap; }
     button { min-height: 36px; border-radius: 8px; white-space: normal; height: auto; }
     button.mod-cta { flex: 1; }
@@ -8382,7 +8382,7 @@ button.fns-tool-row-action:hover {
   }
   .fns-service-steps { padding-inline-start: 22px; }
   .fns-service-steps li { margin-block: 12px; line-height: 1.55; }
-  .setting-item-control:has(button.mod-cta) { flex: 1; }
+  .setting-item-control.fns-setup-has-cta { flex: 1; }
 }
 
 .modal.fns-setup .fns-service-nav {

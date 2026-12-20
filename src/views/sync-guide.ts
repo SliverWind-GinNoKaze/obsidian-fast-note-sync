@@ -15,6 +15,18 @@ import { bindShortcutSetting } from "../lib/ui/shortcut_controls";
 
 export const tr = (zh: string, en: string) => getLanguage().startsWith("zh") ? zh : en;
 
+function tagSetupLayout(root: HTMLElement | null | undefined) {
+  if (!root || typeof root.querySelectorAll !== "function") return;
+  for (const item of Array.from(root.querySelectorAll(".setting-item"))) {
+    if (item.querySelector("input[type='text'], input[type='password']")) item.classList.add("fns-setup-has-input");
+    const nameEl = item.querySelector(".setting-item-name");
+    if (nameEl && !nameEl.textContent?.trim()) item.classList.add("fns-setup-empty-name");
+  }
+  for (const ctrl of Array.from(root.querySelectorAll(".setting-item-control"))) {
+    if (ctrl.querySelector("button.mod-cta")) ctrl.classList.add("fns-setup-has-cta");
+  }
+}
+
 const serviceRepo = "https://github.com/SliverWind-GinNoKaze/fast-note-sync-service";
 const TARGET_SERVICE_VERSION = "3.9.0";
 
@@ -614,6 +626,7 @@ export class SyncGuide extends Modal {
 
   private show(page: number) {
     const generation = ++this.generation;
+    void Promise.resolve().then(() => { if (this.generation === generation) tagSetupLayout(this.modalEl); });
 
     window.clearInterval(this.timer);
     const el = this.contentEl, p = this.plugin;
@@ -1034,6 +1047,7 @@ export class IgnoreGuide extends Modal {
     }
     const selected = new Set(["layout","migration","system","plugins"]);
     const preview = el.createDiv();
+    void Promise.resolve().then(() => tagSetupLayout(this.modalEl));
     const render = () => {
       preview.empty();
       for (const g of groups) new Setting(preview).setName(g.label).setDesc(g.paths.join(" · "))

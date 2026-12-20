@@ -8120,19 +8120,19 @@ button.fns-tool-row-action:hover {
   border: none;
   padding: 7px 0;
 }
-.modal.fns-setup .setting-item:has(input[type=text], input[type=password]) {
+.modal.fns-setup .setting-item.fns-setup-has-input {
   display: block;
 }
-.modal.fns-setup .setting-item:has(input[type=text], input[type=password]) .setting-item-name {
+.modal.fns-setup .setting-item.fns-setup-has-input .setting-item-name {
   font-size: var(--font-ui-small);
   font-weight: 600;
   margin-bottom: 6px;
 }
-.modal.fns-setup .setting-item:has(input[type=text], input[type=password]) input {
+.modal.fns-setup .setting-item.fns-setup-has-input input {
   width: 100%;
   height: 38px;
 }
-.modal.fns-setup .setting-item:has(.setting-item-name:empty) .setting-item-info {
+.modal.fns-setup .setting-item.fns-setup-empty-name .setting-item-info {
   display: none;
 }
 .modal.fns-setup .setting-item .setting-item-control {
@@ -8247,7 +8247,7 @@ button.fns-tool-row-action:hover {
   margin-block: 12px;
   line-height: 1.55;
 }
-.modal.fns-setup .setting-item-control:has(button.mod-cta) {
+.modal.fns-setup .setting-item-control.fns-setup-has-cta {
   flex: 1;
 }
 
