@@ -33,7 +33,9 @@ export function logRows(logs: SyncLog[], developer: boolean): SyncLog[] {
     return rows.reverse();
 }
 
-export type LogGroup = SyncLog & {entries?: SyncLog[]};
+export type LogGroup = SyncLog & {entries?: SyncLog[]; realtimeOnline?: boolean};
+
+export const REALTIME_ONLINE_GROUP_ID = "fns-realtime-online";
 
 // Collapse before pagination. Keep failures and conflicts individually actionable.
 export function groupAutomatic(logs: SyncLog[]): LogGroup[] {
@@ -53,4 +55,27 @@ export function groupAutomatic(logs: SyncLog[]): LogGroup[] {
         group.id = "auto-" + log.id;
     }
     return result;
+}
+
+// Merge "real-time sync online" into the top collapsible automatic-sync block
+// instead of rendering a separate banner above the timeline.
+export function pinRealtimeGroup(rows: LogGroup[], online: boolean): LogGroup[] {
+    if (!online) return rows;
+    if (rows.length > 0 && rows[0].entries) {
+        return [{...rows[0], realtimeOnline: true}, ...rows.slice(1)];
+    }
+    return [
+        {
+            id: REALTIME_ONLINE_GROUP_ID,
+            timestamp: 0,
+            type: "info",
+            action: "RealtimeOnline",
+            category: "other",
+            status: "success",
+            automatic: true,
+            entries: [],
+            realtimeOnline: true,
+        },
+        ...rows,
+    ];
 }

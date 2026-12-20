@@ -7,7 +7,7 @@ const safeMoment = moment as unknown as (inp?: unknown) => { format(format: stri
 
 import { SyncLogManager, SyncLog, type LogFilterRequest } from "../lib/sync/sync_log_manager";
 import { MenuItemWithDom, MenuItemWithInternal } from "../lib/utils/types";
-import { groupAutomatic, LogGroup, logRows } from "../lib/ui/log_rows";
+import { groupAutomatic, LogGroup, logRows, pinRealtimeGroup } from "../lib/ui/log_rows";
 import { $, logActionLabel } from "../i18n/lang";
 import { LucideIcon } from "./note-history/lucide-icon";
 import { NoteHistoryModal, SettingHistoryModal } from "./note-history/history-modal";
@@ -409,7 +409,7 @@ interface SyncProgressPayload {
     phase: SyncProgressState['phase'];
 }
 
-const SyncProgressBanner = ({ plugin, online }: { plugin: FastSync; online: boolean }) => {
+const SyncProgressBanner = ({ plugin }: { plugin: FastSync }) => {
     const [progress, setProgress] = React.useState<SyncProgressState>({
         pct: plugin.progressTracker.getOverallPct(), detail: plugin.progressTracker.getDetailText(),
         phase: plugin.progressTracker.getPhase(), visible: plugin.isSyncing && plugin.manualLogRound
@@ -445,13 +445,7 @@ const SyncProgressBanner = ({ plugin, online }: { plugin: FastSync; online: bool
     }, [plugin]);
 
     if (!progress.visible || !plugin.manualLogRound) {
-        if (!online) return null;
-        return (
-            <div className="fns-log-realtime" role="status">
-                <span aria-hidden="true" />
-                {$("ui.log.realtime_online")}
-            </div>
-        );
+        return null;
     }
 
     const isComplete = progress.pct === 100;
@@ -769,6 +763,12 @@ export const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
         const start = (currentPage - 1) * pageSize;
         return filteredLogs.slice(start, start + pageSize);
     }, [filteredLogs, currentPage]);
+
+    const realtimeOnline = automatic && isConnected && plugin.websocket.isRegister;
+    const displayLogs = React.useMemo(() => {
+        const showPinnedRealtime = realtimeOnline && currentPage === 1 && !developer && !onlyFailed && !needle;
+        return pinRealtimeGroup(paginatedLogs, showPinnedRealtime);
+    }, [paginatedLogs, realtimeOnline, currentPage, developer, onlyFailed, needle]);
 
     const totalPages = Math.ceil(filteredLogs.length / pageSize) || 1;
 
@@ -1133,28 +1133,81 @@ export const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
                     <LucideIcon icon={allOpen ? "chevrons-down-up" : "chevrons-up-down"} size={16} />
                 </button>
             </div>
-            <SyncProgressBanner plugin={plugin} online={automatic && isConnected && plugin.websocket.isRegister} />
+            <SyncProgressBanner plugin={plugin} />
             <div className="fns-sync-log-list" ref={scrollRef}>
-                {paginatedLogs.length === 0 ? (
+                {displayLogs.length === 0 ? (
                     <div className="fns-sync-log-empty" role="status">{$("ui.log.empty")}</div>
                 ) : (
-                    paginatedLogs.map(function renderRow(log: LogGroup): React.ReactNode {
+                    displayLogs.map(function renderRow(log: LogGroup): React.ReactNode {
                         if (log.entries) {
                             const limit = expanded[log.id] ?? 0;
                             const open = limit > 0;
-                            return <div className="fns-log-auto" key={log.id}>
-                                <button type="button" aria-expanded={open} onClick={() =>
-                                    setExpanded(prev => ({...prev, [log.id]: open ? 0 : pageSize}))}>
-                                    <LucideIcon icon={open ? "chevron-down" : "chevron-right"} size={16} />
-                                    <span>{$("ui.log.automatic", {count: String(log.entries.length)})}</span>
-                                    <time>{safeMoment(log.timestamp).format("HH:mm:ss")}</time>
-                                </button>
-                                {open && log.entries.slice(0, limit).map(renderRow)}
-                                {open && limit < log.entries.length && <button type="button" onClick={() =>
-                                    setExpanded(prev => ({...prev, [log.id]: limit + pageSize}))}>
-                                    {$("ui.log.more_entries")} · {limit}/{log.entries.length}
-                                </button>}
-                            </div>;
+                            const count = log.entries.length;
+                            const isRealtimePinned = !!log.realtimeOnline;
+                            return (
+                                <div
+                                    className={`fns-log-auto${open ? " is-open" : ""}${isRealtimePinned ? " is-realtime-pinned" : ""}`}
+                                    key={log.id}
+                                >
+                                    <div className="fns-log-auto-head">
+                                        <span className="fns-timeline-marker fns-timeline-marker-auto" aria-hidden="true">
+                                            <LucideIcon icon="refresh-cw" size={14} />
+                                        </span>
+                                        <button
+                                            type="button"
+                                            className="fns-log-auto-toggle"
+                                            aria-expanded={open}
+                                            onClick={() =>
+                                                setExpanded(prev => ({ ...prev, [log.id]: open ? 0 : pageSize }))
+                                            }
+                                        >
+                                            <LucideIcon
+                                                icon={open ? "chevron-down" : "chevron-right"}
+                                                size={16}
+                                                className="fns-log-auto-chevron"
+                                            />
+                                            {isRealtimePinned && <span className="fns-log-realtime-dot" aria-hidden="true" />}
+                                            <span className="fns-log-auto-label">
+                                                {isRealtimePinned
+                                                    ? $("ui.log.realtime_online")
+                                                    : $("ui.log.automatic", { count: String(count) })}
+                                            </span>
+                                            {isRealtimePinned && count > 0 && (
+                                                <span className="fns-log-auto-count">{count}</span>
+                                            )}
+                                            {log.timestamp > 0 && (
+                                                <time className="fns-log-auto-time">
+                                                    {safeMoment(log.timestamp).format("HH:mm:ss")}
+                                                </time>
+                                            )}
+                                        </button>
+                                    </div>
+                                    {open && (
+                                        <div className="fns-log-auto-entries">
+                                            {count > 0 ? (
+                                                <>
+                                                    {log.entries.slice(0, limit).map(renderRow)}
+                                                    {limit < count && (
+                                                        <button
+                                                            type="button"
+                                                            className="fns-log-auto-more"
+                                                            onClick={() =>
+                                                                setExpanded(prev => ({ ...prev, [log.id]: limit + pageSize }))
+                                                            }
+                                                        >
+                                                            {$("ui.log.more_entries")} · {limit}/{count}
+                                                        </button>
+                                                    )}
+                                                </>
+                                            ) : (
+                                                <div className="fns-log-auto-empty" role="status">
+                                                    {$("ui.log.empty")}
+                                                </div>
+                                            )}
+                                        </div>
+                                    )}
+                                </div>
+                            );
                         }
                         // 如果是同步小结卡片，则就地以卡片形式渲染，使其随时间线滚动
                         // If it is a sync summary card, render it as a card in place so it rolls with timeline

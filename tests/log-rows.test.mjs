@@ -19,7 +19,7 @@ assert.equal(logRows([{...ack,action:"NoteModifyAck"},{...start,action:"NoteModi
 assert.equal(logRows([{...start,status:"pending",progress:45}],false)[0].progress,45);
 console.log("Log row checks passed");
 
-const {groupAutomatic} = await import("data:text/javascript;base64," + Buffer.from(outputFiles[0].contents).toString("base64"));
+const {groupAutomatic, pinRealtimeGroup, REALTIME_ONLINE_GROUP_ID} = await import("data:text/javascript;base64," + Buffer.from(outputFiles[0].contents).toString("base64"));
 const auto = {...start,automatic:true};
 const error = {...auto,id:"err",status:"error"};
 const manual = {...start,id:"manual",automatic:false};
@@ -27,3 +27,24 @@ const rows = groupAutomatic([auto,error,{...auto,id:"b"},manual,{...auto,id:"c"}
 assert.deepEqual(rows.map(r=>r.entries?.length??r.id),[2,"err","manual",1]);
 assert.equal(logRows([{...start,action:"SettingSyncModify"}],false).length,0);
 assert.equal(logRows([{...error,action:"SettingSyncModify"}],false).length,1);
+
+// pinRealtimeGroup merges online status into top automatic group, or prepends a pinned empty block
+assert.deepEqual(pinRealtimeGroup(rows, false), rows);
+const pinnedAuto = pinRealtimeGroup(rows, true);
+assert.equal(pinnedAuto.length, rows.length);
+assert.equal(pinnedAuto[0].realtimeOnline, true);
+assert.equal(pinnedAuto[0].entries?.length, 2);
+assert.equal(pinnedAuto[1].realtimeOnline, undefined);
+
+const pinnedWhenManualTop = pinRealtimeGroup([manual], true);
+assert.equal(pinnedWhenManualTop.length, 2);
+assert.equal(pinnedWhenManualTop[0].id, REALTIME_ONLINE_GROUP_ID);
+assert.equal(pinnedWhenManualTop[0].realtimeOnline, true);
+assert.deepEqual(pinnedWhenManualTop[0].entries, []);
+assert.equal(pinnedWhenManualTop[1].id, "manual");
+
+const pinnedWhenEmpty = pinRealtimeGroup([], true);
+assert.equal(pinnedWhenEmpty.length, 1);
+assert.equal(pinnedWhenEmpty[0].id, REALTIME_ONLINE_GROUP_ID);
+assert.equal(pinnedWhenEmpty[0].realtimeOnline, true);
+assert.deepEqual(pinnedWhenEmpty[0].entries, []);
