@@ -320,3 +320,21 @@ test("client name stays local and is committed before connecting, rolled back on
     assert.equal(h.plugin.settings.clientName,undefined);
   }
 });
+
+test("outdated server version inserts upgrade step before vault selection and re-checks cleanly",async()=>{
+  let serverVersion="3.7.255";
+  const h=harness(async options=>options.url.endsWith("health")
+    ? {status:200,json:{data:{status:"healthy",version:serverVersion}}}
+    : {status:200,json:{status:true,code:1,data:[{vault:"Main",noteCount:3,fileCount:1}]}});
+  const guide=h.setup();
+  await h.click("Verify and find vaults");
+  assert.match(h.messages.join("\n"),/Your server is running v3\.7\.255/);
+  // Re-check while still outdated stays on upgrade step
+  await h.click("Re-check version");
+  assert.doesNotMatch(h.messages.join("\n"),/Choose an existing vault/);
+  // After upgrading server to 3.9.0, re-check advances to vault selection
+  serverVersion="3.9.0";
+  await h.click("Re-check version");
+  assert.match(h.messages.join("\n"),/Choose an existing vault/);
+  guide.close();
+});

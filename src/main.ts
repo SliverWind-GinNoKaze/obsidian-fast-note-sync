@@ -422,6 +422,7 @@ export default class FastSync extends Plugin {
   // Only a connection already present in this Obsidian profile is trusted.
   // A data.json copied by another sync tool is a hint, never a login.
   importedConnection?: { api: string; vault: string };
+  private importedSavedConfigSync?: boolean;
   private waitingForDevice = false;
 
   // A shared rules file must not opt a new device into automatic sync.
@@ -507,6 +508,10 @@ export default class FastSync extends Plugin {
       await this.saveAndReloadServices("api");
       this.importedConnection = undefined;
       return;
+    }
+    if (this.importedSavedConfigSync !== undefined) {
+      this.settings.configSyncEnabled = this.importedSavedConfigSync;
+      this.importedSavedConfigSync = undefined;
     }
     await this.saveSettings();
     if (this.isUnloaded) return;
@@ -1036,6 +1041,7 @@ export default class FastSync extends Plugin {
 
     if (this.setupHold) this.settings.manualSyncEnabled = true;
     if (this.importedConnection) {
+      this.importedSavedConfigSync = this.settings.configSyncEnabled;
       this.settings.manualSyncEnabled = true;
       this.settings.configSyncEnabled = false;
       return;

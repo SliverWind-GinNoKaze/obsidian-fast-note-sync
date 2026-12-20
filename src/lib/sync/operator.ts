@@ -118,15 +118,18 @@ export function settleConfigComparisons(plugin: FastSync) {
       !plugin.settings.configSyncEnabled || !plugin.configHashManager?.isReady()) return;
   let changed = false;
   for (const [path, hash] of state.pendingConfigComparisons) {
-    if (plugin.pendingConfigModifies.get(path) !== hash || state.pendingConfigPushPaths.has(path) ||
+    const pendingHash = plugin.pendingConfigModifies.get(path);
+    if ((pendingHash !== undefined && pendingHash !== hash) || state.pendingConfigPushPaths.has(path) ||
         plugin.pendingConfigDeleteAcks.has(path) || !configShouldSyncFile(path, plugin)) continue;
     if (path.startsWith(plugin.localStorageManager.syncPathPrefix)) {
       plugin.configHashManager.setFileHash(path, hash);
     }
     if (plugin.configHashManager.getPathHash(path) !== hash) continue;
     plugin.configHashManager.confirm(path, hash);
-    plugin.pendingConfigModifies.delete(path);
-    changed = true;
+    if (pendingHash === hash) {
+      plugin.pendingConfigModifies.delete(path);
+      changed = true;
+    }
   }
   if (changed) plugin.localStorageManager.savePending("pendingConfigModifies", plugin.pendingConfigModifies);
 }
@@ -1657,9 +1660,11 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     if (!vaultSend) for (const item of fileData.files) {
       plugin.syncState.declaredFileSnapshots.set(item.path, { contentHash: item.contentHash, size: item.size, mtime: item.mtime });
     }
-    if (!configScanFailed && syncConfigsActive && plugin.pendingConfigModifies.size) {
+    if (!configScanFailed && syncConfigsActive) {
+      const canCheckConfirmed = typeof plugin.configHashManager?.wasConfirmed === "function";
       for (const item of configs) {
-        if (plugin.pendingConfigModifies.get(item.path) === item.contentHash) {
+        const pendingHash = plugin.pendingConfigModifies.get(item.path);
+        if (pendingHash === item.contentHash || (pendingHash === undefined && canCheckConfirmed && !plugin.configHashManager.wasConfirmed(item.path, item.contentHash))) {
           plugin.syncState.pendingConfigComparisons.set(item.path, item.contentHash);
         }
       }

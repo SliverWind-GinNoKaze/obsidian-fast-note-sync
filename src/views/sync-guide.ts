@@ -16,6 +16,22 @@ import { bindShortcutSetting } from "../lib/ui/shortcut_controls";
 export const tr = (zh: string, en: string) => getLanguage().startsWith("zh") ? zh : en;
 
 const serviceRepo = "https://github.com/SliverWind-GinNoKaze/fast-note-sync-service";
+const TARGET_SERVICE_VERSION = "3.9.0";
+
+export function isOutdatedServerVersion(version?: string, target = TARGET_SERVICE_VERSION): boolean {
+  if (!version) return false;
+  const parse = (raw: string) => {
+    const m = String(raw).trim().replace(/^v/i, "").match(/^(\d+)\.(\d+)\.(\d+)/);
+    return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+  };
+  const a = parse(version);
+  const b = parse(target);
+  if (!a || !b) return false;
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return a[i] < b[i];
+  }
+  return false;
+}
 const sourceArchive = "https://codeload.github.com/SliverWind-GinNoKaze/fast-note-sync-service/tar.gz/447c36399f66bce42e6e5d9cfd941155b1026746";
 // Build the exact service version paired with this client. Never overwrite a
 // running installation or expose registration on a public interface.
@@ -106,16 +122,20 @@ async function checkConnection(api: string, token: string, current: () => boolea
     if (!current()) throw Error("cancelled");
     if (health.status !== 200 || (health.json as {data?:{status?:string}} | null)?.data?.status !== "healthy") throw Error("health");
     const advice = resourceAdvice(health.json.data.resourceHints, Date.now() - started >= 2000);
+    const serverVersion = typeof (health.json as {data?:{version?:unknown}} | null)?.data?.version === "string"
+      ? String((health.json as {data:{version:string}}).data.version).trim()
+      : "";
     const list = readVaults(await Promise.race([requestUrl({
       url: api+"/api/vault", throw:false, headers: {"x-client": "ObsidianPlugin", Authorization: "Bearer "+token}
     }), timeout]));
-    return {list, advice};
+    return {list, advice, serverVersion};
   } finally { window.clearTimeout(timer); }
 }
 
 export class SyncGuide extends Modal {
 
   private token = "";
+  private detectedServerVersion = "";
   private clientName?: string;
   private api: string;
   private vault: string;
@@ -700,18 +720,65 @@ export class SyncGuide extends Modal {
           }
           if (!active() || raw!==this.api || token!==this.token.trim()) return;
           status.setText(tr("正在验证服务和令牌…","Checking service and token…"));
-          const {list:remotes,advice}=await checkConnection(api,token,()=>active() && raw===this.api && token===this.token.trim());
+          const {list:remotes,advice,serverVersion}=await checkConnection(api,token,()=>active() && raw===this.api && token===this.token.trim());
           if (!active()) return;
           if (raw!==this.api || token!==this.token.trim()) {status.setText(tr("内容已更改，请重新验证。","Details changed. Verify again."));return;}
-          this.api=api;this.token=token;this.remotes=remotes;this.advice=advice;
+          this.api=api;this.token=token;this.remotes=remotes;this.advice=advice;this.detectedServerVersion=serverVersion;
           if (remotes.length===1) this.vault=remotes[0].vault;
-          this.show(6);
+          this.show(isOutdatedServerVersion(serverVersion) ? 13 : 6);
         } catch {
           if(active()) status.setText(tr("验证未通过。请检查服务地址、网络及令牌的 REST 笔记库读取权限。","Verification failed. Check the server, connection and REST vault permissions."));
         } finally {if(active()) b.setDisabled(false);}
       });});
       if(imported) return;
       this.setStepNav(() => this.show(0), () => verifyBtn?.click());
+    } else if(page===13) {
+      this.heading(imported?0:3,tr("建议升级服务端版本","Upgrade your sync server"));
+      warn({ key: "server-upgrade", text: tr(
+        `检测到当前服务端版本为 v${this.detectedServerVersion}，低于本插件配套版本 v${TARGET_SERVICE_VERSION}。`,
+        `Your server is running v${this.detectedServerVersion}, which is older than the companion v${TARGET_SERVICE_VERSION} release.`) });
+      note(tr(
+        "你的现有笔记、数据库和设备令牌都可以直接保留，无需重新初始化。升级到最新版服务端后，可立即启用更快的增量同步、本地缓存静默自愈、配置历史回滚以及重启不断档能力。",
+        "Your existing notes, database, and device tokens stay intact—no fresh setup needed. Upgrading unlocks faster incremental sync, silent cache self-healing, config history rollback, and restart-resilient replay."));
+      const list = el.createEl("ol", { cls: "fns-service-steps" });
+      for (const item of [
+        tr("先备份服务端 storage/ 与 config/ 目录，防止意外。", "Back up your server's storage/ and config/ folders first."),
+        tr("拉取最新版服务端镜像或二进制（v3.9.0+）并重启容器/服务。", "Pull the latest server image or binary (v3.9.0+) and restart the service."),
+        tr("等待服务端启动完成后，点击下方「已升级，重新检测」继续。", "Once the server is back up, click Re-check version below to continue."),
+      ]) list.createEl("li", { text: item });
+      const links = el.createDiv({ cls: "fns-service-links" });
+      links.createEl("a", { text: tr("查看服务端发布页 ↗", "Server Releases ↗"), href: `${serviceRepo}/releases`, attr: { target: "_blank", rel: "noopener noreferrer" } });
+      links.createEl("button", { text: tr("查看部署说明", "Deployment guide") }).onclick = () => this.show(7);
+      const status = note("");
+      status.setAttribute("role", "status");
+      let recheckBtn: HTMLButtonElement | null = null;
+      new Setting(this.getSetupFooter())
+        .addButton(b => b.setButtonText(tr("暂不升级，继续连接", "Continue anyway")).onClick(() => this.show(6)))
+        .addButton(b => {
+          recheckBtn = b.buttonEl;
+          b.setCta().setButtonText(tr("已升级，重新检测", "Re-check version")).onClick(async () => {
+            b.setDisabled(true);
+            status.setText(tr("正在重新检测服务端版本…", "Checking server version…"));
+            try {
+              const { list: remotes, advice, serverVersion } = await checkConnection(this.api, this.token, active);
+              if (!active()) return;
+              this.remotes = remotes; this.advice = advice; this.detectedServerVersion = serverVersion;
+              if (remotes.length === 1) this.vault = remotes[0].vault;
+              if (isOutdatedServerVersion(serverVersion)) {
+                status.setText(tr(
+                  `当前仍检测到 v${serverVersion}。请确认新版本已启动，或点击「暂不升级，继续连接」。`,
+                  `Still seeing v${serverVersion}. Confirm the new version is running, or click Continue anyway.`));
+                return;
+              }
+              this.show(6);
+            } catch {
+              if (active()) status.setText(tr("暂时无法连接到服务端，请稍候重试。", "Could not reach the server yet. Try again in a moment."));
+            } finally {
+              if (active()) b.setDisabled(false);
+            }
+          });
+        });
+      if (!imported) this.setStepNav(() => this.show(2), () => recheckBtn?.click());
     } else if(page===6) {
       this.heading(3,tr("选择远端库","Choose a remote vault"));
       warn(this.advice);

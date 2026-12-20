@@ -175,16 +175,18 @@ export class VersionManager {
             throw new Error(`Invalid update version format: "${latest}". Upgrade aborted.`);
         }
 
-        const source = plugin.settings.updateSource || 'github';
+        const source = plugin.settings.updateSource || 'altered';
         const tag = latest;
 
         // 提取版本号部分并去除前导 v/V：v1.20.12-alpha -> 1.20.12 (避免拼出 vv...)
         const cleanVersion = latest.replace(/^v/i, "").split("-")[0];
         const zipFileName = `fast-note-sync-v${cleanVersion}.zip`;
 
-        const baseUrl = source === 'github'
-            ? `https://github.com/haierkeys/obsidian-fast-note-sync/releases/download/${tag}`
-            : `https://cnb.cool/haierkeys/obsidian-fast-note-sync/-/releases/download/${tag}`;
+        const baseUrl = source === 'altered'
+            ? `https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/releases/download/${tag}`
+            : source === 'github'
+                ? `https://github.com/haierkeys/obsidian-fast-note-sync/releases/download/${tag}`
+                : `https://cnb.cool/haierkeys/obsidian-fast-note-sync/-/releases/download/${tag}`;
 
         const pluginDir = getPluginDir(plugin);
         dump(`Upgrade info: source=${source}, tag=${tag}, zipName=${zipFileName}, dir=${pluginDir}`);

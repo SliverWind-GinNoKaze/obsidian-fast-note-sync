@@ -88,7 +88,7 @@ export interface PluginSettings {
    * Whether to show share icon (native file explorer & Notebook Navigator) */
   showShareIcon: boolean
   /** 插件更新源 */
-  updateSource: "github" | "cnb"
+  updateSource: "altered" | "github" | "cnb"
   /** 手机端状态点位置 */
   mobileStatusDotPosition: "hidden" | "top-right" | "top-left" | "bottom-right" | "bottom-left" | "menu-bar"
   /** 是否显示更新红点提示（侧边栏及图标） */
@@ -189,7 +189,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   autoPauseMinimized: false,
   sharedPaths: [],
   showShareIcon: true,
-  updateSource: "github",
+  updateSource: "altered",
   mobileStatusDotPosition: "menu-bar",
   showUpgradeBadge: true,
   concurrencyControlEnabled: true,
@@ -746,10 +746,11 @@ export class SettingTab extends PluginSettingTab {
 
     new Setting(set).setName($("setting.debug.update_source")).addDropdown((dropdown) =>
       dropdown
-        .addOption("github", "GitHub")
-        .addOption("cnb", "腾讯 cnb")
-        .setValue(this.plugin.settings.updateSource || "github")
-        .onChange(async (value: "github" | "cnb") => {
+        .addOption("altered", "Altered (SliverWind-GinNoKaze)")
+        .addOption("github", "Upstream GitHub (haierkeys)")
+        .addOption("cnb", "腾讯 cnb (haierkeys)")
+        .setValue(this.plugin.settings.updateSource || "altered")
+        .onChange(async (value: "altered" | "github" | "cnb") => {
           this.plugin.settings.updateSource = value
           await this.plugin.saveAndReloadServices()
         }),
@@ -1282,12 +1283,14 @@ export class SettingTab extends PluginSettingTab {
           btn.textContent = $("setting.debug.version_installing") || "正在安装...";
 
           try {
-            const source = this.plugin.settings.updateSource || "github";
+            const source = this.plugin.settings.updateSource || "altered";
             const zipFileName = `fast-note-sync-v${latest}.zip`;
             const pluginDir = getPluginDir(this.plugin);
 
             let url = "";
-            if (source === "github") {
+            if (source === "altered") {
+              url = `https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/releases/download/${latest}/${zipFileName}`;
+            } else if (source === "github") {
               url = `https://github.com/haierkeys/obsidian-fast-note-sync/releases/download/${latest}/${zipFileName}`;
             } else {
               // CNB 链接格式：releases/download/{version}/fast-note-sync-v{version}.zip

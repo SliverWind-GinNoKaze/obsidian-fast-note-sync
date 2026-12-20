@@ -1,106 +1,67 @@
-[简体中文](https://github.com/lmce72/obsidian-fast-note-sync/blob/master/docs/README.zh-CN.md) / [English](https://github.com/lmce72/obsidian-fast-note-sync/blob/master/README.md) / [日本語](https://github.com/lmce72/obsidian-fast-note-sync/blob/master/docs/README.ja.md) / [한국어](https://github.com/lmce72/obsidian-fast-note-sync/blob/master/docs/README.ko.md) / [繁體中文](https://github.com/lmce72/obsidian-fast-note-sync/blob/master/docs/README.zh-TW.md)
+[简体中文](README.zh-CN.md) / [English](../README.md) / [日本語](README.ja.md) / [한국어](README.ko.md) / [繁體中文](README.zh-TW.md)
 
-有问题请新建 [issue](https://github.com/lmce72/obsidian-fast-note-sync/issues/new) , 或加入电报交流群寻求帮助: [https://t.me/obsidian_users](https://t.me/obsidian_users)
-
-中国大陆地区，推荐使用腾讯 `cnb.cool` 镜像库: [https://cnb.cool/lmce72/obsidian-fast-note-sync](https://cnb.cool/lmce72/obsidian-fast-note-sync)
-
-
-
-<h1 align="center">Fast Note Sync For Obsidian</h1>
+<h1 align="center">Fast Note Sync Altered（v3.2.8）</h1>
 
 <p align="center">
-    <a href="https://github.com/lmce72/obsidian-fast-note-sync/releases"><img src="https://img.shields.io/github/release/lmce72/obsidian-fast-note-sync?style=flat-square" alt="release"></a>
-    <a href="https://github.com/lmce72/obsidian-fast-note-sync/releases"><img src="https://img.shields.io/github/v/tag/lmce72/obsidian-fast-note-sync?label=release-alpha&style=flat-square" alt="alpha-release"></a>
-    <a href="https://github.com/lmce72/obsidian-fast-note-sync/blob/master/LICENSE"><img src="https://img.shields.io/github/license/lmce72/obsidian-fast-note-sync?style=flat-square" alt="license"></a>
-    <img src="https://img.shields.io/badge/Language-TypeScript-00ADD8?style=flat-square" alt="TypeScript">
-</p>
-
-
-
-<p align="center">
-  <strong>快速多端同步、自动备份、版本可追溯，可分享协作的 Obsidian 笔记同步插件</strong>
-  <br>
-  <em>随时随地，多端实时同步你的笔记（电脑、手机、网页）。一键生成分享链接与好友共用，轻松回溯修改历史或恢复回收站内容；还支持备份、镜像与 Git 同步。借助 Fast Note Sync Service 的 REST/MCP 服务，你可以快速搭建属于自己的个人知识库。</em>
+  <strong>快速、无感、稳妥的 Obsidian 多端实时同步插件——为桌面端、平板和手机的日常写作打磨。</strong>
 </p>
 
 <p align="center">
-  需配合独立服务端使用：<a href="https://github.com/haierkeys/fast-note-sync-service">Fast Note Sync Service</a>
+  <a href="https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/releases"><img src="https://img.shields.io/github/release/SliverWind-GinNoKaze/obsidian-fast-note-sync?style=flat-square" alt="release"></a>
+  <a href="../LICENSE"><img src="https://img.shields.io/github/license/SliverWind-GinNoKaze/obsidian-fast-note-sync?style=flat-square" alt="license"></a>
+  <img src="https://img.shields.io/badge/配套服务端-v3.9.0-16a34a?style=flat-square" alt="Server v3.9.0">
 </p>
+
+<p align="center">
+  配套服务端：<a href="https://github.com/SliverWind-GinNoKaze/fast-note-sync-service">Fast Note Sync Service（Altered v3.9.0）</a> · 基于上游 <a href="https://github.com/haierkeys/obsidian-fast-note-sync">haierkeys/obsidian-fast-note-sync</a>
+</p>
+
+> **开始使用与版本过渡说明**
+> - **新用户**：直接部署本仓库配套的 Altered 服务端（[`SliverWind-GinNoKaze/fast-note-sync-service`](https://github.com/SliverWind-GinNoKaze/fast-note-sync-service)）搭配本插件即可开箱使用。
+> - **原 Fast Note Sync 老用户**：换用本插件时，需要将后端服务端更新到对应的 `v3.9.0` 版本（初始化向导会自动检测旧版服务端并引导升级）。
+> - **双向自由过渡**：不排除原作者后续恢复更新；如果你觉得原作者的版本更适合自己，完全支持平滑过渡——无论是升级还是回退到原作者版本，笔记、数据库与存储目录都保持兼容。
+> - **开放社区贡献**：本 GitHub 仓库完全开放他人贡献，欢迎提交 Issue 和 PR；插件内置更新源已同时支持本仓库与原仓库自由切换。
 
 <div align="center">
-    <img src="/docs/images/demo.gif" alt="fast-note-sync-service-preview" width="800" />
+  <img src="/docs/images/demo.gif" alt="Fast Note Sync 预览" width="800" />
 </div>
 
+---
 
-## ✨ 插件功能
+## Altered 版带来了什么
 
-- 🚀 **极简配置**：
-    - 无需繁琐设置，只需粘贴远端服务配置即可开箱即用。
-    - 也可以在桌面端使用一键导入，自动完成授权。
-- 📗 **笔记实时同步**：
-    - 自动监听并同步 Vault (仓库) 内所有笔记的创建、更新与删除操作。
-- 🖼️ **附件全面支持**：
-    - 实时同步图片、视频、音频等各类非设置文件。
-    > ⚠️ **注意**：需要 v1.0+，服务端 v0.9+。请控制附件文件大小，大文件可能会导致同步延迟。
-- ⚙️ **配置同步**：
-    - 提供配置同步功能，支持多台设备的配置同步, 告别手动给多端设备拷贝配置文件的痛苦。
-    > ⚠️ **注意**：需要 v1.4+，服务端 v1.0+。目前还在测试阶段，请谨慎使用。
-- 🛂 **同步排除与白名单**：
-    - 提供同步排除与白名单功能，您针同步指定属于你的同步策略。
-- 🔄 **多端同步**：
-    - 支持 Mac、Windows、Android、iOS 等平台。
-- 📝 **笔记历史**：
-    - 提供笔记历史功能，您可以查看笔记的所有历史修改详情。
-    - 您可以恢复笔记到历史版本。
-- 🛡️ **离线笔记编辑自动合并**：
-    - 对离线设备的笔记修改，在重新连接服务端时自动合并，避免因只保留最新更新，导致的笔记内容丢失。
-- 🚫 **离线删除同步与补全**：
-    - 离线期间 笔记、附件、配置 的删除操作，下次连接时将自动同步到服务端或自动从服务端补全。
-- 🔍 **版本检测**：
-    - 提供版本检测功能，你可以快速的获取 插件端/服务端 最新的版本信息，方便快速升级。
-- ☁️ **附件云预览**：
-    - 提供附件在线预览功能，附件无需同步到本地设备，从而节省本地存储空间。
-    > 配合插件的排除设置，可对某类附件直接使用第三方资源库(例如 WebDav)而不通过服务端上传。
-- 🗒️ **同步日志**：
-    - 提供同步日志功能，便于查看每次同步的详细信息。
-- **云存储备份**：提供云存储备份功能，保护您的笔记数据不丢失。
+一切改动都围绕普通 Obsidian 用户每天最在乎的四件事：**打开就快、打字不卡、绝不丢字、坏哪儿修哪儿**。
 
-## 🗺️ 路线图 (Roadmap)
+- **日常启动快到几乎无感**：SmartSync 只追踪真正改过的文件和 `.obsidian` 配置。在 1.9 GB、含 536 个配置文件的真实大库里，桌面端启动配置扫描从 `1,250 ms` 降到了 **`5 ms`**，低配手机模拟环境从 `5.7 秒` 降到了 **`0.7 秒`**。
+- **后台巡检绝不抢前台**：打开 Obsidian 后前 30 秒主动静默让路；只要你在打字或界面忙碌，后台核对立刻暂停。哪怕本地缓存分片意外损坏，也会在空闲时只拉取那 1 个分片静默修好，不弹吓人的报错。
+- **任何覆盖前都先保护本地修改**：收到远端笔记、附件或配置更新前，会先核对本地是否有未上传改动。双端离线编辑既支持服务端三路自动合并，也支持用新版可视化冲突窗口处理——Markdown 笔记原生渲染、代码/配置用代码编辑器展示，打开自动跳到差异行号。
+- **手机、平板、电脑都顺手**：设置页随窗口宽度自动切换顶栏与下拉菜单；悬浮球快捷键支持在设置和向导中按需显隐；支持单向推/拉镜像、笔记与配置历史版本对比回滚；初始化向导会自动识别旧版服务端并引导升级。
 
-我们正在持续改进，以下是未来的开发计划：
-- [ ] **端到端加密**：提供端到端加密功能，保证您的笔记数据在任何地方保存都是安全的。
-- [ ] **AI笔记**：探索 AI+ 笔记相关的创新玩法， 等待您提供宝贵的建议。
+---
 
-> **如果您有改进建议或新想法，欢迎通过提交 issue 与我们分享——我们会认真评估并采纳合适的建议。**
+## 详细文档与实测报告
 
-## 💖 赞助与支持
+- 📐 **[机制设计报告](MECHANISM_DESIGN.md)** — 用通俗语言讲清 SmartSync、服务端变更序号、64 桶自愈与冲突保护是怎么协同工作的。
+- 📊 **[公开测试报告](PUBLIC_TEST_REPORT.md)** — 1.9 GB 真实大库对比数据、2.4 GiB 移动端内存上限压测、断电杀后台测试与 15 组组合矩阵全量实测结果。
+- 🗺️ **[系统架构图（Excalidraw）](architecture/fns-sync-architecture.excalidraw)** — 可直接拖入 [excalidraw.com](https://excalidraw.com) 或 Obsidian Excalidraw 插件查看。
 
-- 如果觉得这个插件很有用，并且想要它继续开发，请在以下方式支持我们，感谢您对开源软件的支持:
+---
 
-  | Ko-fi *非中国地区*                                                                               |    | 微信扫码打赏 *中国地区*                        |
-  |--------------------------------------------------------------------------------------------------|----|------------------------------------------------|
-  | [<img src="/docs/images/kofi.png" alt="BuyMeACoffee" height="150">](https://ko-fi.com/haierkeys) | 或 | <img src="/docs/images/wxds.png" height="150"> |
+## 快速上手
 
-- 已支持名单：
-  - <a href="https://github.com/haierkeys/fast-note-sync-service/blob/master/docs/Support.zh-CN.md">Support.zh-CN.md</a>
-  - <a href="https://cnb.cool/haierkeys/fast-note-sync-service/-/blob/master/docs/Support.zh-CN.md">Support.zh-CN.md (cnb.cool 镜像库)</a>
+1. **安装插件**：从 [Releases 页面](https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/releases) 下载 `main.js`、`styles.css`、`manifest.json` 放入 `.obsidian/plugins/fast-note-sync-rev/`，在 Obsidian **设置 → 社区插件** 中启用 **Fast Note Sync Altered**。
+2. **连接服务端**：打开内置初始化向导，填入服务端地址与设备令牌即可查找并接入远端库。如果向导检测到你的服务端还是旧版本，会自动插入升级指引步骤，帮你平滑升到 `v3.9.0`（也可以选择暂不升级、以兼容模式继续连接）。
 
+---
 
-## 🚀 快速开始
+## 从 `2.4.0` 或 `3.0.255` 平滑升级
 
-**第一步：获取插件**
+- **原有设置自动继承**：服务器地址、令牌、仓库名和同步排除规则会在启动时自动迁移到 `fns-sync-rules.json`，不会清空你的配置，也不会对已配置好的设备重弹初始化向导。
+- **兼容旧版 `3.7.x` 服务端**：先升级插件、稍后再升级服务端完全没问题，插件会自动降级回传统同步协议；将服务端升到 `v3.9.0` 后即可解锁全部提速与自愈能力。
+- **从原版 `2.4.0` 直接升级**：Altered 的插件 ID 为 `fast-note-sync-rev`（原版为 `fast-note-sync`）。覆盖文件后重启 Obsidian，在社区插件列表中重新打开 **Fast Note Sync Altered** 开关即可；如曾绑过自定义快捷键，重新绑定一次即可。
 
-* **商店搜索：** 打开 Obsidian **设置** > **社区插件** > **浏览**，搜索 `Fast Note Sync` 进行安装。 *(注：若商店未上架，请选择手动安装)*
-* **手动下载：** 从 [GitHub 发布页](https://github.com/lmce72/obsidian-fast-note-sync/releases) 获取 `main.js`, `styles.css`, `manifest.json` 等文件，放入 `.obsidian/plugins/fast-note-sync` 文件夹中。
+---
 
-**第二步：授权同步**
+## 致谢与反馈
 
-1. 访问您搭建的 **[Fast Note Sync Service](https://github.com/haierkeys/fast-note-sync-service)** Web 界面。
-2. 在左侧导航栏中选择 **「笔记库」**。
-3. 点击 **「一键授权 Obsidian」**，系统会自动唤起 Obsidian 并自动完成传递授权信息，当然你也可以手动复制授权到插件内。
-
-## 📦 服务端部署
-
-后端服务设置，请参考：
-- <a href="https://github.com/haierkeys/fast-note-sync-service">Fast Note Sync Service</a>
-- <a href="https://cnb.cool/haierkeys/fast-note-sync-service">Fast Note Sync Service (cnb.cool 镜像库)</a>
+感谢 [haierkeys](https://github.com/haierkeys/obsidian-fast-note-sync) 打造了优秀的 Fast Note Sync 原版项目。使用中遇到问题或有建议，欢迎在 [GitHub Issues](https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/issues) 反馈。

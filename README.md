@@ -1,107 +1,67 @@
-[简体中文](https://github.com/lmce72/obsidian-fast-note-sync/blob/master/docs/README.zh-CN.md) / [English](https://github.com/lmce72/obsidian-fast-note-sync/blob/master/README.md) / [日本語](https://github.com/lmce72/obsidian-fast-note-sync/blob/master/docs/README.ja.md) / [한국어](https://github.com/lmce72/obsidian-fast-note-sync/blob/master/docs/README.ko.md) / [繁體中文](https://github.com/lmce72/obsidian-fast-note-sync/blob/master/docs/README.zh-TW.md)
-If you have any questions, please create a new [issue](https://github.com/lmce72/obsidian-fast-note-sync/issues/new), or join the Telegram group for help: [https://t.me/obsidian_users](https://t.me/obsidian_users)
+[简体中文](docs/README.zh-CN.md) / [English](README.md) / [日本語](docs/README.ja.md) / [한국어](docs/README.ko.md) / [繁體中文](docs/README.zh-TW.md)
 
-> YOU MUST USE CURRENT SERVICE:[Click here](https://github.com/lmce72/fast-note-sync-service)
-> ⚠️ I need to explain that the plugin I've published in Obsidian Community is edited by my coding agent, which is in order to be convenient for installing the plugin online. This version adds one-way upload/download functionality, configuration file rollback, UI interactions (floating ball, log search, version rollback within logs, deletion, illegal filename correction, etc.), and optimizations to the interface's aesthetics. So you also need to use the fast-note-sync-service that I've modified. I haven't found any issues with this plugin in my own use. If you encounter problems, please report them as issues. If you don't trust LLM programming capabilities, I don't recommend putting yourself through the frustration. I stand by my own user experience.
-> LLM Agent Contributor: Gemini 4 Neon & GPT 6.3 Astra (Final Check for plugin version 3.0.255 and service version 3.7.255) & Deepseek-Flash (UI/UX Improvement with my prompts step by step)
-
-> The recent release I've published works stable. We are trying to improve original mechanism to make the sync become more seamless and fast.
-
-<h1 align="center">Fast Note Sync For Obsidian</h1>
+<h1 align="center">Fast Note Sync Altered (v3.2.8)</h1>
 
 <p align="center">
-    <a href="https://github.com/lmce72/obsidian-fast-note-sync/releases"><img src="https://img.shields.io/github/release/lmce72/obsidian-fast-note-sync?style=flat-square" alt="release"></a>
-    <a href="https://github.com/lmce72/obsidian-fast-note-sync/releases"><img src="https://img.shields.io/github/v/tag/lmce72/obsidian-fast-note-sync?label=release-alpha&style=flat-square" alt="alpha-release"></a>
-    <a href="https://github.com/lmce72/obsidian-fast-note-sync/blob/master/LICENSE"><img src="https://img.shields.io/github/license/lmce72/obsidian-fast-note-sync?style=flat-square" alt="license"></a>
-    <img src="https://img.shields.io/badge/Language-TypeScript-00ADD8?style=flat-square" alt="TypeScript">
-</p>
-
-
-
-<p align="center">
-  <strong>Fast multi-device sync, automatic backup, trackable version history, and shareable collaboration note sync plugin for Obsidian</strong>
-  <br>
-  <em>Sync your notes in real-time across multiple devices (PC, mobile, web) anytime, anywhere. One-click generation of sharing links to share with friends, easily trace modification history or restore trash bin contents; also supports backup, mirroring, and Git synchronization. With the REST/MCP services of Fast Note Sync Service, you can quickly build your own personal knowledge base.</em>
+  <strong>Fast, quiet, and reliable multi-device sync for Obsidian — built for daily writing on desktop, tablet, and mobile.</strong>
 </p>
 
 <p align="center">
-  Requires a standalone server: <a href="https://github.com/haierkeys/fast-note-sync-service">Fast Note Sync Service</a>
+  <a href="https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/releases"><img src="https://img.shields.io/github/release/SliverWind-GinNoKaze/obsidian-fast-note-sync?style=flat-square" alt="release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/SliverWind-GinNoKaze/obsidian-fast-note-sync?style=flat-square" alt="license"></a>
+  <img src="https://img.shields.io/badge/Companion_Server-v3.9.0-16a34a?style=flat-square" alt="Server v3.9.0">
 </p>
+
+<p align="center">
+  Companion server: <a href="https://github.com/SliverWind-GinNoKaze/fast-note-sync-service">Fast Note Sync Service (Altered v3.9.0)</a> · Based on upstream <a href="https://github.com/haierkeys/obsidian-fast-note-sync">haierkeys/obsidian-fast-note-sync</a>
+</p>
+
+> **Getting Started & Switching Between Versions**
+> - **New users**: Deploy the companion fork server ([`SliverWind-GinNoKaze/fast-note-sync-service`](https://github.com/SliverWind-GinNoKaze/fast-note-sync-service)) and use this plugin directly out of the box.
+> - **Existing Fast Note Sync users**: Upgrade your backend server to `v3.9.0` to unlock all speed and reliability features (the Setup Wizard will detect older servers and guide you through upgrading).
+> - **Two-way transition friendly**: If the original author resumes updates and you prefer the upstream release, you can switch in either direction — upgrading or rolling back keeps your vault, database, and storage layout intact.
+> - **Open to contributions**: Issues and pull requests are welcome on GitHub. Built-in update sources include both this Altered repo and upstream.
 
 <div align="center">
-    <img src="/docs/images/demo.gif" alt="fast-note-sync-service-preview" width="800" />
+  <img src="/docs/images/demo.gif" alt="Fast Note Sync Preview" width="800" />
 </div>
 
+---
 
-## ✨ Features
+## Why Altered?
 
-- 🚀 **Minimalist Configuration**:
-    - No tedious setup required, just paste the remote service configuration to start using it out of the box.
-    - Can also use one-click import on the desktop app to automatically complete authorization.
-- 📗 **Real-time Note Sync**:
-    - Automatically monitors and syncs the creation, update, and deletion of all notes inside the Vault (repository).
-- 🖼️ **Full Attachment Support**:
-    - Syncs images, videos, audio, and all other non-configuration files in real-time.
-    > ⚠️ **Note**: Requires v1.0+, Server v0.9+. Please manage attachment file sizes; large files may cause synchronization delays.
-- ⚙️ **Configuration Sync**:
-    - Provides configuration sync, supporting config synchronization across multiple devices. Say goodbye to the pain of manually copying configuration files to multiple devices.
-    > ⚠️ **Note**: Requires v1.4+, Server v1.0+. Currently in the testing phase, please use with caution.
-- 🛂 **Sync Exclusions & Whitelist**:
-    - Provides sync exclusion and whitelist functions, allowing you to customize your own sync strategies.
-- 🔄 **Multi-device Sync**:
-    - Supports Mac, Windows, Android, iOS, and other platforms.
-- 📝 **Note History**:
-    - Provides note history functionality, letting you view detailed historical modification records of your notes.
-    - You can restore notes to historical versions.
-- 🛡️ **Offline Note Editing Auto-Merge**:
-    - Automatically merges note modifications made on offline devices when reconnecting to the server, avoiding data loss caused by keeping only the latest update.
-- 🚫 **Offline Deletion Sync & Completion**:
-    - Deletions of notes, attachments, and configurations during offline periods will be automatically synced to the server or completed from the server upon the next connection.
-- 🔍 **Version Detection**:
-    - Provides version detection functionality, allowing you to quickly get the latest version info of the plugin and the server for easy upgrading.
-- ☁️ **Cloud Preview of Attachments**:
-    - Provides online attachment preview, meaning attachments do not need to be synced to the local device, thereby saving local storage space.
-    > Combined with the plugin's exclusion settings, you can directly use a third-party repository (like WebDav) for certain types of attachments without uploading via the server.
-- 🗒️ **Sync Logs**:
-    - Provides sync log functionality, making it easy to view detailed information for each synchronization.
-- **Cloud Backup**: Provides cloud backup functionality to protect your note data from being lost.
+Fast Note Sync Altered focuses on four everyday goals: **fast startup, smooth typing, zero lost edits, and isolated error recovery**.
 
-## 🗺️ Roadmap
+- **Instant Warm Startups**: SmartSync tracks only changed files and `.obsidian` configs. On a real 1.9 GB vault with 536 config files, startup config scanning dropped from `1,250 ms` to **`5 ms`** on desktop (and from `5.7 s` to **`0.7 s`** under mobile throttling).
+- **Stay Out of Your Way**: Background checks wait 30 seconds after startup and pause automatically while you type. If a local cache shard is ever corrupted, it repairs just that shard quietly in the background.
+- **No Silent Overwrites**: Before writing a remote note, attachment, or config, the plugin verifies local changes first. Choose automatic 3-way merge (`ignoreTimeMerge` / `newTimeMerge`) or resolve conflicts visually with native Markdown rendering, a code editor view, and automatic jump-to-diff line.
+- **Built for Mobile & Tablet Too**: Responsive settings bar, customizable floating quick-action ball, one-way push/pull mirror, file & config history compare/rollback, and a step-by-step setup wizard that automatically detects older servers and guides you through upgrading.
 
-We are continuously improving, and the following are future development plans:
-- [ ] **End-to-End Encryption**: Provide end-to-end encryption to ensure your note data is safe wherever it is stored.
-- [ ] **AI Notes**: Explore innovative ways to use AI with notes, awaiting your valuable suggestions.
+---
 
-> **If you have improvement suggestions or new ideas, feel free to share them with us by submitting an issue — we will carefully evaluate and adopt suitable suggestions.**
+## Documentation & Reports
 
-## 💖 Sponsorship & Support
+- 📐 **[Mechanism Design Report](docs/MECHANISM_DESIGN.md)** — Plain-language walkthrough of SmartSync, `changeSequence`, 64-bucket self-healing, and conflict protection.
+- 📊 **[Public Test Report](docs/PUBLIC_TEST_REPORT.md)** — Real-world 1.9 GB vault benchmarks, mobile memory/CPU throttling results, crash recovery, and 15-scenario combinatorial test matrix.
+- 🗺️ **[Architecture Diagram (Excalidraw)](docs/architecture/fns-sync-architecture.excalidraw)** — Open directly in [excalidraw.com](https://excalidraw.com) or the Obsidian Excalidraw plugin.
 
-- If you find this plugin very useful and would like it to continue development, please support us in the following ways. Thank you for supporting open-source software:
+---
 
-  | Ko-fi *Non-China Region*                                                                         |    | WeChat Pay *China Region*                      |
-  |--------------------------------------------------------------------------------------------------|----|------------------------------------------------|
-  | [<img src="/docs/images/kofi.png" alt="BuyMeACoffee" height="150">](https://ko-fi.com/haierkeys) | or | <img src="/docs/images/wxds.png" height="150"> |
+## Quick Start
 
-- Supported List:
-  - <a href="https://github.com/haierkeys/fast-note-sync-service/blob/master/docs/Support.en.md">Support.en.md</a>
-  - <a href="https://cnb.cool/haierkeys/fast-note-sync-service/-/blob/master/docs/Support.en.md">Support.en.md (cnb.cool Mirror)</a>
+1. **Install the plugin**: Download `main.js`, `styles.css`, and `manifest.json` from the [Releases page](https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/releases) into `.obsidian/plugins/fast-note-sync-rev/`, then enable **Fast Note Sync Altered** in Obsidian Settings → Community Plugins.
+2. **Connect to your server**: Open the built-in Setup Wizard, enter your server URL and device token, and pick your vault. If your server is running an older version, the wizard will prompt you to upgrade to `v3.9.0` (or let you continue in compatibility mode).
 
+---
 
-## 🚀 Quick Start
+## Upgrading from `2.4.0` or `3.0.255`
 
-**Step 1: Get the Plugin**
+- **Your settings carry over automatically**: Server URL, token, vault name, and exclusion rules migrate into `fns-sync-rules.json` on startup without wiping your config or re-opening the wizard.
+- **Works with older `3.7.x` servers**: If you upgrade the plugin first, it automatically falls back to the classic sync protocol until you upgrade the server to `v3.9.0`.
+- **Upgrading directly from upstream `2.4.0`**: Because Altered uses plugin ID `fast-note-sync-rev` (instead of `fast-note-sync`), simply re-enable **Fast Note Sync Altered** in Community Plugins after updating files and re-bind any custom hotkeys.
 
-* **Store Search:** Open Obsidian **Settings** > **Community Plugins** > **Browse**, search for `Fast Note Sync` to install. *(Note: If not listed in the store, please choose manual installation)*
-* **Manual Download:** Download `main.js`, `styles.css`, `manifest.json` from the [GitHub Releases Page](https://github.com/lmce72/obsidian-fast-note-sync/releases) and place them in the `.obsidian/plugins/fast-note-sync` folder.
+---
 
-**Step 2: Authorize Sync**
+## Upstream & Support
 
-1. Access the Web interface of your deployed **[Fast Note Sync Service](https://github.com/haierkeys/fast-note-sync-service)**.
-2. Select **"Note Vaults"** from the left navigation bar.
-3. Click **"One-click Authorization for Obsidian"**. The system will automatically wake up Obsidian and complete the transfer of authorization information. Of course, you can also manually copy the authorization information into the plugin.
-
-## 📦 Server Deployment
-
-For backend service settings, please refer to:
-- <a href="https://github.com/haierkeys/fast-note-sync-service">Fast Note Sync Service</a>
-- <a href="https://cnb.cool/haierkeys/fast-note-sync-service">Fast Note Sync Service (cnb.cool Mirror)</a>
+Thank you to [haierkeys](https://github.com/haierkeys/obsidian-fast-note-sync) for creating Fast Note Sync. Questions or bug reports for this fork are welcome on [GitHub Issues](https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/issues).
