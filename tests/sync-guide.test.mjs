@@ -273,12 +273,9 @@ test("two-way setup actions require confirmation, authentication and write acces
   }
 });
 
-test("guide waits for backup and never transfers after failure or closing",async()=>{
-  for(const mode of ["success","failure","closed","changed","cancel","push","pull"]){
-    let complete,fail;
-    const h=harness(undefined,undefined,{
-      backupVault:()=>new Promise((resolve,reject)=>{complete=resolve;fail=reject;})
-    });
+test("guide requires confirmation and never transfers after closing or vault change",async()=>{
+  for(const mode of ["success","closed","changed","cancel","push","pull"]){
+    const h=harness();
     const p=h.plugin;
     Object.assign(p.settings,{api:"https://sync.example",apiToken:"secret",vault:"Remote",syncEnabled:true});
     p.websocket={isAuth:true};
@@ -286,18 +283,11 @@ test("guide waits for backup and never transfers after failure or closing",async
     const m=new h.SyncGuide(p);
     m.open();
     m.show(3);
-    assert.equal(h.controls[0].value,false);
-    h.controls[0].change(true);
     h.click(mode==="push"||mode==="pull"?"Compare and "+mode:"Two-way · Strict hash");
-    assert.equal(complete,undefined);
     if(mode==="cancel"){m.close();continue;}
-    h.confirmations.pop()();
-    assert.deepEqual(h.rounds,[]);
-    await Promise.resolve();
     if(mode==="closed")m.close();
     if(mode==="changed")p.settings.vault="Other";
-    if(mode==="failure")fail(Error("full"));
-    else complete("Private_backup");
+    h.confirmations.pop()();
     await new Promise(r=>setImmediate(r));
     assert.deepEqual(h.rounds,mode==="success"?["deep"]:["pull","push"].includes(mode)?[mode]:[]);
   }

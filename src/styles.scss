@@ -684,19 +684,19 @@ button.fns-floating-section-toggle {
   align-items: center;
   justify-content: center;
   gap: 5px;
-  width: auto !important;
-  height: 28px !important;
-  min-height: 28px !important;
-  padding: 0 9px !important;
+  width: auto;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 9px;
   border: 1px solid var(--background-modifier-border);
-  border-radius: 999px !important;
+  border-radius: 999px;
   background: transparent;
   box-shadow: none;
   color: var(--text-muted);
-  font-size: 12px !important;
+  font-size: 12px;
   font-weight: 500;
   line-height: 1;
-  white-space: nowrap !important;
+  white-space: nowrap;
   opacity: 0.65;
   cursor: pointer;
   transition: background-color 0.15s ease, color 0.15s ease, opacity 0.15s ease, border-color 0.15s ease;
@@ -745,14 +745,14 @@ button.fns-floating-section-preview {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px !important;
-  height: 28px !important;
-  min-width: 28px !important;
-  min-height: 28px !important;
-  padding: 0 !important;
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
   flex: none;
   border: 1px solid transparent;
-  border-radius: var(--radius-s) !important;
+  border-radius: var(--radius-s);
   background: transparent;
   box-shadow: none;
   color: var(--text-muted);
@@ -792,11 +792,11 @@ button.fns-status-bar-icon-toggle {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 32px !important;
-  height: 32px !important;
-  min-width: 32px !important;
-  min-height: 32px !important;
-  padding: 0 !important;
+  width: 32px;
+  height: 32px;
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0;
   border: 1px solid transparent;
   border-radius: var(--radius-s);
   background: transparent;
@@ -900,10 +900,10 @@ button.fns-status-bar-icon-toggle {
 }
 
 .is-mobile button.fns-floating-section-toggle {
-  height: 34px !important;
-  min-height: 34px !important;
-  padding: 0 10px !important;
-  font-size: 12.5px !important;
+  height: 34px;
+  min-height: 34px;
+  padding: 0 10px;
+  font-size: 12.5px;
 
   .fns-floating-section-toggle-icon {
     width: 15px;
@@ -917,10 +917,10 @@ button.fns-status-bar-icon-toggle {
 }
 
 .is-mobile button.fns-floating-section-preview {
-  width: 34px !important;
-  height: 34px !important;
-  min-width: 34px !important;
-  min-height: 34px !important;
+  width: 34px;
+  height: 34px;
+  min-width: 34px;
+  min-height: 34px;
 
   .fns-floating-section-preview-icon {
     width: 18px;
@@ -934,10 +934,10 @@ button.fns-status-bar-icon-toggle {
 }
 
 .is-mobile button.fns-status-bar-icon-toggle {
-  width: 40px !important;
-  height: 40px !important;
-  min-width: 40px !important;
-  min-height: 40px !important;
+  width: 40px;
+  height: 40px;
+  min-width: 40px;
+  min-height: 40px;
 
   .fns-status-bar-icon-toggle-icon {
     width: 22px;
@@ -1333,11 +1333,11 @@ button.conflict-nav-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px !important;
-  min-width: 28px !important;
-  height: 28px !important;
-  padding: 0 !important;
-  border-radius: var(--radius-s) !important;
+  width: 28px;
+  min-width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: var(--radius-s);
   border: 1px solid var(--background-modifier-border);
   background: var(--background-secondary);
   color: var(--text-normal);
@@ -1387,31 +1387,31 @@ button.conflict-mode-btn {
   align-items: center;
   justify-content: center;
   gap: 4px;
-  height: 24px !important;
-  padding: 0 10px !important;
-  font-size: 12px !important;
+  height: 24px;
+  padding: 0 10px;
+  font-size: 12px;
   font-weight: 500;
-  border-radius: var(--radius-s) !important;
-  border: none !important;
-  background: transparent !important;
-  color: var(--text-muted) !important;
+  border-radius: var(--radius-s);
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
   cursor: pointer;
-  box-shadow: none !important;
+  box-shadow: none;
   white-space: nowrap;
 
   &:hover {
-    color: var(--text-normal) !important;
+    color: var(--text-normal);
   }
 
   &.is-active {
-    background: var(--background-primary) !important;
-    color: var(--text-normal) !important;
-    box-shadow: inset 0 0 0 1px var(--background-modifier-border) !important;
+    background: var(--background-primary);
+    color: var(--text-normal);
+    box-shadow: inset 0 0 0 1px var(--background-modifier-border);
   }
 }
 
 .fns-is-hidden {
-  display: none !important;
+  display: none;
 }
 
 .conflict-rendered-pane {
@@ -1444,7 +1444,7 @@ button.conflict-mode-btn {
 }
 
 .fns-diff-jump-active {
-  background-color: rgb(var(--interactive-accent-rgb) / 22%) !important;
+  background-color: rgb(var(--interactive-accent-rgb) / 22%);
   box-shadow: inset 3px 0 0 var(--interactive-accent);
 }
 
@@ -1813,29 +1813,29 @@ button.conflict-mode-btn {
 
   button.conflict-tab-btn {
     flex: 1;
-    height: 30px !important;
-    padding: 0 8px !important;
-    font-size: 12.5px !important;
+    height: 30px;
+    padding: 0 8px;
+    font-size: 12.5px;
     font-weight: 500;
-    border-radius: var(--radius-s) !important;
-    border: none !important;
-    background: transparent !important;
-    color: var(--text-muted) !important;
+    border-radius: var(--radius-s);
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
     cursor: pointer;
     text-align: center;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    box-shadow: none !important;
+    box-shadow: none;
 
     &:hover {
-      color: var(--text-normal) !important;
+      color: var(--text-normal);
     }
 
     &.is-active {
-      background: var(--background-primary) !important;
-      color: var(--text-normal) !important;
-      box-shadow: inset 0 0 0 1px var(--background-modifier-border) !important;
+      background: var(--background-primary);
+      color: var(--text-normal);
+      box-shadow: inset 0 0 0 1px var(--background-modifier-border);
     }
   }
 }
@@ -1845,12 +1845,12 @@ button.conflict-mode-btn {
   align-items: center;
   justify-content: center;
   gap: 4px;
-  height: 24px !important;
-  min-height: 24px !important;
-  padding: 0 8px !important;
-  font-size: 11.5px !important;
-  border-radius: var(--radius-s) !important;
-  box-shadow: none !important;
+  height: 24px;
+  min-height: 24px;
+  padding: 0 8px;
+  font-size: 11.5px;
+  border-radius: var(--radius-s);
+  box-shadow: none;
 }
 
 .conflict-resolve-modal {
@@ -1886,9 +1886,9 @@ button.conflict-mode-btn {
     justify-content: center;
     gap: 6px;
     min-width: 96px;
-    height: 34px !important;
-    padding: 0 16px !important;
-    border-radius: var(--radius-s) !important;
+    height: 34px;
+    padding: 0 16px;
+    border-radius: var(--radius-s);
     cursor: pointer;
   }
 }
@@ -6187,7 +6187,7 @@ body .suggestion-container {
 }
 
 // 提高特异性 (Specificity: 0, 4, 0) 以覆盖 .fns-about-modal-container .modal-content .fns-changelog-content (0, 3, 0)
-// 从而安全移除 !important，避免在滚动区域内出现双滚动条
+// 从而安全移除，避免在滚动区域内出现双滚动条
 .fns-about-modal-container .modal-content .fns-changelog-scroll-area {
   .fns-changelog-content {
     max-height: none;
@@ -8064,11 +8064,11 @@ button.fns-tool-row-action:hover {
         justify-content: center;
         gap: 6px;
         flex: 0 0 auto;
-        width: auto !important;
+        width: auto;
         min-width: 0;
         min-height: 36px;
         height: auto;
-        padding: 0 12px !important;
+        padding: 0 12px;
         border-radius: 8px;
         white-space: normal;
 
@@ -8127,11 +8127,11 @@ button.fns-tool-row-action:hover {
     align-items: center;
     justify-content: center;
     gap: 4px;
-    width: auto !important;
-    height: 28px !important;
-    min-width: 0 !important;
-    min-height: 28px !important;
-    padding: 0 10px !important;
+    width: auto;
+    height: 28px;
+    min-width: 0;
+    min-height: 28px;
+    padding: 0 10px;
     flex: none;
     border-radius: var(--radius-s);
     border: 1px solid var(--background-modifier-border);
@@ -8139,10 +8139,10 @@ button.fns-tool-row-action:hover {
     color: var(--text-muted);
     box-shadow: none;
     cursor: pointer;
-    font-size: 12px !important;
+    font-size: 12px;
     font-weight: 500;
     line-height: 1;
-    white-space: nowrap !important;
+    white-space: nowrap;
 
     .fns-setup-step-nav-icon {
       display: inline-flex;
@@ -8644,12 +8644,12 @@ button.fns-tool-row-action:hover {
 
       button {
         width: auto;
-        height: 28px !important;
-        min-height: 28px !important;
-        padding: 0 10px !important;
-        font-size: 12px !important;
-        border-radius: var(--radius-s) !important;
-        box-shadow: none !important;
+        height: 28px;
+        min-height: 28px;
+        padding: 0 10px;
+        font-size: 12px;
+        border-radius: var(--radius-s);
+        box-shadow: none;
       }
 
       button.fns-compare-current-btn {

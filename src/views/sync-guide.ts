@@ -1,8 +1,7 @@
 import { ConfirmModal } from "./confirm-modal";
 import { startupFullSync, startupInventorySync } from "../lib/sync/operator";
 import { resourceAdvice } from "../lib/sync/resource_advice";
-import { backupVault } from "../lib/utils/setup_backup";
-import { Platform, FileSystemAdapter, setIcon, getLanguage, Modal, Notice, requestUrl, Setting, type ButtonComponent } from "obsidian";
+import { setIcon, getLanguage, Modal, Notice, requestUrl, Setting, type ButtonComponent } from "obsidian";
 import type FastSync from "../main";
 import { parseRules, stringifyRules, type SyncRule } from "../lib/utils/helpers";
 import { RuleEditorModal } from "./rule-editor-modal";
@@ -151,25 +150,12 @@ export class SyncGuide extends Modal {
   private api: string;
   private vault: string;
   private confirmed = false;
-  private autoBackup = false;
-  private backingUp = false;
 
-  private backupOptions(withToggle = true) {
+  private backupOptions() {
     const vault = this.plugin.app.vault;
     const name = vault.getName();
     const config = vault.configDir;
-    const adapter = vault.adapter;
-    const desktop = Platform?.isDesktopApp && !Platform.isMobile &&
-      !(this.plugin.app as {isMobile?:boolean}).isMobile && adapter instanceof FileSystemAdapter;
     const dest = name + "_backup";
-    if (withToggle && desktop) {
-      new Setting(this.contentEl)
-        .setName(tr("传输前自动备份本机库","Back up locally before transfer"))
-        .setDesc(tr(
-          `仅本次向导有效。每次确认传输后，先将整个库复制到同级目录 ${dest}。重名时另建副本。备份失败将停止传输。`,
-          `For this guide only. Each confirmed transfer first copies the vault to ${dest} beside the original. Existing copies are kept. A failed backup stops the transfer.`))
-        .addToggle(t=>t.setValue(this.autoBackup).onChange(value=>{this.autoBackup=value;}));
-    }
     const details = this.contentEl.createEl("details",{cls:"fns-service-code fns-backup-help"});
     details.createEl("summary",{text:tr("如何备份本机和远端库？","How do I back up both vaults?")});
     const list = details.createEl("ol",{cls:"fns-service-steps"});
@@ -180,7 +166,6 @@ export class SyncGuide extends Modal {
       tr("若设备无法访问上级目录，请导出到其他位置。抽查笔记、附件和隐藏配置。备份可能含令牌，请勿共享或启用副本中的同步插件。","If the parent folder is inaccessible, export elsewhere. Check notes, attachments and hidden settings. Backups may include tokens. Keep them private and leave sync disabled in the copy."),
       tr("本机副本不包含远端独有文件。已有远端库请在管理后台选择该库，向实例之外的独立存储执行全量备份，查看备份历史确认成功。","A local copy excludes remote-only files. For an existing remote vault, run a full backup in the admin console to storage separate from the instance. Verify success in backup history.")
     ]) list.createEl("li",{text});
-    return desktop ? adapter : null;
   }
   private timer?: number;
   private generation = 0;
@@ -807,11 +792,9 @@ export class SyncGuide extends Modal {
         const suggestion=note("");
         update();
       });
-      const canBackUpLocally = this.backupOptions();
-      new Setting(el).setName(tr("已核对库名和备份","Backup and destination verified"))
-        .setDesc(canBackUpLocally
-          ? tr("请先备份已有远端库。本机可手动备份或启用传输前自动备份。","Back up any existing remote vault first. Make a local copy manually or enable backup before transfer.")
-          : tr("请按上方说明手动备份本机库和已有远端库。","Follow the steps above to back up this device and any existing remote vault."))
+      this.backupOptions();
+      new Setting(el).setName(tr("我已完成备份并核对库名","I have backed up and verified the vault"))
+        .setDesc(tr("请按上方说明手动备份本机库和已有远端库，确认无误后再继续。","Follow the steps above to manually back up this device and any existing remote vault before continuing."))
         .addToggle(t=>t.setValue(false).onChange(v=>{this.confirmed=v;}));
       this.confirmed=false;
       const status=note("");
@@ -871,7 +854,7 @@ export class SyncGuide extends Modal {
       const target=p.settings.vault, local=p.app.vault.getName(), server=p.settings.api, credential=p.settings.apiToken;
       const unchanged=()=>target===p.settings.vault && server===p.settings.api && credential===p.settings.apiToken;
       this.warningCallout(tr("请确认来源端内容完整。单向比对会覆盖同名文件，删除目标端独有内容。来源为空时会清空目标同步范围。","Check the source first. One-way sync overwrites matching files and deletes target-only items. An empty source clears the target scope."), el);
-      const backupAdapter = this.backupOptions();
+      this.backupOptions();
       // 状态块位于所有警告之后，图标居左、内容在块内居中
       // Status block sits after all warnings with an icon on the left and centered content
       const statusBox = el.createDiv({ cls: "fns-setup-status", attr: { role: "status" } });
@@ -886,26 +869,14 @@ export class SyncGuide extends Modal {
       const busy = () => p.isSyncing || !!p.syncState?.activeSyncContext || !!p.websocket?.oneWayPending;
       const canTransfer = (writesRemote:boolean) => active() && ready() && p.settings.syncEnabled &&
         !busy() && !(writesRemote && p.settings.readonlySyncEnabled);
-      const allowed = (writesRemote:boolean) => !this.backingUp && canTransfer(writesRemote);
+      const allowed = (writesRemote:boolean) => canTransfer(writesRemote);
       const start = (writesRemote:boolean, run:()=>void) => {
         if (!allowed(writesRemote)) {
           if (active()) new Notice(tr("同步状态已变化，请重新核对。","Sync state changed. Review the transfer again."));
           return;
         }
-        if (!this.autoBackup) { run(); update(); return; }
-        if (!backupAdapter) { new Notice(tr("请先手动备份本机库。","Back up your local vault manually first.")); return; }
-        this.backingUp=true;
+        run();
         update();
-        void Promise.resolve().then(()=>backupVault(backupAdapter.getBasePath(),()=>canTransfer(writesRemote))).then(name=>{
-          if (!canTransfer(writesRemote)) { if (active()) new Notice(tr("同步状态已变化，未启动传输。","Sync state changed. Transfer stopped.")); return; }
-          new Notice(tr("已备份至同级目录 ","Backup saved beside your vault in ")+name);
-          run();
-        },()=>{
-          if (active()) new Notice(tr("本机备份未完成，未启动传输。请检查空间、权限、文件变动和符号链接。","Local backup incomplete. Transfer stopped. Check space, permissions, changed files and symlinks."),8000);
-        }).finally(()=>{
-          this.backingUp=false;
-          if (active()) update();
-        });
       };
       const add=(push:boolean)=>{
         const recommended=this.direction===(push?"push":"pull");
@@ -950,7 +921,6 @@ export class SyncGuide extends Modal {
           setIcon(statusIcon, nextState === "ready" ? "circle-check" : nextState === "warning" ? "triangle-alert" : "clock");
         }
         if (!p.settings.syncEnabled) status.setText(tr("请先在同步设置中启用笔记同步。","Enable note sync in settings first."));
-        else if (this.backingUp) status.setText(tr("正在备份本机库，请勿编辑或关闭向导。","Backing up locally. Keep this guide open and pause edits."));
         else if (busy()) status.setText(tr("正在同步，请等待本轮结束。","Sync in progress. Wait for this round to finish."));
         else if (authenticated && p.settings.readonlySyncEnabled) status.setText(tr("只读模式下仅可拉取。","Read-only mode allows pulls only."));
         else status.setText(authenticated?tr("设备已认证 · 执行前将再次确认","Authenticated · Confirmation required"):tr("等待认证，请检查令牌和 WebSocket 权限。","Waiting for authentication. Check token and WebSocket access."));
@@ -965,7 +935,7 @@ export class SyncGuide extends Modal {
       return;
     } else {
       this.heading(0,tr("同步异常时怎么办", "Recover safely"));
-      this.backupOptions(false);
+      this.backupOptions();
       for (const text of [
         tr("先在所有设备暂停同步并保留原件。把各端的库分别复制到同步目录外，写上日期。", "Pause sync everywhere. Make a separate dated copy of each vault outside sync."),
         tr("打开同步日志，按失败路径核对。检查网络、令牌、存储空间和目录权限。配置目录不可读时先恢复访问，切勿清空目录。", "Check failed paths in the sync log. Check network, token, free space and folder permissions. Restore access to unavailable folders without clearing them."),
