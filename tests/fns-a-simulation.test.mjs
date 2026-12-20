@@ -662,3 +662,33 @@ test("one search unit can show partial progress for a large config inventory", (
   assert.equal(tracker.getSearchPct(),75);
   tracker.dispose();
 });
+
+test("indexed restart dispatches all domains with no foreground enumeration or config stat", async () => {
+  const {SmartSync}=loadModule("src/lib/sync/smart_sync.ts",id=>moduleStubs[id]??{});
+  const notes=Array.from({length:50000},(_,i)=>new TFile(i+".md"));
+  const p=makePlugin(notes,{configSyncEnabled:true,smartSync:true,backgroundAudit:true});
+  p.registerEvent=p.registerInterval=p.app.vault.on=noop;
+  p.localStorageManager.getMetadata=key=>key==="isInitSync"?true:50;
+  const first=new SmartSync(p,noop);
+  first.start();
+  assert.equal(first.begin("base",true,true,false),null);
+  assert.equal(first.configCandidates("base",true),null);
+  first.finish("base",true);
+  first.stop();
+  const next=p.smartSync=new SmartSync(p,noop);
+  next.start();
+  next.connect();
+  const visits=[];
+  for (const [obj,methods] of [[p.app.vault,["getAllLoadedFiles","getFiles","read"]],
+    [p.app.vault.adapter,["list","stat","readBinary"]],[p.configHashManager,["getAllPaths"]],
+    [p.fileHashManager,["getAllPaths"]],[p.folderSnapshotManager,["getAllPaths"]]]) {
+    for (const method of methods) {
+      const original=obj[method];
+      obj[method]=(...args)=>{visits.push(method);return original.apply(obj,args)};
+    }
+  }
+  await op.handleSync(p,true,"auto",undefined,false,false);
+  assert.deepEqual(visits,[]);
+  assert.deepEqual(p.sent.map(m=>m.action).sort(),["FileSync","FolderSync","NoteSync","SettingSync"]);
+  next.stop();
+});

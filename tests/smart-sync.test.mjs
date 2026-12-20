@@ -17,12 +17,12 @@ const code = ts.transpileModule(source, { compilerOptions: {
   module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020
 }}).outputText;
 
-function harness(store = new Map()) {
+function harness(store = new Map(), verified = false, overrides = {}) {
   const exports = {}, events = {}, calls = [], document = { hidden: false };
   let clock = 0;
   const window = { setTimeout: (fn,ms) => { if(ms===16) queueMicrotask(fn); return 1; }, clearTimeout: noop, setInterval: () => 2 };
   runInNewContext(code, { exports, window, document, Date: { now: () => clock },
-    require: () => ({ TFile, dumpError: noop, hashContent: String,
+    require: () => ({ TFile, dumpError: noop, hashContent: String, hashContentAsync: async text => text,
       isPathExcluded: () => false, isLargeBinarySyncRisk: () => false }) });
   const file = new TFile("x.md");
   const on = (e, fn) => { events[e] = fn; };
@@ -32,7 +32,8 @@ function harness(store = new Map()) {
       workspace: { on }, loadLocalStorage: key => store.get(key),
       saveLocalStorage: (key, value) => store.set(key, value)
     },
-    settings: { smartSync: true, backgroundAudit: true, changeSequence: false, vault: "v", syncEnabled: true },
+    settings: { smartSync: true, backgroundAudit: true, changeSequence: false, vault: "v", syncEnabled: true, ...overrides },
+    localStorageManager: { getMetadata: () => verified },
     registerInterval: noop, registerEvent: noop, websocket: {isAuth: true, isRegister: true},
     fileHashManager: { isReady: () => true, getValidHash: () => "h", getPathHash: () => "h", getAllPaths: () => [file.path] },
     folderSnapshotManager: { isReady: () => true }, fileDownloadSessions: new Map(),
@@ -168,7 +169,7 @@ test("a partial list cannot declare any other note, file or folder deleted or mi
       const env = { list, indexedFiles: partial ? list : null, canSendDeletions: () => allowed, isLoadLastTime: true,
         plugin: { fileHashManager: {getAllPaths: () => ["a.md","a.jpg"]},
           folderSnapshotManager: {isReady: () => true, getAllPaths: () => ["folder"]} },
-        isPathExcluded: () => false, isFolderSyncPathExcluded: () => false, hashContent: String,
+        isPathExcluded: () => false, isFolderSyncPathExcluded: () => false, hashContent: String, hashContentAsync: async text => text,
         missingFolders:missing, missingNotes:missing, missingFiles:missing, delFolders:del, delNotes:del, delFiles:del };
       await runInNewContext("(async () => {" + block + "})()",env);
       assert.equal(del.length,!partial && allowed ? 3 : 0);
@@ -500,4 +501,106 @@ test("successful startup inventory covers an overdue audit, failed inventory sti
       assert.deepEqual(calls,[false]);
     }
   }
+});
+
+test("a successful baseline survives restart and reconnect without enumerating files or config", () => {
+  const store = new Map(), settings = {configSyncEnabled:true};
+  const first = harness(store, true, settings);
+  assert.equal(first.s.begin("first",true,true,false),null);
+  assert.equal(first.s.configCandidates("first",true),null);
+  first.s.finish("first", true);
+  first.events.modify(first.file);
+  first.s.stop();
+  const h = harness(store, true, settings);
+  h.plugin.app.vault.getAllLoadedFiles = () => assert.fail("unexpected inventory");
+  assert.deepEqual([...h.s.begin("boot",true,true,false)], [h.file]);
+  assert.deepEqual([...h.s.configCandidates("boot",true)], []);
+  h.s.finish("boot",true);
+  h.s.connect();
+  assert.equal(h.s.begin("reconnect",true,true,false).length,0);
+  assert.equal(h.s.configCandidates("reconnect",true).length,0);
+  assert.equal(h.s.protectLocal(),true);
+  h.s.finish("reconnect",true);
+  for (const change of [{backgroundAudit:false},{syncExcludeFolders:"other"},{vault:"other"},{manualSyncEnabled:true}]) {
+    const copy = harness(new Map(store),true,{...settings,...change});
+    assert.equal(copy.s.begin("invalid",true,true,false),null);
+    assert.equal(copy.s.configCandidates("invalid",true),null);
+  }
+});
+
+test("idle inventory only wakes transfer for a discovered difference and yields to editing",async()=>{
+  const a = harness(new Map(), true);
+  a.warm(); a.s.stop();
+  const b = harness(a.store,true);
+  let walks=0;
+  b.plugin.app.vault.getAllLoadedFiles=()=>{walks++;return [b.file]};
+  b.plugin.app.vault.read=async()=>"h";
+  b.events["editor-change"]();
+  await b.idle(1000);
+  assert.equal(walks,0);
+  await b.idle(16000);
+  assert.equal(walks,1);
+  assert.deepEqual(b.calls,[]);
+  b.s.begin("q",true,true,false); b.s.finish("q",true);
+  await b.idle();
+  assert.equal(walks,1);
+  b.plugin.fileHashManager.getValidHash=()=>null;
+  await b.idle(6*3600000);
+  assert.deepEqual(b.calls,[false]);
+  assert.equal(b.s.begin("fix",true,true,false)[0],b.file);
+});
+
+test("deferred paths pin just their own cursor and resume on confirmation across restart",async()=>{
+  const a=harness(new Map(),true);
+  a.warm();
+  a.plugin.fileHashManager.awaitingRepair = path => path==="x.md";
+  assert.equal(a.s.holdRepair("x.md"), true);
+  assert.equal(a.s.holdRepair("ok.pdf"), false);
+  a.s.stop();
+  const b=harness(a.store,true);
+  assert.equal(b.s.heldDomain("note"),true);
+  assert.equal(b.s.heldDomain("file"),false);
+  b.plugin.fileHashManager.awaitingRepair=()=>false;
+  await b.idle();
+  assert.deepEqual(b.calls,[false]);
+  assert.equal(b.s.begin("repair",true,true,false)[0],b.file);
+  assert.equal(b.s.heldDomain("note"),false);
+  b.s.finish("repair",true);
+  assert.equal(JSON.parse([...b.store.values()][0]).replayAfterRepair,false);
+});
+
+test("rotating content checks catch a same-size same-time offline edit and pause during input",async()=>{
+  const a=harness(new Map(),true);
+  a.warm(); a.s.stop();
+  const b=harness(a.store,true);
+  let reads=0;
+  b.plugin.app.vault.read=async()=>{if(++reads===1) b.events["editor-change"](); return "z"};
+  assert.equal(b.s.begin("boot",true,true,false).length,0);
+  b.s.finish("boot",true);
+  assert.equal(reads,0);
+  await b.idle();
+  assert.equal(reads,1);
+  assert.deepEqual(b.calls,[]);
+  await b.idle();
+  assert.equal(reads,2);
+  assert.deepEqual(b.calls,[false]);
+  assert.deepEqual([...b.s.begin("one",true,true,false)],[b.file]);
+});
+
+test("a single failed path does not invalidate healthy vault and config inventories",()=>{
+  const h=harness(new Map(),true,{configSyncEnabled:true});
+  h.s.begin("base",true,true,false);
+  h.s.configCandidates("base",true);
+  h.s.finish("base",true);
+  h.s.retryTransfer("x.md");
+  assert.deepEqual([...h.s.begin("one",true,true,false)],[h.file]);
+  assert.equal(h.s.dirty("one","x.md"),true);
+  assert.deepEqual([...h.s.configCandidates("one",true)],[]);
+  h.s.finish("one",true);
+  h.s.retryTransfer(".obsidian/app.json",true);
+  assert.deepEqual([...h.s.begin("config",true,true,false)],[]);
+  assert.deepEqual([...h.s.configCandidates("config",true)],[".obsidian/app.json"]);
+  h.s.finish("config",true);
+  h.s.retryTransfer("missing.pdf");
+  assert.equal(h.s.begin("missing",true,true,false),null);
 });

@@ -432,3 +432,103 @@ console.log("file-mirror-restore.test.mjs: all scenarios passed");
   assert.equal(new RegExp(`^v2:[0-9a-f]+:${id}:\\d+:([01]):`).exec(ls.get(key))[1], "0");
   assert.equal(new RegExp(`^v2:[0-9a-f]+:${id}:\\d+:([01]):`).exec(disk.get(mirrorKey))[1], "0");
 }
+
+// Both copies torn. No alarm during recovery and no trusting an entire
+// partition because one member was acknowledged.
+{
+  const ls = new Map(), disk = new Map(), p = makeFakePlugin(ls,disk);
+  let m = new FileHashManager(p);
+  await m.initialize();
+  const names = Array.from({length:1200},(_,i)=>i+".md");
+  for(const path of names) m.setFileHash(path,"base",1,1);
+  m.flush();
+  await sleep(25);
+  const id=m.bucket("1.md");
+  const [a,b,c]=names.filter(path=>m.bucket(path)===id);
+  const healthy=names.find(path=>m.bucket(path)!==id);
+  const key="fns-hash-part-v1-"+id;
+  const mirror=".obsidian/plugins/fast-note-sync/hash-part-"+id+".json";
+  const notices=[], logs=[];
+  const oldNotice=helpers.showSyncNotice;
+  helpers.showSyncNotice=msg=>notices.push(msg);
+  const tear=async()=>{
+    ls.set(key,"torn");disk.set(mirror,"torn");
+    m=new FileHashManager(p);await m.initialize();
+    assert.equal(m.awaitingRepair(a),true);
+    assert.equal(m.getPathHash(healthy),"base");
+  };
+  await tear();
+  m.setFileHash(a,"ok",1,1);
+  m.flush(); await sleep(25);
+  m=new FileHashManager(p);await m.initialize();
+  assert.equal(m.awaitingRepair(a),false);
+  assert.equal(m.awaitingRepair(b),true);
+  const files=[a,b,healthy].map(path=>({path,extension:"md",stat:{mtime:1,size:1}}));
+  let reads=0;
+  Object.assign(p.app.vault,{
+    getFiles:()=>files, getFileByPath:path=>files.find(f=>f.path===path),
+    getAbstractFileByPath:path=>files.find(f=>f.path===path),
+    read:async f=>{reads++;assert.equal(f.path,b);return "b"}
+  });
+  p.syncState={conflictedPaths:new Set()};
+  p.reportRepairFailure=paths=>logs.push(...paths);
+  const remote=[{path:b,contentHash:helpers.hashContent("b"),size:1}];
+  p.api={mirrorInventory:async kind=>kind==="note"?remote:[]};
+  const run=()=>m.repairPartitions(()=>true,async()=>false);
+  await m.repairPartitions(()=>false,async()=>false);
+  assert.equal(reads,0);
+  remote.push({path:c,contentHash:"remote",size:1});
+  assert.equal(await run(),true);
+  assert.equal(reads,1);
+  assert.deepEqual([...m.recoveryPulls()],[c]);
+  assert.equal(m.awaitingRepair(b),false);
+  m.setFileHash(c,"remote",1,1);
+  files.push({path:c,extension:"md",stat:{mtime:1,size:1}});
+  assert.deepEqual([...m.recoveryPulls()],[]);
+  await run();
+  assert.equal(m.repairCount(),0);
+  assert.deepEqual(notices,[]);
+  await sleep(25);
+  await tear();
+  p.app.vault.read=async()=>"different";
+  await run();await run();
+  assert.deepEqual(notices,[]);
+  await run();await run();
+  assert.equal(notices.length,1);
+  assert.deepEqual(logs.sort(),[a,b,c].sort());
+  assert.equal(m.awaitingRepair(b),true);
+  assert.equal(m.repairDelay(),900000);
+  helpers.showSyncNotice=oldNotice;
+}
+
+// Primary quota exhaustion is recoverable when the mirror holds the
+// exact same generation. No alert and no older generation on restart.
+{
+  const ls=new Map(),disk=new Map(),p=makeFakePlugin(ls,disk);
+  const m=new FileHashManager(p);
+  await m.initialize();
+  for(let i=0;i<1200;i++)m.setFileHash(i+".md","base",1,1);
+  m.flush();await sleep(25);
+  const save=p.app.saveLocalStorage,notices=[];
+  const oldNotice=helpers.showSyncNotice;
+  helpers.showSyncNotice=message=>notices.push(message);
+  p.app.saveLocalStorage=(key,data)=>{
+    if(key.startsWith("fns-hash-part-v1-") && data) throw Error("quota");
+    save(key,data);
+  };
+  for(let i=0;i<4;i++){
+    m.setFileHash("97.md","new"+i,2+i,1);
+    m.flush();
+  }
+  await sleep(30);
+  assert.equal(m.repairCount(),1);
+  await m.repairPartitions(()=>true,async()=>false);
+  assert.equal(m.repairCount(),0);
+  assert.deepEqual(notices,[]);
+  p.app.saveLocalStorage=save;
+  const restored=new FileHashManager(p);
+  await restored.initialize();
+  assert.equal(restored.getPathHash("97.md"),"new3");
+  assert.deepEqual(notices,[]);
+  helpers.showSyncNotice=oldNotice;
+}

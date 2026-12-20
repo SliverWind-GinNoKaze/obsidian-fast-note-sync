@@ -27,6 +27,7 @@ export class ConfigManager {
    */
   public async ensureInitialized(): Promise<void> {
     if (this.initialized || !this.plugin.settings.configSyncEnabled) return;
+    if (this.plugin.smartSync?.hasConfigBaseline?.()) { this.markInventoryReady(); return; }
     if (!this.initialization) {
       this.initialization = this.initializeFileStates()
         .then(() => {
@@ -44,6 +45,42 @@ export class ConfigManager {
 
   public markInventoryReady(): void {
     this.initialized = true;
+  }
+
+  // Routine verification is read-only. Even a missing path here can only
+  // request a verified inventory; it never becomes a delete instruction.
+  async auditInventory(offset: number, current: () => boolean, pause: () => Promise<boolean>,
+      checkpoint: (offset: number) => void) {
+    const p = this.plugin;
+    const paths = await configAllPaths([p.app.vault.configDir, ...getConfigSyncCustomDirs(p)], p, false, current);
+    if (!current()) return;
+    const seen = new Set(paths);
+    const changed: string[] = [];
+    let slice = Date.now();
+    if (offset >= paths.length) offset = 0;
+    for (let i = offset; i < paths.length; i++) {
+      if (!current()) return;
+      const path = paths[i];
+      const stat = await configRead(path, () => p.app.vault.adapter.stat(path));
+      if (!current()) return;
+      if (!stat) return {changed, missing:true, complete:false};
+      if (p.configHashManager.getValidHash(path, stat.mtime, stat.size) === null) {
+        // Persist discoveries before advancing a resumable cursor.
+        p.smartSync.auditConfigChanged(path);
+        changed.push(path);
+      }
+      this.updateFileState(path, stat.mtime);
+      checkpoint(i + 1);
+      if (changed.length >= 32) return {changed, missing:false, complete:false};
+      if (Date.now() - slice >= 3 || (i + 1) % 20 === 0) {
+        if (await pause()) return;
+        slice = Date.now();
+      }
+    }
+    const missing = p.configHashManager.getAllPaths().some(path =>
+      !seen.has(path) && !path.startsWith(p.localStorageManager.syncPathPrefix) && configShouldSyncFile(path, p));
+    if (!missing) this.markInventoryReady();
+    return {changed, missing, complete:true};
   }
 
   private async initializeFileStates(): Promise<void> {

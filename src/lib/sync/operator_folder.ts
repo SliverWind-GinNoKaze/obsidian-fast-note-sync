@@ -327,6 +327,7 @@ export const receiveFolderSyncRename = async function (data: FolderSyncRenameMes
                             }
                             await vaultDelete(plugin.app.vault, target, true);
                         } else {
+                            if (plugin.smartSync?.protectLocal?.()) throw Error("重命名目标已有本地文件，已保留：" + normalizedNewPath);
                             await vaultDelete(plugin.app.vault, target, true);
                         }
                     }

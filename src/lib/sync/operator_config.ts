@@ -276,6 +276,15 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
     try {
         // 拦截 LocalStorage 更新
         if (isVirtual) {
+            if (plugin.smartSync?.protectLocal?.()) {
+                const key = plugin.localStorageManager.pathToKey(normalizedPath);
+                const value = key === null ? null : plugin.localStorageManager.getItemValue(key);
+                if (value !== null && value !== data.content &&
+                    (plugin.pendingConfigModifies.has(normalizedPath) ||
+                     !plugin.configHashManager.wasConfirmed?.(normalizedPath, hashContent(value)))) {
+                    throw Error("此设备的设置有未同步的变化，已保留：" + normalizedPath);
+                }
+            }
             const updated = await plugin.localStorageManager.handleReceivedUpdate(normalizedPath, data.content);
             if (current() && updated) {
                 if (data.context && plugin.syncState.appliedConfig) plugin.syncState.appliedConfig.modify++;
@@ -312,10 +321,12 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
 
         if (!hasPendingLocalEdit && existingStat) {
             const knownBaseHash = plugin.configHashManager.getPathHash(normalizedPath);
-            if (knownBaseHash !== null) {
+            if (knownBaseHash !== null || plugin.smartSync?.protectLocal?.()) {
                 localSnapshot = await configRead(normalizedPath, () => readFileSnapshot(plugin.app, normalizedPath, { includeContent: true }), 30000);
                 localContentHash = localSnapshot?.hash ?? null;
-                hasDivergedSinceLastSync = localContentHash !== knownBaseHash;
+                hasDivergedSinceLastSync = localContentHash !== knownBaseHash ||
+                    (!!plugin.smartSync?.protectLocal?.() && (!knownBaseHash ||
+                        !plugin.configHashManager.wasConfirmed?.(normalizedPath, knownBaseHash)));
             }
         }
 
@@ -361,6 +372,10 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
                 }
             }
 
+            if (plugin.smartSync?.protectLocal?.()) {
+                plugin.configSyncTasks.failed++;
+                plugin.smartSync.retryTransfer(normalizedPath, true);
+            }
             dump(`[FastSync] Skip config overwrite, local unsynced edit detected: ${normalizedPath}`);
             showSyncNotice($("ui.status.config_conflict_protected", { path: normalizedPath }), 8000, { tone: "warning" });
             SyncLogManager.getInstance().addLog('receive', 'ConfigModifyConflict', `本地配置存在未同步的改动，跳过服务端覆盖，等待下一轮同步处理冲突: ${normalizedPath}`, 'cancelled', normalizedPath);
@@ -617,6 +632,14 @@ export const receiveConfigSyncDelete = orderedConfigChange(async function (data:
     try {
         if (!isVirtual && await configRead(normalizedPath, () => plugin.app.vault.adapter.exists(normalizedPath))) {
             if (!current() || !configShouldSyncFile(normalizedPath, plugin)) return;
+            if (plugin.smartSync?.protectLocal?.()) {
+                const base = plugin.configHashManager.getPathHash(normalizedPath);
+                const snapshot = await configRead(normalizedPath, () => readFileSnapshot(plugin.app, normalizedPath), 30000);
+                if (!current()) return;
+                if (!base || snapshot?.hash !== base || !plugin.configHashManager.wasConfirmed?.(normalizedPath, base) || plugin.pendingConfigModifies.has(normalizedPath)) {
+                    throw Error("配置文件有未核实的变化，已保留：" + normalizedPath);
+                }
+            }
             plugin.lastSyncPathDeleted.add(normalizedPath);
             try {
                 await plugin.app.vault.adapter.remove(normalizedPath);
@@ -828,7 +851,7 @@ export function configRootFor(path: string, plugin: FastSync) {
         .sort((a,b) => b.length - a.length)[0];
 }
 
-export const configAllPaths = async function (configDirs: string[], plugin: FastSync, verify = false): Promise<string[]> {
+export const configAllPaths = async function (configDirs: string[], plugin: FastSync, verify = false, active?: () => boolean): Promise<string[]> {
     const paths = new Set<string>();
     const visited = new Set<string>();
     const adapter = plugin.app.vault.adapter;
@@ -837,6 +860,7 @@ export const configAllPaths = async function (configDirs: string[], plugin: Fast
     const tracked = verify ? plugin.configHashManager?.getAllPaths() ?? [] : [];
     const roots = new Set(configDirs.map(normalizePath));
     const scan = async (rawDir: string): Promise<void> => {
+        if (active && !active()) throw Error("Paused background inventory");
         const dir = normalizePath(rawDir);
         if (visited.has(dir) || dir.split('/').includes('.git')) return;
         visited.add(dir);
@@ -846,6 +870,7 @@ export const configAllPaths = async function (configDirs: string[], plugin: Fast
         else if (roots.has(dir) && !(await configRead(dir, () => adapter.exists(dir)))) return;
         // A listed child disappearing is an incomplete inventory, never a deletion.
         const result = await configRead(dir, () => adapter.list(dir));
+        if (active && !active()) throw Error("Paused background inventory");
         if (required && !result.files.length && !result.folders.length &&
             tracked.some(path => path.startsWith(dir + "/") && configShouldSyncFile(path, plugin))) {
             throw new Error(`配置目录意外为空，请核对权限及备份后重试：${dir}`);

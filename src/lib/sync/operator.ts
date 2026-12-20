@@ -311,10 +311,12 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
     const pendingTs = direction || offlineGuardSkippedThisRound ? {} : plugin.syncState.pendingSyncEndTimestamps;
     const folderCleanSuccess = !offlineGuardSkippedThisRound && plugin.progressTracker.getActiveTypes().includes("folder") && plugin.folderSyncTasks.failed === 0;
 
-    if (pendingTs.note && plugin.noteSyncTasks.failed === 0 && pendingTs.note > Number(plugin.localStorageManager.getMetadata("lastNoteSyncTime"))) {
+    const heldNote = plugin.smartSync?.heldDomain?.("note");
+    const heldFile = plugin.smartSync?.heldDomain?.("file");
+    if (!heldNote && pendingTs.note && plugin.noteSyncTasks.failed === 0 && pendingTs.note > Number(plugin.localStorageManager.getMetadata("lastNoteSyncTime"))) {
       plugin.localStorageManager.setMetadata("lastNoteSyncTime", pendingTs.note);
     }
-    if (pendingTs.file && plugin.fileSyncTasks.failed === 0 && pendingTs.file > Number(plugin.localStorageManager.getMetadata("lastFileSyncTime"))) {
+    if (!heldFile && pendingTs.file && plugin.fileSyncTasks.failed === 0 && pendingTs.file > Number(plugin.localStorageManager.getMetadata("lastFileSyncTime"))) {
       plugin.localStorageManager.setMetadata("lastFileSyncTime", pendingTs.file);
     }
     if (pendingTs.folder && plugin.folderSyncTasks.failed === 0) {
@@ -383,11 +385,11 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
     // 每次同步结束，均核实并更新一次状态栏冲突角标
     plugin.statusBarManager.updateConflictBadge();
 
-    if (!direction && !offlineGuardSkippedThisRound && totalFailed === 0 && plugin.expectedSyncCount > 0 && !plugin.localStorageManager.getMetadata("isInitSync")) {
+    if (!heldNote && !heldFile && !direction && !offlineGuardSkippedThisRound && totalFailed === 0 && plugin.expectedSyncCount > 0 && !plugin.localStorageManager.getMetadata("isInitSync")) {
       plugin.localStorageManager.setMetadata("isInitSync", true);
     }
 
-    if (!direction && !offlineGuardSkippedThisRound && totalFailed === 0) {
+    if (!heldNote && !heldFile && !direction && !offlineGuardSkippedThisRound && totalFailed === 0) {
       plugin.localStorageManager.setMetadata("lastSyncSuccessTime", Date.now());
     }
 
@@ -612,7 +614,7 @@ async function receiveSyncEndWrapper(data: unknown, plugin: FastSync, type: "not
       plugin.pendingDeleteNotePaths.clear();
       if (trueTotal === 0 && !plugin.noteSyncTasks.failed) {
         for (const path of plugin.pendingNoteModifies.keys()) {
-          if (!plugin.syncState.pendingNoteSendSnapshots.has(path)) plugin.pendingNoteModifies.delete(path);
+          if (!plugin.syncState.pendingNoteSendSnapshots.has(path) && !plugin.fileHashManager.awaitingRepair?.(path)) plugin.pendingNoteModifies.delete(path);
         }
         plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
       }
@@ -623,7 +625,7 @@ async function receiveSyncEndWrapper(data: unknown, plugin: FastSync, type: "not
       plugin.pendingDeleteFilePaths.clear();
       if (trueTotal === 0 && !plugin.fileSyncTasks.failed) {
         for (const path of plugin.pendingUploadHashes.keys()) {
-          if (!plugin.syncState.pendingFileSendSnapshots.has(path)) plugin.pendingUploadHashes.delete(path);
+          if (!plugin.syncState.pendingFileSendSnapshots.has(path) && !plugin.fileHashManager.awaitingRepair?.(path)) plugin.pendingUploadHashes.delete(path);
         }
         plugin.localStorageManager.savePending('pendingUploadHashes', plugin.pendingUploadHashes);
       }
@@ -898,6 +900,19 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     if (syncNotesActive && !direction && plugin.websocket?.isAuth && plugin.fileHashManager?.isReady()) {
       plugin.eventManager?.flushAuthRetries?.();
     }
+    // In manual-only mode no automatic network work is allowed. Use the
+    // user's explicit request to repair instead of leaving a shard stuck.
+    if (manual && plugin.settings.manualSyncEnabled && syncNotesActive && !direction &&
+        plugin.fileHashManager?.repairCount?.()) {
+      const socket = plugin.websocket.ws;
+      const active = () => !isPluginUnloading && plugin.syncState.activeSyncContext === context &&
+        socket === plugin.websocket.ws && plugin.websocket.isAuth;
+      await plugin.fileHashManager.repairPartitions(active, async () => {
+        await yieldToMain();
+        return !active();
+      });
+      if (!active()) return;
+    }
     const recovery = scanRecovery(plugin, context, !!direction);
     const indexedFiles = !direction && (syncNotesActive || (syncMode === "auto" && syncConfigsActive))
       ? plugin.smartSync?.begin(context, isLoadLastTime && !deepScan, syncMode === "auto", recovery.hasPending) ?? null
@@ -923,8 +938,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
       try {
         const changed = !direction ? plugin.smartSync?.configCandidates(context,
           isLoadLastTime && !deepScan && !recovery.hasPending && configTime > 0) : null;
-        if (changed && changed.every(path => configShouldSyncFile(path, plugin) &&
-            plugin.configHashManager.getPathHash(path) !== null)) {
+        if (changed && changed.every(path => configShouldSyncFile(path, plugin))) {
           indexedConfigs = true;
           for (const path of changed) {
             if (!(await configRead(path, () => plugin.app.vault.adapter.exists(path)))) { indexedConfigs = false; break; }
@@ -1048,6 +1062,11 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
 
           if (file instanceof TFile) {
             if (isPathExcluded(file.path, plugin)) continue;
+            // A lost baseline cannot safely authorize a bidirectional push.
+            if (!direction && plugin.fileHashManager.awaitingRepair?.(file.path)) {
+              if (plugin.smartSync?.dirty(context, file.path) || recovery.retry(file.path)) plugin.smartSync?.holdRepair?.(file.path);
+              continue;
+            }
             if (file.extension.toLowerCase() === "md") {
               // Issue #276: 处于未解决冲突状态的笔记不得在同步扫描期强制推送，防止覆盖其他设备
               if (!direction && plugin.syncState.conflictedPaths.has(file.path)) continue;
@@ -1307,6 +1326,15 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
       if (trackedProcessed > 0) plugin.progressTracker.recordSearchProgress('tracked', trackedProcessed);
     }
 
+    if (!direction && syncNotesActive && isLoadLastTime && plugin.fileHashManager.recoveryPulls) {
+      const missing = new Set([...missingNotes, ...missingFiles].map(item => item.path));
+      for (const path of plugin.fileHashManager.recoveryPulls()) {
+        if (missing.has(path) || isPathExcluded(path, plugin) || plugin.app.vault.getAbstractFileByPath(path)) continue;
+        const target = path.toLowerCase().endsWith(".md") ? missingNotes : missingFiles;
+        target.push({path, pathHash:hashContent(path)});
+      }
+    }
+
     // Dispatch the completed vault inventory without waiting for slow settings.
     // Keep one context and one completion barrier. Mirrors need the full plan.
     const omitConfirmedConfig = (path: string, hash: string) =>
@@ -1441,7 +1469,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     const configLoopEndedAt = Date.now();
     if (syncConfigsActive) {
       if (!configScanFailed) {
-        if (!indexedConfigs && !plugin.configSyncTasks.failed) plugin.configManager?.markInventoryReady?.();
+        if (!plugin.configSyncTasks.failed) plugin.configManager?.markInventoryReady?.();
         stage("核对配置清单");
       }
       plugin.syncState.lastConfigScanStats = {

@@ -348,6 +348,7 @@ export const BINARY_PREFIX_FILE_SYNC = "00";
  * 文件（非笔记）修改事件处理
  */
 export const fileModify = async function (file: TAbstractFile, plugin: FastSync, eventEnter: boolean = false) {
+  if (plugin.smartSync?.holdRepair?.(normalizePath(file.path))) return;
   if (plugin.settings.syncEnabled == false || plugin.settings.readonlySyncEnabled) return;
   if (!(file instanceof TFile)) return;
   const normalizedPath = normalizePath(file.path);
@@ -456,6 +457,7 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
  * 文件删除事件处理
  */
 export const fileDelete = async function (file: TAbstractFile, plugin: FastSync, eventEnter: boolean = false) {
+  if (plugin.smartSync?.holdRepair?.(normalizePath(file.path))) return;
   if (plugin.settings.syncEnabled == false || plugin.settings.readonlySyncEnabled) return;
   if (!(file instanceof TFile)) return;
   const normalizedPath = normalizePath(file.path);
@@ -511,6 +513,7 @@ export const fileDelete = async function (file: TAbstractFile, plugin: FastSync,
  * 按路径字符串发送文件删除消息（用于无法获取 TFile 对象的场景，如 rename 后旧路径已不存在）
  */
 export const fileDeleteByPath = async function (filePath: string, plugin: FastSync) {
+  if (plugin.smartSync?.holdRepair?.(normalizePath(filePath))) return;
   if (plugin.settings.syncEnabled == false || plugin.settings.readonlySyncEnabled) return;
   const normalizedPath = normalizePath(filePath);
   if (normalizedPath.toLowerCase().endsWith(".md")) return;
@@ -556,6 +559,7 @@ export const fileDeleteByPath = async function (filePath: string, plugin: FastSy
  * 文件重命名事件处理
  */
 export const fileRename = async function (file: TAbstractFile, oldfile: string, plugin: FastSync, eventEnter: boolean = false) {
+  if (plugin.smartSync?.holdRepair?.(normalizePath(file.path)) || plugin.smartSync?.holdRepair?.(normalizePath(oldfile))) return;
   if (plugin.settings.syncEnabled == false || plugin.settings.readonlySyncEnabled) return;
   const normalizedNewPath = normalizePath(file.path);
   const normalizedOldPath = normalizePath(oldfile);
@@ -672,7 +676,7 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
     }
   };
 
-  if (plugin.settings.readonlySyncEnabled) {
+  if (plugin.settings.readonlySyncEnabled || plugin.smartSync?.holdRepair?.(normalizedPath)) {
     dump(`Read-only mode: Intercepted file upload request for ${normalizedPath}`);
     completeSyncPush(false);
     return;
@@ -1001,6 +1005,20 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
 /**
  * 接收服务端文件更新通知 (FileSyncUpdate)
  */
+async function verifyAttachmentTarget(plugin: FastSync, file: TFile, incoming?: string) {
+  if (!plugin.smartSync?.protectLocal?.()) return;
+  const path = file.path, {mtime, size} = file.stat;
+  const context = plugin.syncState.activeSyncContext;
+  const socket = plugin.websocket?.ws;
+  const base = plugin.fileHashManager.getPathHash(path);
+  const local = await hashFileWithSize(plugin.app, path, base ?? undefined);
+  if (plugin.unloaded || context !== plugin.syncState.activeSyncContext || plugin.websocket?.ws !== socket ||
+      file !== plugin.app.vault.getFileByPath(path) || file.stat.mtime !== mtime || file.stat.size !== size ||
+      (local.hash !== incoming && (base === null || local.hash !== base || plugin.pendingUploadHashes.has(path)))) {
+    throw new Error("本地附件有未核实的变化，已保留本地文件：" + path);
+  }
+}
+
 export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdateMessage, plugin: FastSync) {
   if (plugin.settings.syncEnabled == false) return;
   const normalizedPath = normalizePath(data.path);
@@ -1028,6 +1046,10 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
   // Check again at commit time because a local file can appear in flight.
   if (plugin.fileHashManager?.requiresVerification?.(normalizedPath) &&
       plugin.app.vault.getFileByPath(normalizedPath)) {
+    if (plugin.smartSync?.holdRepair?.(normalizedPath)) {
+      plugin.recordSyncCompleted("file", data.pageIndex, data.context ?? "");
+      return;
+    }
     SyncLogManager.getInstance().addLog("receive", "FileDownloadConflict",
       "上次写入未核实，已保留本地附件。请备份并核对两端版本后重试。", "error", normalizedPath);
     plugin.fileSyncTasks.failed++;
@@ -1166,8 +1188,10 @@ export const receiveFileSyncDelete = async function (data: ReceivePathMessage, p
     const file = plugin.app.vault.getFileByPath(normalizedPath);
     if (file instanceof TFile) {
       if (plugin.fileHashManager?.requiresVerification?.(normalizedPath)) {
+        if (plugin.smartSync?.holdRepair?.(normalizedPath)) return;
         throw new Error("附件尚未核对，已阻止远端删除：" + normalizedPath);
       }
+      await verifyAttachmentTarget(plugin, file);
       plugin.addIgnoredFile(normalizedPath);
       plugin.lastSyncPathDeleted.add(normalizedPath);
       try {
@@ -1203,7 +1227,7 @@ export const receiveFileSyncMtime = async function (data: ReceiveMtimeMessage, p
   if (plugin.settings.syncEnabled == false) return;
   const normalizedPath = normalizePath(data.path);
 
-  if (isPathExcluded(normalizedPath, plugin)) {
+  if (isPathExcluded(normalizedPath, plugin) || plugin.smartSync?.holdRepair?.(normalizedPath)) {
     plugin.concurrencyLimiter.releaseSlot(normalizedPath);
     plugin.recordSyncCompleted('file', data.pageIndex, data.context ?? "");
     return;
@@ -1646,6 +1670,11 @@ export const receiveFileSyncRename = async function (data: { oldPath: string; pa
     return;
   }
 
+  if ((plugin.app.vault.getFileByPath(normalizedOldPath) && plugin.smartSync?.holdRepair?.(normalizedOldPath)) ||
+      (plugin.app.vault.getFileByPath(normalizedNewPath) && plugin.smartSync?.holdRepair?.(normalizedNewPath))) {
+    plugin.recordSyncCompleted("file", data.pageIndex, data.context ?? "");
+    return;
+  }
   if (normalizedOldPath === normalizedNewPath) {
     dump(`Receive file rename skipped (same path): ${normalizedNewPath}`);
     plugin.recordSyncCompleted('file', data.pageIndex, data.context ?? "");
@@ -1689,6 +1718,7 @@ export const receiveFileSyncRename = async function (data: { oldPath: string; pa
           if (plugin.fileHashManager?.requiresVerification?.(normalizedNewPath)) {
             throw new Error("目标附件尚未核对，已阻止重命名覆盖：" + normalizedNewPath);
           }
+          await verifyAttachmentTarget(plugin, targetFile);
           await vaultDelete(plugin.app.vault, targetFile);
         }
 
@@ -1882,6 +1912,7 @@ const assembleDownload = async function (session: FileDownloadSession, plugin: F
           if (plugin.fileHashManager?.requiresVerification?.(normalizedPath)) {
             throw new Error("附件尚未核对，已保留本地版本：" + normalizedPath);
           }
+          await verifyAttachmentTarget(plugin, file, session.contentHash);
           await plugin.app.vault.modifyBinary(file, finalBytes.buffer, { ...(session.ctime > 0 && { ctime: session.ctime }), ...(session.mtime > 0 && { mtime: session.mtime }) });
         } else {
           await ensureParentFolder(plugin, normalizedPath);

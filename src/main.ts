@@ -92,6 +92,13 @@ export default class FastSync extends Plugin {
   /** 同步会话运行时状态 / Sync-session runtime state */
   manualLogRound = false
   readonly syncState = new SyncState()
+  reportRepairFailure(paths: string[]) {
+    for (let i = 0; i < paths.length; i += 50) {
+      SyncLogManager.getInstance().addLog("info", "IndexRecovery",
+        "未能确认同步基准，请先备份并核对两端版本。\n" + paths.slice(i, i + 50).join("\n"), "error", paths[i])
+    }
+  }
+
   readonly smartSync = new SmartSync(this, full => {
     void handleSync(this, !full && this.localStorageManager.getMetadata("isInitSync") === true, "auto", undefined, false, false)
   })
@@ -707,12 +714,9 @@ export default class FastSync extends Plugin {
 
       // 崩溃恢复：从 localStorage 恢复持久化的 pending Map，过滤本地已不存在的路径
       // Crash recovery: restore persisted pending Maps, filtering out paths that no longer exist locally
-      const allFiles = this.app.vault.getAllLoadedFiles()
-      const existingPaths = new Set(allFiles.map(f => f.path))
-
       const restoredNoteModifies = this.localStorageManager.loadPending('pendingNoteModifies')
       for (const [path] of restoredNoteModifies) {
-        if (!existingPaths.has(path)) restoredNoteModifies.delete(path)
+        if (!this.app.vault.getFileByPath(path)) restoredNoteModifies.delete(path)
       }
       if (restoredNoteModifies.size > 0) {
         this.pendingNoteModifies = restoredNoteModifies
@@ -723,7 +727,7 @@ export default class FastSync extends Plugin {
 
       const restoredUploadHashes = this.localStorageManager.loadPending('pendingUploadHashes')
       for (const [path] of restoredUploadHashes) {
-        if (!existingPaths.has(path)) restoredUploadHashes.delete(path)
+        if (!this.app.vault.getFileByPath(path)) restoredUploadHashes.delete(path)
       }
       if (restoredUploadHashes.size > 0) {
         this.pendingUploadHashes = restoredUploadHashes

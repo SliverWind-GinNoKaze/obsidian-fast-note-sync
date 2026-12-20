@@ -42,7 +42,149 @@ export class FileHashManager {
   // leave both copies parseable but one generation behind. No per-edit journal.
   private revisions: number[] = Array(64).fill(0);
   private quarantined = new Set<number>();
-  private warnedRevision = false;
+  // A torn partition has lost its membership. A single ACK (or an empty
+  // set) cannot certify the rest. Keep that distinction across restarts.
+  private lostMembership = new Set<number>();
+  private repairFailures = new Map<number, number>();
+  private repairPulls = new Set<string>();
+  private storageFailures = new Set<string>();
+
+  private pendingMirrors = new Map<number, string>();
+  private storageChecks = 0;
+
+  private storageResult(key: string, ok: boolean) {
+    if (ok) {
+      this.storageFailures.delete(key);
+      if (!this.storageFailures.size) this.storageChecks = 0;
+      return;
+    }
+    this.storageFailures.add(key);
+  }
+
+  repairDelay() {
+    return this.storageChecks >= 3 || [...this.repairFailures.values()].some(n => n >= 3) ? 900_000 : 60_000;
+  }
+  repairCount() { return this.quarantined.size + this.storageFailures.size; }
+  awaitingRepair(path: string) {
+    return !!this.quarantined?.size && this.quarantined.has(this.bucket(path)) && !this.syncHashMap.has(path);
+  }
+  recoveryPulls() { return [...(this.repairPulls ?? [])].filter(path => this.requiresVerification(path)); }
+
+  // Only read server inventory. Never infer a deletion or select a winner
+  // from a damaged local baseline. Matching paths are independently reusable.
+  async repairPartitions(current: () => boolean, pause: () => Promise<boolean>): Promise<boolean> {
+    const p = this.plugin;
+    if (this.storageFailures.size && current()) {
+      for (const [id, data] of this.pendingMirrors) {
+        const saved = await this.bucketMirror(id).read();
+        if (!current()) return false;
+        if (saved === data && this.pendingMirrors.get(id) === data) {
+          this.pendingMirrors.delete(id);
+          this.changed.delete(id);
+          this.storageResult("fns-hash-part-v1-" + id, true);
+        }
+      }
+      if (this.storageFailures.has("revision")) {
+        try {
+          p.app.saveLocalStorage(this.revisionKey, JSON.stringify(this.revisions));
+          this.storageResult("revision", true);
+        } catch { this.storageResult("revision", false); }
+      }
+      if (this.storageFailures.size && this.changed.size) this.saveBuckets();
+      if (!this.storageFailures.size) this.storageChecks = 0;
+      else if (++this.storageChecks === 3)
+        showSyncNotice("多次保存同步记录失败，请检查本机存储空间和权限。", 6000, {tone:"warning"});
+    }
+    if (!this.quarantined.size || !this.buckets || !current()) return false;
+    const ids = new Set(this.quarantined);
+    const blocked = new Map<number, Set<string>>();
+    const block = (id: number, path: string) => {
+      if (!blocked.has(id)) blocked.set(id, new Set());
+      blocked.get(id)!.add(path);
+    };
+    const requests = new Set<string>();
+    const remote = new Map<string, {contentHash?: string; size?: number}>();
+    let count = 0;
+    try {
+      for (const kind of ["note", "file"] as const) {
+        if (!current()) return false;
+        const list = await p.api.mirrorInventory(kind);
+        if (!current()) return false;
+        if (!list) throw Error("远端清单不可用");
+        for (const item of list) {
+          if (++count % 100 === 0 && await pause()) return false;
+          if (!ids.has(this.bucket(item.path)) || isPathExcluded(item.path, p)) continue;
+          if (remote.has(item.path) || !item.contentHash || item.path.startsWith("/") ||
+              item.path.split("/").some(part => !part || part === "." || part === "..") ||
+              item.path.includes("\\") || (kind === "note") !== item.path.toLowerCase().endsWith(".md"))
+            throw Error("远端清单不完整");
+          if (kind === "file" && (p.settings.cloudPreviewEnabled || isLargeBinarySyncRisk(item.size ?? 0, p))) continue;
+          if (kind === "note" && (item.size ?? 0) > (p.settings.noteSyncLimit ?? 20) * 1048576) continue;
+          remote.set(item.path, item);
+        }
+      }
+      for (const file of p.app.vault.getFiles()) {
+        if (++count % 100 === 0 && await pause()) return false;
+        const path = file.path, id = this.bucket(path);
+        if (!ids.has(id) || isPathExcluded(path, p)) continue;
+        const item = remote.get(path);
+        remote.delete(path);
+        if (this.syncHashMap.has(path)) continue;
+        const note = file.extension.toLowerCase() === "md";
+        if (note ? file.stat.size > (p.settings.noteSyncLimit ?? 20) * 1048576 :
+            p.settings.cloudPreviewEnabled || isLargeBinarySyncRisk(file.stat.size, p)) continue;
+        if (!item || p.syncState.conflictedPaths.has(path)) { block(id, path); continue; }
+        if (!current()) return false;
+        const {mtime, size} = file.stat;
+        try {
+          const snapshot = note ? {hash: await hashContentAsync(await p.app.vault.read(file)), size}
+            : await readFileSnapshot(p.app, path, {expectedHash:item.contentHash});
+          if (!current()) return false;
+          if (file.path !== path || file.stat.mtime !== mtime || file.stat.size !== size ||
+              p.app.vault.getFileByPath(path) !== file || this.syncHashMap.has(path)) return false;
+          if (!snapshot || snapshot.hash !== item.contentHash || (!note && snapshot.size !== item.size)) block(id, path);
+          else this.setFileHash(path, snapshot.hash, mtime, snapshot.size);
+        } catch { block(id, path); }
+        if (await pause()) return false;
+      }
+      if (!current()) return false;
+      for (const path of remote.keys()) {
+        // A directory/file collision must not stall unrelated repairs.
+        if (!p.app.vault.getAbstractFileByPath(path)) requests.add(path);
+        block(this.bucket(path), path);
+      }
+    } catch {
+      if (!current()) return false;
+      for (const id of ids) block(id, "远端清单不可用");
+      requests.clear();
+    }
+    if (!current()) return false;
+    this.repairPulls = requests;
+    const failed = new Set<string>();
+    for (const id of ids) {
+      if (!this.quarantined.has(id)) continue;
+      if (!blocked.has(id)) {
+        this.lostMembership.delete(id);
+        this.reserve(id);
+        if (this.resolveQuarantine(id)) {
+          this.repairFailures.delete(id);
+          continue;
+        }
+      }
+      const attempts = (this.repairFailures.get(id) ?? 0) + 1;
+      this.repairFailures.set(id, attempts);
+      if (attempts === 3) {
+        for (const path of blocked.get(id) ?? ["分片 " + id]) failed.add(path);
+      }
+    }
+    if (failed.size) {
+      p.reportRepairFailure?.([...failed]);
+      showSyncNotice("多次核对后仍有文件未能确认，已保留现有版本。请先备份，再查看失败日志。", 8000, {tone:"warning"});
+    }
+    this.saveBuckets();
+    return [...requests].some(path => (this.repairFailures.get(this.bucket(path)) ?? 0) < 3);
+  }
+
   private readonly revisionKey = "fns-hash-revisions-v2";
   private readonly schemaKey = "fns-hash-schema";
   private ensureSchemaVersion(): boolean {
@@ -65,6 +207,12 @@ export class FileHashManager {
     this.changed.clear();
     this.revisions.fill(-1);
     this.quarantined.clear();
+    this.lostMembership.clear();
+    this.repairPulls.clear();
+    this.repairFailures.clear();
+    this.pendingMirrors.clear();
+    this.storageFailures.clear();
+    this.storageChecks = 0;
     this.migratedLegacy = false;
     try {
       for (let i = 0; i < 64; i++) this.plugin.app.saveLocalStorage("fns-hash-part-v1-" + i, null);
@@ -82,19 +230,19 @@ export class FileHashManager {
   requiresVerification(path: string) {
     if (this.plugin?.syncState?.direction === "pull") return false;
     if (this.plugin?.smartSync?.interruptedPath?.(path)) return true;
-    return !!this.quarantined?.size && this.quarantined.has(this.bucket(path)) && !this.syncHashMap.has(path);
+    return this.awaitingRepair(path);
   }
   private reserve(id: number) {
+    if (this.pendingMirrors.delete(id)) this.changed.delete(id);
     if (this.changed.has(id)) return;
     this.changed.add(id);
     // -1 means the revision index itself was unreadable. Do not turn
     // unrelated buckets back into trusted legacy data on the first repair.
     this.revisions[id] = this.revisions[id] < 0 ? Date.now() : this.revisions[id] + 1;
-    try { this.plugin.app.saveLocalStorage(this.revisionKey, JSON.stringify(this.revisions)); }
+    try { this.plugin.app.saveLocalStorage(this.revisionKey, JSON.stringify(this.revisions)); this.storageResult("revision", true); }
     catch (error) {
       dump("Cannot mark pending hash partition", error);
-      if (!this.warnedRevision) showSyncNotice("无法保存哈希恢复标记，请检查存储空间", 5000, {tone:"error"});
-      this.warnedRevision = true;
+      this.storageResult("revision", false);
     }
   }
   // FNV-1a over the header and the exact serialized rows (accidental damage).
@@ -138,7 +286,7 @@ export class FileHashManager {
    * 当分片内所有已知路径都有同步基准后，清除残留隔离标记。
    */
   private resolveQuarantine(id: number): boolean {
-    if (!this.quarantined?.has(id) || !this.buckets) return false;
+    if (!this.quarantined?.has(id) || this.lostMembership?.has(id) || !this.buckets) return false;
     const paths = this.buckets[id];
     if (!paths) return false;
     for (const path of paths) {
@@ -185,7 +333,7 @@ export class FileHashManager {
         this.syncHashMap.clear();
         this.hashMap.clear();
         invalidIndex = true;
-        showSyncNotice("哈希镜像暂时不可读，本次不沿用旧基准。请检查目录权限并全量核对。", 5000, {tone:"error"});
+        dump("Hash mirrors unavailable, scheduling background verification");
         dump("Hash part listing failed", error);
       } finally { if (timer !== undefined) window.clearTimeout(timer); }
     }
@@ -199,15 +347,16 @@ export class FileHashManager {
         if (typeof value !== "string") return false;
         try {
           const expected = this.revisions[id];
-          let revision = 0, guarded = false;
+          let revision = 0, guarded = false, incomplete = false;
           let payload = value;
           if (value.startsWith("v2:")) {
-            const match = /^v2:([0-9a-f]+):(\d+):(\d+):([01]):/.exec(value);
+            const match = /^v2:([0-9a-f]+):(\d+):(\d+):([012]):/.exec(value);
             if (!match || Number(match[2]) !== id ||
                 this.checksum(value.slice(4 + match[1].length)) !== match[1]) return false;
             revision = Number(match[3]);
             if (!Number.isSafeInteger(revision) || revision <= 0) return false;
-            guarded = match[4] === "1";
+            guarded = match[4] !== "0";
+            incomplete = match[4] === "2";
             payload = value.slice(match[0].length);
           }
           if (expected < 0 || revision < expected) return false;
@@ -219,6 +368,7 @@ export class FileHashManager {
           if (new Set(rows.map(row => row[0])).size !== rows.length) return false;
           this.revisions[id] = revision;
           if (guarded) this.quarantined.add(id);
+          if (incomplete) this.lostMembership.add(id);
           const set = (this.buckets ?? this.indexBuckets())[id];
           for (const path of set) { this.hashMap.delete(path); this.syncHashMap.delete(path); }
           set.clear();
@@ -239,6 +389,7 @@ export class FileHashManager {
           for (const path of set) { this.hashMap.delete(path); this.syncHashMap.delete(path); }
           set.clear();
           this.quarantined.add(id);
+          this.lostMembership.add(id);
           damaged.push(id);
           continue;
         }
@@ -246,7 +397,7 @@ export class FileHashManager {
       }
     }
     if (damaged.length) {
-      showSyncNotice("上次写入中断或记录损坏，已隔离 " + damaged.length + " 个分片，将重新核对相关文件", 5000, {tone:"error"});
+      dump("Hash partitions queued for silent repair", damaged);
       // Leave the originals untouched until the scan produces replacement
       // data. A transient read failure must not overwrite a healthy mirror.
     }
@@ -266,15 +417,18 @@ export class FileHashManager {
       this.partIds.add(id);
       const rows = JSON.stringify(Array.from(this.buckets[id], path =>
         [path, this.hashMap.get(path) ?? null, this.syncHashMap.get(path) ?? null]));
-      const payload = id + ":" + this.revisions[id] + ":" + Number(this.quarantined.has(id)) + ":" + rows;
+      const payload = id + ":" + this.revisions[id] + ":" + (this.lostMembership.has(id) ? 2 : Number(this.quarantined.has(id))) + ":" + rows;
       const data = "v2:" + this.checksum(payload) + ":" + payload;
       const key = "fns-hash-part-v1-" + id;
       try {
         this.plugin.app.saveLocalStorage(key, data);
         this.changed.delete(id);
+        this.pendingMirrors.delete(id);
+        this.storageResult(key, true);
       } catch (e) {
         try { this.plugin.app.saveLocalStorage(key, null); } catch { /* quota */ }
-        if (!this.isDirty) showSyncNotice("哈希缓存空间不足，已尝试写入文件镜像，请检查存储空间", 5000, {tone:"error"});
+        this.pendingMirrors.set(id, data);
+        this.storageResult(key, false);
         this.isDirty = true;
         dump("Hash cache write failed", e);
       }

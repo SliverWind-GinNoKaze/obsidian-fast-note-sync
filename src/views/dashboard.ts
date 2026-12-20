@@ -554,6 +554,7 @@ function renderPanel(el: HTMLElement, plugin: FastSync, close?: () => void) {
   const state = row("vault", plugin.app.vault.getName());
   const conflicts = actionRow("git-merge", $("ui.menu.conflicts"), open(() => new ConflictListModal(plugin.app, plugin).open()));
   const failures = actionRow("circle-alert", $("ui.tools.failed"), open(() => { void plugin.activateLogView(true); }));
+  const audit = row("scan-search", $("setting.sync.audit"));
   const integrityLine = summary.createEl("button", {
     cls: "fns-tool-row fns-tool-row-action",
     attr: { type: "button", "aria-label": $("ui.tools.integrity") },
@@ -660,6 +661,15 @@ function renderPanel(el: HTMLElement, plugin: FastSync, close?: () => void) {
     text(conflicts, String(plugin.syncState.conflictedPaths.size));
     text(failures, String(SyncLogManager.getInstance().getUnreadFailedCount()));
 
+    const showAudit = plugin.settings.advancedSyncSettings && plugin.settings.smartSync &&
+      plugin.settings.backgroundAudit && !plugin.settings.manualSyncEnabled;
+    audit.parentElement?.toggleClass("fns-hidden", !showAudit);
+    if (showAudit) {
+      const status = plugin.smartSync?.auditStatus();
+      text(audit, status?.running ? $("ui.tools.integrityChecking") :
+        status?.pending ? $("ui.tools.auditPending") :
+        status?.lastChecked ? new Date(status.lastChecked).toLocaleString() : "—");
+    }
     const integrity = plugin.healthManager?.getSnapshot();
     const integrityState = integrity?.state ?? "unavailable";
     const integrityLabel = integrityState === "healthy" ? $("ui.tools.integrityHealthy")

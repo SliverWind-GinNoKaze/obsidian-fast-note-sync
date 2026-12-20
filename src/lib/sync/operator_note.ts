@@ -22,6 +22,7 @@ function notePriority(plugin: FastSync, path: string) {
  * 笔记修改事件处理
  */
 export const noteModify = async function (file: TAbstractFile, plugin: FastSync, eventEnter: boolean = false) {
+  if (plugin.smartSync?.holdRepair?.(normalizePath(file.path))) return;
   if (plugin.settings.syncEnabled == false || plugin.settings.readonlySyncEnabled) return;
   if (!(file instanceof TFile)) return;
   const normalizedPath = normalizePath(file.path);
@@ -136,6 +137,7 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
  * 笔记删除事件处理
  */
 export const noteDelete = async function (file: TAbstractFile, plugin: FastSync, eventEnter: boolean = false) {
+  if (plugin.smartSync?.holdRepair?.(normalizePath(file.path))) return;
   if (plugin.settings.syncEnabled == false || plugin.settings.readonlySyncEnabled) return;
   if (!(file instanceof TFile)) return;
   const normalizedPath = normalizePath(file.path);
@@ -180,6 +182,7 @@ export const noteDelete = async function (file: TAbstractFile, plugin: FastSync,
  * Send note delete message by path string (for scenarios where TFile object is unavailable, e.g., old path after rename)
  */
 export const noteDeleteByPath = async function (filePath: string, plugin: FastSync) {
+  if (plugin.smartSync?.holdRepair?.(normalizePath(filePath))) return;
   if (plugin.settings.syncEnabled == false || plugin.settings.readonlySyncEnabled) return;
   const normalizedPath = normalizePath(filePath);
   if (!normalizedPath.toLowerCase().endsWith(".md")) return;
@@ -214,6 +217,7 @@ export const noteDeleteByPath = async function (filePath: string, plugin: FastSy
  * 笔记重命名事件处理
  */
 export const noteRename = async function (file: TAbstractFile, oldfile: string, plugin: FastSync, eventEnter: boolean = false) {
+  if (plugin.smartSync?.holdRepair?.(normalizePath(file.path)) || plugin.smartSync?.holdRepair?.(normalizePath(oldfile))) return;
   if (plugin.settings.syncEnabled == false || plugin.settings.readonlySyncEnabled) return;
   if (!(file instanceof TFile)) return;
   const normalizedNewPath = normalizePath(file.path);
@@ -279,6 +283,16 @@ export const noteRename = async function (file: TAbstractFile, oldfile: string, 
 /**
  * 接收服务端笔记修改通知
  */
+function guardNote(plugin: FastSync, file: TFile) {
+  const context = plugin.syncState.activeSyncContext, socket = plugin.websocket?.ws;
+  const path = file.path, {mtime, size} = file.stat;
+  return () => {
+    if (plugin.unloaded || context !== plugin.syncState.activeSyncContext || socket !== plugin.websocket?.ws ||
+        file !== plugin.app.vault.getFileByPath(path) || file.stat.mtime !== mtime || file.stat.size !== size)
+      throw Error("核对期间笔记发生变化，已保留本地文件：" + path);
+  };
+}
+
 export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugin: FastSync) {
   if (plugin.settings.syncEnabled == false) return;
   const normalizedPath = normalizePath(data.path);
@@ -294,7 +308,11 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
       plugin.addIgnoredFile(normalizedPath);
       try {
         if (file) {
+          if (plugin.smartSync?.holdRepair?.(normalizedPath)) return;
+          // Compare the actual target when the inventory is partial, even
+          // after restart when there is no in-memory mtime for this note.
           // Fail-safe：写盘前检查本地是否有未推送的编辑，避免服务端推送盲覆盖用户刚做的改动
+          const checkTarget = guardNote(plugin, file);
           const verify = plugin.fileHashManager?.requiresVerification?.(normalizedPath);
           const hasPendingLocalEdit = plugin.pendingNoteModifies.has(normalizedPath) || verify;
           let hasDivergedSinceLastSync = false;
@@ -302,20 +320,21 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
 
           const getLocalHash = async (): Promise<string> => {
             if (computedLocalHash !== null) return computedLocalHash;
-            const cached = verify ? null : plugin.fileHashManager.getValidHash(normalizedPath, file.stat.mtime, file.stat.size);
+            const cached = verify || plugin.smartSync?.protectLocal?.() ? null : plugin.fileHashManager.getValidHash(normalizedPath, file.stat.mtime, file.stat.size);
             if (cached !== null) {
               computedLocalHash = cached;
               return cached;
             }
             const localContent = await plugin.app.vault.read(file);
             computedLocalHash = await hashContentAsync(localContent);
+            checkTarget();
             return computedLocalHash;
           };
 
           if (!hasPendingLocalEdit) {
             const knownSyncMtime = plugin.lastSyncMtime.get(normalizedPath);
             const localMtimeIsNewer = knownSyncMtime !== undefined && file.stat.mtime > knownSyncMtime;
-            if (localMtimeIsNewer || plugin.settings.offlineSyncStrategy === "manualMerge") {
+            if (plugin.smartSync?.protectLocal?.() || localMtimeIsNewer || plugin.settings.offlineSyncStrategy === "manualMerge") {
               const knownBaseHash = plugin.fileHashManager.getPathHash(normalizedPath);
               const localContentHash = await getLocalHash();
               hasDivergedSinceLastSync = localContentHash !== knownBaseHash;
@@ -385,6 +404,7 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
             return;
           }
 
+          checkTarget();
           await plugin.app.vault.modify(file, data.content, { ...(data.ctime > 0 && { ctime: data.ctime }), ...(data.mtime > 0 && { mtime: data.mtime }) });
         } else {
           await ensureParentFolder(plugin, normalizedPath);
@@ -428,7 +448,7 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
 export const receiveNoteUpload = async function (data: ReceivePathMessage, plugin: FastSync) {
   if (plugin.settings.syncEnabled == false) return;
   const normalizedPath = normalizePath(data.path);
-  if (plugin.settings.readonlySyncEnabled) {
+  if (plugin.settings.readonlySyncEnabled || plugin.smartSync?.holdRepair?.(normalizedPath)) {
     dump(`Read-only mode: Intercepted note upload request for ${normalizedPath}`);
     plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
     return;
@@ -547,7 +567,7 @@ export const receiveNoteUpload = async function (data: ReceivePathMessage, plugi
 export const receiveNoteSyncMtime = async function (data: ReceiveMtimeMessage & { context?: string }, plugin: FastSync) {
   if (plugin.settings.syncEnabled == false) return;
   const normalizedPath = normalizePath(data.path);
-  if (isPathExcluded(normalizedPath, plugin)) {
+  if (isPathExcluded(normalizedPath, plugin) || plugin.smartSync?.holdRepair?.(normalizedPath)) {
     plugin.concurrencyLimiter.releaseSlot(normalizedPath);
     plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
     return;
@@ -634,17 +654,20 @@ export const receiveNoteSyncDelete = async function (data: ReceiveMessage, plugi
     await plugin.lockManager.withLock(normalizedPath, async () => {
       const file = plugin.app.vault.getFileByPath(normalizedPath);
       if (file instanceof TFile) {
+        if (plugin.smartSync?.holdRepair?.(normalizedPath)) return;
         // Issue #306 / P1-11: 若本地存在冲突、未同步编辑，或 manualMerge 策略下本地已偏离同步基准，则保护本地文件不静默删除
         const isConflicted = plugin.syncState.conflictedPaths.has(normalizedPath);
         const hasPendingLocal = plugin.pendingNoteModifies.has(normalizedPath) ||
           plugin.fileHashManager?.requiresVerification?.(normalizedPath);
         let hasDivergedManualMerge = false;
-        if (!isConflicted && !hasPendingLocal && plugin.settings.offlineSyncStrategy === "manualMerge") {
+        if (!isConflicted && !hasPendingLocal && (plugin.smartSync?.protectLocal?.() || plugin.settings.offlineSyncStrategy === "manualMerge")) {
           const knownBaseHash = plugin.fileHashManager.getPathHash(normalizedPath);
-          let localHash = plugin.fileHashManager.getValidHash(normalizedPath, file.stat.mtime, file.stat.size);
+          let localHash = plugin.smartSync?.protectLocal?.() ? null : plugin.fileHashManager.getValidHash(normalizedPath, file.stat.mtime, file.stat.size);
           if (localHash === null) {
+            const checkTarget = guardNote(plugin, file);
             const localContent = await plugin.app.vault.read(file);
             localHash = await hashContentAsync(localContent);
+            checkTarget();
           }
           if (knownBaseHash === null || localHash !== knownBaseHash) {
             hasDivergedManualMerge = true;
@@ -727,6 +750,11 @@ export const receiveNoteSyncRename = async function (data: { path: string, oldPa
     return;
   }
 
+  if ((plugin.app.vault.getFileByPath(normalizedOldPath) && plugin.smartSync?.holdRepair?.(normalizedOldPath)) ||
+      (plugin.app.vault.getFileByPath(normalizedNewPath) && plugin.smartSync?.holdRepair?.(normalizedNewPath))) {
+    plugin.recordSyncCompleted("note", data.pageIndex, data.context ?? "");
+    return;
+  }
   if (normalizedOldPath === normalizedNewPath) {
     dump(`Receive note rename skipped (same path): ${normalizedNewPath}`);
     plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
@@ -750,14 +778,16 @@ export const receiveNoteSyncRename = async function (data: { path: string, oldPa
           const targetFile = plugin.app.vault.getFileByPath(normalizedNewPath);
           if (targetFile && targetFile !== file) {
             // manualMerge 模式下，若目标路径存在未同步的本地改动或冲突，则保护目标文件不静默覆盖
-            if (plugin.settings.offlineSyncStrategy === "manualMerge") {
+            if (plugin.smartSync?.protectLocal?.() || plugin.settings.offlineSyncStrategy === "manualMerge") {
               const targetHasPending = plugin.pendingNoteModifies.has(normalizedNewPath) || plugin.syncState.conflictedPaths.has(normalizedNewPath);
               let targetDiverged = false;
               if (!targetHasPending) {
                 const knownBaseHash = plugin.fileHashManager.getPathHash(normalizedNewPath);
-                let targetHash = plugin.fileHashManager.getValidHash(normalizedNewPath, targetFile.stat.mtime, targetFile.stat.size);
+                let targetHash = plugin.smartSync?.protectLocal?.() ? null : plugin.fileHashManager.getValidHash(normalizedNewPath, targetFile.stat.mtime, targetFile.stat.size);
                 if (targetHash === null) {
+                  const checkTarget = guardNote(plugin, targetFile);
                   targetHash = await hashContentAsync(await plugin.app.vault.read(targetFile));
+                  checkTarget();
                 }
                 if (knownBaseHash === null || targetHash !== knownBaseHash) {
                   targetDiverged = true;

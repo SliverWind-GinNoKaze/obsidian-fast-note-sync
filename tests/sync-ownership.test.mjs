@@ -325,3 +325,31 @@ for (const removed of [true,false]) {
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(sends,8);
 }
+
+// Indexed startup must not trust stale size/mtime when an incoming
+// operation can replace or delete the only local copy.
+{
+  const files=["note.md","delete.md","file.bin","safe.md"].map(path=>new TFile(path,path==="safe.md"?"a":"b"));
+  const p=setup(files);
+  p.smartSync={protectLocal:()=>true,retryTransfer:noop};
+  p.localStorageManager.setConflictedPaths=noop;
+  p.statusBarManager={updateConflictBadge:noop};
+  const writes=[];
+  modules["../utils/helpers"].vaultDelete=async(_,f)=>writes.push(f.path);
+  p.app.vault.modify=async f=>writes.push(f.path);
+  for (const f of files) p.fileHashManager.setFileHash(f.path,"hash-a",10,1);
+  await note.receiveNoteSyncModify({path:"note.md",content:"c",contentHash:"hash-c"},p);
+  await note.receiveNoteSyncDelete({path:"delete.md"},p);
+  await file.receiveFileSyncDelete({path:"file.bin"},p);
+  assert.deepEqual(writes,[]);
+  assert.ok(p.conflictedPaths.has("note.md") && p.conflictedPaths.has("delete.md"));
+  assert.equal(p.fileSyncTasks.failed,1);
+  p.smartSync.holdRepair=()=>true;
+  await note.receiveNoteSyncDelete({path:"safe.md"},p);
+  assert.equal(p.conflictedPaths.has("safe.md"),false);
+  assert.equal(p.noteSyncTasks.failed,0);
+  assert.deepEqual(writes,[]);
+  p.smartSync.holdRepair=()=>false;
+  await note.receiveNoteSyncDelete({path:"safe.md"},p);
+  assert.deepEqual(writes,["safe.md"]);
+}
