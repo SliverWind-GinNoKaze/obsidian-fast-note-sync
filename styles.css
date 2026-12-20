@@ -7637,11 +7637,23 @@ button.fns-tool-row-action:hover {
   background: var(--background-modifier-hover);
 }
 .modal.fns-setup .fns-setup-vaults {
-  max-height: 18vh;
-  overflow: auto;
+  flex: 0 0 auto;
+  flex-direction: column;
+  flex-wrap: nowrap;
+  max-height: min(34vh, 260px);
+  overflow-y: auto;
+  overflow-x: hidden;
+  gap: 6px;
+  padding: 2px;
 }
 .modal.fns-setup .fns-setup-vaults button {
+  width: 100%;
+  text-align: start;
   background: var(--background-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow-wrap: normal;
 }
 .modal.fns-setup .fns-setup-vaults button[aria-pressed=true] {
   background: var(--interactive-accent);

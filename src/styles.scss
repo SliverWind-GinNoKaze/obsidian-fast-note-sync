@@ -7789,9 +7789,26 @@ button.fns-tool-row-action:hover {
     button:hover { background: var(--background-modifier-hover); }
   }
   .fns-setup-vaults {
-    max-height: 18vh;
-    overflow: auto;
-    button { background: var(--background-secondary); }
+    // 阻止在纵向 flex 容器中被压缩为 0，并给远端库列表足够可视高度
+    // Prevent collapsing to 0 inside the column flex container and give the vault list enough height
+    flex: 0 0 auto;
+    flex-direction: column;
+    flex-wrap: nowrap;
+    max-height: min(34vh, 260px);
+    overflow-y: auto;
+    overflow-x: hidden;
+    gap: 6px;
+    padding: 2px;
+
+    button {
+      width: 100%;
+      text-align: start;
+      background: var(--background-secondary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      overflow-wrap: normal;
+    }
     button[aria-pressed="true"] { background: var(--interactive-accent); color: var(--text-on-accent); }
   }
   pre { max-height: 25vh; overflow: auto; font-size: var(--font-ui-small); }
