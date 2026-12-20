@@ -15,6 +15,7 @@ interface HashCache {
     mtime: number;
     size: number;
     confirmedBy?: string;
+    legacyBaselineBy?: string;
 }
 
 /**
@@ -36,8 +37,9 @@ export class ConfigHashManager {
         const entry = this.hashMap.get(path);
         if (!entry || entry.hash !== hash) return;
         const peer = this.peerKey();
-        if (entry.confirmedBy === peer) return;
+        if (entry.confirmedBy === peer && !entry.legacyBaselineBy) return;
         entry.confirmedBy = peer;
+        delete entry.legacyBaselineBy;
         this.scheduleSave();
     }
 
@@ -46,10 +48,28 @@ export class ConfigHashManager {
         return entry?.hash === hash && entry.confirmedBy === this.peerKey();
     }
 
+    /**
+     * Whether the stored hash is an accepted sync baseline for the current peer:
+     * either explicitly peer-confirmed, or migrated from a persisted legacy 3.2.x
+     * synced baseline (loaded when lastConfigSyncTime > 0).
+     * Freshly scanned/rebuilt local hashes return false until confirmed.
+     */
+    hasConfirmedBaseline(path: string, hash: string): boolean {
+        const entry = this.hashMap.get(path);
+        if (!entry || entry.hash !== hash) return false;
+        const peer = this.peerKey();
+        return entry.confirmedBy === peer || entry.legacyBaselineBy === peer;
+    }
+
     private cacheHash(path: string, hash: string, mtime: number, size: number): void {
         const previous = this.hashMap.get(path);
-        const confirmedBy = previous?.hash === hash ? previous.confirmedBy : undefined;
-        this.hashMap.set(path, {hash, mtime, size, confirmedBy});
+        const sameHash = previous?.hash === hash;
+        const confirmedBy = sameHash ? previous.confirmedBy : undefined;
+        const legacyBaselineBy = sameHash ? previous.legacyBaselineBy : undefined;
+        const next: HashCache = { hash, mtime, size };
+        if (confirmedBy !== undefined) next.confirmedBy = confirmedBy;
+        if (legacyBaselineBy !== undefined) next.legacyBaselineBy = legacyBaselineBy;
+        this.hashMap.set(path, next);
     }
 
     private storageKey: string;
@@ -376,9 +396,24 @@ export class ConfigHashManager {
             const migratedMap = new Map<string, HashCache>();
             let needsSave = false;
 
+            const confirmationTracked = envelope.confirmationTracked === true;
+            const lastConfigSyncTime = Number(this.plugin.localStorageManager?.getMetadata?.("lastConfigSyncTime") ?? 0);
+            const migrateLegacyBaseline = !confirmationTracked && Number.isFinite(lastConfigSyncTime) && lastConfigSyncTime > 0;
+            const peer = migrateLegacyBaseline ? this.peerKey() : "";
+            const persistedPending = migrateLegacyBaseline
+                ? this.plugin.localStorageManager?.loadPending?.("pendingConfigModifies")
+                : undefined;
+            if (!confirmationTracked) {
+                needsSave = true;
+            }
+
             for (const [path, value] of Object.entries(envelope.entries as Record<string, unknown>)) {
                 if (typeof value === "string") {
-                    migratedMap.set(path, { hash: value, mtime: 0, size: 0 });
+                    const next: HashCache = { hash: value, mtime: 0, size: 0 };
+                    if (migrateLegacyBaseline && !this.plugin.pendingConfigModifies?.has(path) && !persistedPending?.has(path)) {
+                        next.legacyBaselineBy = peer;
+                    }
+                    migratedMap.set(path, next);
                     needsSave = true;
                 } else if (value !== null && typeof value === "object" && !Array.isArray(value)) {
                     const entry = value as Record<string, unknown>;
@@ -392,8 +427,16 @@ export class ConfigHashManager {
                         dump("ConfigHashManager: 哈希表条目格式非法", path);
                         return false;
                     }
-                    migratedMap.set(path, { hash: entry.hash, mtime: entry.mtime, size: entry.size,
-                        confirmedBy: typeof entry.confirmedBy === "string" ? entry.confirmedBy : undefined });
+                    const confirmedBy = typeof entry.confirmedBy === "string" ? entry.confirmedBy : undefined;
+                    let legacyBaselineBy = typeof entry.legacyBaselineBy === "string" ? entry.legacyBaselineBy : undefined;
+                    if (!confirmedBy && !legacyBaselineBy && migrateLegacyBaseline &&
+                        !this.plugin.pendingConfigModifies?.has(path) && !persistedPending?.has(path)) {
+                        legacyBaselineBy = peer;
+                    }
+                    const next: HashCache = { hash: entry.hash, mtime: entry.mtime, size: entry.size };
+                    if (confirmedBy !== undefined) next.confirmedBy = confirmedBy;
+                    if (legacyBaselineBy !== undefined) next.legacyBaselineBy = legacyBaselineBy;
+                    migratedMap.set(path, next);
                 } else {
                     dump("ConfigHashManager: 哈希表条目值类型非法", path);
                     return false;
@@ -419,7 +462,7 @@ export class ConfigHashManager {
         let data: string;
         try {
             const obj = Object.fromEntries(this.hashMap);
-            data = JSON.stringify({ schema: CONFIG_HASH_SCHEMA_VERSION, entries: obj });
+            data = JSON.stringify({ schema: CONFIG_HASH_SCHEMA_VERSION, confirmationTracked: true, entries: obj });
         } catch (error) {
             dump("ConfigHashManager: 序列化哈希表失败", error);
             return;
