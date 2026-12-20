@@ -134,11 +134,29 @@ function interpolate(str: string, params: Record<string, unknown>): string {
 
 
 export function logActionLabel(action: string, developer: boolean): string {
+    const name = action.replace(/^ui\.log\.(?:action|technical)\./, "");
+    const locale = resolveLocale();
     if (developer) {
-        const original = resolveLocale()[`ui.log.technical.${action}`];
+        const original = locale[`ui.log.technical.${name}`];
         if (original) return original;
     }
-    return $(`ui.log.action.${action}` as keyof typeof en);
+    const page = /^(?:Note|File|Folder|Setting)(SyncPageAck|SyncPage|SyncBatchAck)$/.exec(name);
+    const key = `ui.log.action.${page?.[1] ?? name}` as keyof typeof en;
+    const title = locale[key] || en[key];
+    if (title && title !== key) return title;
+    const fallback = $("ui.log.action.Other");
+    return developer && /^[A-Za-z][A-Za-z0-9_]*$/.test(name) ? fallback + " · " + name : fallback;
+}
+
+// Resolve standalone wire keys only. Keep paths, free text and JSON payloads intact.
+export function logMessageLabel(text: string): string {
+    const key = text.trim();
+    if (!/^ui\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+$/.test(key)) return text;
+    if (key.startsWith("ui.log.action.") || key.startsWith("ui.log.technical.")) return logActionLabel(key, false);
+    const code = /^ui\.log\.error_code\.(\d+)$/.exec(key)?.[1];
+    const title = $(key as keyof typeof en, code ? { code } : undefined);
+    if (title && title !== key && !title.includes("${")) return title;
+    return code ? $("ui.log.error_code.unknown", { code }) : $("ui.log.action.MessageUnavailable");
 }
 
 export function $(

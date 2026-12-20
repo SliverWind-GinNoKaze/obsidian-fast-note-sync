@@ -4,7 +4,7 @@ const safeMoment = moment as unknown as (inp?: unknown) => { format(format: stri
 
 import FastSync from "../../main";
 import { dumpError } from "../utils/helpers";
-import { $ } from "../../i18n/lang";
+import { $, logMessageLabel } from "../../i18n/lang";
 
 
 // 常见错误码 -> i18n 人话文案键映射表（覆盖客户端已知的鉴权/冲突/上传会话等高频错误码，
@@ -215,6 +215,9 @@ export class SyncLogManager {
     }
 
     public addOrUpdateLog(log: Partial<SyncLog> & { id: string, action: string, type: LogType }, opts?: { skipPersist?: boolean; clientName?: string }) {
+        if (typeof log.message === "string" && log.message.trimStart().startsWith("ui.")) {
+            log = {...log, message: logMessageLabel(log.message)};
+        }
         if (log.type === "error" || failedHttp(log.message)) {
             log = {...log, status: "error"};
         }
@@ -474,7 +477,9 @@ export class SyncLogManager {
         // Keep failures as separate history even if a later retry of the same session succeeds.
         if (failed) {
             const reason = code !== undefined && (code <= 0 || code >= 300) ? formatErrorCodeMessage(code) : "";
-            this.addLog("receive", logAction, [reason, msgData.message].filter(Boolean).join(" · "),
+            const raw = msgData.message;
+            const message = typeof raw === "string" && raw.trimStart().startsWith("ui.") ? logMessageLabel(raw) : raw;
+            this.addLog("receive", logAction, [reason, message !== reason && message].filter(Boolean).join(" · "),
                 "error", logPath, logVault, {clientName});
             return;
         }

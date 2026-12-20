@@ -8,7 +8,7 @@ import ts from "typescript";
 const noop = () => {};
 const stubs = {
   obsidian: { TFile: class {}, normalizePath: s => s, Platform: {} },
-  "../../i18n/lang": { $: key => key },
+  "../../i18n/lang": { $: key => key, logMessageLabel: text => text },
   "../helpers_obsidian_bypass": { dump: noop, dumpError: noop },
   "./operator_file": { failStalledFileDownloadSessions: noop, resetFileDownloadSessions: noop },
   "./websocket_client": { WebSocketClient: class { registerBinaryHandler() {} } },

@@ -9,7 +9,7 @@ import * as WSAction from "./websocket_action";
 import { WebSocketClient } from "./websocket_client";
 import { CLIENT_TYPE } from "../utils/types";
 import type FastSync from "../../main";
-import { $ } from "../../i18n/lang";
+import { $, logMessageLabel } from "../../i18n/lang";
 
 
 // 冲突相关错误码
@@ -80,6 +80,7 @@ function normalizeNoticeValue(value: unknown): string {
   }
 
   const text = safeStringify(value).trim();
+  if (text.startsWith("ui.")) return logMessageLabel(text);
   return text === "undefined" ? "" : text;
 }
 
