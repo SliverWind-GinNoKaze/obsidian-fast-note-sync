@@ -11,6 +11,17 @@ const DIRTY_FOLDER_MTIME = Number.MAX_SAFE_INTEGER;
 // Remote folders are already known to the server; never echo them back as local changes.
 const RECEIVED_FOLDER_MTIME = 1;
 
+// Pending live folder renames (newPath -> oldPath) so FolderRenameAck can clear both paths.
+const pendingFolderRenames = new WeakMap<FastSync, Map<string, string>>();
+function getPendingFolderRenames(plugin: FastSync): Map<string, string> {
+    let map = pendingFolderRenames.get(plugin);
+    if (!map) {
+        map = new Map<string, string>();
+        pendingFolderRenames.set(plugin, map);
+    }
+    return map;
+}
+
 function isNotFoundError(error: unknown): boolean {
     if (!error) return false;
     if (typeof error === "object" && "code" in error) {
@@ -160,10 +171,15 @@ export const folderRename = async function (folder: TFolder, oldPath: string, pl
                 oldPath: normalizedOldPath,
                 oldPathHash: hashContent(normalizedOldPath),
             };
-            void plugin.websocket.SendMessage("FolderRename", data, undefined, () => {
+            const pendingMap = getPendingFolderRenames(plugin);
+            pendingMap.set(normalizedNewPath, normalizedOldPath);
+            const sent = await plugin.websocket.SendMessage("FolderRename", data, undefined, () => {
                 plugin.folderSnapshotManager.removeFolder(normalizedOldPath);
                 plugin.folderSnapshotManager.setFolderMtime(normalizedNewPath, dirtyMarker);
             });
+            if (sent === false && pendingMap.get(normalizedNewPath) === normalizedOldPath) {
+                pendingMap.delete(normalizedNewPath);
+            }
             dump(`Folder rename send`, data.path, data.pathHash);
         } finally {
             plugin.removeIgnoredFile(normalizedNewPath);
@@ -203,6 +219,7 @@ export const receiveFolderSyncModify = async function (data: { path: string, mti
                     }
                 }
                 plugin.folderSnapshotManager.setFolderMtime(normalizedPath, RECEIVED_FOLDER_MTIME);
+                plugin.smartSync?.ackStructural?.(normalizedPath);
             } finally {
                 window.setTimeout(() => {
                     plugin.removeIgnoredFile(normalizedPath);
@@ -264,6 +281,7 @@ export const receiveFolderSyncDelete = async function (data: { path: string, las
                         }
                     }
                     plugin.folderSnapshotManager.removeFolder(normalizedPath);
+                    plugin.smartSync?.ackStructural?.(normalizedPath);
                 } finally {
                     window.setTimeout(() => {
                         plugin.removeIgnoredFile(normalizedPath);
@@ -273,6 +291,7 @@ export const receiveFolderSyncDelete = async function (data: { path: string, las
             } else {
                 // 目录已不存在，视为幂等成功并清理快照
                 plugin.folderSnapshotManager.removeFolder(normalizedPath);
+                plugin.smartSync?.ackStructural?.(normalizedPath);
             }
         }, { maxRetries: 10, retryInterval: 200 });
     } catch (e) {
@@ -336,6 +355,7 @@ export const receiveFolderSyncRename = async function (data: FolderSyncRenameMes
                     await plugin.app.vault.rename(folder, normalizedNewPath);
                     plugin.folderSnapshotManager.removeFolder(normalizedOldPath);
                     plugin.folderSnapshotManager.setFolderMtime(normalizedNewPath, RECEIVED_FOLDER_MTIME);
+                    plugin.smartSync?.ackStructural?.(normalizedOldPath, normalizedNewPath);
                 } finally {
                     window.setTimeout(() => {
                         plugin.removeIgnoredFile(normalizedNewPath);
@@ -362,6 +382,7 @@ export const receiveFolderSyncRename = async function (data: FolderSyncRenameMes
                     }
                     plugin.folderSnapshotManager.removeFolder(normalizedOldPath);
                     plugin.folderSnapshotManager.setFolderMtime(normalizedNewPath, RECEIVED_FOLDER_MTIME);
+                    plugin.smartSync?.ackStructural?.(normalizedOldPath, normalizedNewPath);
                 } finally {
                     window.setTimeout(() => {
                         plugin.removeIgnoredFile(normalizedNewPath);
@@ -381,9 +402,40 @@ export const receiveFolderSyncRename = async function (data: FolderSyncRenameMes
 };
 
 // Folder ACKs confirm a single operation, never a complete inventory.
-export const receiveFolderModifyAck = function () { return; };
-export const receiveFolderRenameAck = receiveFolderModifyAck;
-export const receiveFolderDeleteAck = receiveFolderModifyAck;
+export const receiveFolderModifyAck = function (data?: { lastTime?: number; path?: string }, plugin?: FastSync) {
+    const normalizedPath = data?.path ? normalizePath(data.path) : "";
+    if (normalizedPath && (!plugin?.app?.vault?.getAbstractFileByPath || plugin.app.vault.getAbstractFileByPath(normalizedPath))) {
+        plugin?.smartSync?.ackStructural?.(normalizedPath);
+    }
+};
+export const receiveFolderRenameAck = function (data?: { lastTime?: number; path?: string }, plugin?: FastSync) {
+    if (!plugin) return;
+    const normalizedPath = data?.path ? normalizePath(data.path) : "";
+    const pendingMap = pendingFolderRenames.get(plugin);
+    let newPath = normalizedPath;
+    let oldPath: string | undefined;
+    if (normalizedPath && pendingMap?.has(normalizedPath)) {
+        oldPath = pendingMap.get(normalizedPath);
+        pendingMap.delete(normalizedPath);
+    } else if (!normalizedPath && pendingMap?.size) {
+        const firstKey = Array.from(pendingMap.keys())[0];
+        if (firstKey !== undefined) {
+            newPath = firstKey;
+            oldPath = pendingMap.get(firstKey);
+            pendingMap.delete(firstKey);
+        }
+    }
+    if (newPath) {
+        const exists = !plugin.app?.vault?.getAbstractFileByPath || !!plugin.app.vault.getAbstractFileByPath(newPath);
+        plugin.smartSync?.ackStructural?.(oldPath, exists ? newPath : undefined);
+    }
+};
+export const receiveFolderDeleteAck = function (data?: { lastTime?: number; path?: string }, plugin?: FastSync) {
+    const normalizedPath = data?.path ? normalizePath(data.path) : "";
+    if (normalizedPath && !plugin?.app?.vault?.getAbstractFileByPath?.(normalizedPath)) {
+        plugin?.smartSync?.ackStructural?.(normalizedPath);
+    }
+};
 
 /**
  * 接收文件夹同步结束通知

@@ -605,6 +605,7 @@ export const receiveNoteSyncMtime = async function (data: ReceiveMtimeMessage & 
             }
           }
           plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
+          plugin.smartSync?.ackStructural?.(normalizedPath);
         } finally {
           window.setTimeout(() => {
             plugin.removeIgnoredFile(normalizedPath);
@@ -696,6 +697,7 @@ export const receiveNoteSyncDelete = async function (data: ReceiveMessage, plugi
           plugin.pendingNoteModifies.delete(normalizedPath);
           plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
           plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
+          plugin.smartSync?.ackStructural?.(normalizedPath);
         } finally {
           // 延时 500ms 清理拦截集合，确保本地事件已被处理
           window.setTimeout(() => {
@@ -709,6 +711,7 @@ export const receiveNoteSyncDelete = async function (data: ReceiveMessage, plugi
         plugin.pendingNoteModifies.delete(normalizedPath);
         plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
         plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
+        plugin.smartSync?.ackStructural?.(normalizedPath);
       }
     }, { maxRetries: 5, retryInterval: 100 });
   } catch (e) {
@@ -833,6 +836,7 @@ export const receiveNoteSyncRename = async function (data: { path: string, oldPa
             data.mtime || (renamedFile instanceof TFile ? renamedFile.stat.mtime : 0),
             renamedFile instanceof TFile ? renamedFile.stat.size : 0
           );
+          plugin.smartSync?.ackStructural?.(normalizedOldPath, normalizedNewPath);
 
         } finally {
           window.setTimeout(() => {
@@ -851,6 +855,7 @@ export const receiveNoteSyncRename = async function (data: { path: string, oldPa
             dump(`Target file already exists and matches hash, skipping rename: ${normalizedNewPath}`);
             plugin.fileHashManager.removeFileHash(normalizedOldPath);
             plugin.fileHashManager.setFileHash(normalizedNewPath, data.contentHash, targetFile.stat.mtime, targetFile.stat.size);
+            plugin.smartSync?.ackStructural?.(normalizedOldPath, normalizedNewPath);
             return;
           }
         }
@@ -907,6 +912,7 @@ export const receiveNoteModifyAck = function (data: { lastTime?: number; path?: 
         plugin.fileHashManager.setFileHash(normalizedPath, contentHash, file?.stat.mtime || 0, file?.stat.size || 0);
         plugin.pendingNoteModifies.delete(normalizedPath);
         plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
+        plugin.smartSync?.ackStructural?.(normalizedPath);
         // 实时编辑在同毫秒且同字节长度下可能绕过 (mtime, size) 快照比对且被文件系统合并 modify 事件：
         // 仅对非批量同步的近期中小笔记做轻量异步内容校验，若盘面内容已变则补推最新版本
         if (!wasSyncPush && snapshot && file instanceof TFile && file.stat.size <= 256 * 1024 && Math.abs(Date.now() - snapshot.mtime) < 2000) {
@@ -972,6 +978,7 @@ export const receiveNoteRenameAck = function (data: { lastTime?: number; path?: 
     plugin.fileHashManager.removeFileHash(pending.oldPath);
     const file = plugin.app.vault.getFileByPath(normalizePath(pending.newPath));
     plugin.fileHashManager.setFileHash(pending.newPath, pending.contentHash, file?.stat.mtime || 0, file?.stat.size || 0);
+    plugin.smartSync?.ackStructural?.(pending.oldPath, file ? pending.newPath : undefined);
   }
   plugin.concurrencyLimiter.releaseSlot(normalizedPath || undefined, "note");
 };
@@ -982,6 +989,9 @@ export const receiveNoteDeleteAck = function (data: { lastTime?: number; path?: 
   if (normalizedPath && plugin.pendingNoteDeleteAcks.has(normalizedPath)) {
     plugin.fileHashManager.removeFileHash(normalizedPath);
     plugin.pendingNoteDeleteAcks.delete(normalizedPath);
+    if (!plugin.app.vault.getFileByPath?.(normalizedPath)) {
+      plugin.smartSync?.ackStructural?.(normalizedPath);
+    }
   }
   if (normalizedPath) {
     plugin.concurrencyLimiter.releaseSlot(normalizedPath);

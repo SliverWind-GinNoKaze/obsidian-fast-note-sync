@@ -1276,6 +1276,7 @@ export const receiveFileSyncDelete = async function (data: ReceivePathMessage, p
         await vaultDelete(plugin.app.vault, file);
         plugin.fileHashManager.removeFileHash(normalizedPath);
         plugin.lastSyncMtime.delete(normalizedPath);
+        plugin.smartSync?.ackStructural?.(normalizedPath);
       } finally {
         window.setTimeout(() => {
           plugin.removeIgnoredFile(normalizedPath);
@@ -1285,6 +1286,7 @@ export const receiveFileSyncDelete = async function (data: ReceivePathMessage, p
     } else {
       plugin.fileHashManager.removeFileHash(normalizedPath);
       plugin.lastSyncMtime.delete(normalizedPath);
+      plugin.smartSync?.ackStructural?.(normalizedPath);
     }
   }, { maxRetries: 5, retryInterval: 100 }).catch(e => {
     dumpError(`[FastSync] Failed to receiveFileSyncDelete: ${normalizedPath}`, e);
@@ -1344,6 +1346,7 @@ export const receiveFileSyncMtime = async function (data: ReceiveMtimeMessage, p
             plugin.fileHashManager.setFileHash(normalizedPath, existingHash, data.mtime, file.stat.size);
           }
         }
+        plugin.smartSync?.ackStructural?.(normalizedPath);
       } finally {
         window.setTimeout(() => {
           plugin.removeIgnoredFile(normalizedPath);
@@ -1818,6 +1821,7 @@ export const receiveFileSyncRename = async function (data: { oldPath: string; pa
         plugin.fileHashManager.removeFileHash(normalizedOldPath);
         const renamedFile = plugin.app.vault.getFileByPath(normalizedNewPath);
         plugin.fileHashManager.setFileHash(normalizedNewPath, data.contentHash || "", renamedFile instanceof TFile ? renamedFile.stat.mtime : 0, renamedFile instanceof TFile ? renamedFile.stat.size : 0);
+        plugin.smartSync?.ackStructural?.(normalizedOldPath, normalizedNewPath);
 
       } finally {
         window.setTimeout(() => {
@@ -1841,6 +1845,7 @@ export const receiveFileSyncRename = async function (data: { oldPath: string; pa
             dump(`Target attachment already exists and matches hash, skipping rename: ${normalizedNewPath}`);
             plugin.fileHashManager.removeFileHash(normalizedOldPath);
             plugin.fileHashManager.setFileHash(normalizedNewPath, data.contentHash, targetFile.stat.mtime, targetFile.stat.size);
+            plugin.smartSync?.ackStructural?.(normalizedOldPath, normalizedNewPath);
             return;
           }
         }
@@ -2072,6 +2077,7 @@ export const receiveFileRenameAck = function (data: { lastTime?: number; path?: 
     const file = plugin.app.vault.getFileByPath(normalizePath(pending.newPath));
     plugin.fileHashManager.setFileHash(pending.newPath, pending.contentHash, file?.stat.mtime || 0, file?.stat.size || 0);
     plugin.fileHashManager.removeFileHash(pending.oldPath);
+    plugin.smartSync?.ackStructural?.(pending.oldPath, file ? pending.newPath : undefined);
   }
   plugin.concurrencyLimiter.releaseSlot(normalizedPath || undefined, "file");
 };
@@ -2113,6 +2119,7 @@ export const receiveFileUploadAck = function (data: { lastTime?: number; path?: 
         const changed = snapshot.dirty || snapshot.mtime !== file?.stat.mtime || (statSize > 0 && snapshot.size !== statSize);
         plugin.fileHashManager.setFileHash(normalizedPath, snapshot.hash, changed ? -1 : snapshot.mtime, snapshot.size);
         if (changed && file instanceof TFile) void fileModify(file, plugin, false);
+        else if (!changed) plugin.smartSync?.ackStructural?.(normalizedPath);
       }
       plugin.pendingUploadHashes.delete(normalizedPath);
       plugin.localStorageManager.savePending('pendingUploadHashes', plugin.pendingUploadHashes);
@@ -2141,6 +2148,9 @@ export const receiveFileDeleteAck = function (data: { lastTime?: number; path?: 
   if (normalizedPath && plugin.pendingFileDeleteAcks.has(normalizedPath)) {
     plugin.fileHashManager.removeFileHash(normalizedPath);
     plugin.pendingFileDeleteAcks.delete(normalizedPath);
+    if (!plugin.app.vault.getFileByPath?.(normalizedPath)) {
+      plugin.smartSync?.ackStructural?.(normalizedPath);
+    }
   }
   if (normalizedPath) {
     plugin.concurrencyLimiter.releaseSlot(normalizedPath);
