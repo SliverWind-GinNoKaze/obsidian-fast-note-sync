@@ -538,3 +538,127 @@ for (const concurrency of [2, 20]) {
     plugin.progressTracker.dispose();
   });
 }
+
+async function simulateMobileScan(warm, latency = 0) {
+  const notes = Array.from({length:5000}, (_, i) => new TFile("doc" + i + ".md", "ok", 10));
+  const paths = Array.from({length:200}, (_, i) => ".obsidian/doc" + i + ".json");
+  const p = makePlugin(notes, {configSyncEnabled:true});
+  p.syncUpChunkNum = 1000;
+  p.fileHashManager.getAllPaths = () => notes.map(f => f.path);
+  p.fileHashManager.getValidHash = p.fileHashManager.getPathHash = () => "ok";
+  let lookups = 0, stat = 0, peak = 0, active = 0, reads = 0, ready = 0;
+  p.localStorageManager.getMetadata = () => { lookups++; return 50; };
+  if (warm) for (const path of paths) p.configHashManager.setFileHash(path, "ok", 10, 2);
+  const wait = () => new Promise(resolve => latency ? setTimeout(resolve, latency) : setImmediate(resolve));
+  const states = new Set();
+  p.configManager.updateFileState = path => states.add(path);
+  p.configManager.markInventoryReady = () => ready++;
+  Object.assign(p.app.vault.adapter, {
+    exists: async dir => dir === ".obsidian",
+    list: async dir => ({files:dir === ".obsidian" ? paths : [], folders:[]}),
+    stat: async () => {
+      stat++;
+      peak = Math.max(peak, ++active);
+      await wait();
+      active--;
+      return {type:"file", size:2, mtime:10, ctime:1};
+    },
+    readBinary: async () => { reads++; await wait(); return new Uint8Array([51,55]).buffer; }
+  });
+  const platform = moduleStubs.obsidian.Platform;
+  const old = platform.isMobile;
+  platform.isMobile = true;
+  logEntries.length = 0;
+  const start = Date.now();
+  try {
+    await op.handleSync(p, true);
+    const elapsed = Date.now() - start;
+    const reported = p.sent.filter(m => m.action === "SettingSync").flatMap(m => Array.from(m.data.settings || []));
+    const stages = logEntries.map(l => l.entry).filter(e => e?.message?.includes("配置") && e.status === "pending");
+    const mid = stages.find(e => e.message.includes("100/200"));
+    return { elapsed, lookups, stat, reads, peak, ready, states:states.size, reported:reported.length,
+      failed:p.configSyncTasks.failed, progress:mid?.progress, message:mid?.message };
+  } finally {
+    platform.isMobile = old;
+    p.progressTracker.dispose();
+  }
+}
+
+test("mobile inventory bounds storage reads and shows stage and overall progress independently", async () => {
+  for (const warm of [true,false]) {
+    const result = await simulateMobileScan(warm);
+    assert.ok(result.lookups < 12);
+    assert.equal(result.stat, 200);
+    assert.equal(result.peak, 2);
+    assert.equal(result.reads, warm ? 0 : 200);
+    assert.equal(result.reported, warm ? 0 : 200);
+    assert.equal(result.failed, 0);
+    assert.equal(result.ready, 1);
+    assert.equal(result.states, 200);
+    assert.match(result.message, /本阶段 50%/);
+    assert.ok(result.progress > 35 && result.progress < 49);
+  }
+});
+
+test("automatic disconnect never queues a manual quick sync, explicit offline clicks still reconnect", async () => {
+  const p = makePlugin([]);
+  let requests = 0;
+  p.websocket.triggerReconnect = () => requests++;
+  p.websocket.isAuth = false;
+  p.websocket.isConnected = () => false;
+  await op.handleSync(p, true, "auto", undefined, false, false);
+  assert.equal(p.pendingSyncType, null);
+  assert.equal(requests, 0);
+  await op.handleSync(p, true);
+  assert.equal(p.pendingSyncType, "quick");
+  assert.equal(requests, 1);
+  p.progressTracker.dispose();
+});
+
+test("a superseded probe cannot report a stale error or publish an incomplete inventory", async () => {
+  const p = makePlugin([], {configSyncEnabled:true});
+  let count = 0;
+  p.configManager.markInventoryReady = () => count++;
+  Object.assign(p.app.vault.adapter, {
+    exists: async dir => dir === ".obsidian",
+    list: async () => ({files:[".obsidian/a.json",".obsidian/b.json"],folders:[]}),
+    stat: async () => { p.activeSyncContext = "new"; return null; }
+  });
+  logEntries.length = 0;
+  await op.handleSync(p, true);
+  assert.equal(p.activeSyncContext,"new");
+  assert.equal(count,0);
+  assert.equal(p.configSyncTasks.failed,0);
+  assert.equal(p.sent.some(m => m.action === "SettingSync"),false);
+  assert.equal(logEntries.some(l => l.action === "ScanRetry"),false);
+  p.progressTracker.dispose();
+});
+
+test("config metadata excludes a known oversize file but validates Android zero sizes from bytes", async () => {
+  const p = makePlugin([], {configSyncEnabled:true,binarySyncLimitEnabled:true,attachmentSyncLimit:1});
+  const paths = [".obsidian/huge.json",".obsidian/zero.json"];
+  const reads = [];
+  Object.assign(p.app.vault.adapter, {
+    exists: async dir => dir === ".obsidian",
+    list: async () => ({files:paths,folders:[]}),
+    stat: async path => ({type:"file",size:path === paths[0] ? 2097152 : 0,mtime:1,ctime:1}),
+    readBinary: async path => { reads.push(path); return new Uint8Array([123,125]).buffer; }
+  });
+  await op.handleSync(p, true);
+  const entries = p.sent.find(m => m.action === "SettingSync").data.settings;
+  assert.deepEqual(reads,[paths[1]]);
+  assert.equal(entries.length,1);
+  assert.equal(entries[0].path,paths[1]);
+  assert.equal(entries[0].size,2);
+  p.progressTracker.dispose();
+});
+
+test("one search unit can show partial progress for a large config inventory", () => {
+  const tracker = new SyncProgressTracker();
+  tracker.reset(["note","setting"]);
+  tracker.beginSearch([{id:"vault",total:1},{id:"config",total:1}]);
+  tracker.recordSearchProgress("vault",1);
+  tracker.recordSearchProgress("config",0.5);
+  assert.equal(tracker.getSearchPct(),75);
+  tracker.dispose();
+});

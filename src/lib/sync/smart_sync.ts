@@ -460,6 +460,14 @@ export class SmartSync {
           this.configRetries.delete(path);
         }
       }
+      // Only a successful complete inventory covers an overdue local audit.
+      // Changes arriving mid-scan, failures and sequence gaps stay actionable.
+      if (round.completeScope && !round.indexed && this.plugin.settings.syncEnabled &&
+          !this.interrupted.size && !this.paths.size && !this.retries.size) {
+        this.lastAudit = Date.now();
+        this.auditOffset = 0;
+        this.auditPhase = "files";
+      }
       if (round.completeScope && round.head) {
         this.applied = round.head;
         if (this.observed?.epoch === round.head.epoch && this.observed.seq === round.head.seq) {

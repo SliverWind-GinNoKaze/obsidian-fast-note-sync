@@ -384,6 +384,7 @@ export default {
   "setting.debug.reset_all_success": "All settings have been reset to default",
 
   // --- ui.status ---
+  "ui.log.overall_progress": "Overall",
   "ui.status.stage_quick_search": "Quick scanning",
   "ui.status.stage_full_search": "Full scanning",
   "ui.status.stage_syncing": "Syncing",

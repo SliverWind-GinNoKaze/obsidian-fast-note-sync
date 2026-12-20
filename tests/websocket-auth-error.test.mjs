@@ -4,6 +4,7 @@ import path from "node:path";
 import vm from "node:vm";
 import ts from "typescript";
 
+const receivedLogs = [];
 const root = path.resolve(import.meta.dirname, "..");
 const sourcePath = path.join(root, "src", "lib", "sync", "websocket_manager.ts");
 const source = fs.readFileSync(sourcePath, "utf8");
@@ -64,9 +65,10 @@ const requireStub = (id) => {
         settleAllBatchSendSessionsOnClose: () => undefined,
       };
     case "./sync_log_manager":
-      return { SyncLogManager: { getInstance: () => ({ logReceivedMessage: () => undefined, logSentMessage: () => undefined }) } };
+      return { SyncLogManager: { getInstance: () => ({ logReceivedMessage: (...args) => receivedLogs.push(args), logSentMessage: () => undefined }) } };
     case "./websocket_action":
       return {
+        ClientReceiveAuth: "Authorization",
         NoteReceiveModify: "NoteModify",
         NoteReceiveDelete: "NoteDelete",
         NoteReceiveRename: "NoteRename",
@@ -165,6 +167,32 @@ state.activeSyncContext = "new";
 state.direction = "pull";
 state.activeSyncContext = "superseding";
 assert.equal(state.direction, undefined);
+
+// Discard stale or cross-vault errors before touching the failure log.
+receivedLogs.length = 0;
+manager.handleStructuredMessage("NoteSync", {code:500,context:"old"});
+manager.handleStructuredMessage("NoteSync", {code:500,context:"superseding",vault:"other"});
+assert.equal(receivedLogs.length,0);
+manager.handleStructuredMessage("NoteSyncModify", {code:200,context:"superseding",vault:"preview"});
+assert.equal(receivedLogs.length,1);
+manager.handleStructuredMessage("Authorization", {code:308});
+assert.equal(receivedLogs.at(-1)[1].code,308);
+
+// Repeated success frames on one socket must not reconnect the watchers.
+{
+  const ws = new module.exports.WebSocketManager({syncState: new stateModule.exports.SyncState(),
+    settings:{vault:"v"}, localStorageManager:{getMetadata:() => "",setMetadata:() => {}}});
+  let starts = 0;
+  ws.client.notifyStatusChange = () => {};
+  ws.sendClientInfo = () => {};
+  ws.StartHandle = () => starts++;
+  const auth = () => ws.handleStructuredMessage("Authorization",{code:200,data:{}});
+  auth(); auth();
+  assert.equal(starts,1);
+  ws.client.isAuth = false; // new socket
+  auth();
+  assert.equal(starts,2);
+}
 
 // A reconnect preserves the selected scan depth, even in manual mode.
 for (const [pending, manualSyncEnabled, expected] of [

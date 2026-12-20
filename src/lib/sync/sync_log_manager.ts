@@ -116,7 +116,7 @@ export class SyncLogManager {
     // 未读失败计数，供状态栏红点使用；打开日志视图切到"仅看失败"后清零
     // Unread failed count, used by the status bar red dot; cleared once the log view is opened
     // and switched to "failed only"
-    private unreadFailedCount = 0;
+    private readonly unreadFailures = new Set<string>();
     private failedCountListeners: Set<(count: number) => void> = new Set();
     // 状态栏点击"仅看失败"跳转到日志视图时，日志视图挂载后消费一次此标记切换筛选
     // Set right before revealing the log view from the status bar; consumed once on mount to
@@ -229,11 +229,12 @@ export class SyncLogManager {
 
             // 如果旧状态已经是成功或失败，则不允许被改回 pending
             let targetStatus = log.status || existingLog.status;
-            const statusChanged = existingLog.status !== targetStatus;
 
             if (existingLog.status !== 'pending' && targetStatus === 'pending') {
                 targetStatus = existingLog.status;
             }
+
+            const statusChanged = existingLog.status !== targetStatus;
 
             // 确保进度条只增不减，防止由于分片乱序完成导致的进度跳变
             let targetProgress = log.progress ?? existingLog.progress;
@@ -256,7 +257,8 @@ export class SyncLogManager {
             this.logs.set(log.id, updatedLog);
 
             if (statusChanged) {
-                this.onStatusTransition(existingLog.status, targetStatus);
+                this.onStatusTransition(log.id, existingLog.status, targetStatus);
+                if (targetStatus === "error" && !this.isUnlimitedLogs()) this.enforceFailedCap();
             }
 
             // 仅在状态从 pending 变为 success/error 时记录到文件，避免进度更新刷屏
@@ -281,7 +283,7 @@ export class SyncLogManager {
             this.logs.set(log.id, newLog);
             this.queueOrigin(newLog);
             if (newLog.status === 'error') {
-                this.onStatusTransition(undefined, 'error');
+                this.onStatusTransition(log.id, undefined, 'error');
             }
 
             if (!this.isUnlimitedLogs()) {
@@ -327,7 +329,7 @@ export class SyncLogManager {
             for (const [key, log] of this.logs) {
                 if (log.status === 'error') {
                     this.logs.delete(key);
-                    this.failedCount--;
+                    this.onStatusTransition(key, "error", "cancelled");
                     evicted = true;
                     break;
                 }
@@ -341,36 +343,43 @@ export class SyncLogManager {
      * Maintain the failedCount / unreadFailedCount counters used by the failed-item eviction cap
      * and the status bar red dot.
      */
-    private onStatusTransition(fromStatus: LogStatus | undefined, toStatus: LogStatus): void {
+    private onStatusTransition(id: string, fromStatus: LogStatus | undefined, toStatus: LogStatus): void {
         if (fromStatus === toStatus) return;
         if (toStatus === 'error') {
             this.failedCount++;
-            this.unreadFailedCount++;
+            this.unreadFailures.add(id);
             this.notifyFailedCountListeners();
         } else if (fromStatus === 'error') {
             this.failedCount--;
-            this.notifyFailedCountListeners();
+            if (this.unreadFailures.delete(id)) this.notifyFailedCountListeners();
         }
     }
 
+    private visibleFailure(id: string): boolean {
+        const log = this.logs.get(id);
+        return !!log && (!this.plugin || !log.vault || log.vault === this.plugin.settings.vault);
+    }
+
     public getUnreadFailedCount(): number {
-        return this.unreadFailedCount;
+        let count = 0;
+        for (const id of this.unreadFailures) if (this.visibleFailure(id)) count++;
+        return count;
     }
 
     public markFailedSeen(): void {
-        if (this.unreadFailedCount === 0) return;
-        this.unreadFailedCount = 0;
+        if (!this.unreadFailures.size) return;
+        for (const id of this.unreadFailures) if (this.visibleFailure(id)) this.unreadFailures.delete(id);
         this.notifyFailedCountListeners();
     }
 
     public subscribeUnreadFailedCount(listener: (count: number) => void): () => void {
         this.failedCountListeners.add(listener);
-        listener(this.unreadFailedCount);
+        listener(this.getUnreadFailedCount());
         return () => this.failedCountListeners.delete(listener);
     }
 
     private notifyFailedCountListeners(): void {
-        this.failedCountListeners.forEach(listener => listener(this.unreadFailedCount));
+        this.failedCountListeners.forEach(listener => listener(this.getUnreadFailedCount()));
     }
 
     /**
@@ -550,7 +559,7 @@ export class SyncLogManager {
     public async clearLogs() {
         this.logs.clear();
         this.failedCount = 0;
-        this.unreadFailedCount = 0;
+        this.unreadFailures.clear();
         this.notifyFailedCountListeners();
         this.notify();
 

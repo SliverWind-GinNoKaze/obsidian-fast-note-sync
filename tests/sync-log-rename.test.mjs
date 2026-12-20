@@ -122,6 +122,30 @@ assert.ok(manager.getLogs().some((log) => log.path === "folder/unrelated.md"));
 assert.equal(manager.replaceLogPath("folder/old:name.md", "folder/new-name.md"), 0);
 assert.equal(manager.replaceLogPath("folder/new-name.md", "folder/New-Name.md"), 1);
 assert.equal(manager.getLogs().find((log) => log.path === "folder/New-Name.md")?.path, "folder/New-Name.md");
+// Resolve only the matching unread row. A previously seen error or an
+// entry in another vault cannot remove a new warning from this vault.
+const fake = { settings:{vault:"a"}, getClientName:() => "test" };
+manager.init(fake);
+const update = (id, status, vault = "a") => manager.addOrUpdateLog({
+  id, status, vault, action:"ConfigScan", type:"info"
+});
+update("seen","error");
+manager.markFailedSeen();
+update("other","error","b");
+update("new","error");
+update("seen","success");
+assert.equal(manager.getUnreadFailedCount(),1);
+update("new","success");
+assert.equal(manager.getUnreadFailedCount(),0);
+manager.markFailedSeen();
+fake.settings.vault = "b";
+assert.equal(manager.getUnreadFailedCount(),1);
+manager.MAX_FAILED_LOGS = 2;
+update("one","error","b");
+update("two","error","b");
+assert.equal(manager.getUnreadFailedCount(),2);
+update("one","cancelled","b");
+assert.equal(manager.getUnreadFailedCount(),1);
 manager.dispose();
 
 console.log("sync-log-rename.test.mjs: all checks passed");

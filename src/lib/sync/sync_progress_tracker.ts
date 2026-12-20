@@ -241,7 +241,8 @@ export class SyncProgressTracker {
   recordSearchProgress(id: string, processed: number): void {
     const task = this.searchTasks.get(id);
     if (!task) return;
-    const next = Math.max(0, Math.min(task.total, Math.floor(processed)));
+    // A small vault may reserve only one unit for hundreds of config files.
+    const next = Math.max(0, Math.min(task.total, processed));
     if (next === task.done) return;
     task.done = Math.max(task.done, next);
     let total = 0;

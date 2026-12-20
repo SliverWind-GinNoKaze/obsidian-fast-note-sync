@@ -1283,7 +1283,7 @@ export const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
                                     </span>}
                                     <div className="fns-sync-log-header-right">
                                         {log.progress !== undefined && (log.status === 'pending' || (developer && log.status === 'success' && log.progress === 100)) && (
-                                            <span className="fns-sync-log-progress-percentage">{log.progress}%</span>
+                                            <span className="fns-sync-log-progress-percentage">{log.action.startsWith("VaultScanning") ? $("ui.log.overall_progress") + " " : ""}{log.progress}%</span>
                                         )}
                                         {(log.status === "error" || log.status === "cancelled") && (
                                             <span className={`fns-sync-log-status-tag status-${log.status}`}>

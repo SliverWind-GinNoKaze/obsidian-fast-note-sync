@@ -384,6 +384,7 @@ export default {
   "setting.debug.reset_all_success": "所有设置已重置为默认值",
 
   // --- ui.status ---
+  "ui.log.overall_progress": "总进度",
   "ui.status.stage_quick_search": "正在快速检索",
   "ui.status.stage_full_search": "正在全量检索",
   "ui.status.stage_syncing": "正在同步",

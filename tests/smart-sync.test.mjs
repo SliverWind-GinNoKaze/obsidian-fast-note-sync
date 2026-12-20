@@ -46,7 +46,7 @@ function harness(store = new Map()) {
     s.finish("cold", true);
   }
   return { s, plugin, events, calls, document, file, warm, store,
-    idle: async () => { clock += 310000; await s.idle(); } };
+    idle: async (ms = 310000) => { clock += ms; await s.idle(); } };
 }
 
 test("only dirty files enter a warm quick scan, including edits during the previous scan", () => {
@@ -482,4 +482,22 @@ test("303 rate limits defer retries with exponential backoff and promote them af
   assert.deepEqual(calls,[false]);
   assert.equal(s.recovering("throttle.md"),true);
   assert.equal(JSON.parse(store.get(key)).delayed.length,0);
+});
+
+test("successful startup inventory covers an overdue audit, failed inventory still repairs", async () => {
+  for (const ok of [true,false]) {
+    const {s,plugin,idle,calls} = harness();
+    plugin.isSyncing = true;
+    await idle();
+    s.begin("startup",true,true,false);
+    s.finish("startup",ok);
+    plugin.isSyncing = false;
+    plugin.fileHashManager.getValidHash = () => null;
+    await idle(30000);
+    assert.deepEqual(calls,ok ? [] : [false]);
+    if (ok) {
+      await idle();
+      assert.deepEqual(calls,[false]);
+    }
+  }
 });

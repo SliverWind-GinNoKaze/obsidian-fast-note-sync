@@ -17,7 +17,7 @@ export class ConfigManager {
     this.plugin = plugin;
     configAddPathExcluded(plugin.app.vault.configDir + "/plugins/hot-reload/", plugin);
     configAddPathExcluded(getPluginDir(plugin) + "/data.json", plugin);
-    void this.ensureInitialized();
+    // Reuse startup inventory. Early events still initialize on demand.
     void this.loadEnabledPlugins();
   }
 
@@ -40,6 +40,10 @@ export class ConfigManager {
         });
     }
     await this.initialization;
+  }
+
+  public markInventoryReady(): void {
+    this.initialized = true;
   }
 
   private async initializeFileStates(): Promise<void> {
@@ -133,7 +137,7 @@ export class ConfigManager {
     const canFlush = () => !this.plugin.isSyncing && this.plugin.settings.configSyncEnabled
       && !this.plugin.settings.manualSyncEnabled && !this.plugin.settings.readonlySyncEnabled
       && this.plugin.websocket?.isAuth && this.plugin.websocket.ws?.readyState === 1;
-    if (this.flushing || !canFlush()) return;
+    if (this.flushing || !this.pendingChanges.size || !canFlush()) return;
     this.flushing = true;
     try {
       await this.ensureInitialized();

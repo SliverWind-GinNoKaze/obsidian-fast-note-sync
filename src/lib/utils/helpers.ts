@@ -798,6 +798,8 @@ export interface FileSnapshot {
 }
 
 export interface ReadFileSnapshotOptions {
+  /** Metadata already read in the same scan step. */
+  stat?: { mtime: number; ctime: number; size: number };
   expectedHash?: string;
   includeContent?: boolean;
   cached?: { hash: string; mtime: number; size: number } | null;
@@ -814,7 +816,7 @@ export const readFileSnapshot = async function (
   path: string,
   options: ReadFileSnapshotOptions = {}
 ): Promise<FileSnapshot | null> {
-  const stat = await app.vault.adapter.stat(path)
+  const stat = options.stat ?? await app.vault.adapter.stat(path)
   if (!stat) return null
 
   const mtime = stat.mtime

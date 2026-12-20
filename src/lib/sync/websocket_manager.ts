@@ -434,6 +434,27 @@ export class WebSocketManager {
       }
       return;
     }
+    // Reject stale rounds before logging. Handshake replies are connection-scoped.
+    const incomingContext = typeof data.context === "string" ? data.context : "";
+    if (msgAction !== WSAction.ClientReceiveAuth && msgAction !== WSAction.ClientReceiveInfo) {
+      if (this.temporary && !this.plugin.syncState.activeSyncContext) return;
+      // A live broadcast must not overwrite the authoritative source or race the snapshot.
+      if (this.plugin.syncState.direction && !data.context && /^(Note|File|Folder|Setting)Sync(Modify|Delete|Rename|Update|Mtime|Clear)$/.test(msgAction)) return;
+
+      // 校验 Vault 归属（错误与成功分支均需先校验，防止跨库消息污染本库计数与状态）
+      if (typeof data === "object" && "vault" in data && data.vault != null && data.vault !== "" && data.vault !== this.plugin.settings.vault) {
+        dump("Service vault " + data.vault + " not match " + this.plugin.settings.vault);
+        return;
+      }
+
+      // 基于 Context 进行过滤（Issue #279 / PR #280 / P1-12）：
+      // 只要消息显式携带非空 context 且与当前 activeSyncContext（包括 null，即已取消/超时）不一致即丢弃；
+      // 放行无 context 的实时广播与实时编辑 ACK/NoteSyncMtime 回复
+      if (incomingContext !== "" && incomingContext !== this.plugin.syncState.activeSyncContext) {
+        dump(`[SyncContext] Discard message ${msgAction} due to mismatched context. Expected: ${this.plugin.syncState.activeSyncContext}, Got: ${incomingContext}`);
+        return;
+      }
+    }
     // 记录接收到的消息（先按当前排除规则过滤，避免服务器遗留数据刷屏）
     if (msgAction) {
       const messagePath = typeof data.data === "object" && data.data !== null
@@ -453,6 +474,9 @@ export class WebSocketManager {
         showSyncNotice(formatAuthorizationError(data), 6000, { tone: "error" });
         return;
       } else {
+        // A duplicate success on this socket must not schedule another
+        // startup inventory. A real reconnect clears isAuth on open.
+        if (this.client.isAuth) return;
         this.client.isAuth = true;
         const paths = (data.data?.["paths"] as string[]) || [];
         this.plugin.shareIndicatorManager?.updateSharedPaths(paths);
@@ -525,25 +549,6 @@ export class WebSocketManager {
           this.plugin.versionManager.updateFromClientInfo(data.data);
         }
       }
-      return;
-    }
-
-    if (this.temporary && !this.plugin.syncState.activeSyncContext) return;
-    // A live broadcast must not overwrite the authoritative source or race the snapshot.
-    if (this.plugin.syncState.direction && !data.context && /^(Note|File|Folder|Setting)Sync(Modify|Delete|Rename|Update|Mtime|Clear)$/.test(msgAction)) return;
-
-    // 校验 Vault 归属（错误与成功分支均需先校验，防止跨库消息污染本库计数与状态）
-    if (typeof data === "object" && "vault" in data && data.vault != null && data.vault !== "" && data.vault !== this.plugin.settings.vault) {
-      dump("Service vault " + data.vault + " not match " + this.plugin.settings.vault);
-      return;
-    }
-
-    // 基于 Context 进行过滤（Issue #279 / PR #280 / P1-12）：
-    // 只要消息显式携带非空 context 且与当前 activeSyncContext（包括 null，即已取消/超时）不一致即丢弃；
-    // 放行无 context 的实时广播与实时编辑 ACK/NoteSyncMtime 回复
-    const incomingContext = typeof data.context === "string" ? data.context : "";
-    if (incomingContext !== "" && incomingContext !== this.plugin.syncState.activeSyncContext) {
-      dump(`[SyncContext] Discard message ${msgAction} due to mismatched context. Expected: ${this.plugin.syncState.activeSyncContext}, Got: ${incomingContext}`);
       return;
     }
 
