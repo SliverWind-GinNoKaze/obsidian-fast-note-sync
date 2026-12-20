@@ -3,6 +3,8 @@ import { DebugLogManager } from "../lib/utils/debug_log_manager";
 import { $ } from "../i18n/lang";
 
 export class DebugLogModal extends Modal {
+    private unsubscribe: (() => void) | null = null;
+
     constructor(app: App) {
         super(app);
     }
@@ -31,6 +33,7 @@ export class DebugLogModal extends Modal {
         };
 
         refreshLogs();
+        this.unsubscribe = DebugLogManager.getInstance().subscribe(() => refreshLogs());
 
         new Setting(contentEl)
             .addButton(btn => btn
@@ -56,6 +59,10 @@ export class DebugLogModal extends Modal {
     }
 
     onClose() {
+        if (this.unsubscribe) {
+            this.unsubscribe();
+            this.unsubscribe = null;
+        }
         const { contentEl } = this;
         contentEl.empty();
     }

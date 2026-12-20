@@ -464,6 +464,17 @@ export class SmartSync {
     this.invalidateConfig();
   }
 
+  invalidateIfPolicyChanged() {
+    if (!this.scope) return;
+    if (this.scope !== this.scopeKey()) {
+      this.invalidate();
+      return;
+    }
+    const policy = this.policy();
+    if (this.baseline && this.baseline !== policy) this.invalidateVault();
+    if (this.configPolicy && this.configPolicy !== policy) this.invalidateConfig();
+  }
+
   private normalize(path: string) {
     if (!path) return "";
     return typeof normalizePath === "function" ? normalizePath(path) : path.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");

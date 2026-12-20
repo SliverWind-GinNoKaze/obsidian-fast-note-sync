@@ -1,22 +1,116 @@
-import { App, Modal, setIcon, TFile, Platform } from "obsidian";
+import { App, Component, MarkdownRenderer, Modal, Platform, setIcon, TFile } from "obsidian";
+import { EditorState, RangeSetBuilder, StateEffect, StateField } from "@codemirror/state";
+import { Decoration, type DecorationSet, drawSelection, EditorView, highlightActiveLine, highlightActiveLineGutter, lineNumbers } from "@codemirror/view";
 import type FastSync from "../main";
 import { $ } from "../i18n/lang";
 import { showSyncNotice } from "../lib/utils/helpers";
 import { resolveConflictWithContent } from "../lib/ui/conflict_resolution";
 
+type PreviewMode = "diff" | "rendered";
+
+interface ConflictHunk {
+  localLine: number;
+  remoteLine: number;
+  localDiffIdx: number;
+  remoteDiffIdx: number;
+}
+
+const MARKDOWN_EXTENSIONS = new Set(["md", "markdown", "mdx"]);
+
+function isMarkdownPath(path: string): boolean {
+  const dot = path.lastIndexOf(".");
+  if (dot < 0) return false;
+  return MARKDOWN_EXTENSIONS.has(path.slice(dot + 1).toLowerCase());
+}
+
+const setJumpLineEffect = StateEffect.define<number | null>();
+
+function createLineHighlightExtension(diffLines: Set<number>) {
+  const diffDeco = Decoration.line({ class: "fns-cm-diff-line" });
+  const jumpDeco = Decoration.line({ class: "fns-cm-jump-line" });
+
+  return StateField.define<DecorationSet>({
+    create(state) {
+      const builder = new RangeSetBuilder<Decoration>();
+      const sorted = [...diffLines].filter(n => n >= 1 && n <= state.doc.lines).sort((a, b) => a - b);
+      for (const lineNum of sorted) {
+        builder.add(state.doc.line(lineNum).from, state.doc.line(lineNum).from, diffDeco);
+      }
+      return builder.finish();
+    },
+    update(deco, tr) {
+      let jumpLine: number | null | undefined;
+      for (const effect of tr.effects) {
+        if (effect.is(setJumpLineEffect)) {
+          jumpLine = effect.value;
+        }
+      }
+      if (jumpLine === undefined && !tr.docChanged) return deco;
+      const builder = new RangeSetBuilder<Decoration>();
+      const lineSet = new Map<number, Decoration>();
+      for (const n of diffLines) {
+        if (n >= 1 && n <= tr.state.doc.lines) lineSet.set(n, diffDeco);
+      }
+      if (jumpLine !== null && jumpLine !== undefined && jumpLine >= 1 && jumpLine <= tr.state.doc.lines) {
+        lineSet.set(jumpLine, jumpDeco);
+      }
+      for (const lineNum of [...lineSet.keys()].sort((a, b) => a - b)) {
+        const lineFrom = tr.state.doc.line(lineNum).from;
+        builder.add(lineFrom, lineFrom, lineSet.get(lineNum)!);
+      }
+      return builder.finish();
+    },
+    provide: f => EditorView.decorations.from(f),
+  });
+}
+
+function createCodeMirrorTheme(readOnly: boolean) {
+  return EditorView.theme({
+    "&": {
+      height: "100%",
+      fontSize: "12.5px",
+      backgroundColor: "var(--background-primary)",
+      color: "var(--text-normal)",
+    },
+    ".cm-scroller": {
+      overflow: "auto",
+      fontFamily: "var(--font-monospace)",
+      lineHeight: "1.6",
+    },
+    ".cm-content": {
+      padding: "8px 10px",
+      caretColor: readOnly ? "transparent" : "var(--text-normal)",
+    },
+    ".cm-gutters": {
+      backgroundColor: "var(--background-secondary)",
+      color: "var(--text-faint)",
+      borderRight: "1px solid var(--background-modifier-border)",
+      minWidth: "38px",
+      userSelect: "none",
+    },
+    ".cm-activeLineGutter": {
+      backgroundColor: "var(--background-modifier-hover)",
+      color: "var(--text-normal)",
+    },
+    ".cm-activeLine": {
+      backgroundColor: "rgba(var(--interactive-accent-rgb), 0.06)",
+    },
+    ".cm-line.fns-cm-diff-line": {
+      backgroundColor: "rgba(0, 180, 90, 0.12)",
+    },
+    ".cm-line.fns-cm-jump-line": {
+      backgroundColor: "rgba(var(--interactive-accent-rgb), 0.22)",
+      boxShadow: "inset 3px 0 0 var(--interactive-accent)",
+    },
+  });
+}
+
 /**
- * ConflictResolveModal provides a 3-column diff view for manual note conflict resolution.
- * ConflictResolveModal 提供三栏差异对比视图，供用户手动解决笔记同步冲突。
- *
- * Layout:
- *   [Left]  Local Diff  (Base -> Local,  read-only, line-numbered, color-highlighted)
- *   [Mid]   Remote Diff (Base -> Remote, read-only, line-numbered, color-highlighted)
- *   [Right] Merged Editor (editable textarea with Use-Local / Use-Remote shortcuts)
- *
- * 布局：
- *   [左栏] 本地差异（Base -> Local，只读，带行号与颜色高亮，类似笔记历史详情）
- *   [中栏] 云端差异（Base -> Remote，只读，带行号与颜色高亮）
- *   [右栏] 最终合并内容编辑器（可编辑 textarea，支持一键填入本地/云端内容）
+ * ConflictResolveModal provides a 3-column conflict resolution workspace with:
+ * - Diff view + Rendered Preview (MarkdownRenderer for Markdown files, CodeMirror 6 EditorView for code files)
+ * - Editable CodeMirror 6 merged editor with line numbers
+ * - Automatic jump-to-first-problem-line on open, mode toggle, and mobile tab switch
+ * - Clean responsive desktop & mobile layouts
  */
 export class ConflictResolveModal extends Modal {
   private plugin: FastSync;
@@ -25,12 +119,33 @@ export class ConflictResolveModal extends Modal {
   private serverContent: string;
   private baseContent: string;
   private serverHash: string;
+  private isMarkdown: boolean;
 
-  private editorEl: HTMLTextAreaElement;
-  private editorContainerEl: HTMLElement;
+  private mergedContent: string;
+  private mergedEditorView: EditorView | null = null;
+  private localCodeView: EditorView | null = null;
+  private remoteCodeView: EditorView | null = null;
+  private editorContainerEl: HTMLElement | null = null;
+  private renderComponent: Component | null = null;
+
+  private previewMode: PreviewMode = "diff";
+  private hunks: ConflictHunk[] = [];
+  private activeHunkIdx: number = 0;
+  private activeTabIdx: number = 0;
   private resolved: boolean = false;
-  private resizeObserver: ResizeObserver | null = null;
-  private lineNumbersRafId: number | null = null;
+
+  private localDiffScrollEl: HTMLDivElement | null = null;
+  private remoteDiffScrollEl: HTMLDivElement | null = null;
+  private localPreviewEl: HTMLDivElement | null = null;
+  private remotePreviewEl: HTMLDivElement | null = null;
+  private localRenderedReady = false;
+  private remoteRenderedReady = false;
+
+  private localDiffLines: DiffLine[] = [];
+  private remoteDiffLines: DiffLine[] = [];
+  private localChangedLineSet = new Set<number>();
+  private remoteChangedLineSet = new Set<number>();
+  private hunkLabelEl: HTMLElement | null = null;
 
   public static activePaths: Set<string> = new Set();
 
@@ -51,70 +166,127 @@ export class ConflictResolveModal extends Modal {
     this.serverContent = serverContent;
     this.baseContent = baseContent;
     this.serverHash = serverHash;
+    this.mergedContent = localContent;
+    this.isMarkdown = isMarkdownPath(file.path);
   }
 
   onOpen() {
     ConflictResolveModal.activePaths.add(this.file.path);
+    this.renderComponent = new Component();
+    this.renderComponent.load();
+
     this.containerEl.addClass("note-history-modal");
     this.modalEl.addClass("conflict-resolve-modal");
-    if (Platform.isMobile) {
+    if (Platform.isMobile || document.body.classList.contains("is-mobile")) {
       this.modalEl.addClass("is-mobile");
     }
 
     const { contentEl, titleEl } = this;
-
-    titleEl.createSpan({ text: $("ui.conflict.modal_title") || "冲突解决" });
-    titleEl.createDiv({ cls: "title-path", text: ` - ${this.file.path}` });
+    titleEl.empty();
+    titleEl.createSpan({ cls: "conflict-title-main", text: $("ui.conflict.modal_title") || "冲突解决" });
+    titleEl.createSpan({
+      cls: "title-path",
+      text: this.file.path,
+      attr: { title: this.file.path },
+    });
 
     const container = contentEl.createDiv({ cls: "conflict-resolve-container" });
 
-    // Render description bar // 渲染描述文案栏
+    // Compute diffs and problem hunk line numbers
+    this.localDiffLines = computeDiffLines(this.baseContent || "", this.localContent);
+    this.remoteDiffLines = computeDiffLines(this.baseContent || "", this.serverContent);
+    this.hunks = computeConflictHunks(this.localContent, this.serverContent, this.localDiffLines, this.remoteDiffLines);
+    this.localChangedLineSet = collectChangedLines(this.localDiffLines, this.hunks.map(h => h.localLine));
+    this.remoteChangedLineSet = collectChangedLines(this.remoteDiffLines, this.hunks.map(h => h.remoteLine));
+
+    // Compact description bar (desktop only; hidden on mobile to maximize viewport)
     container.createDiv({
       cls: "conflict-resolve-desc",
       text: $("ui.conflict.modal_desc") || "本地版本和远端版本为只读对照，请在最右侧的「冲突解决版本」中编辑出最终内容，然后点击下方「解决冲突」进行保存和提交。"
     });
 
+    // Top toolbar: Problem-line Hunk Navigator + View Mode Switcher (Diff vs MarkdownRenderer / CodeMirror)
+    const toolbar = container.createDiv({ cls: "conflict-resolve-toolbar" });
+    const navGroup = toolbar.createDiv({ cls: "conflict-hunk-nav" });
+
+    const prevBtn = navGroup.createEl("button", {
+      cls: "conflict-nav-btn",
+      attr: { type: "button", title: "上一处差异", "aria-label": "上一处差异" },
+    });
+    setIcon(prevBtn, "chevron-up");
+
+    this.hunkLabelEl = navGroup.createSpan({ cls: "conflict-hunk-label" });
+
+    const nextBtn = navGroup.createEl("button", {
+      cls: "conflict-nav-btn",
+      attr: { type: "button", title: "下一处差异", "aria-label": "下一处差异" },
+    });
+    setIcon(nextBtn, "chevron-down");
+
+    prevBtn.addEventListener("click", () => this.stepHunk(-1));
+    nextBtn.addEventListener("click", () => this.stepHunk(1));
+    if (this.hunks.length <= 1) {
+      prevBtn.disabled = this.hunks.length === 0;
+      nextBtn.disabled = this.hunks.length === 0;
+    }
+
+    const modeGroup = toolbar.createDiv({ cls: "conflict-mode-switch" });
+    const diffModeBtn = modeGroup.createEl("button", {
+      cls: "conflict-mode-btn is-active",
+      text: "差异对比",
+      attr: { type: "button" },
+    });
+    const renderModeBtn = modeGroup.createEl("button", {
+      cls: "conflict-mode-btn",
+      text: this.isMarkdown ? "Markdown 预览" : "代码视图",
+      attr: { type: "button" },
+    });
+
+    const setPreviewMode = (mode: PreviewMode) => {
+      if (this.previewMode === mode) {
+        this.jumpToActiveHunk();
+        return;
+      }
+      this.previewMode = mode;
+      diffModeBtn.toggleClass("is-active", mode === "diff");
+      renderModeBtn.toggleClass("is-active", mode === "rendered");
+      this.applyPreviewMode();
+    };
+    diffModeBtn.addEventListener("click", () => setPreviewMode("diff"));
+    renderModeBtn.addEventListener("click", () => setPreviewMode("rendered"));
+
+    // Mobile & narrow-desktop tab bar
+    const tabBar = container.createDiv({ cls: "conflict-resolve-tab-bar" });
     const diffWrap = container.createDiv({ cls: "conflict-resolve-diff-wrap" });
 
-    const localDiffLines = computeDiffLines(this.baseContent || "", this.localContent);
-    const remoteDiffLines = computeDiffLines(this.baseContent || "", this.serverContent);
-
-    const localScrollEl = this.createDiffColumn(
+    // Column 1: Local Version (Diff + Rendered Preview)
+    const localCol = this.createCompareColumn(
       diffWrap,
-      ($("ui.conflict.local_title") || "本地版本"),
-      localDiffLines,
-      ($("ui.conflict.use_local") || "使用本地->"),
-      () => {
-        if (this.editorEl) {
-          this.editorEl.value = this.localContent;
-          this.editorEl.dispatchEvent(new Event("input"));
-          this.triggerFlashEffect();
-        }
-      }
+      "local",
+      $("ui.conflict.local_title") || "本地版本",
+      this.localDiffLines,
+      $("ui.conflict.use_local") || "使用本地→",
+      () => this.setMergedContent(this.localContent, true)
     );
+    this.localDiffScrollEl = localCol.diffScrollEl;
+    this.localPreviewEl = localCol.previewEl;
 
-    const remoteScrollEl = this.createDiffColumn(
+    // Column 2: Remote Version (Diff + Rendered Preview)
+    const remoteCol = this.createCompareColumn(
       diffWrap,
-      ($("ui.conflict.server_title") || "远端版本"),
-      remoteDiffLines,
-      ($("ui.conflict.use_remote") || "使用远端->"),
-      () => {
-        if (this.editorEl) {
-          this.editorEl.value = this.serverContent;
-          this.editorEl.dispatchEvent(new Event("input"));
-          this.triggerFlashEffect();
-        }
-      }
+      "remote",
+      $("ui.conflict.server_title") || "远端版本",
+      this.remoteDiffLines,
+      $("ui.conflict.use_remote") || "使用远端→",
+      () => this.setMergedContent(this.serverContent, true)
     );
+    this.remoteDiffScrollEl = remoteCol.diffScrollEl;
+    this.remotePreviewEl = remoteCol.previewEl;
 
-    const { textarea, lineNumbers } = this.createEditorColumn(diffWrap);
-    this.editorEl = textarea;
+    // Column 3: Merged Content Editor (CodeMirror 6)
+    this.createEditorColumn(diffWrap);
 
-    // Mobile tab switcher: insert a tab bar before the diff columns
-    // 移动端 Tab 切换器：在差异列之前插入标签栏，窄屏每次只显示一列
-    const tabBar = container.createDiv({ cls: "conflict-resolve-tab-bar" });
-    container.insertBefore(tabBar, diffWrap);
-
+    // Tab switching (mobile / narrow screens)
     const colEls = Array.from(diffWrap.children) as HTMLElement[];
     const tabLabels = [
       $("ui.conflict.local_title") || "本地版本",
@@ -124,213 +296,39 @@ export class ConflictResolveModal extends Modal {
     const tabBtns: HTMLElement[] = [];
 
     const setActiveTab = (idx: number) => {
+      this.activeTabIdx = idx;
       tabBtns.forEach((btn, i) => btn.toggleClass("is-active", i === idx));
       colEls.forEach((col, i) => col.toggleClass("tab-active", i === idx));
+      window.requestAnimationFrame(() => this.jumpToActiveHunk());
     };
 
     tabLabels.forEach((label, idx) => {
-      const btn = tabBar.createEl("button", { text: label, cls: "conflict-tab-btn" });
+      const btn = tabBar.createEl("button", { text: label, cls: "conflict-tab-btn", attr: { type: "button" } });
       tabBtns.push(btn);
-      btn.onClickEvent(() => setActiveTab(idx));
+      btn.addEventListener("click", () => setActiveTab(idx));
     });
 
-    // Default: show the editor column (right, index 2) so user can immediately edit
-    // 默认激活右侧编辑列，用户可直接开始编辑
-    setActiveTab(2);
+    // Default to Local Version on narrow/mobile screens so user immediately inspects the problem line
+    setActiveTab(0);
 
-    const scrollContainers = [localScrollEl, remoteScrollEl, textarea];
-    let activeSource: HTMLElement | null = null;
+    // Synchronized scrolling between Local & Remote diff columns
+    this.bindDiffScrollSync();
 
-    // Helper to force sync all scroll containers to top or bottom edges
-    // 边缘同步的快速处理辅助函数，用来解决首尾有大段差异行时，单纯依靠行映射查找无法滚到顶部/底部死角的问题
-    const syncAllToEdge = (source: HTMLElement, position: "top" | "bottom") => {
-      scrollContainers.forEach(targetEl => {
-        if (targetEl !== source) {
-          targetEl.scrollTop = position === "top" ? 0 : (targetEl.scrollHeight - targetEl.clientHeight);
-        }
-      });
-    };
-
-    // Use mouseenter and touchstart to lock activeScrollSource instantly on user interaction
-    // 使用 mouseenter 和 touchstart 在用户交互时瞬间锁定当前栏为主滚动源，彻底避免高频滚动下的异步回弹与卡顿死锁
-    scrollContainers.forEach(container => {
-      const lockSource = () => {
-        activeSource = container;
-      };
-      container.addEventListener("mouseenter", lockSource);
-      container.addEventListener("touchstart", lockSource, { passive: true });
-    });
-
-    // Helper to find index of the first line inside the viewport of a scroll container
-    // 获取当前处于滚动容器可视区顶部的行索引的辅助函数
-    const getVisibleLineIndex = (container: HTMLDivElement): number => {
-      const children = container.children;
-      const scrollTop = container.scrollTop;
-      for (let idx = 0; idx < children.length; idx++) {
-        const child = children[idx] as HTMLElement;
-        if (child.offsetTop + child.offsetHeight > scrollTop) {
-          return idx;
-        }
-      }
-      return 0;
-    };
-
-    // Helper to find the index of the first line inside the viewport of the editable textarea based on measured lineNumbers
-    // 基于已测量行高列表计算当前编辑器可视区顶部的行索引的辅助函数，确保折行长文本能精确定位
-    const getEditorVisibleLineIndex = (): number => {
-      const children = lineNumbers.children;
-      const scrollTop = textarea.scrollTop;
-      for (let idx = 0; idx < children.length; idx++) {
-        const child = children[idx] as HTMLElement;
-        if (child.offsetTop + child.offsetHeight > scrollTop) {
-          return idx;
-        }
-      }
-      return 0;
-    };
-
-    // 1. Scroll Left Column // 滚动左栏
-    localScrollEl.addEventListener("scroll", () => {
-      if (activeSource && activeSource !== localScrollEl) return;
-      if (!activeSource) activeSource = localScrollEl;
-
-      // Top/Bottom Edge Alignment // 首尾边缘拦截对齐
-      if (localScrollEl.scrollTop <= 5) {
-        syncAllToEdge(localScrollEl, "top");
-        return;
-      }
-      if (localScrollEl.scrollTop >= localScrollEl.scrollHeight - localScrollEl.clientHeight - 5) {
-        syncAllToEdge(localScrollEl, "bottom");
-        return;
-      }
-
-      const idx = getVisibleLineIndex(localScrollEl);
-      const localLine = localDiffLines[idx];
-      if (localLine) {
-        // Sync Middle Column via Base Line Number // 通过 Base 行号同步中栏
-        if (localLine.baseLineNumber !== undefined) {
-          const remoteIdx = remoteDiffLines.findIndex(l => l.baseLineNumber === localLine.baseLineNumber);
-          if (remoteIdx !== -1) {
-            const targetChild = remoteScrollEl.children[remoteIdx] as HTMLElement;
-            if (targetChild) remoteScrollEl.scrollTop = targetChild.offsetTop;
-          }
-        }
-
-        // Sync Right Column via New Line Number (LineNumber) // 通过新行号同步右栏
-        let targetLineNum = localLine.lineNumber;
-        if (targetLineNum === undefined) {
-          // If deleted line, find nearest preceding line with a line number // 若是删除行，往前找最近的有行号的行
-          for (let k = idx - 1; k >= 0; k--) {
-            if (localDiffLines[k].lineNumber !== undefined) {
-              targetLineNum = localDiffLines[k].lineNumber;
-              break;
-            }
-          }
-        }
-        if (targetLineNum !== undefined) {
-          const targetChild = lineNumbers.children[targetLineNum - 1] as HTMLElement;
-          if (targetChild) {
-            textarea.scrollTop = targetChild.offsetTop;
-          }
-        }
-      }
-    });
-
-    // 2. Scroll Middle Column // 滚动中栏
-    remoteScrollEl.addEventListener("scroll", () => {
-      if (activeSource && activeSource !== remoteScrollEl) return;
-      if (!activeSource) activeSource = remoteScrollEl;
-
-      // Top/Bottom Edge Alignment // 首尾边缘拦截对齐
-      if (remoteScrollEl.scrollTop <= 5) {
-        syncAllToEdge(remoteScrollEl, "top");
-        return;
-      }
-      if (remoteScrollEl.scrollTop >= remoteScrollEl.scrollHeight - remoteScrollEl.clientHeight - 5) {
-        syncAllToEdge(remoteScrollEl, "bottom");
-        return;
-      }
-
-      const idx = getVisibleLineIndex(remoteScrollEl);
-      const remoteLine = remoteDiffLines[idx];
-      if (remoteLine) {
-        // Sync Left Column via Base Line Number // 通过 Base 行号同步左栏
-        let localIdx = -1;
-        if (remoteLine.baseLineNumber !== undefined) {
-          localIdx = localDiffLines.findIndex(l => l.baseLineNumber === remoteLine.baseLineNumber);
-          if (localIdx !== -1) {
-            const targetChild = localScrollEl.children[localIdx] as HTMLElement;
-            if (targetChild) localScrollEl.scrollTop = targetChild.offsetTop;
-          }
-        }
-
-        // Sync Right Column via Left Column's Line Number // 通过左栏桥接行号同步右栏
-        if (localIdx !== -1) {
-          let targetLineNum = localDiffLines[localIdx].lineNumber;
-          if (targetLineNum === undefined) {
-            for (let k = localIdx - 1; k >= 0; k--) {
-              if (localDiffLines[k].lineNumber !== undefined) {
-                targetLineNum = localDiffLines[k].lineNumber;
-                break;
-              }
-            }
-          }
-          if (targetLineNum !== undefined) {
-            const targetChild = lineNumbers.children[targetLineNum - 1] as HTMLElement;
-            if (targetChild) {
-              textarea.scrollTop = targetChild.offsetTop;
-            }
-          }
-        }
-      }
-    });
-
-    // 3. Scroll Right Column (Textarea) // 滚动右栏 (编辑器)
-    textarea.addEventListener("scroll", () => {
-      // Sync its own line numbers column // 同步滚动右栏自己左侧的行号条
-      lineNumbers.scrollTop = textarea.scrollTop;
-
-      if (activeSource && activeSource !== textarea) return;
-      if (!activeSource) activeSource = textarea;
-
-      // Top/Bottom Edge Alignment // 首尾边缘拦截对齐
-      if (textarea.scrollTop <= 5) {
-        syncAllToEdge(textarea, "top");
-        return;
-      }
-      if (textarea.scrollTop >= textarea.scrollHeight - textarea.clientHeight - 5) {
-        syncAllToEdge(textarea, "bottom");
-        return;
-      }
-
-      const rightLineNum = getEditorVisibleLineIndex() + 1;
-
-      // Sync Left Column via Line Number // 通过行号寻找左栏对应行并同步
-      const localIdx = localDiffLines.findIndex(l => l.lineNumber === rightLineNum);
-      if (localIdx !== -1) {
-        const targetChild = localScrollEl.children[localIdx] as HTMLElement;
-        if (targetChild) localScrollEl.scrollTop = targetChild.offsetTop;
-
-        // Sync Middle Column via Left Column's Base Line Number // 通过左栏 Base 行号同步中栏
-        const baseLineNum = localDiffLines[localIdx].baseLineNumber;
-        if (baseLineNum !== undefined) {
-          const remoteIdx = remoteDiffLines.findIndex(l => l.baseLineNumber === baseLineNum);
-          if (remoteIdx !== -1) {
-            const targetChildRemote = remoteScrollEl.children[remoteIdx] as HTMLElement;
-            if (targetChildRemote) remoteScrollEl.scrollTop = targetChildRemote.offsetTop;
-          }
-        }
-      }
-    });
-
-    // Bottom Actions // 底部功能按钮行
+    // Bottom Actions Bar
     const actionEl = container.createDiv({ cls: "conflict-resolve-actions" });
 
-    // Confirm Resolve Button // 确认解决
-    const resolveBtn = actionEl.createEl("button", {
-      text: $("ui.conflict.menu_item"),
-      cls: "mod-cta"
+    const cancelBtn = actionEl.createEl("button", {
+      text: $("ui.button.cancel") || "稍后处理",
+      attr: { type: "button" },
     });
+    cancelBtn.addEventListener("click", () => this.close());
+
+    const resolveBtn = actionEl.createEl("button", {
+      text: $("ui.conflict.menu_item") || "解决冲突",
+      cls: "mod-cta",
+      attr: { type: "button" },
+    });
+
     const handleResolve = async () => {
       if (this.resolved) return;
       if (!this.plugin.websocket?.isAuth || !this.plugin.websocket?.isConnected()) {
@@ -342,14 +340,12 @@ export class ConflictResolveModal extends Modal {
       resolveBtn.disabled = true;
       cancelBtn.disabled = true;
 
-      // 动态在按钮最前面插入旋转的加载图标
       const loaderSpan = resolveBtn.createSpan({ cls: "fns-btn-loader" });
       setIcon(loaderSpan, "loader-2");
       resolveBtn.prepend(loaderSpan);
 
       try {
-        // Use raw textarea content directly — no diff markup to clean // 直接使用编辑器纯文本，无需清洗差异标记
-        const finalContent = this.editorEl.value;
+        const finalContent = this.getMergedContent();
         const filePath = this.file.path;
 
         const lockResult = await resolveConflictWithContent(this.plugin, {
@@ -380,322 +376,520 @@ export class ConflictResolveModal extends Modal {
         cancelBtn.disabled = false;
       }
     };
-    resolveBtn.onClickEvent(() => {
+    resolveBtn.addEventListener("click", () => {
       void handleResolve();
     });
 
-    // Cancel Button // 稍后处理
-    const cancelBtn = actionEl.createEl("button", {
-      text: $("ui.button.cancel") || "稍后处理"
-    });
-    cancelBtn.onClickEvent(() => {
-      this.close();
+    this.updateHunkLabel();
+    // Immediately jump to the first problem line once DOM layout settles
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        this.jumpToActiveHunk();
+      });
     });
   }
 
-  /**
-   * Creates a read-only diff column (left or middle) with line numbers and color highlighting.
-   * 创建只读差异列（左栏或中栏），带行号和颜色高亮，样式类似笔记历史详情。
-   */
-  private createDiffColumn(
+  private getMergedContent(): string {
+    return this.mergedEditorView ? this.mergedEditorView.state.doc.toString() : this.mergedContent;
+  }
+
+  private setMergedContent(content: string, flash = false): void {
+    this.mergedContent = content;
+    if (this.mergedEditorView) {
+      this.mergedEditorView.dispatch({
+        changes: { from: 0, to: this.mergedEditorView.state.doc.length, insert: content },
+      });
+    }
+    if (flash) this.triggerFlashEffect();
+  }
+
+  private updateHunkLabel(): void {
+    if (!this.hunkLabelEl) return;
+    if (this.hunks.length === 0) {
+      this.hunkLabelEl.setText("无行级差异");
+      return;
+    }
+    const h = this.hunks[this.activeHunkIdx] ?? this.hunks[0];
+    this.hunkLabelEl.setText(`差异 ${this.activeHunkIdx + 1}/${this.hunks.length} · L${h.localLine}`);
+  }
+
+  private stepHunk(delta: number): void {
+    if (this.hunks.length === 0) return;
+    this.activeHunkIdx = (this.activeHunkIdx + delta + this.hunks.length) % this.hunks.length;
+    this.updateHunkLabel();
+    this.jumpToActiveHunk();
+  }
+
+  private applyPreviewMode(): void {
+    const showRendered = this.previewMode === "rendered";
+    this.localDiffScrollEl?.toggleClass("fns-is-hidden", showRendered);
+    this.remoteDiffScrollEl?.toggleClass("fns-is-hidden", showRendered);
+    this.localPreviewEl?.toggleClass("fns-is-hidden", !showRendered);
+    this.remotePreviewEl?.toggleClass("fns-is-hidden", !showRendered);
+
+    if (showRendered) {
+      void this.ensureRenderedPreviews().then(() => {
+        window.requestAnimationFrame(() => this.jumpToActiveHunk());
+      });
+    } else {
+      window.requestAnimationFrame(() => this.jumpToActiveHunk());
+    }
+  }
+
+  private async ensureRenderedPreviews(): Promise<void> {
+    if (this.isMarkdown) {
+      const tasks: Promise<void>[] = [];
+      if (!this.localRenderedReady && this.localPreviewEl && this.renderComponent) {
+        this.localRenderedReady = true;
+        this.localPreviewEl.empty();
+        this.localPreviewEl.addClass("markdown-preview-view", "markdown-rendered", "conflict-md-preview");
+        const annotatedLocal = injectMarkdownAnchors(this.localContent, this.hunks.map((h, i) => ({ idx: i, line: h.localLine })));
+        tasks.push(MarkdownRenderer.render(this.app, annotatedLocal, this.localPreviewEl, this.file.path, this.renderComponent));
+      }
+      if (!this.remoteRenderedReady && this.remotePreviewEl && this.renderComponent) {
+        this.remoteRenderedReady = true;
+        this.remotePreviewEl.empty();
+        this.remotePreviewEl.addClass("markdown-preview-view", "markdown-rendered", "conflict-md-preview");
+        const annotatedRemote = injectMarkdownAnchors(this.serverContent, this.hunks.map((h, i) => ({ idx: i, line: h.remoteLine })));
+        tasks.push(MarkdownRenderer.render(this.app, annotatedRemote, this.remotePreviewEl, this.file.path, this.renderComponent));
+      }
+      await Promise.all(tasks);
+    } else {
+      if (!this.localRenderedReady && this.localPreviewEl) {
+        this.localRenderedReady = true;
+        this.localPreviewEl.empty();
+        this.localPreviewEl.addClass("conflict-code-preview");
+        this.localCodeView = this.mountCodeMirror(this.localPreviewEl, this.localContent, true, this.localChangedLineSet);
+      }
+      if (!this.remoteRenderedReady && this.remotePreviewEl) {
+        this.remoteRenderedReady = true;
+        this.remotePreviewEl.empty();
+        this.remotePreviewEl.addClass("conflict-code-preview");
+        this.remoteCodeView = this.mountCodeMirror(this.remotePreviewEl, this.serverContent, true, this.remoteChangedLineSet);
+      }
+    }
+  }
+
+  private mountCodeMirror(
     parent: HTMLElement,
-    title: string,
-    diffLines: DiffLine[],
-    actionText?: string,
-    actionCallback?: () => void
-  ): HTMLDivElement {
-    const col = parent.createDiv({ cls: "conflict-diff-col" });
+    doc: string,
+    readOnly: boolean,
+    diffLines: Set<number>,
+    onChange?: (val: string) => void
+  ): EditorView {
+    const extensions = [
+      lineNumbers(),
+      highlightActiveLine(),
+      highlightActiveLineGutter(),
+      EditorView.lineWrapping,
+      createCodeMirrorTheme(readOnly),
+      createLineHighlightExtension(diffLines),
+    ];
+    if (readOnly) {
+      extensions.push(EditorState.readOnly.of(true), EditorView.editable.of(false));
+    } else {
+      extensions.push(drawSelection());
+      if (onChange) {
+        extensions.push(EditorView.updateListener.of((update) => {
+          if (update.docChanged) onChange(update.state.doc.toString());
+        }));
+      }
+    }
+    return new EditorView({
+      state: EditorState.create({ doc, extensions }),
+      parent,
+    });
+  }
 
-    // Header // 标题栏
-    const header = col.createDiv({ cls: "conflict-col-header" });
-    const titleEl = header.createDiv({ cls: "col-title" });
-    titleEl.createSpan({ text: title });
-    // Legend badges // 图例标签
-    titleEl.createSpan({ cls: "tag-add", text: $("ui.history.added") || "+新增" });
-    titleEl.createSpan({ cls: "tag-delete", text: $("ui.history.deleted") || "-删除" });
-
-    // Button group // 按钮组
-    const btnGroup = header.createDiv({ cls: "col-btn-group" });
-
-    // Copy button only when there is a per-line diff to copy
-    // 仅当存在逐行差异内容时才提供复制按钮（大文件跳过 diff 时不渲染）
-    if (diffLines.length > 0) {
-      const fullContent = diffLines
-        .filter(l => l.type !== "delete")
-        .map(l => l.text)
-        .join("\n");
-      const copyBtn = btnGroup.createEl("button", { text: $("ui.history.copy") });
-      copyBtn.onClickEvent(() => {
-        void navigator.clipboard.writeText(fullContent).then(() => {
-          copyBtn.setText($("ui.history.copied"));
-          window.setTimeout(() => copyBtn.setText($("ui.history.copy")), 2000);
-        }).catch((err) => {
-          console.error("Failed to copy diff content:", err);
-        });
+  private scrollCodeMirrorToLine(view: EditorView | null, lineNumber: number): void {
+    if (!view || lineNumber < 1) return;
+    const clamped = Math.min(lineNumber, view.state.doc.lines);
+    const apply = () => {
+      if (!view.dom.isConnected) return;
+      const line = view.state.doc.line(clamped);
+      view.dispatch({
+        effects: [
+          setJumpLineEffect.of(clamped),
+          EditorView.scrollIntoView(line.from, { y: "center" }),
+        ],
       });
+    };
+    apply();
+    window.setTimeout(apply, 60);
+  }
+
+  private scrollDiffContainerToIndex(container: HTMLDivElement | null, idx: number): void {
+    if (!container || idx < 0 || idx >= container.children.length) return;
+    container.querySelectorAll(".fns-diff-jump-active").forEach(el => el.removeClass("fns-diff-jump-active"));
+    const target = container.children[idx] as HTMLElement;
+    if (!target) return;
+    target.addClass("fns-diff-jump-active");
+    target.scrollIntoView({ block: "center", behavior: "auto" });
+  }
+
+  private scrollMarkdownPreviewToHunk(container: HTMLDivElement | null, hunkIdx: number): void {
+    if (!container) return;
+    container.querySelectorAll(".fns-md-diff-target").forEach(el => el.removeClass("fns-md-diff-target"));
+    const anchor = container.querySelector<HTMLElement>(`[data-fns-diff-hunk="${hunkIdx}"]`);
+    if (anchor) {
+      const highlightBlock = anchor.closest("p, li, h1, h2, h3, h4, h5, h6, blockquote, pre, tr") as HTMLElement | null;
+      (highlightBlock || anchor).addClass("fns-md-diff-target");
+      anchor.scrollIntoView({ block: "center", behavior: "auto" });
+      return;
+    }
+    // Fallback proportional scroll by line ratio when anchor is inside a code fence
+    const hunk = this.hunks[hunkIdx];
+    const totalLines = Math.max(1, this.localContent.split(/\r?\n/).length);
+    if (hunk && container.scrollHeight > container.clientHeight) {
+      const ratio = Math.max(0, Math.min(1, (hunk.localLine - 1) / totalLines));
+      container.scrollTop = Math.max(0, Math.floor(ratio * (container.scrollHeight - container.clientHeight)));
+    }
+  }
+
+  /**
+   * Immediately jumps Local, Remote, and Merged views to the active conflict problem line.
+   */
+  private jumpToActiveHunk(): void {
+    if (this.hunks.length === 0) return;
+    const hunk = this.hunks[this.activeHunkIdx] ?? this.hunks[0];
+    if (!hunk) return;
+
+    if (this.previewMode === "diff") {
+      this.scrollDiffContainerToIndex(this.localDiffScrollEl, hunk.localDiffIdx);
+      this.scrollDiffContainerToIndex(this.remoteDiffScrollEl, hunk.remoteDiffIdx);
+    } else if (this.isMarkdown) {
+      this.scrollMarkdownPreviewToHunk(this.localPreviewEl, this.activeHunkIdx);
+      this.scrollMarkdownPreviewToHunk(this.remotePreviewEl, this.activeHunkIdx);
+    } else {
+      this.scrollCodeMirrorToLine(this.localCodeView, hunk.localLine);
+      this.scrollCodeMirrorToLine(this.remoteCodeView, hunk.remoteLine);
     }
 
-    // Action button if provided // 如果提供了自定义动作按钮（如“使用本地”/“使用云端”）则渲染它
-    if (actionText && actionCallback) {
-      const actionBtn = btnGroup.createEl("button", { text: actionText });
-      actionBtn.onClickEvent(() => {
-        actionCallback();
-      });
-    }
+    this.scrollCodeMirrorToLine(this.mergedEditorView, hunk.localLine);
+  }
 
-    // Diff content area // 差异内容展示区
-    const content = col.createDiv({ cls: "conflict-diff-content" });
+  private bindDiffScrollSync(): void {
+    const localScrollEl = this.localDiffScrollEl;
+    const remoteScrollEl = this.remoteDiffScrollEl;
+    if (!localScrollEl || !remoteScrollEl) return;
 
-    // Large-file fallback: diff was skipped in computeDiffLines, show a hint
-    // instead of per-line rendering to keep the modal responsive.
-    // 大文件降级：computeDiffLines 已跳过差异计算，这里改为显示提示，避免逐行渲染卡死。
-    if (diffLines.length === 0) {
-      content.createDiv({
-        cls: "conflict-diff-skipped",
-        text: $("ui.conflict.diff_skipped") ||
-          "文件较大，已跳过逐行差异对比。可点击上方按钮选用本地/远端版本，或在右侧编辑器直接编辑。"
-      });
-      return content;
-    }
+    let activeSource: HTMLElement | null = null;
+    const lock = (el: HTMLElement) => () => { activeSource = el; };
+    localScrollEl.addEventListener("mouseenter", lock(localScrollEl));
+    localScrollEl.addEventListener("touchstart", lock(localScrollEl), { passive: true });
+    remoteScrollEl.addEventListener("mouseenter", lock(remoteScrollEl));
+    remoteScrollEl.addEventListener("touchstart", lock(remoteScrollEl), { passive: true });
 
-    // Render each diff line // 渲染每一行差异
-    diffLines.forEach(line => {
-      const lineEl = content.createDiv({
-        cls: `history-detail-line type-${line.type}`
-      });
+    const getVisibleIdx = (container: HTMLDivElement): number => {
+      const children = container.children;
+      const scrollTop = container.scrollTop;
+      for (let i = 0; i < children.length; i++) {
+        const child = children[i] as HTMLElement;
+        if (child.offsetTop + child.offsetHeight > scrollTop) return i;
+      }
+      return 0;
+    };
 
-      // Line number cell // 行号单元格
-      lineEl.createDiv({
-        cls: "line-number",
-        text: line.lineNumber !== undefined ? String(line.lineNumber) : ""
-      });
-
-      // Line content cell // 行内容单元格
-      lineEl.createDiv({
-        cls: "line-content",
-        text: line.text
-      });
-
-      // Single line apply button for added lines only (hover on desktop, persistent tap icon on mobile)
-      // 仅对新增（add）行渲染单行应用按钮（桌面端 hover 浮现，移动端常驻触控图标）
-      if (line.type === "add") {
-        const applyBtn = lineEl.createDiv({
-          cls: "line-apply-btn",
-          attr: {
-            title: $("ui.conflict.apply_line_title") || "追加此行到冲突解决",
-            "aria-label": $("ui.conflict.apply_line_title") || "追加此行到冲突解决"
-          }
-        });
-        setIcon(applyBtn, "arrow-right");
-        applyBtn.addEventListener("click", (e) => {
-          e.stopPropagation();
-          this.applyLineToEditor(line);
-        });
+    localScrollEl.addEventListener("scroll", () => {
+      if (activeSource && activeSource !== localScrollEl) return;
+      if (!activeSource) activeSource = localScrollEl;
+      if (localScrollEl.scrollTop <= 5) { remoteScrollEl.scrollTop = 0; return; }
+      if (localScrollEl.scrollTop >= localScrollEl.scrollHeight - localScrollEl.clientHeight - 5) {
+        remoteScrollEl.scrollTop = remoteScrollEl.scrollHeight - remoteScrollEl.clientHeight;
+        return;
+      }
+      const line = this.localDiffLines[getVisibleIdx(localScrollEl)];
+      if (line?.baseLineNumber !== undefined) {
+        const remoteIdx = this.remoteDiffLines.findIndex(l => l.baseLineNumber === line.baseLineNumber);
+        if (remoteIdx !== -1) {
+          const target = remoteScrollEl.children[remoteIdx] as HTMLElement | undefined;
+          if (target) remoteScrollEl.scrollTop = target.offsetTop;
+        }
       }
     });
 
-    return content;
+    remoteScrollEl.addEventListener("scroll", () => {
+      if (activeSource && activeSource !== remoteScrollEl) return;
+      if (!activeSource) activeSource = remoteScrollEl;
+      if (remoteScrollEl.scrollTop <= 5) { localScrollEl.scrollTop = 0; return; }
+      if (remoteScrollEl.scrollTop >= remoteScrollEl.scrollHeight - remoteScrollEl.clientHeight - 5) {
+        localScrollEl.scrollTop = localScrollEl.scrollHeight - localScrollEl.clientHeight;
+        return;
+      }
+      const line = this.remoteDiffLines[getVisibleIdx(remoteScrollEl)];
+      if (line?.baseLineNumber !== undefined) {
+        const localIdx = this.localDiffLines.findIndex(l => l.baseLineNumber === line.baseLineNumber);
+        if (localIdx !== -1) {
+          const target = localScrollEl.children[localIdx] as HTMLElement | undefined;
+          if (target) localScrollEl.scrollTop = target.offsetTop;
+        }
+      }
+    });
   }
 
-  /**
-   * Inserts a single line from diff columns into the merged content editor at the corresponding line position.
-   * 将对比栏中的新增行内容插入到最终冲突解决编辑器对应行位置。
-   */
+  private createCompareColumn(
+    parent: HTMLElement,
+    side: "local" | "remote",
+    title: string,
+    diffLines: DiffLine[],
+    actionText: string,
+    actionCallback: () => void
+  ): { diffScrollEl: HTMLDivElement; previewEl: HTMLDivElement } {
+    const col = parent.createDiv({ cls: `conflict-diff-col conflict-col-${side}` });
+
+    const header = col.createDiv({ cls: "conflict-col-header" });
+    const titleEl = header.createDiv({ cls: "col-title" });
+    titleEl.createSpan({ text: title });
+    titleEl.createSpan({ cls: "tag-add", text: $("ui.history.added") || "+新增" });
+    titleEl.createSpan({ cls: "tag-delete", text: $("ui.history.deleted") || "-删除" });
+
+    const btnGroup = header.createDiv({ cls: "col-btn-group" });
+    const rawSideText = side === "local" ? this.localContent : this.serverContent;
+    const copyBtn = btnGroup.createEl("button", { text: $("ui.history.copy") || "复制", attr: { type: "button" } });
+    copyBtn.addEventListener("click", () => {
+      void navigator.clipboard.writeText(rawSideText).then(() => {
+        copyBtn.setText($("ui.history.copied") || "已复制");
+        window.setTimeout(() => copyBtn.setText($("ui.history.copy") || "复制"), 2000);
+      }).catch((err) => console.error("Failed to copy diff content:", err));
+    });
+
+    const actionBtn = btnGroup.createEl("button", { cls: "conflict-use-btn", text: actionText, attr: { type: "button" } });
+    actionBtn.addEventListener("click", () => actionCallback());
+
+    // Diff content pane
+    const diffScrollEl = col.createDiv({ cls: "conflict-diff-content" });
+    if (diffLines.length === 0) {
+      diffScrollEl.createDiv({
+        cls: "conflict-diff-skipped",
+        text: $("ui.conflict.diff_skipped") ||
+          "文件较大，已跳过逐行差异对比。可点击上方按钮选用本地/远端版本，或切换预览视图查看。"
+      });
+    } else {
+      diffLines.forEach(line => {
+        const lineEl = diffScrollEl.createDiv({ cls: `history-detail-line type-${line.type}` });
+        lineEl.createDiv({ cls: "line-number", text: line.lineNumber !== undefined ? String(line.lineNumber) : "" });
+        lineEl.createDiv({ cls: "line-content", text: line.text });
+
+        if (line.type === "add") {
+          const applyBtn = lineEl.createDiv({
+            cls: "line-apply-btn",
+            attr: {
+              title: $("ui.conflict.apply_line_title") || "追加此行到冲突解决",
+              "aria-label": $("ui.conflict.apply_line_title") || "追加此行到冲突解决"
+            }
+          });
+          setIcon(applyBtn, "arrow-right");
+          applyBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            this.applyLineToEditor(line);
+          });
+        }
+      });
+    }
+
+    // Rendered preview pane (MarkdownRenderer or CodeMirror 6 EditorView, lazy mounted on toggle)
+    const previewEl = col.createDiv({ cls: "conflict-rendered-pane fns-is-hidden" });
+
+    return { diffScrollEl, previewEl };
+  }
+
   private applyLineToEditor(line: DiffLine): void {
-    if (!this.editorEl) return;
-
-    const lines = this.editorEl.value.split(/\r?\n/);
+    const lines = this.getMergedContent().split(/\r?\n/);
     const targetIdx = line.lineNumber !== undefined ? line.lineNumber - 1 : lines.length;
-
     if (targetIdx >= 0 && targetIdx <= lines.length) {
       lines.splice(targetIdx, 0, line.text);
     } else {
       lines.push(line.text);
     }
-
-    this.editorEl.value = lines.join("\n");
-    this.editorEl.dispatchEvent(new Event("input"));
-    this.triggerFlashEffect();
-
-    if (Platform.isMobile) {
-      showSyncNotice($("ui.conflict.applied_line_notice"), 4000, { tone: "success" });
+    this.setMergedContent(lines.join("\n"), true);
+    if (Platform.isMobile || document.body.classList.contains("is-mobile")) {
+      showSyncNotice($("ui.conflict.applied_line_notice") || "已插入该行到合并结果", 3000, { tone: "success" });
     }
   }
 
-  /**
-   * Creates the editable merged-content column (right column) with Use-Local/Use-Remote shortcuts.
-   * 创建最终合并内容编辑列（右栏），支持一键填入本地/云端内容。
-   */
-  private createEditorColumn(parent: HTMLElement): { textarea: HTMLTextAreaElement, lineNumbers: HTMLDivElement } {
-    const col = parent.createDiv({ cls: "conflict-diff-col" });
+  private createEditorColumn(parent: HTMLElement): void {
+    const col = parent.createDiv({ cls: "conflict-diff-col conflict-col-merged" });
 
-    // Header // 标题栏
     const header = col.createDiv({ cls: "conflict-col-header" });
-    header.createDiv({
-      cls: "col-title",
-      text: $("ui.conflict.final_title")
-    });
+    header.createDiv({ cls: "col-title", text: $("ui.conflict.final_title") || "解决冲突内容" });
 
     const btnGroup = header.createDiv({ cls: "col-btn-group" });
-
-    // Copy button // 复制按钮
-    const copyBtn = btnGroup.createEl("button", { text: $("ui.history.copy") });
-    copyBtn.onClickEvent(() => {
-      void navigator.clipboard.writeText(textarea.value).then(() => {
-        copyBtn.setText($("ui.history.copied"));
-        window.setTimeout(() => copyBtn.setText($("ui.history.copy")), 2000);
-      }).catch((err) => {
-        console.error("Failed to copy editor content:", err);
-      });
+    const copyBtn = btnGroup.createEl("button", { text: $("ui.history.copy") || "复制", attr: { type: "button" } });
+    copyBtn.addEventListener("click", () => {
+      void navigator.clipboard.writeText(this.getMergedContent()).then(() => {
+        copyBtn.setText($("ui.history.copied") || "已复制");
+        window.setTimeout(() => copyBtn.setText($("ui.history.copy") || "复制"), 2000);
+      }).catch((err) => console.error("Failed to copy editor content:", err));
     });
 
-    // Editor container wrapping line numbers and textarea // 编辑器容器，包裹行号和 textarea
-    const editorContainer = col.createDiv({ cls: "conflict-editor-container" });
+    const editorContainer = col.createDiv({ cls: "conflict-editor-container conflict-cm-host" });
     this.editorContainerEl = editorContainer;
-
-    // Line number container column // 行号条容器
-    const lineNumbers = editorContainer.createDiv({ cls: "conflict-editor-line-numbers" });
-
-    // Invisible shadow container for line wrap height calculations
-    // 隐藏的影子容器，用于折行高度精确计算，确保行号条与换行内容行号绝对同步对齐
-    const shadowDiv = editorContainer.createDiv({ cls: "conflict-editor-shadow" });
-
-    // Editable textarea initialized with local content // 可编辑文本框，初始内容为本地最新内容
-    const textarea = editorContainer.createEl("textarea", { cls: "conflict-editor-textarea" });
-    textarea.value = this.localContent;
-
-    // Helper to dynamically update the line numbers column with shadow element height measurements
-    // 基于影子节点高度动态精确更新行号列表的辅助函数，批量读写避免 O(N) 强制同步回流
-    const updateLineNumbers = () => {
-      const lines = textarea.value.split(/\r?\n/);
-
-      // 1. Batch write shadow nodes via DocumentFragment
-      const shadowFrag = createFragment();
-      for (let i = 0; i < lines.length; i++) {
-        shadowFrag.createDiv({ text: lines[i] || " " });
-      }
-      shadowDiv.empty();
-      shadowDiv.appendChild(shadowFrag);
-
-      // 2. Batch read all offsetHeights in a single pass before any DOM writes
-      const shadowChildren = shadowDiv.children;
-      const heights: number[] = new Array<number>(shadowChildren.length);
-      for (let i = 0; i < shadowChildren.length; i++) {
-        heights[i] = (shadowChildren[i] as HTMLElement).offsetHeight;
-      }
-
-      // 3. Batch write line numbers via DocumentFragment
-      const numFrag = createFragment();
-      for (let i = 0; i < heights.length; i++) {
-        const numDiv = numFrag.createDiv({ text: String(i + 1) });
-        numDiv.setCssProps({ height: `${heights[i]}px` });
-      }
-      lineNumbers.empty();
-      lineNumbers.appendChild(numFrag);
-    };
-
-    const scheduleUpdateLineNumbers = () => {
-      if (this.lineNumbersRafId !== null) {
-        window.cancelAnimationFrame(this.lineNumbersRafId);
-      }
-      this.lineNumbersRafId = window.requestAnimationFrame(() => {
-        this.lineNumbersRafId = null;
-        updateLineNumbers();
-        lineNumbers.scrollTop = textarea.scrollTop;
-      });
-    };
-
-    // Update numbers on input change // 当输入改变时更新行号
-    textarea.addEventListener("input", scheduleUpdateLineNumbers);
-    updateLineNumbers();
-
-    // Trigger update on resize to recalculate line wraps if window size changes
-    // 监听模态框大小改变，重算换行高度，防止放大拉伸后行号高低不对称
-    if (typeof ResizeObserver !== "undefined") {
-      this.resizeObserver = new ResizeObserver(() => {
-        scheduleUpdateLineNumbers();
-      });
-      this.resizeObserver.observe(textarea);
-    }
-
-    return { textarea, lineNumbers };
+    this.mergedEditorView = this.mountCodeMirror(
+      editorContainer,
+      this.mergedContent,
+      false,
+      this.localChangedLineSet,
+      (val) => { this.mergedContent = val; }
+    );
   }
 
-  /**
-   * Triggers a smooth active highlight flash animation on the merged editor.
-   * 触发合并框的亮高光闪烁动效，给用户清晰的填充反馈。
-   */
   private triggerFlashEffect(): void {
     if (!this.editorContainerEl) return;
-    
     this.editorContainerEl.removeClass("fns-editor-flash");
-    void this.editorContainerEl.offsetWidth; // Force DOM reflow to make class toggling responsive on rapid clicks
-    
+    void this.editorContainerEl.offsetWidth;
     this.editorContainerEl.addClass("fns-editor-flash");
-    
-    window.setTimeout(() => {
-      if (this.editorContainerEl) {
-        this.editorContainerEl.removeClass("fns-editor-flash");
-      }
-    }, 50);
+    window.setTimeout(() => this.editorContainerEl?.removeClass("fns-editor-flash"), 180);
   }
 
   onClose() {
-    if (this.lineNumbersRafId !== null) {
-      window.cancelAnimationFrame(this.lineNumbersRafId);
-      this.lineNumbersRafId = null;
-    }
-    if (this.resizeObserver) {
-      this.resizeObserver.disconnect();
-      this.resizeObserver = null;
+    this.mergedEditorView?.destroy();
+    this.mergedEditorView = null;
+    this.localCodeView?.destroy();
+    this.localCodeView = null;
+    this.remoteCodeView?.destroy();
+    this.remoteCodeView = null;
+    if (this.renderComponent) {
+      this.renderComponent.unload();
+      this.renderComponent = null;
     }
     ConflictResolveModal.activePaths.delete(this.file.path);
     this.contentEl.empty();
   }
 }
 
-/**
- * Represents a single line in a Myers diff output.
- * 表示 Myers 差异算法输出的单行数据。
- */
 interface DiffLine {
-  type: "normal" | "add" | "delete"; // Type of change // 变更类型
-  text: string;                       // Line text content // 行文本内容
-  lineNumber?: number;                // Visible line number in the new version // 在新版本中的显示行号
-  baseLineNumber?: number;            // Mapped line number in the base/previous version // 对应在基础版本中的行号
+  type: "normal" | "add" | "delete";
+  text: string;
+  lineNumber?: number;
+  baseLineNumber?: number;
+}
+
+function collectChangedLines(diffLines: DiffLine[], fallbackLines: number[]): Set<number> {
+  const set = new Set<number>();
+  for (const l of diffLines) {
+    if (l.type === "add" && l.lineNumber !== undefined) set.add(l.lineNumber);
+  }
+  for (const n of fallbackLines) if (n >= 1) set.add(n);
+  return set;
 }
 
 /**
- * Computes a line-by-line Myers Diff and returns structured DiffLine array.
- * 计算旧文本和新文本之间的行级 Myers 差异，返回结构化的差异行数组。
- *
- * @param oldText - Base/previous version text // 基础（旧）版本文本
- * @param newText - New version text // 新版本文本
+ * Finds contiguous conflict hunk start points across Local & Remote so the modal
+ * can immediately jump to the first problem line and step through all hunks.
  */
+function computeConflictHunks(
+  localText: string,
+  remoteText: string,
+  localDiff: DiffLine[],
+  remoteDiff: DiffLine[]
+): ConflictHunk[] {
+  const hunks: ConflictHunk[] = [];
+
+  if (localDiff.length > 0 || remoteDiff.length > 0) {
+    let inHunk = false;
+    for (let i = 0; i < localDiff.length; i++) {
+      const l = localDiff[i];
+      if (l.type !== "normal") {
+        if (!inHunk) {
+          inHunk = true;
+          const localLine = l.lineNumber ?? Math.max(1, (l.baseLineNumber ?? 1));
+          const remoteIdx = l.baseLineNumber !== undefined
+            ? Math.max(0, remoteDiff.findIndex(r => r.baseLineNumber === l.baseLineNumber))
+            : Math.min(i, Math.max(0, remoteDiff.length - 1));
+          const remoteLine = remoteDiff[remoteIdx]?.lineNumber ?? localLine;
+          hunks.push({ localLine, remoteLine, localDiffIdx: i, remoteDiffIdx: remoteIdx });
+        }
+      } else {
+        inHunk = false;
+      }
+    }
+
+    // Also include remote-only hunks that didn't overlap a local change
+    let inRemoteHunk = false;
+    for (let j = 0; j < remoteDiff.length; j++) {
+      const r = remoteDiff[j];
+      if (r.type !== "normal") {
+        if (!inRemoteHunk) {
+          inRemoteHunk = true;
+          const remoteLine = r.lineNumber ?? Math.max(1, (r.baseLineNumber ?? 1));
+          const alreadyNear = hunks.some(h => Math.abs(h.remoteLine - remoteLine) <= 2);
+          if (!alreadyNear) {
+            const localIdx = r.baseLineNumber !== undefined
+              ? Math.max(0, localDiff.findIndex(l => l.baseLineNumber === r.baseLineNumber))
+              : Math.min(j, Math.max(0, localDiff.length - 1));
+            const localLine = localDiff[localIdx]?.lineNumber ?? remoteLine;
+            hunks.push({ localLine, remoteLine, localDiffIdx: localIdx, remoteDiffIdx: j });
+          }
+        }
+      } else {
+        inRemoteHunk = false;
+      }
+    }
+    hunks.sort((a, b) => a.localLine - b.localLine);
+  }
+
+  // Fallback direct line scan (e.g., large file where Myers DP was skipped, or baseContent === localContent)
+  if (hunks.length === 0) {
+    const a = localText.split(/\r?\n/);
+    const b = remoteText.split(/\r?\n/);
+    const maxLen = Math.max(a.length, b.length);
+    let inDiff = false;
+    for (let i = 0; i < maxLen; i++) {
+      if (a[i] !== b[i]) {
+        if (!inDiff) {
+          inDiff = true;
+          const lineNum = i + 1;
+          hunks.push({ localLine: lineNum, remoteLine: lineNum, localDiffIdx: Math.min(i, Math.max(0, localDiff.length - 1)), remoteDiffIdx: Math.min(i, Math.max(0, remoteDiff.length - 1)) });
+        }
+      } else {
+        inDiff = false;
+      }
+    }
+  }
+
+  return hunks;
+}
+
+/**
+ * Safely injects lightweight inline HTML anchor spans on problem lines outside fenced code blocks
+ * so MarkdownRenderer output can be scrolled straight to the exact conflict hunk.
+ */
+function injectMarkdownAnchors(markdown: string, targets: Array<{ idx: number; line: number }>): string {
+  if (targets.length === 0) return markdown;
+  const targetByLine = new Map<number, number>();
+  for (const t of targets) {
+    if (!targetByLine.has(t.line)) targetByLine.set(t.line, t.idx);
+  }
+  const lines = markdown.split(/\r?\n/);
+  let inFence = false;
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trimStart();
+    if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+      inFence = !inFence;
+      continue;
+    }
+    const lineNum = i + 1;
+    const hunkIdx = targetByLine.get(lineNum);
+    if (hunkIdx !== undefined && !inFence) {
+      const anchor = `<span class="fns-md-diff-anchor" data-fns-diff-hunk="${hunkIdx}" data-fns-diff-line="${lineNum}"></span>`;
+      lines[i] = lines[i].length > 0 ? `${lines[i]} ${anchor}` : anchor;
+    }
+  }
+  return lines.join("\n");
+}
+
 function computeDiffLines(oldText: string, newText: string): DiffLine[] {
   const oldLines = oldText.split(/\r?\n/);
   const newLines = newText.split(/\r?\n/);
   const M = oldLines.length;
   const N = newLines.length;
 
-  // Performance guard: the LCS DP below is O(M*N) in both time and space and
-  // runs synchronously on the UI thread. For large attachments (e.g. big
-  // drawio diagrams or JSON dumps) this freezes the modal for a long time and
-  // can exhaust memory. When the input exceeds a safe threshold, skip the diff
-  // and return an empty array; createDiffColumn then renders a hint instead of
-  // per-line rendering, and the user can still pick "use local" / "use remote"
-  // or edit manually.
-  // 性能保护：下方的 LCS 动态规划为 O(M*N) 时间与空间复杂度，且在 UI 线程同步执行。
-  // 对大型附件（如较大的 drawio 图、JSON 导出）会长时间卡住弹窗甚至耗尽内存。
-  // 当输入超过安全阈值时跳过差异计算并返回空数组，createDiffColumn 会改为渲染提示，
-  // 用户仍可「使用本地/使用远端」或手动编辑来解决冲突。
   const MAX_LINES_PER_SIDE = 4000;
   const MAX_DP_CELLS = 1_000_000;
   if (M > MAX_LINES_PER_SIDE || N > MAX_LINES_PER_SIDE || M * N > MAX_DP_CELLS) {
     return [];
   }
 
-  // Build LCS dynamic-programming table // 构建 LCS 动态规划表
   const dp: number[][] = Array.from({ length: M + 1 }, () => new Array<number>(N + 1).fill(0));
   for (let i = 1; i <= M; i++) {
     for (let j = 1; j <= N; j++) {
@@ -707,49 +901,32 @@ function computeDiffLines(oldText: string, newText: string): DiffLine[] {
     }
   }
 
-  // Traceback to build diff result // 回溯构建差异结果
   const result: DiffLine[] = [];
   let i = M, j = N;
   while (i > 0 || j > 0) {
     if (i > 0 && j > 0 && oldLines[i - 1] === newLines[j - 1]) {
-      result.push({ 
-        type: "normal", 
-        text: oldLines[i - 1],
-        baseLineNumber: i 
-      });
+      result.push({ type: "normal", text: oldLines[i - 1], baseLineNumber: i });
       i--;
       j--;
     } else if (j > 0 && (i === 0 || dp[i][j - 1] >= dp[i - 1][j])) {
-      result.push({ 
-        type: "add", 
-        text: newLines[j - 1] 
-      });
+      result.push({ type: "add", text: newLines[j - 1] });
       j--;
     } else {
-      result.push({ 
-        type: "delete", 
-        text: oldLines[i - 1],
-        baseLineNumber: i 
-      });
+      result.push({ type: "delete", text: oldLines[i - 1], baseLineNumber: i });
       i--;
     }
   }
   result.reverse();
 
-  // Assign visible line numbers and propagate baseLineNumbers for added lines
-  // 分配显示行号，并为新增行推导出最近的 Base 行号以便进行同步定位
   let lineNumberCounter = 1;
   let lastBaseLineNumber = 0;
   for (const line of result) {
     if (line.type !== "delete") {
       line.lineNumber = lineNumberCounter++;
     }
-
     if (line.baseLineNumber !== undefined) {
       lastBaseLineNumber = line.baseLineNumber;
     } else {
-      // For added lines, bind to the last known baseLineNumber
-      // 新增行绑定至上一有效 Base 行号以对齐滚动
       line.baseLineNumber = lastBaseLineNumber;
     }
   }

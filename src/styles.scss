@@ -916,25 +916,35 @@
 }
 
 .conflict-resolve-modal.modal {
-  width: 80vw;
-  height: 80vh;
-  max-width: 95vw;
-  max-height: 95vh;
+  width: min(94vw, 1520px);
+  height: min(88vh, 920px);
+  max-width: 96vw;
+  max-height: 94vh;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
 
   .modal-content {
     flex: 1;
     display: flex;
     flex-direction: column;
     min-height: 0;
-    padding: 0 24px 24px;
+    padding: 0 18px 16px;
+    overflow: hidden;
   }
 
   .modal-title {
     display: flex;
     align-items: center;
-    padding: 24px 24px 12px;
+    gap: 8px;
+    padding: 16px 44px 10px 18px;
+    min-width: 0;
+    flex-shrink: 0;
+
+    .conflict-title-main {
+      flex-shrink: 0;
+      font-weight: 600;
+    }
 
     .title-prefix {
       color: var(--text-faint);
@@ -946,7 +956,14 @@
     }
 
     .title-path {
-      font-size: 0.9em;
+      font-size: 0.85em;
+      font-weight: normal;
+      color: var(--text-muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+      flex: 1;
     }
   }
 }
@@ -954,16 +971,141 @@
 .conflict-resolve-container {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 10px;
   flex: 1;
   min-height: 0;
+  overflow: hidden;
 }
 
 .conflict-resolve-desc {
-  font-size: var(--font-ui-small);
+  font-size: var(--font-ui-smaller);
   color: var(--text-muted);
-  line-height: 1.5;
-  margin-bottom: 2px;
+  line-height: 1.45;
+  margin-bottom: 0;
+  flex-shrink: 0;
+}
+
+.conflict-resolve-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  background: var(--background-secondary);
+  flex-shrink: 0;
+}
+
+.conflict-hunk-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.conflict-nav-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  color: var(--text-normal);
+  cursor: pointer;
+  box-shadow: none;
+
+  &:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+}
+
+.conflict-hunk-label {
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-normal);
+  padding: 0 4px;
+  white-space: nowrap;
+}
+
+.conflict-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+}
+
+.conflict-mode-btn {
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  box-shadow: none;
+  white-space: nowrap;
+
+  &.is-active {
+    background: var(--interactive-accent);
+    color: var(--text-on-accent);
+    font-weight: 600;
+  }
+}
+
+.fns-is-hidden {
+  display: none !important;
+}
+
+.conflict-rendered-pane {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--background-primary);
+}
+
+.conflict-md-preview {
+  padding: 12px 16px;
+  font-size: 14px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.conflict-code-preview,
+.conflict-cm-host {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+
+  .cm-editor {
+    flex: 1;
+    height: 100%;
+    min-height: 0;
+  }
+}
+
+.fns-diff-jump-active {
+  background-color: rgb(var(--interactive-accent-rgb) / 22%) !important;
+  box-shadow: inset 3px 0 0 var(--interactive-accent);
+}
+
+.fns-md-diff-target {
+  background-color: rgb(var(--interactive-accent-rgb) / 16%);
+  border-left: 3px solid var(--interactive-accent);
+  padding-left: 8px;
+  border-radius: 4px;
 }
 
 .conflict-resolve-diff-wrap {
@@ -1336,41 +1478,65 @@
   }
 }
 
-// Mobile & tablet layout (detected via Platform.isMobile class on modalEl)
-// 移动端与平板设备（由 Platform.isMobile 赋予 .is-mobile 类）样式
+// Mobile & narrow-desktop layout (detected via Platform.isMobile class on modalEl or viewport <= 960px)
+// 移动端与窄屏桌面端布局优化：单列 Tab 切换 + 顶部工具栏不溢出 + 底部安全区按钮栏
 .conflict-resolve-modal.is-mobile {
-  width: 95vw;
+  width: 96vw;
   max-width: 100vw;
-  height: 92vh;
-  max-height: 98vh;
+  height: 92dvh;
+  max-height: 96dvh;
 
   .modal-content {
-    padding: 0 10px 14px;
+    padding: 0 10px max(10px, env(safe-area-inset-bottom));
   }
 
   .modal-title {
-    padding: 14px 10px 8px;
-    flex-wrap: wrap;
-    gap: 2px;
+    padding: 12px 40px 6px 10px;
+    gap: 6px;
+    flex-wrap: nowrap;
 
     .title-path {
-      font-size: 0.8em;
-      word-break: break-all;
+      font-size: 0.78em;
     }
+  }
+
+  .conflict-resolve-desc {
+    display: none;
+  }
+
+  .conflict-resolve-toolbar {
+    padding: 5px 8px;
+    gap: 6px;
+  }
+
+  .conflict-nav-btn {
+    width: 30px;
+    height: 30px;
+  }
+
+  .conflict-mode-btn {
+    padding: 4px 8px;
+    font-size: 11px;
   }
 
   .conflict-resolve-tab-bar {
     display: flex;
   }
 
-  .conflict-resolve-desc {
-    font-size: 11px;
-    margin-bottom: 0;
+  .conflict-diff-col .conflict-col-header {
+    padding: 6px 8px;
+
+    .col-title {
+      .tag-add,
+      .tag-delete {
+        display: none;
+      }
+    }
   }
 
   .history-detail-line {
     .line-apply-btn {
-      opacity: 0.7;
+      opacity: 0.75;
       visibility: visible;
       width: 28px;
       height: 28px;
@@ -1384,12 +1550,12 @@
   }
 
   .conflict-resolve-container {
-    gap: 8px;
+    gap: 6px;
   }
 
-  // On mobile & tablet devices, hide all columns by default; only the .tab-active column is shown
-  // 移动端/平板设备下隐藏所有列，仅显示带 .tab-active 的活跃列
   .conflict-resolve-diff-wrap {
+    gap: 0;
+
     .conflict-diff-col {
       display: none;
 
@@ -1400,11 +1566,37 @@
   }
 
   .conflict-resolve-actions {
-    justify-content: center;
-    gap: 10px;
+    justify-content: stretch;
+    gap: 8px;
+    padding-top: 2px;
 
     button {
-      min-width: 100px;
+      flex: 1;
+      min-width: 0;
+      min-height: 36px;
+    }
+  }
+}
+
+@media (max-width: 960px) {
+  .conflict-resolve-modal.modal {
+    width: 96vw;
+    height: 90vh;
+
+    .conflict-resolve-tab-bar {
+      display: flex;
+    }
+
+    .conflict-resolve-diff-wrap {
+      gap: 0;
+
+      .conflict-diff-col {
+        display: none;
+
+        &.tab-active {
+          display: flex;
+        }
+      }
     }
   }
 }

@@ -17,9 +17,10 @@ export const dump = function (...message) {
 export const dumpError = function (...message) {
   if (logLevel === "console") {
     console.error(...message);
-  } else if (logLevel === "internal") {
-    DebugLogManager.getInstance().addLog("[ERROR]", ...message);
   }
+  // Always capture errors into the bounded in-memory ring buffer so bug reports never have empty error logs
+  // 始终将错误记录到有界内存环形缓冲中，避免默认 logLevel="off" 时丢失故障现场
+  DebugLogManager.getInstance().addLog("[ERROR]", ...message);
 };
 
 export async function nativeFetch(input, init) {

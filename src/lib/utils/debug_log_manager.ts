@@ -1,5 +1,16 @@
 import { safeStringify } from "./helpers";
 
+function formatLogTimestamp(date: Date): string {
+    const pad = (n: number, len = 2) => String(n).padStart(len, "0");
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}.${pad(date.getMilliseconds(), 3)}`;
+}
+
+function redactSensitiveText(text: string): string {
+    return text
+        .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer <REDACTED>")
+        .replace(/("?(?:apiToken|token|authorization|password)"?\s*[:=]\s*"?)([^",\s&}]+)/gi, "$1<REDACTED>");
+}
+
 export class DebugLogManager {
     private static instance: DebugLogManager;
     private logs: string[] = [];
@@ -16,8 +27,8 @@ export class DebugLogManager {
     }
 
     public addLog(...message: unknown[]) {
-        const timestamp = new Date().toLocaleTimeString();
-        const msg = message.map(m => safeStringify(m)).join(' ');
+        const timestamp = formatLogTimestamp(new Date());
+        const msg = redactSensitiveText(message.map(m => safeStringify(m)).join(' '));
         
         this.logs.push(`[${timestamp}] ${msg}`);
         if (this.logs.length > this.MAX_LOGS) {
@@ -28,6 +39,10 @@ export class DebugLogManager {
 
     public getLogs(): string[] {
         return [...this.logs];
+    }
+
+    public getErrorLogs(): string[] {
+        return this.logs.filter(l => l.includes("[ERROR]"));
     }
 
     public clearLogs() {

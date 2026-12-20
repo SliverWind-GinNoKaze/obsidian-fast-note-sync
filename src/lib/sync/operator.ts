@@ -947,20 +947,27 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     let indexedConfigs = false;
     const configScanStartedAt = Date.now();
     let configScanEndedAt = 0;
+    const indexedMissingConfigs: string[] = [];
     // Start at idle priority and overlap the probes with the vault scan.
     const configScan = (async () => {
       if (!syncConfigsActive) return;
       try {
         const changed = !direction ? plugin.smartSync?.configCandidates(context,
           isLoadLastTime && !deepScan && !recovery.hasConfigPending && configTime > 0) : null;
-        if (changed && changed.every(path => configShouldSyncFile(path, plugin))) {
+        if (changed) {
           indexedConfigs = true;
+          const existingChanged: string[] = [];
           for (const path of changed) {
-            if (!(await configRead(path, () => plugin.app.vault.adapter.exists(path)))) { indexedConfigs = false; break; }
+            if (configIsPathExcluded(path, plugin) || !configShouldSyncFile(path, plugin)) continue;
+            if (await configRead(path, () => plugin.app.vault.adapter.exists(path))) {
+              existingChanged.push(path);
+            } else if (plugin.configHashManager?.isReady?.() && plugin.configHashManager.getPathHash(path) !== null) {
+              indexedMissingConfigs.push(path);
+            }
           }
+          configPaths = existingChanged;
         }
-        if (indexedConfigs && changed) configPaths = changed;
-        else {
+        if (!indexedConfigs) {
           await new Promise<void>(resolve => {
             if (typeof window.requestIdleCallback === "function") window.requestIdleCallback(() => resolve(), { timeout: 32 });
             else window.setTimeout(resolve, 0);
@@ -1597,6 +1604,18 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
               missingConfigs.push({ path: path, pathHash: hashContent(path) });
             }
           }
+        }
+      }
+    } else if (indexedConfigs && indexedMissingConfigs.length > 0 && plugin.settings.configSyncEnabled && shouldSyncConfigs && !configScanFailed) {
+      if (canSendDeletions(plugin)) {
+        for (const path of indexedMissingConfigs) {
+          if (!plugin.smartSync?.recovering(path)) {
+            delConfigs.push({ path, pathHash: hashContent(path) });
+          }
+        }
+      } else if (isLoadLastTime) {
+        for (const path of indexedMissingConfigs) {
+          missingConfigs.push({ path, pathHash: hashContent(path) });
         }
       }
     }

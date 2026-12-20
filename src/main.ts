@@ -972,12 +972,15 @@ export default class FastSync extends Plugin {
     // 确保运行时始终包含内部排除规则，并计算最终规则字符串
     const externalRules = folderRules.filter(r => !isPathOrSubPathMatch(r.pattern, pluginSelfDir));
     const mergedRules = [...externalRules, ...internalExcludes];
+    const finalExternalRulesStr = stringifyRules(externalRules);
     const finalFolderRulesStr = stringifyRules(mergedRules);
 
-    // 变更检测：规则内容变化 或 需要格式迁移 (非空且不以 [ 开头)
+    // 变更检测：仅当持久化部分的 externalRules 发生变化或需要格式迁移时才写回配置；
+    // 运行时合并进内存的 internalExcludes（保存在 LocalStorage）不得误判为迁移，
+    // 否则每次启动都会触发 saveSettings() → smartSync.invalidate()，导致热启动基线被清空并退化为全量扫描。
     const needsFolderFormatMigration = initialFolderRulesStr && !initialFolderRulesStr.startsWith("[");
-    if (finalFolderRulesStr !== initialFolderRulesStr || needsFolderFormatMigration) {
-      this.settings.syncExcludeFolders = finalFolderRulesStr;
+    this.settings.syncExcludeFolders = finalFolderRulesStr;
+    if (finalExternalRulesStr !== initialFolderRulesStr || needsFolderFormatMigration) {
       hasMigration = true;
     }
 
@@ -1160,7 +1163,7 @@ export default class FastSync extends Plugin {
   }
 
   async saveSettings() {
-    this.smartSync.invalidate()
+    this.smartSync.invalidateIfPolicyChanged()
     if (this.settings.api && this.settings.apiToken) {
       this.settings.api = this.settings.api.replace(/\/+$/, "") // 去除尾部斜杠
     }
