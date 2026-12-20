@@ -40,7 +40,7 @@ export class FileHashManager {
   private changed = new Set<number>();
   // Record the expected generation BEFORE the debounce window. A crash can
   // leave both copies parseable but one generation behind. No per-edit journal.
-  private revisions: number[] = Array(64).fill(0);
+  private revisions: number[] = Array.from({ length: 64 }, () => 0);
   private quarantined = new Set<number>();
   // A torn partition has lost its membership. A single ACK (or an empty
   // set) cannot certify the rest. Keep that distinction across restarts.
@@ -248,7 +248,7 @@ export class FileHashManager {
   private readonly schemaKey = "fns-hash-schema";
   private ensureSchemaVersion(): boolean {
     try {
-      const saved = this.plugin.app.loadLocalStorage(this.schemaKey);
+      const saved: unknown = this.plugin.app.loadLocalStorage(this.schemaKey);
       if (saved == null) {
         this.plugin.app.saveLocalStorage(this.schemaKey, String(HASH_SCHEMA_VERSION));
         return true;
@@ -361,19 +361,23 @@ export class FileHashManager {
     let indexed = false;
     let invalidIndex = false;
     try {
-      const saved = app.loadLocalStorage(this.revisionKey);
-      if (saved != null) {
-        const revisions = JSON.parse(saved);
+      const saved: unknown = app.loadLocalStorage(this.revisionKey);
+      if (typeof saved === "string") {
+        const revisions: unknown = JSON.parse(saved);
         if (!Array.isArray(revisions) || revisions.length !== 64 ||
-            !revisions.every(n => Number.isSafeInteger(n) && n >= -1 && n < Number.MAX_SAFE_INTEGER)) throw new Error("Invalid revision index");
+            !revisions.every((n): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= -1 && n < Number.MAX_SAFE_INTEGER)) {
+          throw new Error("Invalid revision index");
+        }
         this.revisions = revisions;
+      } else if (saved != null) {
+        throw new Error("Invalid revision index");
       }
     } catch (error) { invalidIndex = true; dump("Invalid hash revisions", error); }
     try {
-      const saved = app.loadLocalStorage("fns-hash-parts-v1");
+      const saved: unknown = app.loadLocalStorage("fns-hash-parts-v1");
       if (Array.isArray(saved) && saved.length <= 64 &&
-          saved.every(n => Number.isInteger(n) && n >= 0 && n < 64)) {
-        this.partIds = new Set(saved);
+          saved.every((n): n is number => typeof n === "number" && Number.isInteger(n) && n >= 0 && n < 64)) {
+        this.partIds = new Set<number>(saved);
         indexed = true;
       }
     } catch (error) { dump("Hash part index unavailable", error); }
@@ -420,19 +424,26 @@ export class FileHashManager {
             payload = value.slice(match[0].length);
           }
           if (expected < 0 || revision < expected) return false;
-          const rows = JSON.parse(payload);
-          if (!Array.isArray(rows) || !rows.every(row => Array.isArray(row) && row.length === 3 &&
+          const isValidCache = (v: unknown): v is HashCache => {
+            if (v === null || typeof v !== "object" || Array.isArray(v)) return false;
+            const rec = v as Record<string, unknown>;
+            return typeof rec.hash === "string" && typeof rec.mtime === "number" && Number.isFinite(rec.mtime) && typeof rec.size === "number" && Number.isFinite(rec.size);
+          };
+          const isBucketRow = (row: unknown): row is [string, HashCache | null, string | null] =>
+            Array.isArray(row) && row.length === 3 &&
             typeof row[0] === "string" && this.bucket(row[0]) === id &&
-            (row[1] === null || (typeof row[1]?.hash === "string" && Number.isFinite(row[1].mtime) && Number.isFinite(row[1].size))) &&
-            (row[2] === null || typeof row[2] === "string"))) return false;
-          if (new Set(rows.map(row => row[0])).size !== rows.length) return false;
+            (row[1] === null || isValidCache(row[1])) &&
+            (row[2] === null || typeof row[2] === "string");
+          const parsedRows: unknown = JSON.parse(payload);
+          if (!Array.isArray(parsedRows) || !parsedRows.every(isBucketRow)) return false;
+          if (new Set(parsedRows.map(row => row[0])).size !== parsedRows.length) return false;
           this.revisions[id] = revision;
           if (guarded) this.quarantined.add(id);
           if (incomplete) this.lostMembership.add(id);
           const set = (this.buckets ?? this.indexBuckets())[id];
           for (const path of set) { this.hashMap.delete(path); this.syncHashMap.delete(path); }
           set.clear();
-          for (const [path, cache, base] of rows) {
+          for (const [path, cache, base] of parsedRows) {
             set.add(path);
             if (cache) this.hashMap.set(path, cache);
             if (base !== null) this.syncHashMap.set(path, base);

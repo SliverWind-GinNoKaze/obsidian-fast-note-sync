@@ -706,9 +706,12 @@ function scanRecovery(plugin: FastSync, context: string, mirror: boolean) {
     try {
       const entries: unknown = plugin.app.loadLocalStorage(key);
       if (Array.isArray(entries)) {
+        const isScanKind = (v: unknown): v is ScanKind =>
+          v === "note" || v === "file" || v === "folder" || v === "config";
         for (const entry of entries) {
-          if (Array.isArray(entry) && typeof entry[0] === "string" &&
-              ["note", "file", "folder", "config"].includes(entry[1])) pending.set(entry[0], entry[1]);
+          if (Array.isArray(entry) && typeof entry[0] === "string" && isScanKind(entry[1])) {
+            pending.set(entry[0], entry[1]);
+          }
         }
       }
     } catch (error) {
@@ -1023,7 +1026,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
         message: name + (total ? " " + done + "/" + total + " · 本阶段 " + Math.floor(100 * done / total) + "%" : "")
       });
     };
-    const scanClock = () => globalThis.performance?.now() ?? Date.now();
+    const scanClock = () => (typeof window !== "undefined" ? window.performance?.now() : undefined) ?? Date.now();
     let sliceStart = scanClock();
     const yieldScan = async () => {
       if (scanClock() - sliceStart >= 6) {
@@ -1401,7 +1404,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
         {context, lastTime: fileTime, files, delFiles, missingFiles},
         {context, lastTime: configTime, configs: [], delConfigs: [], missingConfigs: []},
         {context, lastTime: folderTime, folders, delFolders, missingFolders})
-        .then(() => undefined, error => ({error}));
+        .then(() => undefined, (error: unknown) => ({ error }));
     }
     if (syncConfigsActive && !configScanEndedAt) stage("读取配置目录");
     const scanResult = await configScan;

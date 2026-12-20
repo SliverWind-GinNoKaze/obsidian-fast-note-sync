@@ -565,7 +565,7 @@ export class ConflictResolveModal extends Modal {
     container.querySelectorAll(".fns-md-diff-target").forEach(el => el.removeClass("fns-md-diff-target"));
     const anchor = container.querySelector<HTMLElement>(`[data-fns-diff-hunk="${hunkIdx}"]`);
     if (anchor) {
-      const highlightBlock = anchor.closest("p, li, h1, h2, h3, h4, h5, h6, blockquote, pre, tr") as HTMLElement | null;
+      const highlightBlock = anchor.closest<HTMLElement>("p, li, h1, h2, h3, h4, h5, h6, blockquote, pre, tr");
       (highlightBlock || anchor).addClass("fns-md-diff-target");
       anchor.scrollIntoView({ block: "center", behavior: "auto" });
       return;

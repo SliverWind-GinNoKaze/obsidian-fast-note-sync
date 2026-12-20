@@ -1686,7 +1686,7 @@ export const checkAndNotifyCaseConflict = function (
 export function hashQueue(plugin: FastSync) {
   const running = new Set<Promise<void>>();
   let bytes = 0, slowUntil = 0;
-  const nav = globalThis.navigator as Navigator & { deviceMemory?: number };
+  const nav = (typeof window !== "undefined" ? window.navigator : undefined) as (Navigator & { deviceMemory?: number }) | undefined;
   const small = Platform.isMobile || (nav?.hardwareConcurrency ?? 8) <= 2 || (nav?.deviceMemory ?? 8) <= 4;
   const budget = (small ? 6 : 16) * 1024 * 1024;
   async function schedule(size: number, work: () => Promise<void>) {

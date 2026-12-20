@@ -2096,10 +2096,14 @@ export function confirmUploadPrefix(plugin: FastSync, data: Record<string, unkno
   }
   const key = `fns-${plugin.app.vault.getName()}-uploadSession-${pathHash}`;
   try {
-    const saved = plugin.app.loadLocalStorage(key);
+    const saved: unknown = plugin.app.loadLocalStorage(key);
     if (typeof saved === "string") {
-      const previous = JSON.parse(saved);
-      if (previous?.confirmed && previous.sessionId === session && previous.lastChunkIndex >= next - 1) return;
+      const parsed: unknown = JSON.parse(saved);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const previous = parsed as Record<string, unknown>;
+        if (previous.confirmed && previous.sessionId === session &&
+            typeof previous.lastChunkIndex === "number" && previous.lastChunkIndex >= next - 1) return;
+      }
     }
     plugin.app.saveLocalStorage(key, JSON.stringify({ confirmed:true, chunkSize:chunk, sessionId:session,
       lastChunkIndex:next-1, contentHash:snapshot.hash, timestamp:Date.now() }));

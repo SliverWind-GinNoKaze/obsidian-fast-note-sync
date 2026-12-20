@@ -120,11 +120,10 @@ async function checkConnection(api: string, token: string, current: () => boolea
     const started = Date.now();
     const health = await Promise.race([requestUrl({url:api+"/api/health", throw:false}), timeout]);
     if (!current()) throw Error("cancelled");
-    if (health.status !== 200 || (health.json as {data?:{status?:string}} | null)?.data?.status !== "healthy") throw Error("health");
-    const advice = resourceAdvice(health.json.data.resourceHints, Date.now() - started >= 2000);
-    const serverVersion = typeof (health.json as {data?:{version?:unknown}} | null)?.data?.version === "string"
-      ? String((health.json as {data:{version:string}}).data.version).trim()
-      : "";
+    const healthData = (health.json as { data?: { status?: string; resourceHints?: Parameters<typeof resourceAdvice>[0]; version?: unknown } } | null)?.data;
+    if (health.status !== 200 || healthData?.status !== "healthy") throw Error("health");
+    const advice = resourceAdvice(healthData.resourceHints, Date.now() - started >= 2000);
+    const serverVersion = typeof healthData.version === "string" ? healthData.version.trim() : "";
     const list = readVaults(await Promise.race([requestUrl({
       url: api+"/api/vault", throw:false, headers: {"x-client": "ObsidianPlugin", Authorization: "Bearer "+token}
     }), timeout]));
@@ -632,11 +631,6 @@ export class SyncGuide extends Modal {
     if (page===12) {this.renderPersonalizationStep();return;}
     if (page>=7 && page<=10) {this.deployment(page-7);return;}
     const active = () => !p.unloaded && el.isConnected && this.generation === generation;
-    const step = (label: string, to: number, primary = false) =>
-      new Setting(el).addButton(b => {
-        b.setButtonText(label).onClick(() => this.show(to));
-        if (primary) b.setCta();
-      });
     const note = (text: string) => el.createEl("p", {text});
     const warn = (advice: ReturnType<typeof resourceAdvice>) => {
       if (!advice) return;
@@ -994,20 +988,31 @@ export function defaultExclusions(dir: string) {
 }
 
 export async function recommend(url: string, key: string, model: string, mobile: boolean, signal: AbortSignal) {
+  if (signal.aborted) throw new Error("aborted");
   const ids = suggestions("").map(s => s.id);
-  const response = await fetch(endpoint(url), {
-    method:"POST", credentials:"omit", redirect:"error", referrerPolicy:"no-referrer", signal,
-    headers:{"Content-Type":"application/json",Authorization:"Bearer "+key},
-    body:JSON.stringify({model,messages:[{role:"user",content:
-      "Recommend Obsidian sync exclusions for "+(mobile?"phone and desktop":"similar desktops")+
-      ". Prefer sharing preferences where practical. plugins means enabled plugin list. keys means keyboard shortcuts. Return a JSON array only, using these IDs: "+ids.join(",")}],max_tokens:128})
+  const response = await requestUrl({
+    url: endpoint(url),
+    method: "POST",
+    throw: false,
+    headers: { "Content-Type": "application/json", Authorization: "Bearer " + key },
+    body: JSON.stringify({
+      model,
+      messages: [{
+        role: "user",
+        content:
+          "Recommend Obsidian sync exclusions for " + (mobile ? "phone and desktop" : "similar desktops") +
+          ". Prefer sharing preferences where practical. plugins means enabled plugin list. keys means keyboard shortcuts. Return a JSON array only, using these IDs: " + ids.join(",")
+      }],
+      max_tokens: 128
+    })
   });
-  if (!response.ok) throw new Error();
-  const body = await response.json() as {choices?:{message?:{content?:unknown}}[]};
+  if (signal.aborted) throw new Error("aborted");
+  if (response.status < 200 || response.status >= 300) throw new Error();
+  const body = response.json as { choices?: { message?: { content?: unknown } }[] } | null;
   const content = body?.choices?.[0]?.message?.content;
   if (typeof content !== "string") throw new Error();
   const choices: unknown = JSON.parse(content);
-  if (!Array.isArray(choices) || !choices.every((id:unknown): id is string => typeof id==="string" && ids.includes(id))) throw new Error();
+  if (!Array.isArray(choices) || !choices.every((id: unknown): id is string => typeof id === "string" && ids.includes(id))) throw new Error();
   return new Set<string>(choices);
 }
 

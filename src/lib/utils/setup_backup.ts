@@ -1,7 +1,7 @@
 // Load Node only after a desktop user opts in. Mobile vaults can be sandboxed.
 export async function backupVault(source: string, current: () => boolean): Promise<string> {
-  const { promises: fs, constants } = require("fs") as typeof import("fs");
-  const path = require("path") as typeof import("path");
+  const { promises: fs, constants } = await import("fs");
+  const path = await import("path");
   if (!path.isAbsolute(source) || !current()) throw Error("Invalid backup source");
   const root = await fs.realpath(source);
   if (path.dirname(root) === root || !(await fs.stat(root)).isDirectory()) throw Error("Invalid vault");

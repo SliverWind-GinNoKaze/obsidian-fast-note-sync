@@ -197,49 +197,51 @@ export class SmartSync {
     this.plugin.configManager?.clearAuditSnapshot?.();
     this.plugin.fileHashManager?.clearRepairCache?.();
     try {
-      const saved = this.plugin.app.loadLocalStorage(key);
-      const state = typeof saved === "string" ? JSON.parse(saved) : null;
+      const saved: unknown = this.plugin.app.loadLocalStorage(key);
+      const parsed: unknown = typeof saved === "string" ? JSON.parse(saved) : null;
       // Old/unversioned state may contain stale retries/dirty flags from older builds.
       // Discard it so the first round does a clean inventory instead of inheriting it.
-      if (!state || state.schema !== STATE_SCHEMA) return;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      const state = parsed as Record<string, unknown>;
+      if (state.schema !== STATE_SCHEMA) return;
       const abnormal = !!(state.running || state.interrupted);
       if (Array.isArray(state.held)) for (const path of state.held) if (typeof path === "string") this.held.add(path);
       this.replayAfterRepair = state.replayAfterRepair === true;
       const policy = this.policy();
       const validPaths = Array.isArray(state.paths) && state.paths.length <= MAX_DIRTY &&
-        state.paths.every((x: unknown) => typeof x === "string");
+        state.paths.every((x: unknown): x is string => typeof x === "string");
       const validConfigs = Array.isArray(state.configs) && state.configs.length <= MAX_DIRTY &&
-        state.configs.every((x: unknown) => typeof x === "string");
-      if (state.baseline === policy && validPaths) {
+        state.configs.every((x: unknown): x is string => typeof x === "string");
+      if (typeof state.baseline === "string" && state.baseline === policy && validPaths) {
         this.baseline = state.baseline;
       }
       const savedConfigPolicy = typeof state.configPolicy === "string"
         ? state.configPolicy
-        : state.configBaseline === true ? state.baseline : undefined;
+        : state.configBaseline === true && typeof state.baseline === "string" ? state.baseline : undefined;
       if (state.configBaseline === true && savedConfigPolicy === policy && validConfigs) {
         this.configBaseline = true;
         this.configPolicy = savedConfigPolicy;
       }
       if (this.baseline) {
-        if (Number.isSafeInteger(state.contentOffset) && state.contentOffset > 0) this.contentOffset = state.contentOffset;
-        if (Number.isFinite(state.contentCheckedAt)) this.contentCheckedAt = Math.min(state.contentCheckedAt, Date.now());
+        if (typeof state.contentOffset === "number" && Number.isSafeInteger(state.contentOffset) && state.contentOffset > 0) this.contentOffset = state.contentOffset;
+        if (typeof state.contentCheckedAt === "number" && Number.isFinite(state.contentCheckedAt)) this.contentCheckedAt = Math.min(state.contentCheckedAt, Date.now());
       }
-      if (Number.isSafeInteger(state.configOffset) && state.configOffset > 0) this.configOffset = state.configOffset;
-      if (Number.isFinite(state.lastChecked)) this.lastChecked = state.lastChecked;
+      if (typeof state.configOffset === "number" && Number.isSafeInteger(state.configOffset) && state.configOffset > 0) this.configOffset = state.configOffset;
+      if (typeof state.lastChecked === "number" && Number.isFinite(state.lastChecked)) this.lastChecked = state.lastChecked;
       if (!abnormal) {
-        if (Number.isFinite(state.lastAudit)) this.lastAudit = Math.min(state.lastAudit, Date.now());
+        if (typeof state.lastAudit === "number" && Number.isFinite(state.lastAudit)) this.lastAudit = Math.min(state.lastAudit, Date.now());
         if (this.configBaseline) {
-          this.configVerifiedAt = Number.isFinite(state.configVerifiedAt)
+          this.configVerifiedAt = typeof state.configVerifiedAt === "number" && Number.isFinite(state.configVerifiedAt)
             ? Math.min(state.configVerifiedAt, Date.now())
             : this.lastAudit;
         }
       }
-      if (Array.isArray(state?.paths) && state.paths.length <= MAX_DIRTY) {
+      if (Array.isArray(state.paths) && state.paths.length <= MAX_DIRTY) {
         for (const path of state.paths) if (typeof path === "string") this.paths.set(path, ++this.version);
       }
-      if (state?.structuralOverflow === true) this.structuralOverflow = true;
-      if (Array.isArray(state?.structuralPaths)) {
-        if (state.structuralPaths.length > MAX_DIRTY || !state.structuralPaths.every((x: unknown) => typeof x === "string")) {
+      if (state.structuralOverflow === true) this.structuralOverflow = true;
+      if (Array.isArray(state.structuralPaths)) {
+        if (state.structuralPaths.length > MAX_DIRTY || !state.structuralPaths.every((x: unknown): x is string => typeof x === "string")) {
           this.structuralOverflow = true;
         } else {
           for (const path of state.structuralPaths) this.structuralPaths.set(path, ++this.version);
@@ -251,43 +253,54 @@ export class SmartSync {
         this.auditDue = true;
         if (this.configBaseline) this.configsDue = true;
       }
-      if (Number.isSafeInteger(state?.offset) && state.offset > 0) {
+      if (typeof state.offset === "number" && Number.isSafeInteger(state.offset) && state.offset > 0) {
         this.auditOffset = state.offset;
         this.auditPhase = state.phase === "folders" ? "folders" : state.phase === "tracked" ? "tracked" : "files";
       }
       if (this.auditOffset > 0 || this.auditPhase !== "files") this.auditDue = true;
       if (this.configOffset > 0 && this.configBaseline) this.configsDue = true;
-      if (Array.isArray(state?.configs) && state.configs.length <= MAX_DIRTY) {
+      if (Array.isArray(state.configs) && state.configs.length <= MAX_DIRTY) {
         for (const path of state.configs) if (typeof path === "string") this.configPaths.set(path, ++this.version);
       }
-      if (Array.isArray(state?.downloads)) {
+      if (Array.isArray(state.downloads)) {
         for (const path of state.downloads) if (typeof path === "string") this.retries.set(path, ++this.version);
       }
-      if (Array.isArray(state?.configRetries)) {
+      if (Array.isArray(state.configRetries)) {
         for (const path of state.configRetries) if (typeof path === "string") this.configRetries.add(path);
       }
-      if (Array.isArray(state?.retries)) {
+      if (Array.isArray(state.retries)) {
         for (const path of state.retries) if (typeof path === "string") this.retries.set(path, ++this.version);
         // Migrate old shared budgets without applying them to future failures.
+        const budgetsObj = state.budgets && typeof state.budgets === "object" && !Array.isArray(state.budgets)
+          ? state.budgets as Record<string, unknown>
+          : undefined;
         for (const path of this.retries.keys()) {
-          const saved = state.budgets && Object.prototype.hasOwnProperty.call(state.budgets, path)
-            ? state.budgets[path] : undefined;
-          const count = saved?.attempts ?? state.attempts;
+          const entryRaw = budgetsObj && Object.prototype.hasOwnProperty.call(budgetsObj, path)
+            ? budgetsObj[path] : undefined;
+          const entry = entryRaw && typeof entryRaw === "object" && !Array.isArray(entryRaw)
+            ? entryRaw as Record<string, unknown>
+            : undefined;
+          const count = entry?.attempts ?? state.attempts;
           this.budgets.set(path, {
-            attempts: Number.isSafeInteger(count) ? Math.max(0, Math.min(6, count)) : 0,
-            next: Math.min(Date.now() + 900000, Number(saved?.next ?? state.nextAttempt) || 0),
+            attempts: typeof count === "number" && Number.isSafeInteger(count) ? Math.max(0, Math.min(6, count)) : 0,
+            next: Math.min(Date.now() + 900000, Number(entry?.next ?? state.nextAttempt) || 0),
           });
         }
       }
-      if (validHead(state?.head)) this.applied = state.head;
-      if (Array.isArray(state?.delayed)) {
-        for (const item of state.delayed) {
-          if (item && typeof item.path === "string" && Number.isFinite(item.at)) {
-            this.delayed.set(item.path, { at: item.at, config: !!item.config });
+      if (validHead(state.head)) this.applied = state.head;
+      if (Array.isArray(state.delayed)) {
+        for (const rawItem of state.delayed) {
+          if (rawItem && typeof rawItem === "object" && !Array.isArray(rawItem)) {
+            const item = rawItem as Record<string, unknown>;
+            if (typeof item.path === "string" && typeof item.at === "number" && Number.isFinite(item.at)) {
+              this.delayed.set(item.path, { at: item.at, config: !!item.config });
+            }
           }
         }
       }
-      if (Number.isFinite(state?.rateLimitUntil)) this.rateLimitUntil = Math.max(0, state.rateLimitUntil);
+      if (typeof state.rateLimitUntil === "number" && Number.isFinite(state.rateLimitUntil)) {
+        this.rateLimitUntil = Math.max(0, state.rateLimitUntil);
+      }
     } catch (e) { dumpError("Smart sync: cold inventory required", e); }
   }
 

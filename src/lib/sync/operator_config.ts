@@ -602,20 +602,21 @@ export const receiveConfigSyncMtime = orderedConfigChange(async function (data: 
         plugin.configSyncTasks.failed++;
     } finally {
         plugin.removeIgnoredConfigFile(normalizedPath);
-        if (!current()) return;
-        plugin.concurrencyLimiter.releaseSlot(normalizedPath);
-        const wasSyncPush =
-            plugin.syncState.pendingConfigPushPaths.delete(normalizedPath) ||
-            plugin.syncState.pendingConfigPushPageIndex.has(normalizedPath);
-        const pushPageIndex = data.pageIndex ?? plugin.syncState.pendingConfigPushPageIndex.get(normalizedPath);
-        plugin.syncState.pendingConfigPushPageIndex.delete(normalizedPath);
+        if (current()) {
+            plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+            const wasSyncPush =
+                plugin.syncState.pendingConfigPushPaths.delete(normalizedPath) ||
+                plugin.syncState.pendingConfigPushPageIndex.has(normalizedPath);
+            const pushPageIndex = data.pageIndex ?? plugin.syncState.pendingConfigPushPageIndex.get(normalizedPath);
+            plugin.syncState.pendingConfigPushPageIndex.delete(normalizedPath);
 
-        const isSyncRoundMtime =
-            data.pageIndex !== undefined ||
-            wasSyncPush ||
-            (plugin.syncState.activeSyncContext !== null && typeof data.context === "string" && data.context === plugin.syncState.activeSyncContext);
-        if (isSyncRoundMtime) {
-            plugin.recordSyncCompleted('setting', pushPageIndex);
+            const isSyncRoundMtime =
+                data.pageIndex !== undefined ||
+                wasSyncPush ||
+                (plugin.syncState.activeSyncContext !== null && typeof data.context === "string" && data.context === plugin.syncState.activeSyncContext);
+            if (isSyncRoundMtime) {
+                plugin.recordSyncCompleted('setting', pushPageIndex);
+            }
         }
     }
 });
@@ -676,9 +677,10 @@ export const receiveConfigSyncDelete = orderedConfigChange(async function (data:
         plugin.configSyncTasks.failed++;
     } finally {
         plugin.removeIgnoredConfigFile(normalizedPath);
-        if (!current()) return;
-        plugin.concurrencyLimiter.releaseSlot(normalizedPath);
-        plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
+        if (current()) {
+            plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+            plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
+        }
     }
 });
 
@@ -828,8 +830,8 @@ export async function configRead<T>(path: string, read: () => Promise<T>, ms = 1
         let retried = false;
         const attempt = () => {
             if (settled) return;
-            void Promise.resolve().then(read).then(value => finish(() => resolve(value)), error => {
-                if (++failures === 2) finish(() => reject(error));
+            void Promise.resolve().then(read).then(value => finish(() => resolve(value)), (error: unknown) => {
+                if (++failures === 2) finish(() => reject(error instanceof Error ? error : new Error(String(error))));
                 else if (!retried) {
                     window.clearTimeout(retry);
                     retry = window.setTimeout(again, 120);

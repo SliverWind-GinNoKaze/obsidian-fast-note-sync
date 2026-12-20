@@ -10,7 +10,8 @@ const digest = async (data: ArrayBuffer) => toHex(await crypto.subtle.digest("SH
 // Unique per run. A late write from an abandoned session cannot overwrite
 // the replacement's files. The name is a lookup hint, never proof of content.
 export async function resumeDirectory(p: FastSync, s: FileDownloadSession, base: string, chunkSize: number) {
-  if (!globalThis.crypto?.subtle || !s.contentHash || !/^[0-9a-f-]{36}$/.test(s.sessionId)) return;
+  const subtle = (typeof window !== "undefined" ? window.crypto?.subtle : undefined) ?? (typeof crypto !== "undefined" ? crypto.subtle : undefined);
+  if (!subtle || !s.contentHash || !/^[0-9a-f-]{36}$/.test(s.sessionId)) return;
   const {api,apiToken,vault} = p.settings;
   const hash = await digest(new TextEncoder().encode(JSON.stringify([api,apiToken,vault,s.path,s.contentHash,s.size,chunkSize])).buffer);
   const prefix = base + "/resume-" + hash + "-";
@@ -53,10 +54,11 @@ type Connection = { saveData?: boolean; effectiveType?: string };
 let sampling = false;
 let busyUntil = 0;
 function sampleRenderer() {
-  if (sampling || typeof setTimeout !== "function") return;
+  const schedule = typeof window !== "undefined" ? window.setTimeout.bind(window) : setTimeout;
+  if (sampling || typeof schedule !== "function") return;
   sampling = true;
   const due = performance.now() + 16;
-  setTimeout(() => {
+  schedule(() => {
     sampling = false;
     const now = performance.now();
     if (now - due > 16) busyUntil = now + 1000;
@@ -85,7 +87,7 @@ export class DownloadWindow {
     private active: () => number = () => 1) {}
 
   private limit() {
-    const nav = globalThis.navigator as (Navigator & { connection?: Connection; deviceMemory?: number }) | undefined;
+    const nav = (typeof window !== "undefined" ? window.navigator : undefined) as (Navigator & { connection?: Connection; deviceMemory?: number }) | undefined;
     const connection = nav?.connection;
     if (this.pressure() || connection?.saveData || /2g/.test(connection?.effectiveType ?? "")) return 1;
     const small = this.mobile || (nav?.deviceMemory ?? 8) <= 4 || (nav?.hardwareConcurrency ?? 8) <= 2;

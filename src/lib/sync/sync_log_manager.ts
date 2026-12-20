@@ -349,8 +349,11 @@ export class SyncLogManager {
     private track(log: SyncLog, server = this.plugin?.settings.api || "") {
         const path = log.path || "";
         let rows = this.openFailures.get(path);
-        if (!rows) this.openFailures.set(path, rows = new Map());
-        rows.set(log.id,server);
+        if (!rows) {
+            rows = new Map<string, string>();
+            this.openFailures.set(path, rows);
+        }
+        rows.set(log.id, server);
     }
 
     private untrack(log: SyncLog) {

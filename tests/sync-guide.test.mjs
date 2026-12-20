@@ -137,13 +137,12 @@ test("defaults use the vault config dir and leave hotkeys, appearance and app se
 });
 test("AI is opt-in and cannot supply arbitrary paths, preview does not persist settings",async()=>{
   let requests=0, ids=["*.md"];
-  const h=harness(null,async (url,opts)=>{
+  const h=harness(async opts=>{
     requests++;
-    assert.equal(url,"https://ai.example/v1/chat/completions");
-    assert.equal(opts.redirect,"error");
-    assert.equal(opts.credentials,"omit");
+    assert.equal(opts.url,"https://ai.example/v1/chat/completions");
+    assert.equal(opts.method,"POST");
     assert.ok(!/Private|private-token|\.custom|secret\.md/.test(JSON.stringify(opts)));
-    return {ok:true,json:async()=>({choices:[{message:{content:JSON.stringify(ids)}}]})};
+    return {status:200,json:{choices:[{message:{content:JSON.stringify(ids)}}]}};
   });
   h.plugin.settings.apiToken="private-token";
   h.plugin.settings.syncExcludeFolders='[{"pattern":"secret.md","caseSensitive":true}]';
@@ -168,6 +167,12 @@ test("AI is opt-in and cannot supply arbitrary paths, preview does not persist s
   await assert.rejects(h.recommend("http://ai.example","key","m",true,new AbortController().signal));
   ids=["../../anything"];
   await assert.rejects(h.recommend("https://ai.example/v1/chat/completions","key","m",true,new AbortController().signal));
+  // Verify aborted signal rejects immediately without sending request
+  const aborted = new AbortController();
+  aborted.abort();
+  const beforeAbort = requests;
+  await assert.rejects(h.recommend("https://ai.example/v1/chat/completions","key","m",true,aborted.signal), /aborted/);
+  assert.equal(requests, beforeAbort);
 });
 
 test("existing vault recommends pull and a copied token cannot authorize a new device",async()=>{
