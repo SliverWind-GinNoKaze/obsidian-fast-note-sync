@@ -62,6 +62,19 @@ Fast Note Sync Altered focuses on four everyday goals: **fast startup, smooth ty
 
 ---
 
-## Upstream & Support
+## License, Attribution & Support
 
-Thank you to [haierkeys](https://github.com/haierkeys/obsidian-fast-note-sync) for creating Fast Note Sync. Questions or bug reports for this fork are welcome on [GitHub Issues](https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/issues).
+This project is a derivative work of [haierkeys/obsidian-fast-note-sync](https://github.com/haierkeys/obsidian-fast-note-sync) under the **Apache-2.0 License**. Because the original project has been updated infrequently, this Altered fork was created to keep improving daily usability. Every change is personally evaluated by the maintainer, both the plugin and backend service have gone through multiple rounds of real-vault and edge-case testing, and all test reports, mechanism design notes, and architecture diagrams are published openly in this repository.
+
+### Altered Fork Maintainer (`SliverWind-GinNoKaze`)
+- **Repository & Contributions**: [SliverWind-GinNoKaze/obsidian-fast-note-sync](https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync) · [Issues & PRs Welcome](https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/issues)
+- **Support / Sponsor**: *(Link or QR code placeholder — coming soon)*
+
+### Original Author (`haierkeys`)
+Thank you to [haierkeys](https://github.com/haierkeys/obsidian-fast-note-sync) for creating Fast Note Sync.
+
+| Ko-fi *(International)* | | WeChat Pay *(Mainland China)* |
+| :--- | :---: | :--- |
+| [<img src="/docs/images/kofi.png" alt="Ko-fi" height="150">](https://ko-fi.com/haierkeys) | or | <img src="/docs/images/wxds.png" alt="WeChat Pay" height="150"> |
+
+- Original Supporter List: [Support.en.md](https://github.com/haierkeys/fast-note-sync-service/blob/master/docs/Support.en.md)

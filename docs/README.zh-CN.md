@@ -62,6 +62,19 @@
 
 ---
 
-## 致谢与反馈
+## 开源协议、原作者署名与支持
 
-感谢 [haierkeys](https://github.com/haierkeys/obsidian-fast-note-sync) 打造了优秀的 Fast Note Sync 原版项目。使用中遇到问题或有建议，欢迎在 [GitHub Issues](https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/issues) 反馈。
+本项目遵循 **Apache-2.0 开源协议**，基于原作者 [haierkeys/obsidian-fast-note-sync](https://github.com/haierkeys/obsidian-fast-note-sync) 衍生。由于原项目近期不常维护，故发起了这个 Altered 分支：由当前维护者亲自评估并持续优化日常使用体验，配套后端服务与插件均经过多重实机与极端边界测试，测试报告、机制设计说明和修改后的架构图已全部公开在本仓库中。
+
+### Altered 分支维护者（`SliverWind-GinNoKaze`）
+- **仓库与贡献**：[SliverWind-GinNoKaze/obsidian-fast-note-sync](https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync) · 欢迎提交 [Issue / PR](https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/issues)
+- **赞助 / 支持**：*（维护者赞助链接 / 二维码图片待补充）*
+
+### 原作者贡献（`haierkeys`）
+感谢原作者 [haierkeys](https://github.com/haierkeys/obsidian-fast-note-sync) 打造了 Fast Note Sync 的原始基础。
+
+| Ko-fi *非中国大陆地区* | | 微信扫码打赏 *中国大陆地区* |
+| :--- | :---: | :--- |
+| [<img src="/docs/images/kofi.png" alt="Ko-fi" height="150">](https://ko-fi.com/haierkeys) | 或 | <img src="/docs/images/wxds.png" alt="微信赞赏" height="150"> |
+
+- 原作者致谢名单：[Support.zh-CN.md](https://github.com/haierkeys/fast-note-sync-service/blob/master/docs/Support.zh-CN.md)

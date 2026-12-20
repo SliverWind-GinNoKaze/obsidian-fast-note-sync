@@ -541,18 +541,44 @@ const SupportList = ({ plugin }: { plugin: FastSync }) => {
 
 
 export const SupportView = ({ plugin }: { plugin: FastSync }) => {
+  const isZh = (getLocale?.() || "").toLowerCase().startsWith("zh");
   return (
     <div className="fns-support-view-wrapper fns-supporters-list-card">
       <div className="fns-support-header-desc">
         {$("setting.support.desc")}
       </div>
 
+      {/* Altered Fork Maintainer Support Card (placeholder ready for sponsor link / QR image) */}
+      <div className="fns-support-cards-container">
+        <div className="fns-support-card fns-altered-maintainer-card">
+          <div className="fns-support-card-header">
+            <LucideIcon icon="heart" size={18} />
+            <span className="fns-support-card-title">
+              {isZh ? "Altered 分支维护者 · SliverWind-GinNoKaze" : "Altered Maintainer · SliverWind-GinNoKaze"}
+            </span>
+          </div>
+          <div className="fns-support-card-body">
+            <a
+              href="https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync"
+              target="_blank"
+              rel="noreferrer"
+              className="fns-support-link"
+            >
+              {isZh ? "GitHub 仓库 / 赞助链接待补充 ↗" : "GitHub Repo / Sponsor link coming soon ↗"}
+            </a>
+          </div>
+        </div>
+      </div>
+
+      {/* Original Author (haierkeys) Support Cards - Apache-2.0 Attribution Preserved */}
       <div className="fns-support-cards-container">
         {/* Ko-fi Card */}
         <div className="fns-support-card fns-kofi-card">
           <div className="fns-support-card-header">
             <LucideIcon icon="coffee" size={18} />
-            <span className="fns-support-card-title">{$("setting.support.kofi")}</span>
+            <span className="fns-support-card-title">
+              {isZh ? `原作者（haierkeys）· ${$("setting.support.kofi")}` : `Original Author (haierkeys) · ${$("setting.support.kofi")}`}
+            </span>
           </div>
           <div className="fns-support-card-body">
             <a href="https://ko-fi.com/haierkeys" target="_blank" rel="noreferrer" className="fns-support-link">
@@ -565,7 +591,9 @@ export const SupportView = ({ plugin }: { plugin: FastSync }) => {
         <div className="fns-support-card fns-wechat-card">
           <div className="fns-support-card-header">
             <LucideIcon icon="gift" size={18} />
-            <span className="fns-support-card-title">{$("setting.support.wechat")}</span>
+            <span className="fns-support-card-title">
+              {isZh ? `原作者（haierkeys）· ${$("setting.support.wechat")}` : `Original Author (haierkeys) · ${$("setting.support.wechat")}`}
+            </span>
           </div>
           <div className="fns-support-card-body">
             <div className="fns-wechat-qr-wrapper">
