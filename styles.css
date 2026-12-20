@@ -563,7 +563,8 @@
   margin-left: 2px;
 }
 
-.fns-status-bar-icons-control {
+.fns-status-bar-icons-control,
+.fns-floating-sections-control {
   width: auto;
   flex: 0 0 auto;
   max-width: none;
@@ -576,7 +577,16 @@
   gap: var(--size-2-2);
 }
 
-button.fns-status-bar-icon-toggle {
+.fns-floating-sections-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 32px);
+  grid-auto-rows: 32px;
+  gap: var(--size-2-2);
+  justify-content: end;
+}
+
+button.fns-status-bar-icon-toggle,
+button.fns-floating-section-toggle {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -594,7 +604,10 @@ button.fns-status-bar-icon-toggle {
   cursor: pointer;
   transition: background-color 0.15s ease, color 0.15s ease, opacity 0.15s ease, border-color 0.15s ease;
 }
-button.fns-status-bar-icon-toggle .fns-status-bar-icon-toggle-icon {
+button.fns-status-bar-icon-toggle .fns-status-bar-icon-toggle-icon,
+button.fns-status-bar-icon-toggle .fns-floating-section-toggle-icon,
+button.fns-floating-section-toggle .fns-status-bar-icon-toggle-icon,
+button.fns-floating-section-toggle .fns-floating-section-toggle-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -602,33 +615,63 @@ button.fns-status-bar-icon-toggle .fns-status-bar-icon-toggle-icon {
   height: 18px;
   flex-shrink: 0;
 }
-button.fns-status-bar-icon-toggle svg {
+button.fns-status-bar-icon-toggle svg,
+button.fns-floating-section-toggle svg {
   width: 18px;
   height: 18px;
   display: block;
   flex-shrink: 0;
   stroke-width: 1.75;
 }
-button.fns-status-bar-icon-toggle:hover {
+button.fns-status-bar-icon-toggle:hover,
+button.fns-floating-section-toggle:hover {
   opacity: 1;
   color: var(--text-normal);
   background: var(--background-modifier-hover);
 }
-button.fns-status-bar-icon-toggle.is-active {
+button.fns-status-bar-icon-toggle.is-active,
+button.fns-floating-section-toggle.is-active {
   opacity: 1;
   color: var(--interactive-accent);
   background: var(--background-modifier-hover);
   border-color: var(--background-modifier-border);
 }
-button.fns-status-bar-icon-toggle.is-active svg {
+button.fns-status-bar-icon-toggle.is-active svg,
+button.fns-floating-section-toggle.is-active svg {
   stroke-width: 2;
 }
-button.fns-status-bar-icon-toggle:focus-visible {
+button.fns-status-bar-icon-toggle:focus-visible,
+button.fns-floating-section-toggle:focus-visible {
   outline: 2px solid var(--interactive-accent);
   outline-offset: 2px;
 }
 
-.is-mobile .fns-status-bar-icons-control {
+.modal.fns-floating-preview-modal {
+  width: min(420px, 92vw);
+  max-height: 86dvh;
+}
+.modal.fns-floating-preview-modal .modal-content {
+  padding-top: 4px;
+  overflow: auto;
+}
+.modal.fns-floating-preview-modal .fns-floating-popup-preview {
+  position: static;
+  inset: auto;
+  inline-size: min(22rem, 100%);
+  max-inline-size: 100%;
+  max-block-size: none;
+  margin: 0 auto;
+  box-shadow: var(--shadow-s);
+  animation: none;
+}
+.modal.fns-floating-preview-modal .fns-floating-popup-preview .fns-popup-actions,
+.modal.fns-floating-preview-modal .fns-floating-popup-preview .fns-popup-footer,
+.modal.fns-floating-preview-modal .fns-floating-popup-preview .fns-integrity-banner {
+  display: none;
+}
+
+.is-mobile .fns-status-bar-icons-control,
+.is-mobile .fns-floating-sections-control {
   flex: 1 1 auto;
   width: 100%;
 }
@@ -637,17 +680,28 @@ button.fns-status-bar-icon-toggle:focus-visible {
   justify-content: flex-start;
 }
 
-.is-mobile button.fns-status-bar-icon-toggle {
+.is-mobile .fns-floating-sections-grid {
+  grid-template-columns: repeat(2, 40px);
+  grid-auto-rows: 40px;
+  justify-content: flex-start;
+}
+
+.is-mobile button.fns-status-bar-icon-toggle,
+.is-mobile button.fns-floating-section-toggle {
   width: 40px !important;
   height: 40px !important;
   min-width: 40px !important;
   min-height: 40px !important;
 }
-.is-mobile button.fns-status-bar-icon-toggle .fns-status-bar-icon-toggle-icon {
+.is-mobile button.fns-status-bar-icon-toggle .fns-status-bar-icon-toggle-icon,
+.is-mobile button.fns-status-bar-icon-toggle .fns-floating-section-toggle-icon,
+.is-mobile button.fns-floating-section-toggle .fns-status-bar-icon-toggle-icon,
+.is-mobile button.fns-floating-section-toggle .fns-floating-section-toggle-icon {
   width: 22px;
   height: 22px;
 }
-.is-mobile button.fns-status-bar-icon-toggle svg {
+.is-mobile button.fns-status-bar-icon-toggle svg,
+.is-mobile button.fns-floating-section-toggle svg {
   width: 22px;
   height: 22px;
 }
@@ -7494,6 +7548,16 @@ button.fns-tool-row-action:hover {
 .modal.fns-setup .fns-setup-hidden {
   display: none;
 }
+.modal.fns-setup .fns-setup-stepper {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 0 20px;
+}
+.modal.fns-setup .fns-setup-stepper .fns-setup-track {
+  flex: 1;
+  margin: 0;
+}
 .modal.fns-setup .fns-setup-track {
   display: flex;
   gap: 6px;
@@ -7507,6 +7571,41 @@ button.fns-tool-row-action:hover {
 }
 .modal.fns-setup .fns-setup-track .is-filled {
   background: var(--interactive-accent);
+}
+.modal.fns-setup button.fns-setup-step-nav {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px !important;
+  height: 28px !important;
+  min-width: 28px !important;
+  min-height: 28px !important;
+  padding: 0 !important;
+  flex: none;
+  border-radius: var(--radius-s);
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  color: var(--text-muted);
+  box-shadow: none;
+  cursor: pointer;
+}
+.modal.fns-setup button.fns-setup-step-nav svg {
+  width: 16px;
+  height: 16px;
+  display: block;
+  flex-shrink: 0;
+}
+.modal.fns-setup button.fns-setup-step-nav:hover:not(:disabled) {
+  color: var(--text-normal);
+  background: var(--background-modifier-hover);
+}
+.modal.fns-setup button.fns-setup-step-nav:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+.modal.fns-setup button.fns-setup-step-nav:focus-visible {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: 2px;
 }
 .modal.fns-setup p {
   color: var(--text-muted);

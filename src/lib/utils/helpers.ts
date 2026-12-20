@@ -381,6 +381,14 @@ export const isPathExcluded = function (path: string, plugin: FastSync): boolean
   const { syncExcludeFolders, syncExcludeExtensions, syncExcludeWhitelist } = plugin.settings
   const normalizedPath = path.replace(/\\/g, "/")
 
+  // 白名单模式：仅同步显式命中优先列表（白名单）的路径
+  // Whitelist mode: only paths explicitly present in the priority (whitelist) list are synced
+  if (plugin.settings.syncListMode === "whitelist") {
+    if (!syncExcludeWhitelist) return true
+    const whitelist = parseRules(syncExcludeWhitelist)
+    return !whitelist.some((rule) => isPathMatch(normalizedPath, rule.pattern, rule.caseSensitive))
+  }
+
   // 0. 检查白名单 (优先级最高)
   if (syncExcludeWhitelist) {
     const whitelist = parseRules(syncExcludeWhitelist)
@@ -429,6 +437,22 @@ export const isFolderSyncPathExcluded = function (path: string, plugin: FastSync
   const configDir = plugin.app.vault.configDir.replace(/\\/g, "/")
   if (normalizedPath === configDir || normalizedPath.startsWith(configDir + "/")) {
     return true
+  }
+  // 白名单模式下，祖先目录若可能包含白名单条目则不能整目录排除
+  // In whitelist mode, keep ancestor folders that may contain whitelisted descendants
+  if (plugin.settings.syncListMode === "whitelist") {
+    const { syncExcludeWhitelist } = plugin.settings
+    if (!syncExcludeWhitelist) return true
+    const normalizedDir = normalizedPath.replace(/\/+$/, "")
+    const rules = parseRules(syncExcludeWhitelist)
+    return !rules.some((rule) => {
+      if (isPathMatch(normalizedDir, rule.pattern, rule.caseSensitive)) return true
+      const pattern = rule.pattern.replace(/\\/g, "/").replace(/\/+$/, "")
+      if (/[.*+?^${}()|[\]\\]/.test(pattern)) return true
+      const d = rule.caseSensitive ? normalizedDir : normalizedDir.toLowerCase()
+      const p = rule.caseSensitive ? pattern : pattern.toLowerCase()
+      return p === d || p.startsWith(d + "/")
+    })
   }
   return isPathExcluded(path, plugin)
 }
@@ -482,6 +506,14 @@ export const configIsPathExcluded = function (relativePath: string, plugin: Fast
     normalizedPath.startsWith(`${pluginSelfDir}/conflict-notes/`)
   ) {
     return true
+  }
+
+  // 白名单模式：仅同步显式命中优先列表的配置文件
+  // Whitelist mode: only config paths explicitly present in the priority list are synced
+  if (plugin.settings.syncListMode === "whitelist") {
+    if (!syncExcludeWhitelist) return true
+    const whitelist = parseRules(syncExcludeWhitelist)
+    return !whitelist.some((rule) => isPathMatch(normalizedPath, rule.pattern, rule.caseSensitive))
   }
 
   // 0. 检查白名单 (优先级最高 - 使用共享设置)

@@ -114,7 +114,7 @@ export class SmartSync {
     return hashContent(JSON.stringify([s.syncEnabled, s.configSyncEnabled, s.syncExcludeFolders,
       s.syncExcludeExtensions, s.syncExcludeWhitelist, s.configSyncOtherDirs, s.cloudPreviewEnabled,
       s.offlineDeleteSyncEnabled, s.readonlySyncEnabled, s.binarySyncLimitEnabled, s.attachmentSyncLimit,
-      s.noteSyncLimit, this.plugin.app.vault.configDir]));
+      s.noteSyncLimit, s.syncListMode ?? "blacklist", this.plugin.app.vault.configDir]));
   }
 
   private canResumeBase() {

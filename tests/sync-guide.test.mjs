@@ -54,6 +54,7 @@ function harness(requestUrl, fetch) {
     addButton(fn){fn(new Setting());return this;}
     addText(fn){const c=new Setting();controls.push(c);fn(c);return this;}
     addToggle(fn){return this.addText(fn);}
+    addDropdown(fn){const c=new Setting();controls.push(c);const dd={addOption(){return this;},setValue(){return this;},onChange(){return this;},setDisabled(){return this;}};fn(dd);return this;}
     setDisabled(){return this;}
   }
   const plugin = {

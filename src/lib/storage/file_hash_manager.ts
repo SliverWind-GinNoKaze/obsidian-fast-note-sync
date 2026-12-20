@@ -122,6 +122,7 @@ export class FileHashManager {
       s.cloudPreviewEnabled ?? false, s.noteSyncLimit ?? 20,
       s.binarySyncLimitEnabled ?? false, s.attachmentSyncLimit ?? 0,
       s.syncExcludeFolders ?? "", s.syncExcludeExtensions ?? "", s.syncExcludeWhitelist ?? "",
+      s.syncListMode ?? "blacklist",
     ]);
     const blocked = new Map<number, Set<string>>();
     const block = (id: number, path: string) => {

@@ -1,4 +1,4 @@
-import { ItemView, WorkspaceLeaf, setIcon, Platform, type Events } from "obsidian";
+import { ItemView, Modal, WorkspaceLeaf, setIcon, Platform, type Events } from "obsidian";
 import type FastSync from "../main";
 import { $ } from "../i18n/lang";
 import { mountStatusControls, type SyncDisplay } from "../lib/ui/floating";
@@ -290,7 +290,9 @@ function remoteVaultStats(plugin: FastSync) {
   return read;
 }
 
-function renderPanel(el: HTMLElement, plugin: FastSync, close?: () => void) {
+export type FloatingPanelSection = "metrics" | "cumulative" | "stats" | "summary";
+
+function renderPanel(el: HTMLElement, plugin: FastSync, close?: () => void, previewSection?: FloatingPanelSection) {
   if (!close) {
     const heading = el.createEl("h2");
     setIcon(heading.createSpan(), "activity");
@@ -651,10 +653,17 @@ function renderPanel(el: HTMLElement, plugin: FastSync, close?: () => void) {
         text(rowRef.types[type].count, formatCount(cumulative[direction][type]));
       }
     }
-    overview.toggleClass("fns-hidden", !!close && !plugin.settings.floatingShowMetrics);
-    cumulativeEl.toggleClass("fns-hidden", !!close && !plugin.settings.floatingShowCumulative);
-    statsBoard.toggleClass("fns-hidden", !!close && !plugin.settings.floatingShowStats);
-    summary.toggleClass("fns-hidden", !!close && !plugin.settings.floatingShowSummary);
+    if (previewSection) {
+      overview.toggleClass("fns-hidden", previewSection !== "metrics");
+      cumulativeEl.toggleClass("fns-hidden", previewSection !== "cumulative");
+      statsBoard.toggleClass("fns-hidden", previewSection !== "stats");
+      summary.toggleClass("fns-hidden", previewSection !== "summary");
+    } else {
+      overview.toggleClass("fns-hidden", !!close && !plugin.settings.floatingShowMetrics);
+      cumulativeEl.toggleClass("fns-hidden", !!close && !plugin.settings.floatingShowCumulative);
+      statsBoard.toggleClass("fns-hidden", !!close && !plugin.settings.floatingShowStats);
+      summary.toggleClass("fns-hidden", !!close && !plugin.settings.floatingShowSummary);
+    }
     text(detail, busy ? plugin.progressTracker.getDetailText() : "");
     const time = Number(plugin.localStorageManager.getMetadata("lastSyncSuccessTime"));
     text(last.value, time ? new Date(time).toLocaleString() : "—");
@@ -693,6 +702,33 @@ function renderPanel(el: HTMLElement, plugin: FastSync, close?: () => void) {
   };
   refreshPanel = refresh;
   return refresh;
+}
+
+class FloatingSectionPreviewModal extends Modal {
+  private timer?: number;
+  constructor(app: FastSync["app"], private plugin: FastSync, private section: FloatingPanelSection, private heading: string) {
+    super(app);
+  }
+  onOpen() {
+    this.modalEl.addClass("fns-floating-preview-modal");
+    this.titleEl.setText(this.heading);
+    const host = this.contentEl.createDiv({ cls: "fns-floating-popup fns-floating-popup-preview" });
+    const refresh = renderPanel(host, this.plugin, () => this.close(), this.section);
+    refresh();
+    this.timer = window.setInterval(refresh, 800);
+  }
+  onClose() {
+    if (this.timer !== undefined) {
+      window.clearInterval(this.timer);
+      this.timer = undefined;
+    }
+    this.contentEl.empty();
+  }
+}
+
+/** 打开指定悬浮快捷面板组件的样式预览 / Open a style preview for one floating quick-panel section */
+export function openFloatingSectionPreview(plugin: FastSync, section: FloatingPanelSection, heading: string): void {
+  new FloatingSectionPreviewModal(plugin.app, plugin, section, heading).open();
 }
 
 export class Dashboard extends ItemView {

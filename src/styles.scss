@@ -647,9 +647,10 @@
   margin-left: 2px;
 }
 
-// 状态栏图标开关（图标按钮组，参考 Notebook Navigator 工具栏按钮设置）
-// Status bar icon visibility toggles (icon button group, inspired by Notebook Navigator toolbar settings)
-.fns-status-bar-icons-control {
+// 图标开关组（状态栏图标条、悬浮快捷面板 2×2 网格，参考 Notebook Navigator 工具栏按钮设置）
+// Icon toggle groups (status bar icon row, floating quick-panel 2×2 grid, inspired by Notebook Navigator toolbar settings)
+.fns-status-bar-icons-control,
+.fns-floating-sections-control {
   width: auto;
   flex: 0 0 auto;
   max-width: none;
@@ -662,7 +663,16 @@
   gap: var(--size-2-2);
 }
 
-button.fns-status-bar-icon-toggle {
+.fns-floating-sections-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 32px);
+  grid-auto-rows: 32px;
+  gap: var(--size-2-2);
+  justify-content: end;
+}
+
+button.fns-status-bar-icon-toggle,
+button.fns-floating-section-toggle {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -680,7 +690,8 @@ button.fns-status-bar-icon-toggle {
   cursor: pointer;
   transition: background-color 0.15s ease, color 0.15s ease, opacity 0.15s ease, border-color 0.15s ease;
 
-  .fns-status-bar-icon-toggle-icon {
+  .fns-status-bar-icon-toggle-icon,
+  .fns-floating-section-toggle-icon {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -720,7 +731,37 @@ button.fns-status-bar-icon-toggle {
   }
 }
 
-.is-mobile .fns-status-bar-icons-control {
+// 悬浮快捷面板组件样式预览弹窗
+// Floating quick-panel section preview modal
+.modal.fns-floating-preview-modal {
+  width: min(420px, 92vw);
+  max-height: 86dvh;
+
+  .modal-content {
+    padding-top: 4px;
+    overflow: auto;
+  }
+
+  .fns-floating-popup-preview {
+    position: static;
+    inset: auto;
+    inline-size: min(22rem, 100%);
+    max-inline-size: 100%;
+    max-block-size: none;
+    margin: 0 auto;
+    box-shadow: var(--shadow-s);
+    animation: none;
+
+    .fns-popup-actions,
+    .fns-popup-footer,
+    .fns-integrity-banner {
+      display: none;
+    }
+  }
+}
+
+.is-mobile .fns-status-bar-icons-control,
+.is-mobile .fns-floating-sections-control {
   flex: 1 1 auto;
   width: 100%;
 }
@@ -729,13 +770,21 @@ button.fns-status-bar-icon-toggle {
   justify-content: flex-start;
 }
 
-.is-mobile button.fns-status-bar-icon-toggle {
+.is-mobile .fns-floating-sections-grid {
+  grid-template-columns: repeat(2, 40px);
+  grid-auto-rows: 40px;
+  justify-content: flex-start;
+}
+
+.is-mobile button.fns-status-bar-icon-toggle,
+.is-mobile button.fns-floating-section-toggle {
   width: 40px !important;
   height: 40px !important;
   min-width: 40px !important;
   min-height: 40px !important;
 
-  .fns-status-bar-icon-toggle-icon {
+  .fns-status-bar-icon-toggle-icon,
+  .fns-floating-section-toggle-icon {
     width: 22px;
     height: 22px;
   }
@@ -7705,6 +7754,17 @@ button.fns-tool-row-action:hover {
     font-size: var(--font-ui-medium);
   }
   .fns-setup-hidden { display: none; }
+  .fns-setup-stepper {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 6px 0 20px;
+
+    .fns-setup-track {
+      flex: 1;
+      margin: 0;
+    }
+  }
   .fns-setup-track {
     display: flex;
     gap: 6px;
@@ -7716,6 +7776,45 @@ button.fns-tool-row-action:hover {
       background: var(--background-modifier-border);
     }
     .is-filled { background: var(--interactive-accent); }
+  }
+  button.fns-setup-step-nav {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px !important;
+    height: 28px !important;
+    min-width: 28px !important;
+    min-height: 28px !important;
+    padding: 0 !important;
+    flex: none;
+    border-radius: var(--radius-s);
+    border: 1px solid var(--background-modifier-border);
+    background: var(--background-secondary);
+    color: var(--text-muted);
+    box-shadow: none;
+    cursor: pointer;
+
+    svg {
+      width: 16px;
+      height: 16px;
+      display: block;
+      flex-shrink: 0;
+    }
+
+    &:hover:not(:disabled) {
+      color: var(--text-normal);
+      background: var(--background-modifier-hover);
+    }
+
+    &:disabled {
+      opacity: 0.35;
+      cursor: not-allowed;
+    }
+
+    &:focus-visible {
+      outline: 2px solid var(--interactive-accent);
+      outline-offset: 2px;
+    }
   }
   p {
     color: var(--text-muted);

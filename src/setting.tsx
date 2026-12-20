@@ -17,7 +17,8 @@ import { $ } from "./i18n/lang";
 import FastSync from "./main";
 import { updateVaultName, resetRemoteSyncState } from "./lib/settings/vault_name";
 import { FLOATING_ACTIONS, isFloatingActionId } from "./lib/ui/floating_actions";
-import { STATUS_BAR_ICON_ITEMS, DEFAULT_STATUS_BAR_ICONS, type StatusBarIconVisibility, isStatusBarIconEnabled } from "./lib/ui/status_bar_icons";
+import { DEFAULT_STATUS_BAR_ICONS, type StatusBarIconVisibility, renderStatusBarIconToggles } from "./lib/ui/status_bar_icons";
+import { renderFloatingPanelSectionToggles } from "./lib/ui/floating_panel_sections";
 
 
 export interface PluginSettings {
@@ -38,6 +39,8 @@ export interface PluginSettings {
   startupDelay: number
   /** 离线同步策略（如 newTimeMerge, ignoreTimeMerge 等） */
   offlineSyncStrategy: string
+  /** 同步列表模式：黑名单（排除列表）或白名单（仅同步优先列表） */
+  syncListMode: "blacklist" | "whitelist"
   /** 笔记/文件同步排除文件夹（每行一个） */
   syncExcludeFolders: string
   /** 笔记/文件同步排除扩展名（如 .tmp, .log） */
@@ -160,6 +163,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   vault: "",
   startupDelay: 500,
   offlineSyncStrategy: "",
+  syncListMode: "blacklist",
   syncExcludeFolders: "",
   syncExcludeExtensions: "",
   syncExcludeWhitelist: "",
@@ -1421,33 +1425,7 @@ export class SettingTab extends PluginSettingTab {
     const statusIconsSetting = new Setting(set)
       .setName($("setting.display.status_bar_icons"))
       .setDesc($("setting.display.status_bar_icons_desc"))
-    statusIconsSetting.controlEl.addClass("fns-status-bar-icons-control")
-    const statusIconsGrid = statusIconsSetting.controlEl.createDiv({
-      cls: "fns-status-bar-icons-grid",
-      attr: { role: "group", "aria-label": $("setting.display.status_bar_icons") },
-    })
-    for (const item of STATUS_BAR_ICON_ITEMS) {
-      const label = $(item.labelKey)
-      const initiallyEnabled = isStatusBarIconEnabled(this.plugin.settings, item.id)
-      const toggleBtn = statusIconsGrid.createEl("button", {
-        cls: "fns-status-bar-icon-toggle",
-        attr: { type: "button", "aria-pressed": String(initiallyEnabled), "aria-label": label, title: label },
-      })
-      toggleBtn.toggleClass("is-active", initiallyEnabled)
-      const iconEl = toggleBtn.createSpan({ cls: "fns-status-bar-icon-toggle-icon", attr: { "aria-hidden": "true" } })
-      setIcon(iconEl, item.icon)
-      toggleBtn.addEventListener("click", async () => {
-        if (!this.plugin.settings.statusBarIcons) {
-          this.plugin.settings.statusBarIcons = { ...DEFAULT_STATUS_BAR_ICONS }
-        }
-        const next = this.plugin.settings.statusBarIcons[item.id] === false
-        this.plugin.settings.statusBarIcons[item.id] = next
-        toggleBtn.toggleClass("is-active", next)
-        toggleBtn.setAttribute("aria-pressed", String(next))
-        this.plugin.menuManager?.refreshStatusBarIcons()
-        await this.plugin.saveSettings()
-      })
-    }
+    renderStatusBarIconToggles(statusIconsSetting, this.plugin)
 
     new Setting(set).setName($("setting.general.show_share_icon")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
       toggle.setValue(this.plugin.settings.showShareIcon).onChange(async (value) => {
@@ -1514,20 +1492,10 @@ export class SettingTab extends PluginSettingTab {
             await this.plugin.saveSettings()
           })
       })
-    const floatingSectionToggles: Array<[keyof typeof this.plugin.settings, string, string]> = [
-      ["floatingShowMetrics", "setting.general.floating_show_metrics", "setting.general.floating_show_metrics_desc"],
-      ["floatingShowCumulative", "setting.general.floating_show_cumulative", "setting.general.floating_show_cumulative_desc"],
-      ["floatingShowStats", "setting.general.floating_show_stats", "setting.general.floating_show_stats_desc"],
-      ["floatingShowSummary", "setting.general.floating_show_summary", "setting.general.floating_show_summary_desc"],
-    ]
-    for (const [key, nameKey, descKey] of floatingSectionToggles) {
-      new Setting(set).setName($(nameKey as Parameters<typeof $>[0])).setDesc($(descKey as Parameters<typeof $>[0]))
-        .setClass("fns-setting-item-checkbox").addToggle(toggle => toggle.setValue(!!this.plugin.settings[key])
-          .onChange(async value => {
-            (this.plugin.settings as unknown as Record<string, unknown>)[key] = value
-            await this.plugin.saveSettings()
-          }))
-    }
+    const floatingSectionsSetting = new Setting(set)
+      .setName($("setting.general.floating_sections"))
+      .setDesc($("setting.general.floating_sections_desc"))
+    renderFloatingPanelSectionToggles(floatingSectionsSetting, this.plugin)
 
     // 同步状态指示器 / Sync status indicator
     const syncSetting = new Setting(set).setName($("setting.display.show_sync_indicator")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
@@ -1548,17 +1516,6 @@ export class SettingTab extends PluginSettingTab {
     setIcon(previewSpinner, "refresh-cw")
     const syncDescEl = set.lastElementChild as HTMLElement
     this.setDescWithBreaks(syncDescEl, $("setting.display.show_sync_indicator_desc"))
-
-    new Setting(set).setName($("setting.sync.show_concurrency_indicator")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
-      toggle.setValue(this.plugin.settings.showConcurrencyIndicator).onChange(async (value) => {
-        if (value != this.plugin.settings.showConcurrencyIndicator) {
-          this.plugin.settings.showConcurrencyIndicator = value
-          this.plugin.menuManager.refreshConcurrencyIndicator()
-          await this.plugin.saveAndReloadServices("showConcurrencyIndicator")
-        }
-      }),
-    )
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.show_concurrency_indicator_desc"))
 
     new Setting(set).setName($("setting.debug.show_version")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
       toggle.setValue(this.plugin.settings.showVersionInfo).onChange(async (value) => {
@@ -2091,6 +2048,21 @@ export class SettingTab extends PluginSettingTab {
         this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.max_concurrency_desc"))
       }
     }
+
+    new Setting(set)
+      .setName($("setting.sync.list_mode"))
+      .setClass("fns-setting-item-vertical")
+      .addDropdown((dropdown) =>
+        dropdown
+          .addOption("blacklist", $("setting.sync.list_mode_blacklist"))
+          .addOption("whitelist", $("setting.sync.list_mode_whitelist"))
+          .setValue(this.plugin.settings.syncListMode === "whitelist" ? "whitelist" : "blacklist")
+          .onChange(async (value) => {
+            this.plugin.settings.syncListMode = value === "whitelist" ? "whitelist" : "blacklist"
+            await this.plugin.saveAndReloadServices()
+          }),
+      )
+    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.list_mode_desc"))
 
     new Setting(set).setName(tr("忽略建议", "Suggested exclusions"))
       .setDesc(tr("先预览再选择。可选用 AI 协助，默认离线。", "Review local suggestions. AI assistance is optional."))

@@ -850,7 +850,7 @@ export default class FastSync extends Plugin {
     this.settings = Object.assign({}, DEFAULT_SETTINGS, data, {
       sharedPaths: Array.isArray(data?.sharedPaths) ? [...data.sharedPaths] : [...DEFAULT_SETTINGS.sharedPaths],
       largeFileNoticeShown: Array.isArray(data?.largeFileNoticeShown) ? [...data.largeFileNoticeShown] : [...DEFAULT_SETTINGS.largeFileNoticeShown],
-      statusBarIcons: normalizeStatusBarIcons(data?.statusBarIcons),
+      statusBarIcons: normalizeStatusBarIcons(data?.statusBarIcons, data?.showConcurrencyIndicator),
     })
 
     let hasMigration = false

@@ -26,6 +26,7 @@ export const SYNC_CONTROL_NUMBER_KEYS = [
 
 export const SYNC_CONTROL_STRING_KEYS = [
   "offlineSyncStrategy",
+  "syncListMode",
 ] as const;
 
 export const SYNC_CONTROL_RULE_KEYS = [
@@ -62,6 +63,7 @@ export interface SyncControlSettingsShape {
   maxConcurrentUploads: number;
   syncUpdateDelay: number;
   offlineSyncStrategy: string;
+  syncListMode?: string;
   syncExcludeFolders: string;
   configSyncOtherDirs: string;
   syncExcludeExtensions: string;
@@ -144,6 +146,7 @@ export function buildSyncRulesFilePayload(
     autoPauseMinimized: !!settings.autoPauseMinimized,
     mobileBlurPauseEnabled: !!settings.mobileBlurPauseEnabled,
     offlineSyncStrategy: String(settings.offlineSyncStrategy || ""),
+    syncListMode: settings.syncListMode === "whitelist" ? "whitelist" : "blacklist",
     syncUpdateDelay: Number(settings.syncUpdateDelay) || 0,
     syncExcludeFolders: externalFolderRules,
     configSyncOtherDirs: parseRules(settings.configSyncOtherDirs || ""),

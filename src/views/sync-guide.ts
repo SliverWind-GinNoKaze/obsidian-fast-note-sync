@@ -1,7 +1,12 @@
 import { resourceAdvice } from "../lib/sync/resource_advice";
 import { setIcon, getLanguage, Modal, Notice, requestUrl, Setting } from "obsidian";
 import type FastSync from "../main";
-import { parseRules, stringifyRules } from "../lib/utils/helpers";
+import { parseRules, stringifyRules, type SyncRule } from "../lib/utils/helpers";
+import { RuleEditorModal } from "./rule-editor-modal";
+import { $ } from "../i18n/lang";
+import { FLOATING_ACTIONS, isFloatingActionId } from "../lib/ui/floating_actions";
+import { renderStatusBarIconToggles } from "../lib/ui/status_bar_icons";
+import { renderFloatingPanelSectionToggles } from "../lib/ui/floating_panel_sections";
 
 export const tr = (zh: string, en: string) => getLanguage().startsWith("zh") ? zh : en;
 
@@ -118,6 +123,39 @@ export class SyncGuide extends Modal {
   private direction?: "pull" | "push";
   private saving = false;
   private advice = resourceAdvice();
+  private navPrev?: () => void;
+  private navNext?: () => void;
+  private stepPrevBtn: HTMLButtonElement | null = null;
+  private stepNextBtn: HTMLButtonElement | null = null;
+
+  private buildStepper(stepNumber: number, count: number) {
+    const stepper = this.contentEl.createDiv({ cls: "fns-setup-stepper" });
+    const prev = stepper.createEl("button", {
+      cls: "fns-setup-step-nav fns-setup-step-prev clickable-icon",
+      attr: { type: "button", "aria-label": tr("上一步", "Previous step"), title: tr("上一步", "Previous step") },
+    });
+    setIcon(prev, "chevron-left");
+    prev.disabled = true;
+    const track = stepper.createDiv({ cls: "fns-setup-track", attr: { "aria-hidden": "true" } });
+    for (let i = 1; i <= count; i++) track.createDiv({ cls: i <= stepNumber ? "is-filled" : "" });
+    const next = stepper.createEl("button", {
+      cls: "fns-setup-step-nav fns-setup-step-next clickable-icon",
+      attr: { type: "button", "aria-label": tr("下一步", "Next step"), title: tr("下一步", "Next step") },
+    });
+    setIcon(next, "chevron-right");
+    next.disabled = true;
+    prev.onclick = () => { if (!prev.disabled) this.navPrev?.(); };
+    next.onclick = () => { if (!next.disabled) this.navNext?.(); };
+    this.stepPrevBtn = prev;
+    this.stepNextBtn = next;
+  }
+
+  private setStepNav(prev?: () => void, next?: () => void) {
+    this.navPrev = prev;
+    this.navNext = next;
+    if (this.stepPrevBtn) this.stepPrevBtn.disabled = !prev;
+    if (this.stepNextBtn) this.stepNextBtn.disabled = !next;
+  }
 
   constructor(private plugin: FastSync, private readonly deployFirst=false) {
     super(plugin.app);
@@ -137,15 +175,13 @@ export class SyncGuide extends Modal {
     this.contentEl.empty();
   }
   private heading(index: number, title: string) {
-    const count=this.imported?2:4;
-    if (this.imported && index>2) index-=2;
+    const count=this.imported?2:6;
+    if (this.imported && index>2) index-=4;
     this.setTitle((index ? tr("第 "+index+" 步 / "+count, "Step "+index+" of "+count) : tr("开始前", "Before setup"))+"  ·  "+title);
     this.titleEl.tabIndex = -1;
     this.titleEl.focus();
     if (!index) return;
-    const track = this.contentEl.createDiv({cls:"fns-setup-track"});
-    track.setAttribute("aria-hidden","true");
-    for (let i=1;i<=count;i++) track.createDiv({cls:i<=index?"is-filled":""});
+    this.buildStepper(index, count);
   }
   private action(label: string, detail: string, icon: string, run: () => void, primary=false) {
     const button = this.contentEl.createEl("button",{cls:"fns-setup-choice"+(primary?" is-primary":"")});
@@ -179,9 +215,15 @@ export class SyncGuide extends Modal {
     this.setTitle(tr("部署 "+n+" / 4","Deploy "+n+" of 4")+" · "+titles[index]);
     this.titleEl.tabIndex=-1;
     this.titleEl.focus();
-    const track=el.createDiv({cls:"fns-setup-track"});
-    track.setAttribute("aria-hidden","true");
-    for(let i=0;i<4;i++) track.createDiv({cls:i<=index?"is-filled":""});
+    this.buildStepper(n, 4);
+    {
+      const backTarget = this.plugin.importedConnection ? 2 : 0;
+      const configured = !!this.plugin.settings.apiToken;
+      this.setStepNav(
+        () => this.show(index ? index + 6 : backTarget),
+        () => this.show(index < 3 ? index + 8 : configured ? 0 : 2)
+      );
+    }
     this.serviceLinks(el);
     const note=(text:string)=>el.createEl("p",{text});
     const link=(href:string)=>el.createEl("a",{text:href,href,attr:{target:"_blank",rel:"noopener noreferrer"}});
@@ -220,6 +262,230 @@ export class SyncGuide extends Modal {
     nav.addButton(b=>b.setCta().setButtonText(index<3?tr("下一步","Next")+" · "+titles[index+1]:configured?tr("返回向导","Back to setup"):tr("连接服务器","Connect to server")).onClick(()=>this.show(index<3?index+8:configured?0:2)));
   }
 
+  /** 同步策略设置步骤 / Sync policy setup step */
+  private renderPolicyStep() {
+    const p = this.plugin, el = this.contentEl;
+    this.heading(4, tr("同步策略设置", "Sync policy"));
+    const note = (text: string) => el.createEl("p", { text });
+    note(tr("选择哪些内容参与同步，之后也可在同步设置中修改。", "Choose what participates in sync. You can change these later in Sync settings."));
+
+    new Setting(el)
+      .setName(tr("黑白名单模式", "List mode"))
+      .setDesc(tr("黑名单模式：除忽略列表和排除后缀外全部同步；白名单模式：仅同步优先列表（白名单）中的路径。", "Blacklist: sync everything except the ignore list and excluded extensions. Whitelist: sync only paths in the priority (whitelist) list."))
+      .addDropdown(dropdown => dropdown
+        .addOption("blacklist", tr("黑名单模式（排除列表）", "Blacklist (exclude listed)"))
+        .addOption("whitelist", tr("白名单模式（仅同步优先列表）", "Whitelist (only listed)"))
+        .setValue(p.settings.syncListMode === "whitelist" ? "whitelist" : "blacklist")
+        .onChange(async value => {
+          p.settings.syncListMode = value === "whitelist" ? "whitelist" : "blacklist";
+          await p.saveSettings();
+        }));
+
+    const toggle = (
+      name: string,
+      desc: string,
+      key: "syncEnabled" | "configSyncEnabled" | "pdfSyncEnabled" | "offlineDeleteSyncEnabled" | "manualSyncEnabled" | "readonlySyncEnabled",
+      after?: (value: boolean) => void
+    ) => new Setting(el)
+      .setName(name)
+      .setDesc(desc)
+      .setClass("fns-setting-item-checkbox")
+      .addToggle(t => t.setValue(!!p.settings[key]).onChange(async value => {
+        p.settings[key] = value;
+        if (after) after(value);
+        await p.saveAndReloadServices(key);
+      }));
+
+    toggle(
+      tr("自动同步笔记和附件", "Sync notes and attachments"),
+      tr("开启后自动上传与下载笔记和附件。", "Automatically upload and download notes and attachments."),
+      "syncEnabled"
+    );
+    toggle(
+      tr("同步配置", "Sync configuration"),
+      tr("同步 Obsidian 配置目录及自定义配置目录。", "Sync the Obsidian config directory and any custom config directories."),
+      "configSyncEnabled"
+    );
+    toggle(
+      tr("同步 PDF 状态", "Sync PDF state"),
+      tr("同步 PDF 的阅读位置等状态。", "Sync PDF reading state such as reading positions."),
+      "pdfSyncEnabled"
+    );
+    toggle(
+      tr("同步离线删除", "Sync offline deletions"),
+      tr("离线时删除的文件在重新联网后同步删除。", "Deletions made offline are synced after reconnecting."),
+      "offlineDeleteSyncEnabled"
+    );
+    toggle(
+      tr("手动同步模式", "Manual sync mode"),
+      tr("仅手动触发同步，不自动上传或下载。", "Only sync when triggered manually; do not auto upload or download."),
+      "manualSyncEnabled",
+      value => { if (!value) p.setSetupHold(false); }
+    );
+    toggle(
+      tr("只读同步模式", "Read-only sync mode"),
+      tr("仅接收服务端更新，不上传本地修改。", "Only receive remote updates and never upload local changes."),
+      "readonlySyncEnabled"
+    );
+
+    const editList = (
+      name: string,
+      desc: string,
+      key: "syncExcludeFolders" | "syncExcludeExtensions" | "syncExcludeWhitelist",
+      editLabel: string,
+      showCaseSensitive: boolean,
+      placeholder: string,
+      usePathSuggest: boolean
+    ) => {
+      const count = parseRules(p.settings[key] || "[]").length;
+      new Setting(el)
+        .setName(name)
+        .setDesc(`${desc} (${tr("当前", "Current")}: ${count})`)
+        .addButton(button => button.setButtonText(editLabel).onClick(() => {
+          new RuleEditorModal(
+            p.app,
+            name,
+            desc,
+            parseRules(p.settings[key] || "[]"),
+            async (next: SyncRule[]) => {
+              p.settings[key] = stringifyRules(next);
+              await p.saveAndReloadServices();
+            },
+            showCaseSensitive,
+            tr("添加规则", "Add rule"),
+            placeholder,
+            usePathSuggest
+          ).open();
+        }));
+    };
+
+    editList(
+      tr("忽略列表", "Ignore list"),
+      tr("同步时跳过匹配的笔记、附件或配置路径。", "Skip matching notes, attachments, or config paths during sync."),
+      "syncExcludeFolders",
+      tr("编辑忽略列表", "Edit ignore list"),
+      true,
+      tr("输入路径或表达式", "Enter path or pattern"),
+      true
+    );
+    editList(
+      tr("排除后缀名", "Excluded extensions"),
+      tr("按扩展名跳过文件，例如 .tmp、.log。", "Skip files by extension, e.g. .tmp, .log."),
+      "syncExcludeExtensions",
+      tr("编辑排除后缀", "Edit extensions"),
+      false,
+      ".tmp",
+      false
+    );
+    editList(
+      tr("优先列表（白名单）", "Priority list (whitelist)"),
+      tr("匹配路径始终同步，优先级高于忽略列表。", "Matching paths always sync and override the ignore list."),
+      "syncExcludeWhitelist",
+      tr("编辑优先列表", "Edit priority list"),
+      true,
+      tr("输入路径或表达式", "Enter path or pattern"),
+      true
+    );
+
+    new Setting(el)
+      .setName(tr("忽略建议", "Suggested exclusions"))
+      .setDesc(tr("预览并选择推荐的排除规则。", "Review and choose recommended exclusion rules."))
+      .addButton(button => button.setButtonText(tr("查看建议", "Review suggestions")).onClick(() => new IgnoreGuide(p).open()));
+
+    new Setting(el).addButton(button => button
+      .setCta()
+      .setButtonText(tr("下一步 · 个性化设置", "Next · Personalization"))
+      .onClick(() => this.show(12)));
+
+    this.setStepNav(() => this.show(6), () => this.show(12));
+  }
+
+  /** 个性化设置步骤 / Personalization setup step */
+  private renderPersonalizationStep() {
+    const p = this.plugin, el = this.contentEl;
+    this.heading(5, tr("个性化设置", "Personalization"));
+    el.createEl("p", {
+      text: tr("调整状态栏、悬浮按钮与快捷面板的显示方式。点击组件图标可预览对应样式。", "Customize the status bar, floating button and quick panel. Click a component icon to preview its style."),
+    });
+
+    const statusIconsSetting = new Setting(el)
+      .setName(tr("状态栏图标", "Status bar icons"))
+      .setDesc(tr("选择在状态栏中显示哪些图标。隐藏的图标仍可通过命令和菜单访问。", "Choose which icons appear in the status bar. Hidden icons remain accessible via commands and menus."));
+    renderStatusBarIconToggles(statusIconsSetting, p);
+
+    const floatingSectionsSetting = new Setting(el)
+      .setName(tr("悬浮快捷面板显示内容", "Floating quick panel content"))
+      .setDesc(tr("选择悬浮快捷面板中显示哪些组件。点击图标可切换并预览该组件样式；完整面板始终显示全部内容。", "Choose which components appear in the floating quick panel. Click an icon to toggle and preview it; the full panel always shows everything."));
+    renderFloatingPanelSectionToggles(floatingSectionsSetting, p);
+
+    const toggle = (
+      name: string,
+      desc: string,
+      key: "dashboardOnStartup" | "floatingStatus" | "floatingCustomActionEnabled" | "showSyncIndicator",
+      after?: (value: boolean) => void
+    ) => new Setting(el)
+      .setName(name)
+      .setDesc(desc)
+      .setClass("fns-setting-item-checkbox")
+      .addToggle(t => t.setValue(!!p.settings[key]).onChange(async value => {
+        p.settings[key] = value;
+        if (after) after(value);
+        await p.saveSettings();
+      }));
+
+    toggle(
+      tr("启动时打开同步面板", "Open sync dashboard on startup"),
+      tr("打开库时自动显示完整同步面板。", "Show the full sync dashboard automatically when the vault opens."),
+      "dashboardOnStartup"
+    );
+    toggle(
+      tr("悬浮同步按钮", "Floating sync button"),
+      tr("按住可拖动并吸附到任意边缘；右键或长按可打开快捷操作。", "Hold to drag and snap to either edge. Right-click or hold for shortcuts."),
+      "floatingStatus"
+    );
+
+    let setActionValue: (value: string) => void = () => {};
+    toggle(
+      tr("自定义单击动作", "Custom single-click action"),
+      tr("关闭时点击悬浮球打开快捷面板；开启时点击执行所选动作，长按仍打开面板。", "When off, clicking the floating ball opens the quick panel. When on, clicking runs the selected action; long-press still opens the panel."),
+      "floatingCustomActionEnabled",
+      value => {
+        if (value && !isFloatingActionId(p.settings.floatingAction)) {
+          p.settings.floatingAction = "sync";
+          setActionValue("sync");
+        }
+      }
+    );
+    new Setting(el)
+      .setName(tr("单击动作", "Single-click action"))
+      .setDesc(tr("启用自定义单击动作时，点击悬浮球执行的动作。", "Action run when clicking the floating ball with custom single-click action enabled."))
+      .addDropdown(dropdown => {
+        for (const action of FLOATING_ACTIONS) dropdown.addOption(action.id, $(action.labelKey));
+        setActionValue = value => { dropdown.setValue(value); };
+        dropdown
+          .setValue(isFloatingActionId(p.settings.floatingAction) ? p.settings.floatingAction : "sync")
+          .onChange(async value => {
+            if (!isFloatingActionId(value)) return;
+            p.settings.floatingAction = value;
+            await p.saveSettings();
+          });
+      });
+
+    toggle(
+      tr("显示同步状态指示器", "Show sync status indicator"),
+      tr("开启后，数据传输时会在图标按钮右下角显示旋转图标。", "When enabled, shows a spinning icon at the bottom-right of icon buttons during data transfer."),
+      "showSyncIndicator",
+      value => { if (!value) p.menuManager?.setSyncStatus(false); }
+    );
+
+    new Setting(el).addButton(button => button
+      .setCta()
+      .setButtonText(tr("下一步 · 核对首次传输", "Next · Review transfer"))
+      .onClick(() => this.show(3)));
+
+    this.setStepNav(() => this.show(11), () => this.show(3));
+  }
+
   private show(page: number) {
     const generation = ++this.generation;
 
@@ -228,6 +494,14 @@ export class SyncGuide extends Modal {
     el.empty();
     this.modalEl.querySelector(".fns-service-nav")?.remove();
     el.scrollTop = 0;
+    this.navPrev = undefined;
+    this.navNext = undefined;
+    this.stepPrevBtn = null;
+    this.stepNextBtn = null;
+    if (page===2 && !this.token && p.settings.apiToken) this.token = p.settings.apiToken;
+    if (page===6 && !this.token && p.settings.apiToken) this.token = p.settings.apiToken;
+    if (page===11) {this.renderPolicyStep();return;}
+    if (page===12) {this.renderPersonalizationStep();return;}
     if (page>=7 && page<=10) {this.deployment(page-7);return;}
     const active = () => !p.unloaded && el.isConnected && this.generation === generation;
     const step = (label: string, to: number, primary = false) =>
@@ -248,6 +522,7 @@ export class SyncGuide extends Modal {
       this.heading(1,tr("准备同步","Set up sync"));
       warn(resourceAdvice());
       note(tr("先将笔记库和隐藏配置复制到同步目录外。首次传输前，你还可以核对方向。","Back up your vault and hidden settings outside the sync folder. You’ll review the direction before transferring files."));
+      let primaryNext: (() => void) | undefined;
       if (configured) {
         const status=note("");
         status.setAttribute("role","status");
@@ -257,6 +532,7 @@ export class SyncGuide extends Modal {
           status.setText(tr("正在核对远端库…","Checking the remote vault…"));
           void Promise.resolve().then(()=>checkConnection(endpoint(api,true),apiToken,active)).then(({list,advice})=>{
             if (!active() || vault!==p.settings.vault || api!==p.settings.api || apiToken!==p.settings.apiToken) return;
+            this.api=api; this.token=apiToken; this.vault=vault; this.remotes=list;
             this.advice=advice;
             const direction=firstDirection(list,vault);
             this.direction=direction==="choose"?undefined:direction;
@@ -265,17 +541,20 @@ export class SyncGuide extends Modal {
             if(active()) status.setText(tr("无法确认远端库，请检查远程设置。","Could not verify the vault. Check remote settings."));
           }).finally(()=>{check.disabled=false;});
         },true);
+        primaryNext = () => check.click();
       } else {
-        this.action(tr("连接已有服务器","Connect to my server"),tr("用设备令牌查找远端库","Find vaults with a device token"),"server",()=>this.show(2),true);
+        const connect=this.action(tr("连接已有服务器","Connect to my server"),tr("用设备令牌查找远端库","Find vaults with a device token"),"server",()=>this.show(2),true);
+        primaryNext = () => connect.click();
       }
       this.action(tr("部署服务端","Deploy the service"),"fast-note-sync-service · Docker · "+tr("分步安装","Step by step"),"server-cog",()=>this.show(7));
       this.serviceLinks(el);
       const links=el.createDiv({cls:"fns-setup-links"});
       links.createEl("button",{text:tr("设置排除项","Choose what to exclude")}).onclick=()=>new IgnoreGuide(p).open();
       links.createEl("button",{text:tr("备份与恢复","Recovery and backups")}).onclick=()=>this.show(4);
+      this.setStepNav(undefined, primaryNext);
       return;
     }
-    if (page === 2 && !configured) {
+    if (page === 2) {
       this.heading(imported?0:2,imported?tr("验证此设备","Verify this device"):tr("连接服务器","Connect to your server"));
       warn(resourceAdvice());
       if (imported) note(tr("发现随库带入的连接配置。此设备尚未同步。请核对服务器地址，并为本机创建独立令牌。关闭窗口将保持暂停，可在命令面板重新验证。","Imported settings found. Sync is paused. Check the address and create a separate token for this device. Reopen verification from the command palette if you close this window."));
@@ -292,7 +571,8 @@ export class SyncGuide extends Modal {
       });
       const status=note("");
       status.setAttribute("role","status");
-      new Setting(el).addButton(b=>b.setCta().setButtonText(tr("验证并查找笔记库","Verify and find vaults")).onClick(async()=>{
+      let verifyBtn: HTMLButtonElement | null = null;
+      new Setting(el).addButton(b=>{verifyBtn=b.buttonEl;b.setCta().setButtonText(tr("验证并查找笔记库","Verify and find vaults")).onClick(async()=>{
         let api:string;
         try {api=endpoint(this.api,true);} catch {
           status.setText(tr("请使用 HTTPS 或本机回环地址。","Use HTTPS or a local loopback address.")); return;
@@ -314,8 +594,9 @@ export class SyncGuide extends Modal {
         } catch {
           if(active()) status.setText(tr("验证未通过。请检查服务地址、网络及令牌的 REST 笔记库读取权限。","Verification failed. Check the server, connection and REST vault permissions."));
         } finally {if(active()) b.setDisabled(false);}
-      }));
+      });});
       if(imported) return;
+      this.setStepNav(() => this.show(0), () => verifyBtn?.click());
     } else if(page===6) {
       this.heading(3,tr("选择远端库","Choose a remote vault"));
       warn(this.advice);
@@ -342,7 +623,8 @@ export class SyncGuide extends Modal {
       this.confirmed=false;
       const status=note("");
       status.setAttribute("role","status");
-      new Setting(el).addButton(b=>b.setCta().setButtonText(tr("保存并核对方向","Save and review direction")).onClick(async()=>{
+      let saveBtn: HTMLButtonElement | null = null;
+      new Setting(el).addButton(b=>{saveBtn=b.buttonEl;b.setCta().setButtonText(tr("保存并核对方向","Save and review direction")).onClick(async()=>{
         const vault=this.vault.trim(),token=this.token;
         if(this.saving || !active()) return;
         if(!vault || !token || /[\\/]/.test(vault) || Array.from(vault).some(c=>c.charCodeAt(0)<32) || !this.confirmed) {
@@ -356,26 +638,34 @@ export class SyncGuide extends Modal {
         }
         this.direction=direction==="pull"?"pull":"push";
         const {api,apiToken,vault:oldVault,manualSyncEnabled}=p.settings;
-        if (apiToken || !token) return;
+        if (!token) return;
+        if (apiToken && api === this.api && oldVault === vault && apiToken === token) {
+          if(active()) this.show(3);
+          return;
+        }
         this.saving=true;b.setDisabled(true);
+        const wasConfigured = !!apiToken;
+        let saved = false;
         try {
           p.setSetupHold(true);
-          Object.assign(p.settings,{api:this.api,apiToken:token,vault,manualSyncEnabled:true});
+          Object.assign(p.settings,{api:this.api,apiToken:token,vault,manualSyncEnabled: apiToken ? manualSyncEnabled : true});
           p.wsSettingChange=true;
           if(imported) await p.acceptDevice();
           else await p.saveAndReloadServices("api");
           this.token="";
           p.settingTab?.refresh();
-          if(active()) this.show(3);
+          saved = true;
         } catch {
           Object.assign(p.settings,{api,apiToken,vault:oldVault,manualSyncEnabled});
           if(active()) status.setText(tr("保存失败，请检查存储权限。","Could not save. Check storage permissions."));
         } finally {this.saving=false;if(active()) b.setDisabled(false);}
-      }));
+        if (saved && active()) this.show(imported || wasConfigured ? 3 : 11);
+      });});
       step(tr("重新验证","Back to verification"),2);
+      this.setStepNav(() => this.show(2), () => saveBtn?.click());
       return;
     } else if(page===3) {
-      this.heading(4,tr("核对首次传输方向","Review first transfer"));
+      this.heading(6,tr("核对首次传输方向","Review first transfer"));
       warn(this.advice);
       const target=p.settings.vault, local=p.app.vault.getName(), server=p.settings.api, credential=p.settings.apiToken;
       const unchanged=()=>target===p.settings.vault && server===p.settings.api && credential===p.settings.apiToken;
@@ -411,9 +701,10 @@ export class SyncGuide extends Modal {
       new Setting(el).addButton(b=>b.setButtonText(tr("查看同步日志","View sync log")).onClick(()=>{
         this.close();void p.activateLogView();
       })).addButton(b=>b.setCta().setButtonText(tr("完成","Done")).onClick(()=>this.close()));
+      this.setStepNav(() => this.show(this.imported ? 2 : 12));
       return;
     } else {
-      this.heading(1,tr("同步异常时怎么办", "Recover safely"));
+      this.heading(0,tr("同步异常时怎么办", "Recover safely"));
       for (const text of [
         tr("先在所有设备暂停同步并保留原件。把各端的库分别复制到同步目录外，写上日期。", "Pause sync everywhere. Make a separate dated copy of each vault outside sync."),
         tr("打开同步日志，按失败路径核对。检查网络、令牌、存储空间和目录权限。配置目录不可读时先恢复访问，切勿清空目录。", "Check failed paths in the sync log. Check network, token, free space and folder permissions. Restore access to unavailable folders without clearing them."),

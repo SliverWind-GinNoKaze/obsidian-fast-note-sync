@@ -501,6 +501,7 @@ export class MenuManager {
     applyVisibility(this.logStatusBarItem, "log");
     applyVisibility(this.recycleBinStatusBarItem, "recycleBin");
     applyVisibility(this.conflictStatusBarItem, "conflict");
+    this.refreshConcurrencyIndicator();
     this.statusBarManager?.refreshVisibility();
     this.updateConflictStatusBar();
   }
@@ -538,7 +539,9 @@ export class MenuManager {
     if (!this.concurrencyStatusBarItem) return;
 
     const isEnabled = this.plugin.settings.concurrencyControlEnabled;
-    const isShow = this.plugin.settings.showConcurrencyIndicator;
+    const isShow = this.plugin.settings.statusBarIcons
+      ? isStatusBarIconEnabled(this.plugin.settings, "concurrency")
+      : this.plugin.settings.showConcurrencyIndicator;
 
     if (isEnabled && isShow) {
       this.concurrencyStatusBarItem.removeClass("fns-hidden");
