@@ -602,5 +602,9 @@ test("a single failed path does not invalidate healthy vault and config inventor
   assert.deepEqual([...h.s.configCandidates("config",true)],[".obsidian/app.json"]);
   h.s.finish("config",true);
   h.s.retryTransfer("missing.pdf");
-  assert.equal(h.s.begin("missing",true,true,false),null);
+  assert.deepEqual([...h.s.begin("missing",true,true,false)],[]);
+  assert.deepEqual([...h.s.missingRetries("missing")],["missing.pdf"]);
+  h.s.finish("missing",true);
+  h.events.modify(new TFile("vanished.md"));
+  assert.equal(h.s.begin("vanished",true,true,false),null);
 });

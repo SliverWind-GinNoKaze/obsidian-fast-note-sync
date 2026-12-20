@@ -283,8 +283,9 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
     // Total write failures this round: completed still means "processed count" (success+failure)
     // and keeps driving completion detection unchanged; failed is a separate failure subset used
     // only to honestly surface "completed with N failures" instead of falsely reporting full success
-    const totalFailed = plugin.noteSyncTasks.failed + plugin.fileSyncTasks.failed
-      + plugin.configSyncTasks.failed + plugin.folderSyncTasks.failed;
+    const vaultFailed = plugin.noteSyncTasks.failed + plugin.fileSyncTasks.failed + plugin.folderSyncTasks.failed;
+    const configFailed = plugin.configSyncTasks.failed;
+    const totalFailed = vaultFailed + configFailed;
 
     const summaryMessage = JSON.stringify({
       syncType, direction,
@@ -309,7 +310,10 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
     // 先取走本轮状态并按类型在 failed === 0 时推进延迟的 last*SyncTime（P0-6）
     const offlineGuardSkippedThisRound = plugin.syncState.offlineGuardSkippedThisRound;
     const pendingTs = direction || offlineGuardSkippedThisRound ? {} : plugin.syncState.pendingSyncEndTimestamps;
-    const folderCleanSuccess = !offlineGuardSkippedThisRound && plugin.progressTracker.getActiveTypes().includes("folder") && plugin.folderSyncTasks.failed === 0;
+    const activeTypes = plugin.progressTracker.getActiveTypes();
+    const vaultActive = activeTypes.includes("note") || activeTypes.includes("file") || activeTypes.includes("folder");
+    const configActive = activeTypes.includes("setting");
+    const folderCleanSuccess = !offlineGuardSkippedThisRound && activeTypes.includes("folder") && plugin.folderSyncTasks.failed === 0;
 
     const heldNote = plugin.smartSync?.heldDomain?.("note");
     const heldFile = plugin.smartSync?.heldDomain?.("file");
@@ -337,8 +341,10 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
     plugin.fileHashManager?.flush();
     plugin.configHashManager?.flush();
     plugin.folderSnapshotManager?.flush();
+    const vaultOk = vaultFailed === 0 && !offlineGuardSkippedThisRound;
+    const configOk = configFailed === 0 && !offlineGuardSkippedThisRound;
     const indexed = !direction && plugin.smartSync?.finish(plugin.syncState.activeSyncContext ?? "",
-      totalFailed === 0 && !offlineGuardSkippedThisRound);
+      { vault: vaultOk, config: configOk });
     if (!direction) {
       const paused = plugin.smartSync?.pausedTransfers() ?? [];
       for (let i = 0; i < paused.length; i += 50) {
@@ -385,7 +391,10 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
     // 每次同步结束，均核实并更新一次状态栏冲突角标
     plugin.statusBarManager.updateConflictBadge();
 
-    if (!heldNote && !heldFile && !direction && !offlineGuardSkippedThisRound && totalFailed === 0 && plugin.expectedSyncCount > 0 && !plugin.localStorageManager.getMetadata("isInitSync")) {
+    const initSyncReady = plugin.settings.syncEnabled
+      ? (vaultActive && vaultOk)
+      : (configActive && configOk);
+    if (!heldNote && !heldFile && !direction && !offlineGuardSkippedThisRound && initSyncReady && plugin.expectedSyncCount > 0 && !plugin.localStorageManager.getMetadata("isInitSync")) {
       plugin.localStorageManager.setMetadata("isInitSync", true);
     }
 
@@ -733,7 +742,13 @@ function scanRecovery(plugin: FastSync, context: string, mirror: boolean) {
     if (mirror) miss(kind, path, "超过大小限制 " + limit);
     else SyncLogManager.getInstance().addLog("info", "ScanExcluded", "超出同步大小限制 " + limit + " · " + path, "cancelled", path);
   }
-  return { retry, miss, finish, failed, excluded, hasPending: pending.size > 0 };
+  let hasVaultPending = false;
+  let hasConfigPending = false;
+  for (const kind of pending.values()) {
+    if (kind === "config") hasConfigPending = true;
+    else hasVaultPending = true;
+  }
+  return { retry, miss, finish, failed, excluded, hasPending: pending.size > 0, hasVaultPending, hasConfigPending };
 }
 
 /** 启动全量/增量同步 */
@@ -915,7 +930,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     }
     const recovery = scanRecovery(plugin, context, !!direction);
     const indexedFiles = !direction && (syncNotesActive || (syncMode === "auto" && syncConfigsActive))
-      ? plugin.smartSync?.begin(context, isLoadLastTime && !deepScan, syncMode === "auto", recovery.hasPending) ?? null
+      ? plugin.smartSync?.begin(context, isLoadLastTime && !deepScan, syncMode === "auto", recovery.hasVaultPending) ?? null
       : null;
     // Read synchronous storage once per round. Filter against the same
     // watermark we send, including any change-sequence rewind.
@@ -937,7 +952,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
       if (!syncConfigsActive) return;
       try {
         const changed = !direction ? plugin.smartSync?.configCandidates(context,
-          isLoadLastTime && !deepScan && !recovery.hasPending && configTime > 0) : null;
+          isLoadLastTime && !deepScan && !recovery.hasConfigPending && configTime > 0) : null;
         if (changed && changed.every(path => configShouldSyncFile(path, plugin))) {
           indexedConfigs = true;
           for (const path of changed) {
@@ -1324,6 +1339,25 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
         }
       }
       if (trackedProcessed > 0) plugin.progressTracker.recordSearchProgress('tracked', trackedProcessed);
+    }
+
+    if (!direction && syncNotesActive) {
+      const retryMissing = plugin.smartSync?.missingRetries?.(context) ?? [];
+      if (retryMissing.length) {
+        const seenMissing = new Set([...missingNotes, ...missingFiles].map(item => item.path));
+        for (const path of retryMissing) {
+          const existing = plugin.app.vault.getAbstractFileByPath?.(path) ?? plugin.app.vault.getFileByPath?.(path);
+          if (seenMissing.has(path) || isPathExcluded(path, plugin) || plugin.syncState.conflictedPaths.has(path) || existing) continue;
+          const isNote = path.toLowerCase().endsWith(".md");
+          if (!isNote && plugin.settings.cloudPreviewEnabled) {
+            const dot = path.lastIndexOf(".");
+            const ext = dot >= 0 ? path.slice(dot) : "";
+            if (!plugin.settings.cloudPreviewTypeRestricted || FileCloudPreview.isRestrictedType(ext)) continue;
+          }
+          seenMissing.add(path);
+          (isNote ? missingNotes : missingFiles).push({ path, pathHash: hashContent(path) });
+        }
+      }
     }
 
     if (!direction && syncNotesActive && isLoadLastTime && plugin.fileHashManager.recoveryPulls) {
