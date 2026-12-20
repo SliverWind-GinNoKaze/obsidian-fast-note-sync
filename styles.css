@@ -7906,7 +7906,7 @@ body .modal.fns-setup .fns-setup-footer .setting-item button {
   display: block;
   flex-shrink: 0;
 }
-.modal.fns-setup .fns-setup-footer .setting-item button.mod-cta {
+body .modal.fns-setup .fns-setup-footer .setting-item button.mod-cta {
   flex: 1 1 auto;
 }
 .modal.fns-setup .fns-setup-hidden {
@@ -8535,20 +8535,20 @@ body .modal.note-history-modal .fns-compare-tools .fns-compare-tools-actions but
   border-radius: var(--radius-s);
   box-shadow: none;
 }
-.note-history-modal .fns-compare-tools .fns-compare-tools-actions button.fns-compare-current-btn {
+body .modal.note-history-modal .fns-compare-tools .fns-compare-tools-actions button.fns-compare-current-btn {
   background: var(--background-primary);
   border: 1px solid var(--background-modifier-border);
   color: var(--text-normal);
 }
-.note-history-modal .fns-compare-tools .fns-compare-tools-actions button.fns-compare-current-btn:hover:not(:disabled) {
+body .modal.note-history-modal .fns-compare-tools .fns-compare-tools-actions button.fns-compare-current-btn:hover:not(:disabled) {
   background: var(--background-modifier-hover);
 }
-.note-history-modal .fns-compare-tools .fns-compare-tools-actions button.fns-compare-cancel-btn {
+body .modal.note-history-modal .fns-compare-tools .fns-compare-tools-actions button.fns-compare-cancel-btn {
   background: transparent;
   border: 1px solid transparent;
   color: var(--text-muted);
 }
-.note-history-modal .fns-compare-tools .fns-compare-tools-actions button.fns-compare-cancel-btn:hover:not(:disabled) {
+body .modal.note-history-modal .fns-compare-tools .fns-compare-tools-actions button.fns-compare-cancel-btn:hover:not(:disabled) {
   background: var(--background-modifier-hover);
   color: var(--text-normal);
 }
