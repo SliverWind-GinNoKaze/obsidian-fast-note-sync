@@ -302,6 +302,7 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
       type: 'info',
       action: 'SyncSummary',
       status: totalFailed > 0 ? "error" : plugin.syncState.offlineGuardSkippedThisRound ? "cancelled" : "success",
+      failureIds: totalFailed ? SyncLogManager.getInstance().scanFailuresFor?.(plugin.syncState.activeSyncContext,totalFailed) : undefined,
       message: summaryMessage,
       timestamp: Date.now()
     });
@@ -694,6 +695,7 @@ function scanRecovery(plugin: FastSync, context: string, mirror: boolean) {
   const pending = new Map<string, ScanKind>();
   const failed = new Set<string>();
   const deferred: string[] = [];
+  const failureIds: string[] = [];
   const tasks = { note: plugin.noteSyncTasks, file: plugin.fileSyncTasks, config: plugin.configSyncTasks, folder: plugin.folderSyncTasks };
   const log = (path: string, message: string) =>
     SyncLogManager.getInstance().addLog("info", "ScanRetry", message, "error", path);
@@ -721,7 +723,7 @@ function scanRecovery(plugin: FastSync, context: string, mirror: boolean) {
       return;
     }
     const reason = error instanceof Error ? error.message : String(error);
-    log(path, (mirror ? "单向同步已中止" : "未完成检索，下次同步重试") + " · " + path + " · " + reason);
+    failureIds.push(log(path, (mirror ? "单向同步已中止" : "未完成检索，下次同步重试") + " · " + path + " · " + reason));
   }
   function finish(notes: boolean, configs: boolean) {
     if (!current() || mirror || (!pending.size && !failed.size)) return;
@@ -748,7 +750,7 @@ function scanRecovery(plugin: FastSync, context: string, mirror: boolean) {
     if (kind === "config") hasConfigPending = true;
     else hasVaultPending = true;
   }
-  return { retry, miss, finish, failed, excluded, hasPending: pending.size > 0, hasVaultPending, hasConfigPending };
+  return { retry, miss, finish, failed, failureIds, excluded, hasPending: pending.size > 0, hasVaultPending, hasConfigPending };
 }
 
 /** 启动全量/增量同步 */
@@ -1140,6 +1142,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
                       })
                     ]);
                     if (plugin.syncState.activeSyncContext !== context || isPluginUnloading) return;
+                    SyncLogManager.getInstance().resolveFailures?.(["ScanRetry"],notePath);
                     plugin.scannedNoteHashes.set(notePath, { hash: contentHash, mtime: noteMtime, size: noteSize });
                     const baseHash = plugin.fileHashManager.getPathHash(notePath);
                     notes.push({
@@ -1211,6 +1214,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
                       plugin.smartSync?.retryTransfer(attPath);
                       return;
                     }
+                    SyncLogManager.getInstance().resolveFailures?.(["ScanRetry"],attPath);
                     plugin.scannedFileHashes.set(attPath, { hash: contentHash, mtime: attMtime, size: actualSize });
                     const baseHash = plugin.fileHashManager.getPathHash(attPath);
                     files.push({
@@ -1405,7 +1409,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
       configScanFailed = true;
       plugin.smartSync?.retryTransfer(plugin.app.vault.configDir, true);
       dumpError("[FastSync] Config scan failed, isolating failure to config sync only:", e);
-      SyncLogManager.getInstance().addLog('info', 'ConfigScan', e instanceof Error ? e.message : String(e), 'error');
+      recovery.failureIds.push(SyncLogManager.getInstance().addLog('info', 'ConfigScan', e instanceof Error ? e.message : String(e), 'error'));
       plugin.configSyncTasks.failed++;
       plugin.configSyncEnd = true;
       plugin.progressTracker.setDownloadTotal('setting', 0, plugin.syncState.syncDownChunkNum);
@@ -1478,6 +1482,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
 
         const contentHash = snapshot.hash;
         if (!cachedEntry || cachedEntry.hash !== contentHash) {
+          SyncLogManager.getInstance().resolveFailures?.(["ScanRetry","ConfigScan"],path);
           plugin.scannedConfigHashes.set(path, { hash: contentHash, mtime: snapshot.mtime, size: snapshot.size });
         }
 
@@ -1522,6 +1527,9 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
         failed: plugin.configSyncTasks?.failed ?? 0,
       };
       const stats = plugin.syncState.lastConfigScanStats;
+      if (!configScanFailed && !stats.failed && !indexedConfigs) {
+        SyncLogManager.getInstance().resolveFailures?.(["ConfigScan","ConfigScanStats"]);
+      }
       SyncLogManager.getInstance().addOrUpdateLog({
         id: `config-scan-stats-${context}`,
         type: 'info',
@@ -1534,10 +1542,11 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     if (plugin.syncState.activeSyncContext !== context || isPluginUnloading) return;
     recovery.finish(syncNotesActive, syncConfigsActive && !configScanFailed);
     const scanErrors = recovery.failed.size + Number(configScanFailed);
+    const failureIds = scanErrors && recovery.failureIds.length === scanErrors ? recovery.failureIds : undefined;
     if (direction && scanErrors) {
       SyncLogManager.getInstance().addOrUpdateLog({
         id: hashingLogId, type: "info", action: "VaultScanning_" + plugin.currentSyncType,
-        status: "error", message: "清单不完整，已停止单向同步"
+        status: "error", failureIds, message: "清单不完整，已停止单向同步"
       });
       throw new Error("清单不完整，已停止单向同步");
     }
@@ -1670,7 +1679,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
         id: hashingLogId,
         type: 'info',
         action: `VaultScanning_${plugin.currentSyncType}`,
-        status: scanErrors ? 'error' : 'success',
+        status: scanErrors ? 'error' : 'success', failureIds,
         progress: 100,
         message: (scanErrors ? "未完成检索 " + scanErrors + " 项，请查看失败日志 · " : "") + `${plugin.currentSyncType === 'full' ? '全量' : '增量'}扫描完成 | 笔记: ${notes.length} | 附件: ${files.length} | 配置: ${configs.length} | 文件夹: ${folders.length}`
       });

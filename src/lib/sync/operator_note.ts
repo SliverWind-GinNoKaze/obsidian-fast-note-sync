@@ -352,6 +352,7 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
               plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
               plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
               plugin.pendingNoteDeleteAcks.delete(normalizedPath);
+              SyncLogManager.getInstance().resolveFailures?.(["NoteManualMergeConflict","NoteModifyConflict","NoteModify"],normalizedPath);
               plugin.syncState.dropConflict(
                 normalizedPath,
                 () => plugin.localStorageManager.setConflictedPaths(plugin.syncState.conflictedPaths),
@@ -423,6 +424,7 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
         plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
         // 服务端推送新内容说明该路径已被创建/更新，清理可能残留的 deleteAck pending
         plugin.pendingNoteDeleteAcks.delete(normalizedPath);
+        SyncLogManager.getInstance().resolveFailures?.(["NoteModify","NoteSyncModify"],normalizedPath,plugin.settings.vault,"receive");
         plugin.websocket?.confirmApplied?.(data.receipt);
       } finally {
         window.setTimeout(() => {

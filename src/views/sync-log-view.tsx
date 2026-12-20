@@ -8,7 +8,7 @@ const safeMoment = moment as unknown as (inp?: unknown) => { format(format: stri
 import { SyncLogManager, SyncLog, type LogFilterRequest } from "../lib/sync/sync_log_manager";
 import { MenuItemWithDom, MenuItemWithInternal } from "../lib/utils/types";
 import { groupAutomatic, LogGroup, logRows, pinRealtimeGroup } from "../lib/ui/log_rows";
-import { $, logActionLabel } from "../i18n/lang";
+import { $, logActionLabel, logMessageLabel } from "../i18n/lang";
 import { LucideIcon } from "./note-history/lucide-icon";
 import { NoteHistoryModal, SettingHistoryModal } from "./note-history/history-modal";
 import { ConfirmModal } from "./confirm-modal";
@@ -47,7 +47,7 @@ export class SyncLogView extends ItemView {
         }
         this.root = createRoot(this.containerEl.children[1]);
         this.root.render(
-            <SyncLogComponent plugin={this.plugin} />
+            <SyncLogComponent plugin={this.plugin} viewLeaf={this.leaf} />
         );
     }
 
@@ -321,7 +321,7 @@ const SyncSummaryCard = ({ log }: { log: SyncLog }) => {
                     )}
                 </div>
                 <div className="fns-summary-meta">
-                    <span className="fns-summary-type-tag">{isFailed ? $("ui.log.type_error") : $(`ui.log.type_${log.type}`)}</span>
+                    {log.resolvedAt ? <ResolvedTag log={log} /> : <span className="fns-summary-type-tag">{isFailed ? $("ui.log.type_error") : $(`ui.log.type_${log.type}`)}</span>}
                     <span>{timeStr}</span>
                 </div>
             </div>
@@ -488,7 +488,15 @@ function rowTitle(log: SyncLog, developer: boolean) {
     return logActionLabel(log.action, developer);
 }
 
-export const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
+function ResolvedTag({log}: {log: SyncLog}) {
+    return <span className="fns-sync-log-status-tag status-success fns-log-resolved"
+        title={safeMoment(log.resolvedAt).format("YYYY-MM-DD HH:mm:ss")}>
+        <LucideIcon icon="circle-check" size={14} />{$("ui.log.resolved")}
+    </span>;
+}
+
+export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewLeaf?: WorkspaceLeaf }) => {
+    const embedded = !viewLeaf;
     const [logs, setLogs] = React.useState<SyncLog[]>([]);
 
     const handleConflictLogClick = async (log: SyncLog) => {
@@ -555,60 +563,95 @@ export const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
     // Filter and pagination state; consume external jump filters once on mount (cumulative pills etc.)
     const initialFilterRef = React.useRef<LogFilterRequest | null | undefined>(undefined);
     if (initialFilterRef.current === undefined) {
-        initialFilterRef.current = SyncLogManager.getInstance().consumePendingLogFilterRequest();
+        initialFilterRef.current = embedded ? null : SyncLogManager.getInstance().consumePendingLogFilterRequest();
     }
     const initialFilter = initialFilterRef.current ?? null;
     const [categoryFilter, setCategoryFilter] = React.useState<string>(initialFilter?.category ?? 'all');
     const [behaviorFilter, setBehaviorFilter] = React.useState<string>(initialFilter?.behavior ?? 'all');
     const [typeFilter, setTypeFilter] = React.useState<string>(initialFilter?.type ?? 'all');
-    // "仅看失败"：懒初始化时消费一次 SyncLogManager 上挂起的标记（状态栏点红点跳转时设置）
-    // "Failed only": lazily consume the pending flag set on SyncLogManager once (set when jumping
-    // in from the status bar red dot)
-    const [onlyFailed, setOnlyFailed] = React.useState<boolean>(
-        () => initialFilter?.onlyFailed ?? SyncLogManager.getInstance().consumePendingOnlyFailedFilter()
-    );
+    const [onlyFailed, setOnlyFailed] = React.useState(!!initialFilter?.onlyFailed);
     const [showMobileFilters, setShowMobileFilters] = React.useState<boolean>(false);
     const [currentPage, setCurrentPage] = React.useState<number>(1);
     const pageSize = 20;
 
+    const logContainer = React.useRef<HTMLDivElement>(null);
     React.useEffect(() => {
-        if (onlyFailed) {
-            SyncLogManager.getInstance().markFailedSeen();
-        }
-    }, [onlyFailed]);
-
-    React.useEffect(() => {
-        // 已挂载状态下，状态栏点击红点跳转也走此事件切到"仅看失败"
-        // While already mounted, clicking the status bar red dot also switches via this event
-        const handler = () => setOnlyFailed(true);
-        (plugin.app.workspace as unknown as { on: (name: string, cb: () => void) => void })
-            .on('fns:log-view-set-only-failed', handler);
-        return () => {
-            (plugin.app.workspace as unknown as { off: (name: string, cb: () => void) => void })
-                .off('fns:log-view-set-only-failed', handler);
+        const el = logContainer.current;
+        if (!el) return;
+        const doc = el.ownerDocument;
+        const manager = SyncLogManager.getInstance();
+        const win = el.win;
+        const workspace = plugin.app.workspace;
+        let timer: number | undefined;
+        const stop = () => {
+            win.clearTimeout(timer);
+            timer = undefined;
         };
-    }, [plugin]);
+        // Mobile drawers can expand without a layout/leaf event, and keep a
+        // nonzero bounding box while closed. Poll only while failures are unread.
+        const check = () => {
+            timer = undefined;
+            if (doc.hidden || !manager.getUnreadFailedCount()) return;
+            const root = viewLeaf?.getRoot();
+            const collapsed = (root === workspace.rightSplit && workspace.rightSplit.collapsed) ||
+                (root === workspace.leftSplit && workspace.leftSplit.collapsed);
+            if (!collapsed && el.isConnected && el.isShown()) {
+                const rect = el.getBoundingClientRect();
+                const left = Math.max(0,rect.left), right = Math.min(win.innerWidth,rect.right);
+                const top = Math.max(0,rect.top), bottom = Math.min(win.innerHeight,rect.bottom);
+                // Mobile reports the drawer backdrop as the hit target during reveal.
+                const inDrawer = root === workspace.rightSplit || root === workspace.leftSplit;
+                if (right > left && bottom > top && [0.25,0.5,0.75].some(fraction => {
+                    const hit = doc.elementFromPoint((left+right)/2,top+(bottom-top)*fraction);
+                    return el.contains(hit) || (inDrawer && hit?.classList.contains("workspace-drawer-backdrop"));
+                })) {
+                    manager.markFailedSeen();
+                    return;
+                }
+            }
+            timer = win.setTimeout(check,350);
+        };
+        const schedule = () => {
+            if (doc.hidden || !manager.getUnreadFailedCount()) stop();
+            else if (timer === undefined) timer = win.setTimeout(check,180);
+        };
+        doc.addEventListener("visibilitychange",schedule);
+        const unsubscribe = manager.subscribeUnreadFailedCount(schedule);
+        const events = workspace as unknown as {on(name:string,fn:()=>void):void;off(name:string,fn:()=>void):void};
+        events.on("fns:settings-change",schedule);
+        return () => {
+            events.off("fns:settings-change",schedule);
+            doc.removeEventListener("visibilitychange",schedule);
+            stop();
+            unsubscribe();
+        };
+    }, [plugin,viewLeaf]);
 
     React.useEffect(() => {
+        const event = embedded ? "fns:dashboard-log-set-filters" : "fns:log-view-set-filters";
         // 累计统计胶囊等跳转：应用类别/上传下载筛选，未提供的字段重置为 all
         // Cumulative pill jumps: apply category/direction filters; omitted fields reset to "all"
         const applyFilterRequest = (request: LogFilterRequest) => {
+            if (!embedded) SyncLogManager.getInstance().consumePendingLogFilterRequest();
+            setCurrentPage(1);
+            setQuery("");
+            setTarget(undefined);
             setCategoryFilter(request.category ?? 'all');
             setBehaviorFilter(request.behavior ?? 'all');
             setTypeFilter(request.type ?? 'all');
             setOnlyFailed(!!request.onlyFailed);
         };
-        const pending = SyncLogManager.getInstance().consumePendingLogFilterRequest();
+        const pending = embedded ? null : SyncLogManager.getInstance().consumePendingLogFilterRequest();
         if (pending) applyFilterRequest(pending);
         const ws = plugin.app.workspace as unknown as {
             on: (name: string, cb: (request: LogFilterRequest) => void) => void;
             off: (name: string, cb: (request: LogFilterRequest) => void) => void;
         };
-        ws.on('fns:log-view-set-filters', applyFilterRequest);
+        ws.on(event, applyFilterRequest);
         return () => {
-            ws.off('fns:log-view-set-filters', applyFilterRequest);
+            ws.off(event, applyFilterRequest);
         };
-    }, [plugin]);
+    }, [plugin,embedded]);
 
     React.useEffect(() => {
         const handleSettingsChange = () => {
@@ -744,7 +787,7 @@ export const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
         const found: { id: string; index: number }[] = [];
         filteredLogs.forEach((log, index) => {
             const action = log.action === "SyncSummary" ? $("ui.status.completed") : rowTitle(log, developer);
-            const text = [log.path, log.clientName, log.message, action, log.status,
+            const text = [log.path, log.clientName, log.message && logMessageLabel(log.message), action, log.status, log.resolvedAt ? $("ui.log.resolved") : "",
                 ...(developer ? [log.action, log.type, $(`ui.log.type_${log.type}`)] : []), safeMoment(log.timestamp).format("HH:mm:ss")].join(" ");
             if (text.toLocaleLowerCase().includes(needle)) found.push({ id: log.id, index });
         });
@@ -940,7 +983,7 @@ export const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
 
     return (
         <LocalClientName.Provider value={plugin.getClientName().trim()}>
-        <div className="fns-sync-log-container">
+        <div ref={logContainer} className="fns-sync-log-container">
             <div className="fns-sync-log-header">
                 <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                     <LucideIcon icon="arrow-down-up" size={18} className="fns-sync-log-title-icon" />
@@ -1249,7 +1292,7 @@ export const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
                                 try {
                                     const data = JSON.parse(log.message) as Record<string, unknown>;
                                     if (typeof data.message === 'string') {
-                                        displayMessage = data.message;
+                                        displayMessage = logMessageLabel(data.message);
                                     }
                                 } catch {
                                     // Ignore JSON parse error // 忽略 JSON 解析错误
@@ -1270,7 +1313,7 @@ export const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
                                             {$("ui.log.type_receive")}
                                         </span>}
                                         <div className="fns-sync-log-header-right">
-                                            <span
+                                            {log.resolvedAt ? <ResolvedTag log={log} /> : <span
                                                 className="fns-sync-log-status-tag status-error clickable"
                                                 role="button"
                                                 tabIndex={0}
@@ -1290,7 +1333,7 @@ export const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
                                                 }}
                                             >
                                                 {$("ui.conflict.menu_item") || "解决冲突"}
-                                            </span>
+                                            </span>}
                                         </div>
                                     </div>
                                     {log.path && (
@@ -1338,7 +1381,7 @@ export const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
                                         {log.progress !== undefined && (log.status === 'pending' || (developer && log.status === 'success' && log.progress === 100)) && (
                                             <span className="fns-sync-log-progress-percentage">{log.action.startsWith("VaultScanning") ? $("ui.log.overall_progress") + " " : ""}{log.progress}%</span>
                                         )}
-                                        {(log.status === "error" || log.status === "cancelled") && (
+                                        {log.resolvedAt ? <ResolvedTag log={log} /> : (log.status === "error" || log.status === "cancelled") && (
                                             <span className={`fns-sync-log-status-tag status-${log.status}`}>
                                                 <LucideIcon icon={log.status === "error" ? "circle-alert" : "circle-x"} size={14} />
                                             </span>
@@ -1368,7 +1411,7 @@ export const SyncLogComponent = ({ plugin }: { plugin: FastSync }) => {
                                 )}
                                 {log.message && !['成功', 'success'].includes(log.message.toLowerCase()) && <div className="fns-sync-log-message">
                                     {log.action.startsWith("VaultScanning_") && log.status === "pending" && <LucideIcon icon="search" size={13} />}
-                                    {log.message}</div>}
+                                    {logMessageLabel(log.message)}</div>}
                                 <LogFileFooter log={log} plugin={plugin} />
                             </div>
                         );

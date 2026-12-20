@@ -38,7 +38,7 @@ export class ConflictListModal extends Modal {
         const { contentEl } = this;
         this.modalEl.setAttribute("aria-label", $("ui.menu.conflicts"));
         this.titleEl.addClass("fns-list-title");
-        this.containerEl.addClass("fns-ws-clients-modal-container"); // 复用样式，保持一致
+        this.containerEl.addClass("fns-ws-clients-modal-container", "fns-list-modal"); // 复用样式，保持一致
 
         this.root = createRoot(contentEl);
         this.root.render(
@@ -50,7 +50,7 @@ export class ConflictListModal extends Modal {
         if (ConflictListModal.activeInstance === this) {
             ConflictListModal.activeInstance = null;
         }
-        this.containerEl.removeClass("fns-ws-clients-modal-container");
+        this.containerEl.removeClass("fns-ws-clients-modal-container", "fns-list-modal");
         if (this.root) {
             this.root.unmount();
             this.root = null;

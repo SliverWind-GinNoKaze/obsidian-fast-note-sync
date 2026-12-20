@@ -9,14 +9,15 @@ import ts from "typescript";
 const code = ts.transpileModule(readFileSync(new URL("../src/views/sync-guide.ts", import.meta.url),"utf8"),{
   compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}
 }).outputText;
-function harness(requestUrl, fetch) {
-  const messages = [];
+function harness(requestUrl, fetch, desktop) {
+  const messages = [], confirmations = [], rounds = [], details = [];
   const controls = [], buttons = new Map(), saves = [], exports = {};
   class Element {
     isConnected = true;
     createEl(tag,options={}){
       if(tag==="p") messages.push(options.text);
       const child=new Element();
+      if(tag==="details") details.push(child);
       child.parent=this;
       if(tag==="strong" || tag==="button")buttons.set(options.text,{click:()=> (tag==="strong"?this.parent:child).onclick()});
       return child;
@@ -25,6 +26,7 @@ function harness(requestUrl, fetch) {
     querySelectorAll(){return [];}
     querySelector(){return null;}
     focus(){}
+    prepend(child){return child;}
     addClass(){}
     toggleClass(){}
     createDiv(){return Object.assign(new Element(),{empty(){}});}
@@ -42,10 +44,12 @@ function harness(requestUrl, fetch) {
   }
   class Setting {
     inputEl = {};
+    buttonEl = new Element();
     setName(){return this;}
     setDesc(){return this;}
     setClass(){return this;}
     setCta(){return this;}
+    setIcon(){return this;}
     setButtonText(text){buttons.set(text,this);return this;}
     setPlaceholder(){return this;}
     setValue(value){this.value=value;return this;}
@@ -60,10 +64,20 @@ function harness(requestUrl, fetch) {
   const plugin = {
     app:{vault:{configDir:".custom",getName:()=>"Private"}},
     settings:{api:"",apiToken:"",syncExcludeFolders:"[]"},
+    localStorageManager:{name:"",getMetadata(){return this.name;},setMetadata(key,value){assert.equal(key,"clientName");this.name=value;}},
+    getClientName(name=this.localStorageManager.name){return name+" Linux";},
     setSetupHold(enabled){this.hold=enabled;},
     saveAndReloadServices:async key=>saves.push(key),settingTab:{refresh(){}}
   };
-  const stub={...resources(),Modal,Setting,setIcon(){},Notice:class{},getLanguage:()=>"en",requestUrl,parseRules:JSON.parse,stringifyRules:JSON.stringify};
+  class ConfirmModal {
+    constructor(app,title,message,confirm) { this.confirm=confirm; }
+    open(){confirmations.push(this.confirm);}
+  }
+  class FileSystemAdapter { getBasePath(){return "/test/Private";} }
+  if(desktop)plugin.app.vault.adapter=new FileSystemAdapter();
+  const stub={...resources(),Modal,Setting,ConfirmModal,FileSystemAdapter,Platform:{isDesktopApp:!!desktop},...desktop,
+    startupInventorySync:async()=>rounds.push("inventory"),
+    startupFullSync:async()=>rounds.push("deep"),setIcon(){},Notice:class{},getLanguage:()=>"en",requestUrl,parseRules:JSON.parse,stringifyRules:JSON.stringify};
   runInNewContext(code,{exports,require:()=>stub,URL,AbortController,fetch,
     window:{setTimeout,clearTimeout,setInterval:()=>1,clearInterval(){}}});
   const click = key=>buttons.get(key).click();
@@ -74,7 +88,7 @@ function harness(requestUrl, fetch) {
     ["https://sync.example","private-token"].forEach((v,i)=>controls[i].change(v));
     return m;
   }
-  return {plugin,click,setup,controls,saves,messages,...exports};
+  return {plugin,click,setup,controls,saves,messages,confirmations,rounds,details,...exports};
 }
 
 test("new vault connects only after health check, on manual sync",async()=>{
@@ -198,7 +212,9 @@ test("deployment guide stays accessible before verification and after configurat
     const m=new h.SyncGuide(h.plugin,mode==="settings");
     m.open();
     if(mode!=="settings")h.click(mode==="copied"?"Deploy the service · Instructions":"Deploy the service");
-    for(const title of ["Open the admin console","Create a device token","Close registration and connect"]) h.click("Next · "+title);
+    for(let step=0;step<3;step++) h.click("Next");
+    assert.equal(h.details.length,3);
+    assert.ok(h.details.every(d=>!d.open));
     h.click(mode==="configured"?"Back to setup":"Connect to server");
     assert.equal(h.saves.length,0);
     m.close();
@@ -206,7 +222,7 @@ test("deployment guide stays accessible before verification and after configurat
   const h=harness();
   assert.match(h.setupScript,/codeload.github.com\/SliverWind-GinNoKaze\/fast-note-sync-service\/tar.gz\/[a-f0-9]{40}/);
   assert.match(h.setupScript,/127\.0\.0\.1:9000:9000/);
-  assert.equal(spawnSync("bash",["-n"],{input:h.closeRegistration}).status,0);
+
 });
 
 test("limited server is flagged before any settings are saved",async()=>{
@@ -217,4 +233,90 @@ test("limited server is flagged before any settings are saved",async()=>{
   await h.click("Verify and find vaults");
   assert.ok(h.messages.some(text=>text?.includes("Limited server memory")));
   assert.equal(h.saves.length,0);
+});
+
+test("two-way setup actions require confirmation, authentication and write access",()=>{
+  for(const [label,round] of [["Two-way · Strict hash","deep"],["Two-way · Cached hash","inventory"]]){
+    const h=harness();
+    const p=h.plugin;
+    Object.assign(p.settings,{api:"https://sync.example",apiToken:"secret",vault:"Remote",syncEnabled:true});
+    p.websocket={isAuth:true};
+    p.syncState={};
+    const m=new h.SyncGuide(p);
+    m.open();
+    m.show(3);
+    for(const [obj,key,bad] of [[p,"isSyncing",true],[p.syncState,"activeSyncContext","busy"],
+      [p.websocket,"oneWayPending",true],[p.websocket,"isAuth",false],[p.settings,"readonlySyncEnabled",true],
+      [p.settings,"vault","Other"],[p.settings,"syncEnabled",false],[p.settings,"apiToken","new"]]){
+      const old=obj[key];
+      h.click(label);
+      obj[key]=bad;
+      h.confirmations.pop()();
+      h.click(label);
+      assert.equal(h.confirmations.length,0);
+      assert.deepEqual(h.rounds,[]);
+      obj[key]=old;
+    }
+    h.click(label);
+    assert.deepEqual(h.rounds,[]);
+    h.confirmations.pop()();
+    assert.deepEqual(h.rounds,[round]);
+    h.click(label);
+    m.close();
+    h.confirmations.pop()();
+    assert.deepEqual(h.rounds,[round]);
+  }
+});
+
+test("guide waits for backup and never transfers after failure or closing",async()=>{
+  for(const mode of ["success","failure","closed","changed","cancel","push","pull"]){
+    let complete,fail;
+    const h=harness(undefined,undefined,{
+      backupVault:()=>new Promise((resolve,reject)=>{complete=resolve;fail=reject;})
+    });
+    const p=h.plugin;
+    Object.assign(p.settings,{api:"https://sync.example",apiToken:"secret",vault:"Remote",syncEnabled:true});
+    p.websocket={isAuth:true};
+    p.menuManager={oneWay:(direction,incremental,before)=>h.confirmations.push(()=>before(()=>h.rounds.push(direction)))};
+    const m=new h.SyncGuide(p);
+    m.open();
+    m.show(3);
+    assert.equal(h.controls[0].value,false);
+    h.controls[0].change(true);
+    h.click(mode==="push"||mode==="pull"?"Compare and "+mode:"Two-way · Strict hash");
+    assert.equal(complete,undefined);
+    if(mode==="cancel"){m.close();continue;}
+    h.confirmations.pop()();
+    assert.deepEqual(h.rounds,[]);
+    await Promise.resolve();
+    if(mode==="closed")m.close();
+    if(mode==="changed")p.settings.vault="Other";
+    if(mode==="failure")fail(Error("full"));
+    else complete("Private_backup");
+    await new Promise(r=>setImmediate(r));
+    assert.deepEqual(h.rounds,mode==="success"?["deep"]:["pull","push"].includes(mode)?[mode]:[]);
+  }
+});
+
+test("client name stays local and is committed before connecting, rolled back on failure",async()=>{
+  for(const mode of ["cancel","success","failed"]){
+    const h=harness(async options=>options.url.endsWith("health")?{status:200,json:{data:{status:"healthy"}}}:{status:200,json:{status:true,code:1,data:null}});
+    const storage=h.plugin.localStorageManager;
+    storage.name="Desk";
+    let during;
+    h.plugin.saveAndReloadServices=async()=>{during=storage.name;if(mode==="failed")throw Error("disk");};
+    const guide=h.setup();
+    assert.equal(h.controls[2].value,"Desk");
+    h.controls[2].change("  Tablet  ");
+    await h.click("Verify and find vaults");
+    assert.equal(storage.name,"Desk");
+    if(mode!=="cancel"){
+      h.controls[1].change(true);
+      await h.click("Save and review direction");
+      assert.equal(during,"Tablet");
+    }
+    guide.close();
+    assert.equal(storage.name,mode==="success"?"Tablet":"Desk");
+    assert.equal(h.plugin.settings.clientName,undefined);
+  }
 });

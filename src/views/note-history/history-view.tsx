@@ -2,6 +2,7 @@
 import * as React from "react";
 
 import { NoteHistoryItem, HttpApiService, NoteHistoryDetail as NoteHistoryDetailData } from "../../lib/api/http_api_service";
+import { HistoryCompare } from "./history-compare";
 import { HistoryDetail } from "./history-detail";
 import { LucideIcon } from "./lucide-icon";
 import type FastSync from "../../main";
@@ -75,16 +76,41 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath, kind
 
     const totalPages = Math.ceil(totalRows / pageSize) || 1;
 
+    const [base, setBase] = React.useState<NoteHistoryItem | null>(null);
+    const [comparing, setComparing] = React.useState(false);
+    const detailFor = (id: number) => kind === "setting"
+        ? service.getSettingHistoryDetail(id) : service.getNoteHistoryDetail(id);
+
     const handleView = async (id: number) => {
         const reqSeq = ++detailReqSeqRef.current;
         try {
-            const detail = kind === "setting"
-                ? await service.getSettingHistoryDetail(id)
-                : await service.getNoteHistoryDetail(id);
+            const detail = await detailFor(id);
             if (!isMountedRef.current || reqSeq !== detailReqSeqRef.current) return;
             setSelectedHistory(detail);
-        } catch (e) {
-            dumpError(e);
+        } catch {
+            if (isMountedRef.current) showSyncNotice($("ui.history.load_failed"), 4000, {tone:"error"});
+        }
+    };
+
+    const compare = async (other?: NoteHistoryItem) => {
+        if (!base || comparing) return;
+        setComparing(true);
+        try {
+            const vault = plugin.app.vault;
+            const file = vault.getFileByPath(filePath);
+            const [first, second] = await Promise.all([
+                detailFor(base.id),
+                other ? detailFor(other.id).then(d => d.content)
+                    : file ? vault.read(file) : vault.adapter.read(filePath)
+            ]);
+            if (!isMountedRef.current) return;
+            if (typeof first.content !== "string" || typeof second !== "string") throw Error();
+            new HistoryCompare(plugin.app, filePath, "v" + base.version,
+                other ? "v" + other.version : $("ui.history.current"), first.content, second).open();
+        } catch {
+            if (isMountedRef.current) showSyncNotice($("ui.history.load_failed"), 4000, {tone:"error"});
+        } finally {
+            if (isMountedRef.current) setComparing(false);
         }
     };
 
@@ -125,6 +151,16 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath, kind
 
     return (
         <div className={`note-history-view ${selectedHistory ? "has-selection" : "no-selection"}`}>
+            {base && <div className="fns-compare-tools">
+                <div className="fns-compare-tools-info">
+                    <strong className="fns-compare-badge">v{base.version}</strong>
+                    <span className="fns-compare-hint">{$("ui.history.choose")}</span>
+                </div>
+                <div className="fns-compare-tools-actions">
+                    <button className="fns-compare-current-btn" disabled={comparing} onClick={() => void compare()}>{$("ui.history.current")}</button>
+                    <button className="fns-compare-cancel-btn" disabled={comparing} onClick={() => setBase(null)}>{$("ui.button.cancel")}</button>
+                </div>
+            </div>}
             <div className="history-list-section">
                 <div className="history-table-container">
                     <table className="history-table">
@@ -179,6 +215,11 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath, kind
                                                 <button className="view-btn" onClick={() => { void handleView(item.id); }}>
                                                     <LucideIcon icon="eye" size={14} />
                                                     {$("ui.history.view")}
+                                                </button>
+                                                <button className="view-btn" disabled={comparing || base?.id === item.id}
+                                                    onClick={() => base ? void compare(item) : setBase(item)}>
+                                                    <LucideIcon icon="git-compare" size={14} />
+                                                    {$("ui.history.compare")}
                                                 </button>
                                                 <button className="restore-btn" onClick={() => { handleRestore(item.id); }}>
                                                     <LucideIcon icon="rotate-ccw" size={14} />

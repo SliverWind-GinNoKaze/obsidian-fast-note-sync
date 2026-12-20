@@ -51,9 +51,14 @@ export class ShareManageModal extends Modal {
 
         contentEl.empty();
         contentEl.addClass("fns-share-manage-modal");
-        this.containerEl.addClass("fns-modal-wide");
+        this.containerEl.addClass("fns-list-modal");
 
-        this.titleEl.innerText = $("ui.share_manage.title");
+        this.modalEl.setAttribute("aria-label", $("ui.share_manage.title"));
+        this.titleEl.addClass("fns-list-title");
+        this.titleEl.empty();
+        const title = this.titleEl.createDiv("fns-ws-clients-title-group");
+        setIcon(title.createSpan(), "share-2");
+        title.createSpan({ text: $("ui.share_manage.title") });
 
         const listContainer = contentEl.createDiv("fns-list-container");
         this.renderList(listContainer);

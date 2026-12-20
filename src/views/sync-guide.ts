@@ -1,5 +1,8 @@
+import { ConfirmModal } from "./confirm-modal";
+import { startupFullSync, startupInventorySync } from "../lib/sync/operator";
 import { resourceAdvice } from "../lib/sync/resource_advice";
-import { setIcon, getLanguage, Modal, Notice, requestUrl, Setting } from "obsidian";
+import { backupVault } from "../lib/utils/setup_backup";
+import { Platform, FileSystemAdapter, setIcon, getLanguage, Modal, Notice, requestUrl, Setting, type ButtonComponent } from "obsidian";
 import type FastSync from "../main";
 import { parseRules, stringifyRules, type SyncRule } from "../lib/utils/helpers";
 import { RuleEditorModal } from "./rule-editor-modal";
@@ -7,13 +10,13 @@ import { $ } from "../i18n/lang";
 import { FLOATING_ACTIONS, isFloatingActionId } from "../lib/ui/floating_actions";
 import { renderStatusBarIconToggles } from "../lib/ui/status_bar_icons";
 import { renderFloatingPanelSectionToggles } from "../lib/ui/floating_panel_sections";
+import { renderFloatingButtonToggles } from "../lib/ui/floating_buttons";
+import { bindShortcutSetting } from "../lib/ui/shortcut_controls";
 
 export const tr = (zh: string, en: string) => getLanguage().startsWith("zh") ? zh : en;
 
 const serviceRepo = "https://github.com/SliverWind-GinNoKaze/fast-note-sync-service";
-const sourceArchive = "https://codeload.github.com/SliverWind-GinNoKaze/fast-note-sync-service/tar.gz/b95eb321b8c4b73e72f128b79384f057f88d2ad2";
-export const closeRegistration = "sed -i 's/register-is-enable: true/register-is-enable: false/' fns-server/data/config.yaml && docker restart fns-local";
-
+const sourceArchive = "https://codeload.github.com/SliverWind-GinNoKaze/fast-note-sync-service/tar.gz/447c36399f66bce42e6e5d9cfd941155b1026746";
 // Build the exact service version paired with this client. Never overwrite a
 // running installation or expose registration on a public interface.
 export const setupScript = `(
@@ -28,7 +31,7 @@ cd fns-server
 mkdir src data
 curl -fLsS ${sourceArchive} -o service.tar.gz
 tar -xzf service.tar.gz -C src --strip-components=1
-docker build -t fns-local:3.8.0-hints -f - src <<'BUILD'
+docker build -t fns-local:3.9.0 -f - src <<'BUILD'
 FROM golang:1.26-bookworm AS builder
 WORKDIR /src
 COPY . .
@@ -50,7 +53,7 @@ security:
 user:
   register-is-enable: true
 CONFIG
-docker run -d --restart unless-stopped --name fns-local -p 127.0.0.1:9000:9000 --user "$(id -u):$(id -g)" -v "$PWD/data:/srv" fns-local:3.8.0-hints
+docker run -d --restart unless-stopped --name fns-local -p 127.0.0.1:9000:9000 --user "$(id -u):$(id -g)" -v "$PWD/data:/srv" fns-local:3.9.0
 )`;
 
 export function endpoint(raw: string, local = false) {
@@ -61,12 +64,12 @@ export function endpoint(raw: string, local = false) {
   return u.href.replace(/\/+$/, "");
 }
 
-function copy(el: HTMLElement, name: string, text: string) {
+function copy(el: HTMLElement, name: string, text: string, summary = tr("查看安装命令","Review install commands")) {
   const details = el.createEl("details",{cls:"fns-service-code"});
-  details.open=true;
-  details.createEl("summary", { text: tr("查看命令", "Review commands") });
+
+  details.createEl("summary", { text: summary });
   details.createEl("pre").createEl("code", { text });
-  new Setting(el).addButton(b => b.setButtonText(name).onClick(async () => {
+  new Setting(details).addButton(b => b.setButtonText(name).onClick(async () => {
     try { await navigator.clipboard.writeText(text); b.setButtonText(tr("已复制", "Copied")); }
     catch { details.open = true; new Notice(tr("请手动复制命令", "Select and copy the commands manually")); }
   }));
@@ -113,9 +116,41 @@ async function checkConnection(api: string, token: string, current: () => boolea
 export class SyncGuide extends Modal {
 
   private token = "";
+  private clientName?: string;
   private api: string;
   private vault: string;
   private confirmed = false;
+  private autoBackup = false;
+  private backingUp = false;
+
+  private backupOptions(withToggle = true) {
+    const vault = this.plugin.app.vault;
+    const name = vault.getName();
+    const config = vault.configDir;
+    const adapter = vault.adapter;
+    const desktop = Platform?.isDesktopApp && !Platform.isMobile &&
+      !(this.plugin.app as {isMobile?:boolean}).isMobile && adapter instanceof FileSystemAdapter;
+    const dest = name + "_backup";
+    if (withToggle && desktop) {
+      new Setting(this.contentEl)
+        .setName(tr("传输前自动备份本机库","Back up locally before transfer"))
+        .setDesc(tr(
+          `仅本次向导有效。每次确认传输后，先将整个库复制到同级目录 ${dest}。重名时另建副本。备份失败将停止传输。`,
+          `For this guide only. Each confirmed transfer first copies the vault to ${dest} beside the original. Existing copies are kept. A failed backup stops the transfer.`))
+        .addToggle(t=>t.setValue(this.autoBackup).onChange(value=>{this.autoBackup=value;}));
+    }
+    const details = this.contentEl.createEl("details",{cls:"fns-service-code fns-backup-help"});
+    details.createEl("summary",{text:tr("如何备份本机和远端库？","How do I back up both vaults?")});
+    const list = details.createEl("ol",{cls:"fns-service-steps"});
+    for (const text of [
+      tr("暂停各设备的同步和编辑。确认剩余空间充足，备份位置不在其他同步目录内。","Pause syncing and editing on every device. Check free space and keep backups outside other sync folders."),
+      tr(`在文件管理器中显示隐藏文件。复制整个「${name}」文件夹，包含 ${config} 和附件，粘贴到它的上一级目录，命名为「${dest}」。已有同名备份时追加日期。`,
+        `Show hidden files in your file manager. Copy the whole “${name}” folder including ${config} and attachments. Paste it in its parent folder as “${dest}”. Add a date if the name exists.`),
+      tr("若设备无法访问上级目录，请导出到其他位置。抽查笔记、附件和隐藏配置。备份可能含令牌，请勿共享或启用副本中的同步插件。","If the parent folder is inaccessible, export elsewhere. Check notes, attachments and hidden settings. Backups may include tokens. Keep them private and leave sync disabled in the copy."),
+      tr("本机副本不包含远端独有文件。已有远端库请在管理后台选择该库，向实例之外的独立存储执行全量备份，查看备份历史确认成功。","A local copy excludes remote-only files. For an existing remote vault, run a full backup in the admin console to storage separate from the instance. Verify success in backup history.")
+    ]) list.createEl("li",{text});
+    return desktop ? adapter : null;
+  }
   private timer?: number;
   private generation = 0;
   private readonly imported: boolean;
@@ -130,19 +165,21 @@ export class SyncGuide extends Modal {
 
   private buildStepper(stepNumber: number, count: number) {
     const stepper = this.contentEl.createDiv({ cls: "fns-setup-stepper" });
-    const prev = stepper.createEl("button", {
-      cls: "fns-setup-step-nav fns-setup-step-prev clickable-icon",
-      attr: { type: "button", "aria-label": tr("上一步", "Previous step"), title: tr("上一步", "Previous step") },
-    });
-    setIcon(prev, "chevron-left");
+    const makeNavButton = (cls: string, label: string, icon: string) => {
+      const button = stepper.createEl("button", {
+        cls,
+        attr: { type: "button", "aria-label": label, title: label },
+      });
+      const iconEl = button.createSpan({ cls: "fns-setup-step-nav-icon", attr: { "aria-hidden": "true" } });
+      setIcon(iconEl, icon);
+      button.createSpan({ cls: "fns-setup-step-nav-label", text: label });
+      return button;
+    };
+    const prev = makeNavButton("fns-setup-step-nav fns-setup-step-prev", tr("上一步", "Back"), "chevron-left");
     prev.disabled = true;
     const track = stepper.createDiv({ cls: "fns-setup-track", attr: { "aria-hidden": "true" } });
     for (let i = 1; i <= count; i++) track.createDiv({ cls: i <= stepNumber ? "is-filled" : "" });
-    const next = stepper.createEl("button", {
-      cls: "fns-setup-step-nav fns-setup-step-next clickable-icon",
-      attr: { type: "button", "aria-label": tr("下一步", "Next step"), title: tr("下一步", "Next step") },
-    });
-    setIcon(next, "chevron-right");
+    const next = makeNavButton("fns-setup-step-nav fns-setup-step-next", tr("下一步", "Next"), "chevron-right");
     next.disabled = true;
     prev.onclick = () => { if (!prev.disabled) this.navPrev?.(); };
     next.onclick = () => { if (!next.disabled) this.navNext?.(); };
@@ -169,11 +206,40 @@ export class SyncGuide extends Modal {
   }
   onClose() {
     this.modalEl.querySelector(".fns-service-nav")?.remove();
+    this.modalEl.querySelector(".fns-setup-footer")?.remove();
     this.generation++;
     window.clearInterval(this.timer);
     this.token = "";
     this.contentEl.empty();
   }
+
+  /** 创建固定在 modal footer 的操作按钮容器 / Create the fixed modal footer action container */
+  private getSetupFooter(): HTMLElement {
+    this.modalEl.querySelector(".fns-setup-footer")?.remove();
+    return this.modalEl.createDiv({ cls: "fns-setup-footer" });
+  }
+
+  /** 为返回类按钮添加左侧 arrow-left 图标与文字 / Add a leading arrow-left icon plus label to back buttons */
+  private decorateBackButton(button: ButtonComponent, text: string): ButtonComponent {
+    button.setButtonText(text);
+    const iconEl = button.buttonEl.createSpan({ cls: "fns-setup-back-icon", attr: { "aria-hidden": "true" } });
+    setIcon(iconEl, "arrow-left");
+    button.buttonEl.prepend(iconEl);
+    return button;
+  }
+  /** 以 Obsidian 原生 warning callout 样式渲染提示 / Render a notice using Obsidian's native warning callout style */
+  private warningCallout(text: string, parent: HTMLElement = this.contentEl): HTMLElement {
+    const callout = parent.createDiv({ cls: "callout fns-setup-callout", attr: { "data-callout": "warning" } });
+    callout.setAttribute("role", "alert");
+    const title = callout.createDiv({ cls: "callout-title" });
+    const icon = title.createDiv({ cls: "callout-icon", attr: { "aria-hidden": "true" } });
+    setIcon(icon, "alert-triangle");
+    title.createDiv({ cls: "callout-title-inner", text: tr("警告", "Warning") });
+    const content = callout.createDiv({ cls: "callout-content" });
+    content.createEl("p", { text });
+    return callout;
+  }
+
   private heading(index: number, title: string) {
     const count=this.imported?2:6;
     if (this.imported && index>2) index-=4;
@@ -197,7 +263,7 @@ export class SyncGuide extends Modal {
     const row = el.createDiv({cls:"fns-service-links"});
     for (const [label, href] of [
       [tr("服务端仓库","Service repository"), serviceRepo+"/tree/deploy/directional-sync"],
-      [tr("下载基础源码","Download base source"), sourceArchive],
+      [tr("上游部署指南","Upstream install guide"), "https://github.com/haierkeys/fast-note-sync-service/blob/master/"+tr("docs/README.zh-CN.md#-快速部署","README.md#-quick-deployment")],
     ]) {
       row.createEl("a",{text:label, href, attr:{target:"_blank",rel:"noopener noreferrer"}});
     }
@@ -208,8 +274,8 @@ export class SyncGuide extends Modal {
     const titles = [
       tr("安装服务端","Install the service"),
       tr("连接管理后台","Open the admin console"),
-      tr("创建设备令牌","Create a device token"),
-      tr("关闭注册并连接","Close registration and connect")
+      tr("初始化管理员","Set up the admin account"),
+      tr("连接此设备","Connect this device")
     ];
     const n=index+1;
     this.setTitle(tr("部署 "+n+" / 4","Deploy "+n+" of 4")+" · "+titles[index]);
@@ -224,42 +290,46 @@ export class SyncGuide extends Modal {
         () => this.show(index < 3 ? index + 8 : configured ? 0 : 2)
       );
     }
-    this.serviceLinks(el);
     const note=(text:string)=>el.createEl("p",{text});
-    const link=(href:string)=>el.createEl("a",{text:href,href,attr:{target:"_blank",rel:"noopener noreferrer"}});
-    if(index===0) {
-      el.createEl("strong",{text:"fast-note-sync-service · 3.8.0 · b95eb32"});
-      note(tr("在 Linux 服务器上准备 Docker、curl、tar 和 OpenSSL。进入空目录，复制下方命令到终端运行。构建需要联网，可能耗时几分钟。","On a Linux server with Docker, curl, tar and OpenSSL, run the following in an empty directory. The build needs internet access and may take several minutes."));
-      copy(el,tr("复制安装命令","Copy install commands"),setupScript);
-      note(tr("将创建 fns-server/data 和容器 fns-local。仅监听 127.0.0.1:9000。已有服务可直接跳过安装。","Creates fns-server/data and container fns-local. Only 127.0.0.1:9000 is published. Skip installation for an existing service."));
-    } else if(index===1) {
-      note(tr("在服务器上检查运行状态。返回 healthy 且数据库显示 connected 后继续。","Run this on the server. Check for healthy and a connected database."));
-      copy(el,tr("复制检查命令","Copy health check"),"curl -fsS http://127.0.0.1:9000/api/health");
-      note(tr("远程部署时，请替换 user@host，并保持电脑上的隧道开启。本机可跳过。","For a remote server, replace user@host with your SSH login on your computer. Keep the tunnel open. Skip this for a local server."));
-      copy(el,tr("复制 SSH 隧道命令","Copy SSH tunnel"),"ssh -N -L 127.0.0.1:9000:127.0.0.1:9000 user@host");
-      note(tr("管理后台（本机或 SSH 隧道）","Open the console on the server or on your computer with the tunnel running."));
-      link("http://127.0.0.1:9000");
-    } else if(index===2) {
-      note(tr("在管理后台注册并登录。已有账号请直接登录。","Register and sign in to the console, or use an existing account."));
-      link("http://127.0.0.1:9000");
+    const steps=(items:string[])=>{
       const list=el.createEl("ol",{cls:"fns-service-steps"});
-      for (const item of [
-        tr("打开「令牌管理」，为当前设备创建独立令牌。","Open Tokens and create a separate token for this device."),
-        tr("客户端选择 ObsidianPlugin，允许 REST 和 WebSocket。","Select ObsidianPlugin and enable REST and WebSocket."),
-        tr("授予目标库的清单读取和所需同步权限。新设备拉取时请选择已有库。","Allow inventory reads and the necessary sync permissions for your vault. Select the existing vault on a new device."),
-        tr("保存令牌，稍后粘贴到「本机令牌」。请勿把令牌写入笔记。","Save the token for the Device token field. Keep it out of notes.")
-      ]) list.createEl("li",{text:item});
+      for (const text of items) list.createEl("li",{text});
+    };
+    if(index===0) {
+      note(tr("已有服务可直接连接。新建服务可参考上游的脚本、Docker 或二进制安装说明。","Already have a server? Connect directly. For a new one, the upstream guide covers scripts, Docker and binary installs."));
+      if(!this.plugin.settings.apiToken) new Setting(el).addButton(b=>b.setButtonText(tr("连接已有服务器","Connect to my server")).onClick(()=>this.show(2)));
+      this.serviceLinks(el);
+      el.createEl("h4",{text:tr("本插件配套版 · Docker","Companion server · Docker")});
+      note(tr("在装有 Docker、curl、tar 和 OpenSSL 的 Linux 服务器上，从空目录运行安装命令。将构建 3.9.0，数据保存在 fns-server/data，仅本机可访问端口 9000。","Run in an empty directory on Linux with Docker, curl, tar and OpenSSL. Builds 3.9.0, stores data in fns-server/data and binds port 9000 to localhost only."));
+      copy(el,tr("复制安装命令","Copy install commands"),setupScript);
+    } else if(index===1) {
+      note(tr("在运行服务的电脑上打开管理后台。若已有 HTTPS 地址，请在浏览器访问该地址。","Open the console on the computer running the service. If you already have an HTTPS address, open it in your browser."));
+      el.createEl("a",{text:tr("打开本机管理后台","Open local console"),href:"http://127.0.0.1:9000",attr:{target:"_blank",rel:"noopener noreferrer"}});
+      note(tr("使用远程服务器且尚未配置 HTTPS 时，在电脑上将 user@host 换成 SSH 登录地址，保持隧道开启后再打开本机后台。","For a remote server without HTTPS, replace user@host with your SSH login on your computer. Keep the tunnel running and open the local console."));
+      copy(el,tr("复制 SSH 隧道命令","Copy SSH tunnel"),"ssh -N -L 127.0.0.1:9000:127.0.0.1:9000 user@host",tr("查看 SSH 隧道命令","Review SSH tunnel"));
+      note(tr("打不开？在服务器上检查服务是否为 healthy，数据库是否为 connected。","Cannot connect? Check for healthy and a connected database on the server."));
+      copy(el,tr("复制检查命令","Copy health check"),"curl -fsS http://127.0.0.1:9000/api/health",tr("查看检查命令","Review health check"));
+    } else if(index===2) {
+      note(tr("仅首次部署需要初始化。已有账号请直接登录并前往下一步。","Only new installations need this step. If you already have an account, sign in and continue."));
+      steps([
+        tr("在管理后台注册首个账号并登录。","Register your first account in the console and sign in."),
+        tr("在「系统设置」中选择「将当前用户设为管理员」，核对管理员 UID。","In System settings, set the current user as administrator and verify the admin UID."),
+        tr("关闭「开放注册」，保存后确认设置生效。","Turn off open registration, save and verify the change.")
+      ]);
+      this.warningCallout(tr("完成以上设置前，仅通过本机或 SSH 隧道访问后台。","Keep access local or through SSH until setup is complete."));
     } else {
-      note(tr("仅限按本向导新建的服务。在最初执行安装命令的目录关闭注册，重启新容器。已有服务请跳过。","Only for a new installation from this guide. Run in the original installation directory to close registration and restart the new container. Skip for existing services."));
-      copy(el,tr("复制关闭注册命令","Copy commands to disable registration"),closeRegistration);
-      note(tr("本机或隧道连接使用 http://127.0.0.1:9000。手机和其他设备需使用支持 WebSocket 的 HTTPS 反向代理地址。手机上的 127.0.0.1 指向手机自身。","Use http://127.0.0.1:9000 locally or via the tunnel. On phones and other devices use an HTTPS reverse proxy with WebSocket support. Loopback on a phone points to the phone itself."));
-      note(tr("定期停服备份整个 fns-server/data 目录。","Stop the service before backing up the entire fns-server/data directory."));
+      steps([
+        tr("在「令牌管理」为本机创建独立令牌。选择 ObsidianPlugin，允许 REST 和 WebSocket。","In Tokens, create a separate token for this device. Select ObsidianPlugin and allow REST and WebSocket."),
+        tr("授予目标库清单读取和所需的同步权限。第二台设备请选择已有库。","Grant inventory read and the required sync permissions. On a second device, choose the existing vault."),
+        tr("在连接页填写服务地址，将令牌粘贴到「本机令牌」。请勿将令牌保存到笔记。","Enter the server URL and paste the token into Device token on the connection page. Keep it out of notes.")
+      ]);
+      note(tr("本机或隧道使用 http://127.0.0.1:9000。其他设备请使用支持 WebSocket 的 HTTPS 地址。","Use http://127.0.0.1:9000 locally or through the tunnel. Other devices need an HTTPS address with WebSocket support."));
     }
     const configured=!!this.plugin.settings.apiToken;
     const back=this.plugin.importedConnection ? 2 : 0;
-    const nav=new Setting(this.modalEl.createDiv({cls:"fns-service-nav"}));
-    nav.addButton(b=>b.setButtonText(index?tr("上一步","Back"):tr("返回向导","Back to setup")).onClick(()=>this.show(index?index+6:back)));
-    nav.addButton(b=>b.setCta().setButtonText(index<3?tr("下一步","Next")+" · "+titles[index+1]:configured?tr("返回向导","Back to setup"):tr("连接服务器","Connect to server")).onClick(()=>this.show(index<3?index+8:configured?0:2)));
+    const nav=new Setting(this.getSetupFooter());
+    nav.addButton(b=>this.decorateBackButton(b, index?tr("上一步","Back"):tr("返回向导","Back to setup")).onClick(()=>this.show(index?index+6:back)));
+    nav.addButton(b=>b.setCta().setButtonText(index<3?tr("下一步","Next"):configured?tr("返回向导","Back to setup"):tr("连接服务器","Connect to server")).onClick(()=>this.show(index<3?index+8:configured?0:2)));
   }
 
   /** 同步策略设置步骤 / Sync policy setup step */
@@ -392,10 +462,13 @@ export class SyncGuide extends Modal {
       .setDesc(tr("预览并选择推荐的排除规则。", "Review and choose recommended exclusion rules."))
       .addButton(button => button.setButtonText(tr("查看建议", "Review suggestions")).onClick(() => new IgnoreGuide(p).open()));
 
-    new Setting(el).addButton(button => button
-      .setCta()
-      .setButtonText(tr("下一步 · 个性化设置", "Next · Personalization"))
-      .onClick(() => this.show(12)));
+    const footer = this.getSetupFooter();
+    new Setting(footer)
+      .addButton(button => this.decorateBackButton(button, tr("上一步", "Back")).onClick(() => this.show(6)))
+      .addButton(button => button
+        .setCta()
+        .setButtonText(tr("下一步 · 个性化设置", "Next · Personalization"))
+        .onClick(() => this.show(12)));
 
     this.setStepNav(() => this.show(6), () => this.show(12));
   }
@@ -417,6 +490,11 @@ export class SyncGuide extends Modal {
       .setName(tr("悬浮快捷面板显示内容", "Floating quick panel content"))
       .setDesc(tr("选择悬浮快捷面板中显示哪些组件。点击图标可切换并预览该组件样式；完整面板始终显示全部内容。", "Choose which components appear in the floating quick panel. Click an icon to toggle and preview it; the full panel always shows everything."));
     renderFloatingPanelSectionToggles(floatingSectionsSetting, p);
+
+    const floatingButtonsSetting = new Setting(el)
+      .setName(tr("悬浮球快捷按钮", "Floating ball buttons"))
+      .setDesc(tr("点击图标开关控制悬浮球弹出面板顶部快捷按钮的显示与隐藏。", "Toggle which quick action buttons appear in the floating ball popup."));
+    renderFloatingButtonToggles(floatingButtonsSetting, p);
 
     const toggle = (
       name: string,
@@ -478,10 +556,39 @@ export class SyncGuide extends Modal {
       value => { if (!value) p.menuManager?.setSyncStatus(false); }
     );
 
-    new Setting(el).addButton(button => button
-      .setCta()
-      .setButtonText(tr("下一步 · 核对首次传输", "Next · Review transfer"))
-      .onClick(() => this.show(3)));
+    new Setting(el)
+      .setHeading()
+      .setName($("setting.shortcut.title"))
+      .setDesc($("setting.shortcut.title_desc"));
+    bindShortcutSetting(
+      el, p,
+      $("setting.shortcut.open_log"),
+      $("setting.shortcut.open_log_desc"),
+      "open-sync-log",
+      "Mod+Shift+Q",
+    );
+    bindShortcutSetting(
+      el, p,
+      $("setting.shortcut.open_menu"),
+      $("setting.shortcut.open_menu_desc"),
+      "open-sync-menu",
+      "Mod+Shift+W",
+    );
+    bindShortcutSetting(
+      el, p,
+      $("setting.shortcut.open_settings"),
+      $("setting.shortcut.open_settings_desc"),
+      "open-settings",
+      "Mod+Shift+S",
+    );
+
+    const footer = this.getSetupFooter();
+    new Setting(footer)
+      .addButton(button => this.decorateBackButton(button, tr("上一步", "Back")).onClick(() => this.show(11)))
+      .addButton(button => button
+        .setCta()
+        .setButtonText(tr("下一步 · 核对首次传输", "Next · Review transfer"))
+        .onClick(() => this.show(3)));
 
     this.setStepNav(() => this.show(11), () => this.show(3));
   }
@@ -493,6 +600,7 @@ export class SyncGuide extends Modal {
     const el = this.contentEl, p = this.plugin;
     el.empty();
     this.modalEl.querySelector(".fns-service-nav")?.remove();
+    this.modalEl.querySelector(".fns-setup-footer")?.remove();
     el.scrollTop = 0;
     this.navPrev = undefined;
     this.navNext = undefined;
@@ -512,9 +620,7 @@ export class SyncGuide extends Modal {
     const note = (text: string) => el.createEl("p", {text});
     const warn = (advice: ReturnType<typeof resourceAdvice>) => {
       if (!advice) return;
-      const message = note(advice.text);
-      message.addClass("fns-setup-warning");
-      message.setAttribute("role","alert");
+      this.warningCallout(advice.text, el);
     };
     const configured = !!(p.settings.api && p.settings.apiToken);
     const imported = !!p.importedConnection;
@@ -546,6 +652,7 @@ export class SyncGuide extends Modal {
         const connect=this.action(tr("连接已有服务器","Connect to my server"),tr("用设备令牌查找远端库","Find vaults with a device token"),"server",()=>this.show(2),true);
         primaryNext = () => connect.click();
       }
+      if (configured) this.action(tr("编辑连接和客户端名称","Edit connection and client name"),p.getClientName(),"monitor",()=>this.show(2));
       this.action(tr("部署服务端","Deploy the service"),"fast-note-sync-service · Docker · "+tr("分步安装","Step by step"),"server-cog",()=>this.show(7));
       this.serviceLinks(el);
       const links=el.createDiv({cls:"fns-setup-links"});
@@ -569,10 +676,18 @@ export class SyncGuide extends Modal {
         t.inputEl.autocomplete="off";
         t.setValue(this.token).onChange(v=>{this.token=v;});
       });
+      const name = this.clientName ?? String(p.localStorageManager.getMetadata("clientName") || "");
+      const client = new Setting(el).setName(tr("客户端名称","Client name"));
+      const preview = (value:string) => client.setDesc(tr("本机显示名为 ","This device will appear as ") + (p.getClientName(value.trim()) || "Obsidian"));
+      preview(name);
+      client.addText(t=>t.setValue(name).setPlaceholder(tr("可选，例如「工作平板」","Optional, e.g. Work tablet")).onChange(value=>{
+        this.clientName=value;
+        preview(value);
+      }));
       const status=note("");
       status.setAttribute("role","status");
       let verifyBtn: HTMLButtonElement | null = null;
-      new Setting(el).addButton(b=>{verifyBtn=b.buttonEl;b.setCta().setButtonText(tr("验证并查找笔记库","Verify and find vaults")).onClick(async()=>{
+      new Setting(this.getSetupFooter()).addButton(b=>{verifyBtn=b.buttonEl;b.setCta().setButtonText(tr("验证并查找笔记库","Verify and find vaults")).onClick(async()=>{
         let api:string;
         try {api=endpoint(this.api,true);} catch {
           status.setText(tr("请使用 HTTPS 或本机回环地址。","Use HTTPS or a local loopback address.")); return;
@@ -618,17 +733,22 @@ export class SyncGuide extends Modal {
         const suggestion=note("");
         update();
       });
-      new Setting(el).setName(tr("已备份两端并核对库名","Backup and destination verified"))
+      const canBackUpLocally = this.backupOptions();
+      new Setting(el).setName(tr("已核对库名和备份","Backup and destination verified"))
+        .setDesc(canBackUpLocally
+          ? tr("请先备份已有远端库。本机可手动备份或启用传输前自动备份。","Back up any existing remote vault first. Make a local copy manually or enable backup before transfer.")
+          : tr("请按上方说明手动备份本机库和已有远端库。","Follow the steps above to back up this device and any existing remote vault."))
         .addToggle(t=>t.setValue(false).onChange(v=>{this.confirmed=v;}));
       this.confirmed=false;
       const status=note("");
       status.setAttribute("role","status");
       let saveBtn: HTMLButtonElement | null = null;
-      new Setting(el).addButton(b=>{saveBtn=b.buttonEl;b.setCta().setButtonText(tr("保存并核对方向","Save and review direction")).onClick(async()=>{
+      const saveFooter = this.getSetupFooter();
+      new Setting(saveFooter).addButton(b=>this.decorateBackButton(b, tr("重新验证","Back to verification")).onClick(()=>this.show(2))).addButton(b=>{saveBtn=b.buttonEl;b.setCta().setButtonText(tr("保存并核对方向","Save and review direction")).onClick(async()=>{
         const vault=this.vault.trim(),token=this.token;
         if(this.saving || !active()) return;
         if(!vault || !token || /[\\/]/.test(vault) || Array.from(vault).some(c=>c.charCodeAt(0)<32) || !this.confirmed) {
-          status.setText(tr("请确认备份并填写不含斜杠的库名。","Confirm your backup and use a vault name without slashes."));return;
+          status.setText(tr("请确认备份安排并填写不含斜杠的库名。","Confirm your backup plan and use a vault name without slashes."));return;
         }
         const direction=firstDirection(this.remotes,vault);
         if(direction==="choose" && approvedNewName!==vault) {
@@ -639,7 +759,10 @@ export class SyncGuide extends Modal {
         this.direction=direction==="pull"?"pull":"push";
         const {api,apiToken,vault:oldVault,manualSyncEnabled}=p.settings;
         if (!token) return;
-        if (apiToken && api === this.api && oldVault === vault && apiToken === token) {
+        const oldName=String(p.localStorageManager.getMetadata("clientName") || "");
+        const newName=this.clientName?.trim() ?? oldName;
+        const sameConnection = !!apiToken && api === this.api && oldVault === vault && apiToken === token;
+        if (oldName === newName && sameConnection && !imported) {
           if(active()) this.show(3);
           return;
         }
@@ -647,7 +770,11 @@ export class SyncGuide extends Modal {
         const wasConfigured = !!apiToken;
         let saved = false;
         try {
-          p.setSetupHold(true);
+          if (newName !== oldName) {
+            p.localStorageManager.setMetadata("clientName",newName);
+            if (p.localStorageManager.getMetadata("clientName") !== newName) throw Error("Client name not saved");
+          }
+          if (!sameConnection || imported) p.setSetupHold(true);
           Object.assign(p.settings,{api:this.api,apiToken:token,vault,manualSyncEnabled: apiToken ? manualSyncEnabled : true});
           p.wsSettingChange=true;
           if(imported) await p.acceptDevice();
@@ -656,12 +783,12 @@ export class SyncGuide extends Modal {
           p.settingTab?.refresh();
           saved = true;
         } catch {
+          if (newName !== oldName) p.localStorageManager.setMetadata("clientName",oldName);
           Object.assign(p.settings,{api,apiToken,vault:oldVault,manualSyncEnabled});
           if(active()) status.setText(tr("保存失败，请检查存储权限。","Could not save. Check storage permissions."));
         } finally {this.saving=false;if(active()) b.setDisabled(false);}
         if (saved && active()) this.show(imported || wasConfigured ? 3 : 11);
       });});
-      step(tr("重新验证","Back to verification"),2);
       this.setStepNav(() => this.show(2), () => saveBtn?.click());
       return;
     } else if(page===3) {
@@ -669,42 +796,102 @@ export class SyncGuide extends Modal {
       warn(this.advice);
       const target=p.settings.vault, local=p.app.vault.getName(), server=p.settings.api, credential=p.settings.apiToken;
       const unchanged=()=>target===p.settings.vault && server===p.settings.api && credential===p.settings.apiToken;
-      const status=note("");
-      status.setAttribute("role","status");
+      this.warningCallout(tr("请确认来源端内容完整。单向比对会覆盖同名文件，删除目标端独有内容。来源为空时会清空目标同步范围。","Check the source first. One-way sync overwrites matching files and deletes target-only items. An empty source clears the target scope."), el);
+      const backupAdapter = this.backupOptions();
+      // 状态块位于所有警告之后，图标居左、内容在块内居中
+      // Status block sits after all warnings with an icon on the left and centered content
+      const statusBox = el.createDiv({ cls: "fns-setup-status", attr: { role: "status" } });
+      const statusIcon = statusBox.createSpan({ cls: "fns-setup-status-icon", attr: { "aria-hidden": "true" } });
+      const status = statusBox.createSpan({ cls: "fns-setup-status-text" });
       const retry=el.createEl("button",{text:tr("重新认证","Retry authentication")});
       retry.onclick=()=>{
         if (active() && !p.websocket.isAuth && !p.isSyncing) void p.websocket.resume(true);
       };
-      const warning=note(tr("请确认来源端内容完整。单向比对会覆盖同名文件，删除目标端独有内容。来源为空时会清空目标同步范围。","Check the source first. One-way sync overwrites matching files and deletes target-only items. An empty source clears the target scope."));
-      warning.addClass("fns-setup-warning");
-      const actions: {button:HTMLButtonElement; push:boolean}[]=[];
+      const actions: {button:HTMLButtonElement; writesRemote:boolean}[]=[];
+      const ready = () => unchanged() && !!p.websocket?.isAuth && (p.websocket.isConnected?.() ?? true);
+      const busy = () => p.isSyncing || !!p.syncState?.activeSyncContext || !!p.websocket?.oneWayPending;
+      const canTransfer = (writesRemote:boolean) => active() && ready() && p.settings.syncEnabled &&
+        !busy() && !(writesRemote && p.settings.readonlySyncEnabled);
+      const allowed = (writesRemote:boolean) => !this.backingUp && canTransfer(writesRemote);
+      const start = (writesRemote:boolean, run:()=>void) => {
+        if (!allowed(writesRemote)) {
+          if (active()) new Notice(tr("同步状态已变化，请重新核对。","Sync state changed. Review the transfer again."));
+          return;
+        }
+        if (!this.autoBackup) { run(); update(); return; }
+        if (!backupAdapter) { new Notice(tr("请先手动备份本机库。","Back up your local vault manually first.")); return; }
+        this.backingUp=true;
+        update();
+        void Promise.resolve().then(()=>backupVault(backupAdapter.getBasePath(),()=>canTransfer(writesRemote))).then(name=>{
+          if (!canTransfer(writesRemote)) { if (active()) new Notice(tr("同步状态已变化，未启动传输。","Sync state changed. Transfer stopped.")); return; }
+          new Notice(tr("已备份至同级目录 ","Backup saved beside your vault in ")+name);
+          run();
+        },()=>{
+          if (active()) new Notice(tr("本机备份未完成，未启动传输。请检查空间、权限、文件变动和符号链接。","Local backup incomplete. Transfer stopped. Check space, permissions, changed files and symlinks."),8000);
+        }).finally(()=>{
+          this.backingUp=false;
+          if (active()) update();
+        });
+      };
       const add=(push:boolean)=>{
         const recommended=this.direction===(push?"push":"pull");
         const label=push?tr("单向比对推送","Compare and push"):tr("单向比对拉取","Compare and pull");
         const here=tr("本机 ","Local ")+local, there=tr("远端 ","Remote ")+target;
         const button=this.action(label+(recommended?tr(" · 推荐"," · Recommended"):""),push?here+" → "+there:there+" → "+here,push?"cloud-upload":"cloud-download",()=>{
-          if(!active() || button.disabled || !unchanged()) return;
-          p.menuManager.oneWay(push?"push":"pull",false);
+          if(button.disabled || !allowed(push)) return;
+          p.menuManager.oneWay(push?"push":"pull",false,run=>start(push,run));
         },recommended);
-        actions.push({button,push});
+        actions.push({button,writesRemote:push});
       };
       add(this.direction==="push");add(this.direction!=="push");
+      el.createEl("h4",{text:tr("双向全量同步","Two-way full sync")});
+      note(tr("上次同步中断，或两端都有独有文件？请先备份两端，再按当前规则双向核对。","If a sync stopped midway or each vault has unique files, back up both vaults and compare them in both directions."));
+      for (const strict of [false,true]) {
+        const label = strict ? tr("双向全量 · 严格哈希","Two-way · Strict hash") : tr("双向全量 · 非严格哈希","Two-way · Cached hash");
+        const detail = strict ? tr("跳过缓存，重新计算哈希，耗时较长。","Recalculate hashes without the cache. Takes longer.") : tr("复用有效哈希，重新核对全部同步范围。","Compare the entire sync scope using valid cached hashes.");
+        const run = strict ? startupFullSync : startupInventorySync;
+        const button = this.action(label,detail,strict?"scan-search":"arrow-left-right",()=>{
+          if (!allowed(true)) return;
+          const message = [
+            local+" ↔ "+target,
+            detail,
+            strict ? tr("大附件仍按服务端协议采样。","Large attachments still use protocol sampling.") : "",
+            tr("两端文件都可能被修改或删除。请确认已有备份。","Files on either side may change or be deleted. Confirm that you have backups.")
+          ].filter(Boolean).join("\n");
+          new ConfirmModal(p.app,label,message,()=>{
+            start(true,()=>{void run(p).catch(()=>new Notice(tr("同步失败，请查看同步日志。","Sync failed. Check the sync log.")));});
+          },tr("开始同步","Start sync")).open();
+        });
+        actions.push({button,writesRemote:true});
+      }
+      let statusState = "";
       const update=()=>{
-        const ready=p.websocket?.isAuth && unchanged();
-        retry.toggleClass("fns-setup-hidden",!!ready);
+        const authenticated=ready();
+        retry.toggleClass("fns-setup-hidden",authenticated);
+        const nextState = !p.settings.syncEnabled ? "warning" : authenticated ? "ready" : "waiting";
+        if (statusState !== nextState) {
+          statusState = nextState;
+          statusBox.toggleClass("is-ready", nextState === "ready");
+          statusBox.toggleClass("is-warning", nextState === "warning");
+          setIcon(statusIcon, nextState === "ready" ? "circle-check" : nextState === "warning" ? "triangle-alert" : "clock");
+        }
         if (!p.settings.syncEnabled) status.setText(tr("请先在同步设置中启用笔记同步。","Enable note sync in settings first."));
-        else status.setText(ready?tr("设备已认证 · 执行前将再次确认","Authenticated · Confirmation required"):tr("等待认证，请检查令牌和 WebSocket 权限。","Waiting for authentication. Check token and WebSocket access."));
-        for(const {button,push} of actions) button.disabled=!ready || !p.settings.syncEnabled || p.isSyncing || !!p.websocket?.oneWayPending || (push && p.settings.readonlySyncEnabled);
+        else if (this.backingUp) status.setText(tr("正在备份本机库，请勿编辑或关闭向导。","Backing up locally. Keep this guide open and pause edits."));
+        else if (busy()) status.setText(tr("正在同步，请等待本轮结束。","Sync in progress. Wait for this round to finish."));
+        else if (authenticated && p.settings.readonlySyncEnabled) status.setText(tr("只读模式下仅可拉取。","Read-only mode allows pulls only."));
+        else status.setText(authenticated?tr("设备已认证 · 执行前将再次确认","Authenticated · Confirmation required"):tr("等待认证，请检查令牌和 WebSocket 权限。","Waiting for authentication. Check token and WebSocket access."));
+        for(const {button,writesRemote} of actions) button.disabled=!allowed(writesRemote);
       };
       update();this.timer=window.setInterval(update,800);
       note(tr("完成后查看同步日志，核对两端内容，再按需关闭手动同步。","Review the sync log and both vaults before enabling automatic sync."));
-      new Setting(el).addButton(b=>b.setButtonText(tr("查看同步日志","View sync log")).onClick(()=>{
+      new Setting(this.getSetupFooter()).addButton(b=>b.setButtonText(tr("查看同步日志","View sync log")).onClick(()=>{
         this.close();void p.activateLogView();
       })).addButton(b=>b.setCta().setButtonText(tr("完成","Done")).onClick(()=>this.close()));
       this.setStepNav(() => this.show(this.imported ? 2 : 12));
       return;
     } else {
       this.heading(0,tr("同步异常时怎么办", "Recover safely"));
+      this.backupOptions(false);
       for (const text of [
         tr("先在所有设备暂停同步并保留原件。把各端的库分别复制到同步目录外，写上日期。", "Pause sync everywhere. Make a separate dated copy of each vault outside sync."),
         tr("打开同步日志，按失败路径核对。检查网络、令牌、存储空间和目录权限。配置目录不可读时先恢复访问，切勿清空目录。", "Check failed paths in the sync log. Check network, token, free space and folder permissions. Restore access to unavailable folders without clearing them."),
@@ -712,7 +899,7 @@ export class SyncGuide extends Modal {
         tr("建议每周做一次独立备份，升级和批量修改前再备份一次。定期试着从备份打开一篇笔记和一个附件。", "Keep weekly independent backups and another before upgrades or bulk edits. Practice restoring a note and an attachment.")
       ]) note(text);
     }
-    step(tr("返回首页", "Back to start"), 0);
+    new Setting(this.getSetupFooter()).addButton(button => this.decorateBackButton(button, tr("返回首页", "Back to start")).onClick(() => this.show(0)));
   }
 }
 
@@ -784,7 +971,7 @@ export class IgnoreGuide extends Modal {
     };
     render();
     const details = el.createEl("details",{cls:"fns-service-code"});
-  details.open=true;
+
     details.createEl("summary",{text:tr("可选 · 让 AI 帮我选择", "Optional · Ask AI to select rules")});
     details.createEl("p",{text:tr("仅在点击请求时向指定服务发送设备组合、固定类别、模型和本次密钥。不会发送文件、路径、库名或同步令牌。密钥不保存。请使用可信的兼容接口，可能产生费用。", "Your chosen provider receives the device profile, fixed categories, model and temporary API key only on request. No vault data, paths or sync token. The key is not saved. Use a trusted compatible API. Charges may apply.")});
     let mobile = true;

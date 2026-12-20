@@ -635,7 +635,7 @@ export class MenuManager {
     menu.showAtPosition({ x: rect.left, y: rect.bottom + 4 });
   }
 
-  oneWay(direction: "pull" | "push", incremental = false) {
+  oneWay(direction: "pull" | "push", incremental = false, beforeRun?: (run: () => void) => void) {
     const plugin = this.plugin;
     if (plugin.isSyncing || plugin.syncState.activeSyncContext || plugin.websocket.oneWayPending ||
         !plugin.settings.syncEnabled || (direction === "push" && plugin.settings.readonlySyncEnabled)) {
@@ -644,7 +644,9 @@ export class MenuManager {
     }
     const label = oneWayLabel(direction, incremental);
     new ConfirmModal(plugin.app, label, plugin.app.vault.getName() + (direction === "push" ? " → " : " ← ") + plugin.settings.vault + "\n" + $("ui.tools.scope") + (plugin.websocket.isRegister ? "" : "\n" + $("ui.tools.pausedOnce")), () => {
-      void plugin.websocket.runOneWay(direction, incremental);
+      const run = () => { void plugin.websocket.runOneWay(direction, incremental); };
+      if (beforeRun) beforeRun(run);
+      else run();
     }, label, undefined, true).open();
   }
 

@@ -47,6 +47,8 @@ export type LogCategory = 'note' | 'attachment' | 'config' | 'folder' | 'summary
 
 export interface SyncLog {
     automatic?: boolean;
+    resolvedAt?: number;
+    failureIds?: readonly string[];
     id: string;
     timestamp: number;
     type: LogType;
@@ -113,15 +115,10 @@ export class SyncLogManager {
     // only trimmed once they exceed their own cap, so they are never pushed out by the 5000 total.
     private readonly MAX_FAILED_LOGS = 1000;
     private failedCount = 0;
-    // 未读失败计数，供状态栏红点使用；打开日志视图切到"仅看失败"后清零
-    // Unread failed count, used by the status bar red dot; cleared once the log view is opened
-    // and switched to "failed only"
     private readonly unreadFailures = new Set<string>();
+    // Path -> unresolved row IDs and their server. Never store credentials in a log.
+    private readonly openFailures = new Map<string, Map<string,string>>();
     private failedCountListeners: Set<(count: number) => void> = new Set();
-    // 状态栏点击"仅看失败"跳转到日志视图时，日志视图挂载后消费一次此标记切换筛选
-    // Set right before revealing the log view from the status bar; consumed once on mount to
-    // switch the view's filter to "failed only"
-    private pendingOnlyFailedFilter = false;
     private pendingLogFilterRequest: LogFilterRequest | null = null;
     private listeners: Set<(logs: SyncLog[]) => void> = new Set();
     private plugin: FastSync | null = null;
@@ -215,7 +212,7 @@ export class SyncLogManager {
     }
 
     public addOrUpdateLog(log: Partial<SyncLog> & { id: string, action: string, type: LogType }, opts?: { skipPersist?: boolean; clientName?: string }) {
-        if (typeof log.message === "string" && log.message.trimStart().startsWith("ui.")) {
+        if (typeof log.message === "string" && log.message.includes("ui.")) {
             log = {...log, message: logMessageLabel(log.message)};
         }
         if (log.type === "error" || failedHttp(log.message)) {
@@ -257,7 +254,25 @@ export class SyncLogManager {
             // --- 保持原有顺序，避免分页时由于状态更新导致记录在页面间跳变 ---
             // --- Keep original order to prevent items jumping between pages during status updates ---
             // Map.set 更新已存在的 key 不会改变其迭代顺序位置，天然保序
+            if (existingLog.status === "error") {
+                this.untrack(existingLog);
+                // Sessions can reuse an ID on retry. Retain the failed attempt separately.
+                if (targetStatus === "success" && vault === existingLog.vault && existingLog.action === log.action &&
+                    (!log.path || log.path === existingLog.path)) {
+                    const id = "retry-" + Math.random().toString(36).slice(2);
+                    const resolvedAt = existingLog.resolvedAt ?? (log.action === "FileUpload" ? undefined : Date.now());
+                    const attempt = {...existingLog,id,resolvedAt};
+                    this.logs.set(id,attempt);
+                    if (!resolvedAt) {
+                        this.track(attempt);
+                        if (this.unreadFailures.has(log.id)) this.unreadFailures.add(id);
+                    }
+                    this.failedCount++;
+                }
+            }
+            if (statusChanged) updatedLog.resolvedAt = undefined;
             this.logs.set(log.id, updatedLog);
+            if (updatedLog.status === "error" && !updatedLog.resolvedAt) this.track(updatedLog);
 
             if (statusChanged) {
                 this.onStatusTransition(log.id, existingLog.status, targetStatus);
@@ -272,6 +287,7 @@ export class SyncLogManager {
             // Add new log
             const newLog: SyncLog = {
                 id: log.id,
+                failureIds: log.failureIds,
                 timestamp: log.timestamp || Date.now(),
                 automatic: log.automatic ?? !(this.plugin?.isSyncing && this.plugin.manualLogRound),
                 type: log.type,
@@ -286,6 +302,7 @@ export class SyncLogManager {
             this.logs.set(log.id, newLog);
             this.queueOrigin(newLog);
             if (newLog.status === 'error') {
+                this.track(newLog);
                 this.onStatusTransition(log.id, undefined, 'error');
             }
 
@@ -304,7 +321,72 @@ export class SyncLogManager {
                 void this.persistToFile(newLog);
             }
         }
+        const event = this.logs.get(log.id);
+        if (event?.status === "success" && event.path && event.type === "receive" && this.openFailures.has(event.path)) {
+            const action = event.action;
+            if (/^(NoteModify|FileUpload|SettingModify|NoteDelete|FileDelete|SettingDelete|NoteRename|FileRename)Ack$/.test(action)) {
+                const matches = [action];
+                const sent = [action.slice(0,-3)];
+                if (action === "FileUploadAck") matches.push("FileUploadCheck","FileUpload");
+                if (action === "SettingModifyAck") sent.push("ConfigUpload","ConfigModify");
+                this.resolveFailures(matches,event.path,event.vault);
+                this.resolveFailures(sent,event.path,event.vault,"send");
+            } else if (action === "FileDownload" && event.progress === 100) {
+                this.resolveFailures(["FileDownload"],event.path,event.vault);
+            } else if (action === "ConfigAppliedScan" || action === "ConfigAppliedLive") {
+                this.resolveFailures(["SettingSyncModify","ConfigAppliedScan","ConfigAppliedLive","ConfigModify"],event.path,event.vault,"receive");
+            }
+        }
         this.notify();
+    }
+
+    public scanFailuresFor(context: string | null, count: number) {
+        if (!context || !count) return;
+        const scan = this.logs.get("hashing-" + context);
+        if (scan?.status === "error" && scan.failureIds?.length === count) return scan.failureIds;
+    }
+
+    private track(log: SyncLog, server = this.plugin?.settings.api || "") {
+        const path = log.path || "";
+        let rows = this.openFailures.get(path);
+        if (!rows) this.openFailures.set(path, rows = new Map());
+        rows.set(log.id,server);
+    }
+
+    private untrack(log: SyncLog) {
+        const path = log.path || "";
+        const rows = this.openFailures.get(path);
+        rows?.delete(log.id);
+        if (!rows?.size) this.openFailures.delete(path);
+    }
+
+    // Preserve the historical error and its original message in "failed only".
+    public resolveFailures(actions: readonly string[], path = "", vault = this.plugin?.settings.vault, type?: LogType) {
+        const rows = this.openFailures.get(path);
+        if (!rows) return;
+        let changed = false, unread = false;
+        for (const [id,server] of rows) {
+            const log = this.logs.get(id);
+            if (!log || (type && type !== log.type) || log.vault !== vault || server !== (this.plugin?.settings.api || "") ||
+                log.status !== "error" || log.resolvedAt || !actions.includes(log.action)) continue;
+            this.logs.set(id,{...log,resolvedAt:Date.now()});
+            this.untrack(log);
+            if (this.unreadFailures.delete(id)) unread = true;
+            changed = true;
+        }
+        // A summary is recoverable only when every counted failure has direct evidence.
+        if (changed) {
+            for (const [id,server] of this.openFailures.get("") ?? []) {
+                const row = this.logs.get(id);
+                if (!row?.failureIds?.length || row.vault !== vault || server !== (this.plugin?.settings.api || "")) continue;
+                if (!row.failureIds.every(child => !!this.logs.get(child)?.resolvedAt)) continue;
+                this.logs.set(id,{...row,resolvedAt:Date.now()});
+                this.untrack(row);
+                if (this.unreadFailures.delete(id)) unread = true;
+            }
+        }
+        if (unread) this.notifyFailedCountListeners();
+        if (changed) this.notify();
     }
 
     /**
@@ -331,6 +413,7 @@ export class SyncLogManager {
             let evicted = false;
             for (const [key, log] of this.logs) {
                 if (log.status === 'error') {
+                    this.untrack(log);
                     this.logs.delete(key);
                     this.onStatusTransition(key, "error", "cancelled");
                     evicted = true;
@@ -371,8 +454,9 @@ export class SyncLogManager {
 
     public markFailedSeen(): void {
         if (!this.unreadFailures.size) return;
+        const before = this.unreadFailures.size;
         for (const id of this.unreadFailures) if (this.visibleFailure(id)) this.unreadFailures.delete(id);
-        this.notifyFailedCountListeners();
+        if (before !== this.unreadFailures.size) this.notifyFailedCountListeners();
     }
 
     public subscribeUnreadFailedCount(listener: (count: number) => void): () => void {
@@ -383,21 +467,6 @@ export class SyncLogManager {
 
     private notifyFailedCountListeners(): void {
         this.failedCountListeners.forEach(listener => listener(this.getUnreadFailedCount()));
-    }
-
-    /**
-     * 状态栏点击"仅看失败"跳转日志视图前调用，日志视图挂载时消费一次。
-     * Called right before revealing the log view from the status bar; consumed once when the log
-     * view mounts.
-     */
-    public requestOnlyFailedFilter(): void {
-        this.pendingOnlyFailedFilter = true;
-    }
-
-    public consumePendingOnlyFailedFilter(): boolean {
-        const value = this.pendingOnlyFailedFilter;
-        this.pendingOnlyFailedFilter = false;
-        return value;
     }
 
     /**
@@ -416,8 +485,9 @@ export class SyncLogManager {
     }
 
     public addLog(type: LogType, action: string, message?: string, status: LogStatus = 'success', path?: string, vault?: string, opts?: { skipPersist?: boolean; clientName?: string }) {
+        const id = Math.random().toString(36).substring(2, 11);
         this.addOrUpdateLog({
-            id: Math.random().toString(36).substring(2, 11),
+            id,
             type,
             action,
             message,
@@ -427,6 +497,7 @@ export class SyncLogManager {
             clientName: opts?.clientName,
             timestamp: Date.now()
         }, opts);
+        return id;
     }
 
     /**
@@ -447,6 +518,9 @@ export class SyncLogManager {
         const code = envelope?.code;
         const failed = envelope?.status === false || (code !== undefined && (code <= 0 || code >= 300)) ||
             failedHttp(envelope?.message);
+        if (!failed && action === "Authorization" && code !== undefined && code > 0 && code < 300) {
+            this.resolveFailures(["Authorization"],"", (data as {vault?:string}).vault);
+        }
         if (!failed && excludedActions.includes(action)) {
             return;
         }
@@ -478,7 +552,7 @@ export class SyncLogManager {
         if (failed) {
             const reason = code !== undefined && (code <= 0 || code >= 300) ? formatErrorCodeMessage(code) : "";
             const raw = msgData.message;
-            const message = typeof raw === "string" && raw.trimStart().startsWith("ui.") ? logMessageLabel(raw) : raw;
+            const message = typeof raw === "string" && raw.includes("ui.") ? logMessageLabel(raw) : raw;
             this.addLog("receive", logAction, [reason, message !== reason && message].filter(Boolean).join(" · "),
                 "error", logPath, logVault, {clientName});
             return;
@@ -565,6 +639,7 @@ export class SyncLogManager {
         this.logs.clear();
         this.failedCount = 0;
         this.unreadFailures.clear();
+        this.openFailures.clear();
         this.notifyFailedCountListeners();
         this.notify();
 
@@ -606,7 +681,14 @@ export class SyncLogManager {
             if (!log.path) continue;
             const normalized = log.path.replace(/\\/g, "/").replace(/\/+$/, "");
             if (normalized !== from) continue;
-            this.logs.set(id, { ...log, path: to });
+            if (this.plugin && log.vault && log.vault !== this.plugin.settings.vault) continue;
+            const moved = { ...log, path: to };
+            const server = this.openFailures.get(log.path)?.get(id);
+            if (server !== undefined) {
+                this.untrack(log);
+                this.track(moved,server);
+            }
+            this.logs.set(id, moved);
             changed++;
         }
         if (changed > 0) this.notify();

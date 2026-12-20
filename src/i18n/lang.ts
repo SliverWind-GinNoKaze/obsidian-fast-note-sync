@@ -148,10 +148,21 @@ export function logActionLabel(action: string, developer: boolean): string {
     return developer && /^[A-Za-z][A-Za-z0-9_]*$/.test(name) ? fallback + " · " + name : fallback;
 }
 
-// Resolve standalone wire keys only. Keep paths, free text and JSON payloads intact.
+// Keep structured conflict payloads and filenames untouched.
 export function logMessageLabel(text: string): string {
-    const key = text.trim();
-    if (!/^ui\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+$/.test(key)) return text;
+    if (!text.includes("ui.")) return text;
+    if (/^\s*[\[{]/.test(text) && /[\]}]\s*$/.test(text)) {
+        try { JSON.parse(text); return text; } catch { /* bracketed status prefix */ }
+    }
+    return text.replace(/(^|[\s:：·,，;；(（【\[="'「])ui\.[\w-]+(?:\.[\w-]+)+(?=$|[\s,，:：;；!?。！？)）】\]"'·」]|\.(?:\s|$))/g,
+        (match: string, prefix: string) => {
+            const key = match.slice(prefix.length);
+            if (/\.(?:md|json|canvas|css|js|txt|pdf|png|jpe?g|svg|webp|yaml|yml)$/i.test(key)) return match;
+            return prefix + resolveLogKey(key);
+        });
+}
+
+function resolveLogKey(key: string): string {
     if (key.startsWith("ui.log.action.") || key.startsWith("ui.log.technical.")) return logActionLabel(key, false);
     const code = /^ui\.log\.error_code\.(\d+)$/.exec(key)?.[1];
     const title = $(key as keyof typeof en, code ? { code } : undefined);

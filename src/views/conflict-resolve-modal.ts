@@ -926,7 +926,7 @@ function injectMarkdownAnchors(markdown: string, targets: Array<{ idx: number; l
   return lines.join("\n");
 }
 
-function computeDiffLines(oldText: string, newText: string): DiffLine[] {
+export function computeDiffLines(oldText: string, newText: string): DiffLine[] {
   const oldLines = oldText.split(/\r?\n/);
   const newLines = newText.split(/\r?\n/);
   const M = oldLines.length;

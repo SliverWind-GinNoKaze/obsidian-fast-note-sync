@@ -41,7 +41,8 @@ import {
 } from "./lib/settings/sync_rules_file";
 import { SsoImportModal } from "./views/sso-import-modal";
 import { StatusBarManager } from "./lib/ui/status_bar_manager";
-import { normalizeStatusBarIcons } from "./lib/ui/status_bar_icons";
+import { normalizeStatusBarIcons } from "./lib/ui/status_bar_icons"
+import { normalizeFloatingButtons } from "./lib/ui/floating_buttons";
 import { SyncProgressTracker } from "./lib/sync/sync_progress_tracker";
 import { HealthManager } from "./lib/sync/health_manager";
 
@@ -324,7 +325,7 @@ export default class FastSync extends Plugin {
    * 获取统一的客户端名称
    * 格式: [自定义名称] [平台标识] (例如: "我的测试 Mac")
    */
-  getClientName(): string {
+  getClientName(customName?: string): string {
     let platformName = "";
     if (Platform.isDesktopApp && Platform.isMacOS) {
       platformName = "Mac";
@@ -342,7 +343,7 @@ export default class FastSync extends Plugin {
       platformName = "Android";
     }
 
-    const clientMetadata = (this.localStorageManager.getMetadata("clientName") as string) || "";
+    const clientMetadata = customName ?? String(this.localStorageManager.getMetadata("clientName") || "");
     return clientMetadata + (clientMetadata !== "" && platformName !== "" ? " " + platformName : platformName);
   }
 
@@ -851,6 +852,7 @@ export default class FastSync extends Plugin {
       sharedPaths: Array.isArray(data?.sharedPaths) ? [...data.sharedPaths] : [...DEFAULT_SETTINGS.sharedPaths],
       largeFileNoticeShown: Array.isArray(data?.largeFileNoticeShown) ? [...data.largeFileNoticeShown] : [...DEFAULT_SETTINGS.largeFileNoticeShown],
       statusBarIcons: normalizeStatusBarIcons(data?.statusBarIcons, data?.showConcurrencyIndicator),
+      floatingButtons: normalizeFloatingButtons(data?.floatingButtons),
     })
 
     let hasMigration = false
@@ -1412,18 +1414,10 @@ export default class FastSync extends Plugin {
     const leaves = workspace.getLeavesOfType(SYNC_LOG_VIEW_TYPE);
     const forceOpen = !!onlyFailed || !!filters;
 
-    if (onlyFailed) {
-      // 供尚未挂载的新日志视图在 onOpen 时消费一次；已挂载的视图则靠下方的 workspace 事件即时切换
-      // Consumed once by a freshly-mounted log view on open; an already-mounted view switches
-      // immediately via the workspace event triggered below
-      SyncLogManager.getInstance().requestOnlyFailedFilter();
-      workspace.trigger('fns:log-view-set-only-failed');
-    }
-    if (filters) {
-      // 累计统计胶囊跳转：携带类别/上传下载筛选，并保证面板展开而不是被切换折叠
-      // Cumulative pill jump: carry category/direction filters and always reveal the panel
-      SyncLogManager.getInstance().requestLogFilterRequest(filters);
-      workspace.trigger('fns:log-view-set-filters', filters);
+    if (forceOpen) {
+      const request = onlyFailed ? {...filters, onlyFailed:true} : filters!;
+      SyncLogManager.getInstance().requestLogFilterRequest(request);
+      workspace.trigger("fns:log-view-set-filters",request);
     }
 
     if (leaves.length > 0) {

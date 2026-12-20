@@ -61,9 +61,14 @@ export class RecycleBinModal extends Modal {
         contentEl.empty();
         contentEl.addClass("fns-recycle-bin-modal");
         // 加宽界面
-        this.containerEl.addClass("fns-modal-wide");
+        this.containerEl.addClass("fns-list-modal");
 
-        this.titleEl.innerText = $("ui.recycle_bin.title");
+        this.modalEl.setAttribute("aria-label", $("ui.recycle_bin.title"));
+        this.titleEl.addClass("fns-list-title");
+        this.titleEl.empty();
+        const title = this.titleEl.createDiv("fns-ws-clients-title-group");
+        setIcon(title.createSpan(), "archive-restore");
+        title.createSpan({ text: $("ui.recycle_bin.title") });
 
         this.renderTabs(contentEl);
         this.renderActions(contentEl);

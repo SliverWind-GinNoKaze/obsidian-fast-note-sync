@@ -63,7 +63,7 @@ const helpers = loadModule("src/lib/utils/helpers.ts", (id) => {
         App: class {},
       };
     case "../../i18n/lang":
-      return { $: (key) => key };
+      return { $: (key) => key, logMessageLabel: key => key };
     case "../../main":
       return {};
     case "../sync/sync_log_manager":
@@ -105,7 +105,7 @@ const logManagerModule = loadModule("src/lib/sync/sync_log_manager.ts", (id) => 
     case "../utils/helpers":
       return { dumpError: () => undefined };
     case "../../i18n/lang":
-      return { $: (key) => key };
+      return { $: (key) => key, logMessageLabel: key => key };
     default:
       throw new Error(`Unexpected require in sync_log_manager: ${id}`);
   }
@@ -148,4 +148,60 @@ update("one","cancelled","b");
 assert.equal(manager.getUnreadFailedCount(),1);
 manager.dispose();
 
+
+const history = new SyncLogManager();
+const host = {settings:{vault:"Work",api:"https://work.example"},getClientName:()=>"test"};
+history.init(host);
+const record = (id,action,type="receive",status="error",path="a.json") =>
+  history.addOrUpdateLog({id,action,type,path,status});
+const row = id => history.getLogs().find(x=>x.id===id);
+record("write","ConfigModify");
+record("send","ConfigModify","send");
+history.markFailedSeen();
+assert.equal(row("write").resolvedAt,undefined);
+record("sendAck","SettingModifyAck","receive","success");
+assert.ok(row("send").resolvedAt);
+assert.equal(row("write").resolvedAt,undefined);
+record("apply","ConfigAppliedLive","receive","success");
+assert.ok(row("write").resolvedAt);
+record("retry","FileUploadCheck");
+record("local","FileUpload","send","success");
+record("wrong","FileUploadAck","receive","success","b.json");
+host.settings.api="https://other.example";
+record("other-server","FileUploadAck","receive","success");
+host.settings.api="https://work.example";
+assert.equal(history.getUnreadFailedCount(),1);
+record("accepted","FileUploadAck","receive","success");
+assert.equal(history.getUnreadFailedCount(),0);
+assert.equal(row("retry").status,"error");
+assert.ok(row("retry").resolvedAt);
+record("repeat","FileUploadCheck");
+assert.equal(history.getUnreadFailedCount(),1);
+assert.equal(row("repeat").resolvedAt,undefined);
+history.logReceivedMessage("Authorization",{code:305},"full");
+history.logReceivedMessage("Authorization",{code:200},"full");
+assert.equal(history.getUnreadFailedCount(),1);
+record("scan","ScanRetry","info");
+history.resolveFailures(["ScanRetry"],"a.json");
+assert.ok(row("scan").resolvedAt);
+assert.equal(history.getUnreadFailedCount(),1);
+record("conflict","NoteManualMergeConflict");
+record("acked","NoteModifyAck","receive","success");
+assert.equal(row("conflict").resolvedAt,undefined);
+history.resolveFailures(["NoteManualMergeConflict"],"a.json");
+assert.ok(row("conflict").resolvedAt);
+history.dispose();
+
+const retryLog = new SyncLogManager();
+retryLog.init(host);
+const ids=["a","b"].map(path=>retryLog.addLog("info","ScanRetry","read failed","error",path));
+retryLog.addOrUpdateLog({id:"hashing-round",type:"info",action:"VaultScanning_incremental",status:"error",failureIds:ids});
+assert.equal(retryLog.scanFailuresFor("round",3),undefined);
+retryLog.addOrUpdateLog({id:"summary",type:"info",action:"SyncSummary",status:"error",failureIds:retryLog.scanFailuresFor("round",2)});
+retryLog.resolveFailures(["ScanRetry"],"a");
+assert.equal(retryLog.getUnreadFailedCount(),3);
+retryLog.resolveFailures(["ScanRetry"],"b");
+assert.equal(retryLog.getUnreadFailedCount(),0);
+assert.ok(retryLog.getLogs().every(row=>row.resolvedAt && row.status==="error"));
+retryLog.dispose();
 console.log("sync-log-rename.test.mjs: all checks passed");

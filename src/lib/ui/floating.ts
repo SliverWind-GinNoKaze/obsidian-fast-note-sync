@@ -64,18 +64,24 @@ export function mountStatusControls(app: App, options: {
   function positionPopup() {
     if (popup.hidden) return;
     const { left, top, right, bottom } = viewportBounds();
-    popup.setCssProps({ "--fns-popup-max-width": right - left + "px", "--fns-popup-max-height": bottom - top + "px" });
     const anchor = ball.getBoundingClientRect();
-    const bounds = popup.getBoundingClientRect();
-    const before = anchor.left - bounds.width - EDGE_GAP;
-    const after = anchor.right + EDGE_GAP;
-    const preferred = side === "left" ? after : before;
-    const horizontal = preferred >= left && preferred + bounds.width <= right;
-    const targetY = horizontal ? anchor.top : anchor.bottom + EDGE_GAP + bounds.height <= bottom
-      ? anchor.bottom + EDGE_GAP : anchor.top - bounds.height - EDGE_GAP;
     popup.setCssProps({
-      "--fns-popup-x": Math.max(left, Math.min(right - bounds.width, horizontal ? preferred : anchor.left)) + "px",
-      "--fns-popup-y": Math.max(top, Math.min(bottom - bounds.height, targetY)) + "px",
+      "--fns-popup-max-width": right - left + "px",
+      "--fns-popup-max-height": bottom - top + "px",
+    });
+    // Layout dimensions are stable during the popup scale animation.
+    const width = popup.offsetWidth;
+    const preferred = side === "left" ? anchor.right + EDGE_GAP : anchor.left - width - EDGE_GAP;
+    const horizontal = preferred >= left && preferred + width <= right;
+    const height = popup.offsetHeight;
+    const below = anchor.bottom + EDGE_GAP;
+    const above = anchor.top - height - EDGE_GAP;
+    // On narrow screens the ball floats above the panel without reserving space.
+    const targetY = horizontal ? anchor.top : below + height <= bottom ? below
+      : above >= top ? above : top + (bottom - top - height) / 2;
+    popup.setCssProps({
+      "--fns-popup-x": Math.max(left, Math.min(right - width, horizontal ? preferred : anchor.left)) + "px",
+      "--fns-popup-y": Math.max(top, Math.min(bottom - height, targetY)) + "px",
     });
   }
 
@@ -84,6 +90,7 @@ export function mountStatusControls(app: App, options: {
       options.onOpen?.();
       refreshPopup();
       popup.hidden = false;
+      popup.scrollTop = 0;
       ball.setAttribute("aria-expanded", "true");
       ball.addClass("has-active-menu");
     }
@@ -93,7 +100,9 @@ export function mountStatusControls(app: App, options: {
 
   function closePopup() {
     if (popup.hidden) return;
+    const restoreFocus = popup.contains(document.activeElement);
     popup.hidden = true;
+    if (restoreFocus && !ball.hidden) ball.focus({ preventScroll: true });
     ball.setAttribute("aria-expanded", "false");
     ball.removeClass("has-active-menu");
   }

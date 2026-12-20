@@ -50,3 +50,15 @@ test("server error details are translated without losing the code or the path", 
     assert.doesNotMatch(log.message,/ui\./);
   } finally { logs.dispose(); }
 });
+
+test("composite wire messages retain status, filenames and structured payloads", () => {
+  for (locale of Object.keys(lang.localeMap)) {
+    const msg = lang.logMessageLabel("[HTTP 305] ui.service.unknown · ui.log.action.ConfigScanStats：ui.log.error_code.987");
+    assert.doesNotMatch(msg,/ui\./);
+    assert.match(msg,/HTTP 305/);
+    assert.match(msg,/987/);
+    for (const body of ['file: ui.log.demo.md','notes/ui.log.demo.md','{"message": "ui.service.unknown"}']) {
+      assert.equal(lang.logMessageLabel(body),body);
+    }
+  }
+});

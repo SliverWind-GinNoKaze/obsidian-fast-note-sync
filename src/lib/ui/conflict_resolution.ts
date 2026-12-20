@@ -202,6 +202,7 @@ export async function resolveConflictWithContent(
             plugin.syncState.dropConflict(filePath,
               () => plugin.localStorageManager.setConflictedPaths(plugin.syncState.conflictedPaths),
               () => plugin.statusBarManager?.updateConflictBadge());
+            SyncLogManager.getInstance().resolveFailures?.(["NoteManualMergeConflict","NoteModifyConflict"],filePath);
             void cleanupConflictBackups(plugin, filePath);
           },
         });

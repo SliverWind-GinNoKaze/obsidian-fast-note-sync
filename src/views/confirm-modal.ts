@@ -4,6 +4,7 @@ import { $ } from "../i18n/lang";
 
 
 export class ConfirmModal extends Modal {
+    renderOptions?: (parent: HTMLElement) => void;
     private titleText: string;
     private message: string;
     private onConfirm: () => void;
@@ -43,6 +44,7 @@ export class ConfirmModal extends Modal {
         cls: (this.isWarning ? "fns-modal-warning-message" : "fns-modal-info-message") + " fns-modal-pre-wrap"
         });
         messageEl.setText(this.message);
+        this.renderOptions?.(contentEl);
 
         new Setting(contentEl)
             .addButton((btn) => {

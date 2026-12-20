@@ -18,7 +18,9 @@ import FastSync from "./main";
 import { updateVaultName, resetRemoteSyncState } from "./lib/settings/vault_name";
 import { FLOATING_ACTIONS, isFloatingActionId } from "./lib/ui/floating_actions";
 import { DEFAULT_STATUS_BAR_ICONS, type StatusBarIconVisibility, renderStatusBarIconToggles } from "./lib/ui/status_bar_icons";
+import { DEFAULT_FLOATING_BUTTONS, type FloatingButtonVisibility, renderFloatingButtonToggles } from "./lib/ui/floating_buttons";
 import { renderFloatingPanelSectionToggles } from "./lib/ui/floating_panel_sections";
+import { bindShortcutSetting } from "./lib/ui/shortcut_controls";
 
 
 export interface PluginSettings {
@@ -99,6 +101,8 @@ export interface PluginSettings {
   showConcurrencyIndicator: boolean
   /** 状态栏图标显示配置 / Status bar icon visibility config */
   statusBarIcons: StatusBarIconVisibility
+  /** 悬浮球快捷按钮显示配置 / Floating ball button visibility config */
+  floatingButtons: FloatingButtonVisibility
   /** 是否显示同步状态指示器（旋转图标）/ Whether to show sync status indicator (spinning icon) */
   dashboardOnStartup: boolean
   floatingStatus: boolean
@@ -192,6 +196,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   maxConcurrentUploads: 20,
   showConcurrencyIndicator: true,
   statusBarIcons: { ...DEFAULT_STATUS_BAR_ICONS },
+  floatingButtons: { ...DEFAULT_FLOATING_BUTTONS },
   dashboardOnStartup: false,
   floatingStatus: true,
   floatingCustomActionEnabled: false,
@@ -483,10 +488,14 @@ export class SettingTab extends PluginSettingTab {
     ]
   }
 
-  private selectTab(tabId: TabId) {
+  prepareTab(tabId: TabId) {
     this.searchQuery = "" // 切换标签时清空搜索 / Clear search when switching tabs
     if (this.searchComponent) this.searchComponent.setValue("")
     this.activeTab = tabId
+  }
+
+  private selectTab(tabId: TabId) {
+    this.prepareTab(tabId)
     this.refresh()
   }
 
@@ -1012,15 +1021,19 @@ export class SettingTab extends PluginSettingTab {
       resetAllButton.addClass("mod-warning", "fns-danger-btn")
       resetAllButton.setText($("setting.debug.reset_all"))
       resetAllButton.onclick = () => {
-        new ConfirmModal(
+        let openGuide = true
+        const confirmReset = new ConfirmModal(
           this.app,
           $("setting.debug.reset_all"),
           $("setting.debug.reset_all_desc"),
           () => {
             void (async () => {
               // 先运行远端配置清理逻辑
-              if (this.plugin.settings.configSyncEnabled) {
-                this.plugin.isWaitClearSync = true
+              // SettingClear acknowledgements normally start another config sync.
+              this.plugin.isWaitClearSync = !openGuide && this.plugin.settings.configSyncEnabled
+              if (openGuide) {
+                this.plugin.setSetupHold(true)
+                this.plugin.settings.manualSyncEnabled = true
               }
               void this.plugin.websocket.SendMessage("SettingClear", {
                 vault: this.plugin.settings.vault,
@@ -1040,6 +1053,7 @@ export class SettingTab extends PluginSettingTab {
               // 重置 settings 为默认值（深拷贝可变数组，避免污染 DEFAULT_SETTINGS）
               this.plugin.settings = {
                 ...DEFAULT_SETTINGS,
+                manualSyncEnabled: openGuide || DEFAULT_SETTINGS.manualSyncEnabled,
                 sharedPaths: [...DEFAULT_SETTINGS.sharedPaths],
                 largeFileNoticeShown: [...DEFAULT_SETTINGS.largeFileNoticeShown],
               }
@@ -1077,13 +1091,30 @@ export class SettingTab extends PluginSettingTab {
               showSyncNotice($("setting.debug.reset_all_success"), 2500, { tone: "success" })
 
               // 重新渲染设置页面以展示变化
+              if (this.plugin.unloaded) return
               this.refresh()
-            })();
+              if (openGuide) {
+                const guide = new SyncGuide(this.plugin)
+                this.plugin.register(() => guide.close())
+                guide.open()
+                this.app.saveLocalStorage("fns-setup-seen-v1", true)
+              }
+            })().catch(error => {
+              dumpError(error)
+              showSyncNotice(tr("重置未完成，请检查设置和日志。", "Reset incomplete. Check settings and logs."), 4000, { tone: "error" })
+            });
           },
           $("ui.button.confirm"),
           $("ui.button.cancel"),
-          false,
-        ).open()
+          true,
+        )
+        confirmReset.renderOptions = parent => {
+          new Setting(parent)
+            .setName(tr("重置后打开开始向导", "Open setup guide after reset"))
+            .setDesc(tr("保留服务器连接，切换到手动同步。关闭向导后仍保持手动模式。", "Keep the server connection and use manual sync until you turn automatic sync back on."))
+            .addToggle(toggle => toggle.setValue(openGuide).onChange(value => { openGuide = value }))
+        }
+        confirmReset.open()
       }
     }
 
@@ -1497,6 +1528,11 @@ export class SettingTab extends PluginSettingTab {
       .setDesc($("setting.general.floating_sections_desc"))
     renderFloatingPanelSectionToggles(floatingSectionsSetting, this.plugin)
 
+    const floatingButtonsSetting = new Setting(set)
+      .setName(tr("悬浮球快捷按钮", "Floating ball buttons"))
+      .setDesc(tr("点击图标开关控制悬浮球弹出面板顶部快捷按钮的显示与隐藏", "Toggle which quick action buttons are shown in the floating ball popup"))
+    renderFloatingButtonToggles(floatingButtonsSetting, this.plugin)
+
     // 同步状态指示器 / Sync status indicator
     const syncSetting = new Setting(set).setName($("setting.display.show_sync_indicator")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
       toggle.setValue(this.plugin.settings.showSyncIndicator).onChange(async (value) => {
@@ -1700,94 +1736,39 @@ export class SettingTab extends PluginSettingTab {
   private renderShortcutSettings(set: HTMLElement) {
     this.addSectionDescription(set, $("setting.shortcut.title_desc"))
 
-    const displayShortcut = (val: string) => {
-      if (!val) return ""
-      let display = val
-      if (Platform.isMacOS) {
-        display = display.replace(/Mod/g, "Cmd").replace(/Ctrl/g, "Control")
-      } else {
-        display = display.replace(/Mod/g, "Ctrl")
-      }
-      return display
-    }
-
-    const bindShortcutSetting = (
-      name: string,
-      desc: string,
-      commandId: string,
-      defaultStorageShortcut: string,
-    ) => {
-      const setting = new Setting(set).setName(name).setDesc(desc)
-      setting.addText((text) => {
-        text
-          .setPlaceholder(displayShortcut(defaultStorageShortcut))
-          .setValue(displayShortcut(this.plugin.getCommandHotkey(commandId)))
-
-        text.inputEl.addEventListener("keydown", (e: KeyboardEvent) => {
-          if (e.key === "Escape" || e.key === "Tab") {
-            return
-          }
-          e.preventDefault()
-          e.stopPropagation()
-
-          let key = e.key
-          if (["Control", "Meta", "Alt", "Shift"].includes(key)) {
-            key = ""
-          }
-          if (!key) {
-            return
-          }
-
-          const modifiers: string[] = []
-          if (e.ctrlKey) modifiers.push(Platform.isMacOS ? "Control" : "Ctrl")
-          if (e.metaKey) modifiers.push(Platform.isMacOS ? "Cmd" : "Meta")
-          if (e.altKey) modifiers.push("Alt")
-          if (e.shiftKey) modifiers.push("Shift")
-
-          let shortcutStr = modifiers.join("+")
-          if (shortcutStr) shortcutStr += "+"
-          shortcutStr += key.toUpperCase()
-
-          let storageStr = shortcutStr
-          if (Platform.isMacOS) {
-            storageStr = storageStr.replace(/Cmd/g, "Mod").replace(/Control/g, "Ctrl")
-          } else {
-            storageStr = storageStr.replace(/Ctrl/g, "Mod")
-          }
-
-          text.setValue(shortcutStr)
-          void this.plugin.setCommandHotkey(commandId, storageStr)
-        })
-      })
-
-      setting.addButton((btn) => {
-        btn.setButtonText($("ui.button.reset")).onClick(async () => {
-          await this.plugin.setCommandHotkey(commandId, defaultStorageShortcut)
-          this.lastViewMode = "" // 强制重新渲染内容
-          this.refresh()
-        })
-      })
+    const onReset = () => {
+      this.lastViewMode = "" // 强制重新渲染内容
+      this.refresh()
     }
 
     bindShortcutSetting(
+      set,
+      this.plugin,
       $("setting.shortcut.open_log"),
       $("setting.shortcut.open_log_desc"),
       "open-sync-log",
       "Mod+Shift+Q",
+      onReset,
     )
 
     bindShortcutSetting(
+      set,
+      this.plugin,
       $("setting.shortcut.open_menu"),
       $("setting.shortcut.open_menu_desc"),
       "open-sync-menu",
       "Mod+Shift+W",
+      onReset,
     )
 
     bindShortcutSetting(
+      set,
+      this.plugin,
       $("setting.shortcut.open_settings"),
       $("setting.shortcut.open_settings_desc"),
       "open-settings",
       "Mod+Shift+S",
+      onReset,
     )
   }
 

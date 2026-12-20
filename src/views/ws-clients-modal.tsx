@@ -28,7 +28,7 @@ export class WSClientsModal extends Modal {
         const { contentEl } = this;
         this.modalEl.setAttribute("aria-label", $("ui.system.websocketClients"));
         this.titleEl.addClass("fns-list-title");
-        this.containerEl.addClass("fns-ws-clients-modal-container");
+        this.containerEl.addClass("fns-ws-clients-modal-container", "fns-list-modal");
 
         this.root = createRoot(contentEl);
         this.root.render(
@@ -37,7 +37,7 @@ export class WSClientsModal extends Modal {
     }
 
     onClose() {
-        this.containerEl.removeClass("fns-ws-clients-modal-container");
+        this.containerEl.removeClass("fns-ws-clients-modal-container", "fns-list-modal");
         if (this.root) {
             this.root.unmount();
             this.root = null;

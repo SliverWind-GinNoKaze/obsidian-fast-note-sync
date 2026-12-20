@@ -37,12 +37,14 @@ export function renderFloatingPanelSectionToggles(setting: Setting, plugin: Fast
     const initiallyEnabled = plugin.settings[item.settingKey] !== false;
     const cell = grid.createDiv({ cls: "fns-floating-section-cell" });
 
-    // 标签按钮：仅切换显示状态 / Label chip: toggles visibility only
+    // 标签按钮：左侧图标 + 文字，仅切换显示状态 / Label chip: leading icon + text, toggles visibility only
     const toggleBtn = cell.createEl("button", {
       cls: "fns-floating-section-toggle",
-      text: shortLabel,
       attr: { type: "button", "aria-pressed": String(initiallyEnabled), "aria-label": label, title: label },
     });
+    const toggleIcon = toggleBtn.createSpan({ cls: "fns-floating-section-toggle-icon", attr: { "aria-hidden": "true" } });
+    setIcon(toggleIcon, item.icon);
+    toggleBtn.createSpan({ cls: "fns-floating-section-toggle-label", text: shortLabel });
     toggleBtn.toggleClass("is-active", initiallyEnabled);
     toggleBtn.onclick = () => {
       const next = plugin.settings[item.settingKey] === false;

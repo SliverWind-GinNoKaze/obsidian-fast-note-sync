@@ -2,6 +2,7 @@ import { Root, createRoot } from "react-dom/client";
 import { Modal, App, setIcon } from "obsidian";
 import * as React from "react";
 
+import { HistoryPicker } from "./history-picker";
 import { HistoryView } from "./history-view";
 import type FastSync from "../../main";
 import { $ } from "../../i18n/lang";
@@ -10,7 +11,7 @@ import { $ } from "../../i18n/lang";
 export class NoteHistoryModal extends Modal {
     private root: Root | null = null;
 
-    constructor(app: App, private plugin: FastSync, private filePath: string) {
+    constructor(app: App, private plugin: FastSync, private filePath = "") {
         super(app);
     }
 
@@ -33,8 +34,8 @@ export class NoteHistoryModal extends Modal {
         titleEl.empty();
         const iconSpan = titleEl.createSpan({ cls: "title-prefix" });
         setIcon(iconSpan, "history");
-        const title = kind === "setting" ? $("ui.history.setting_title") : $("ui.history.title");
-        iconSpan.createSpan({ text: ` ${title}：` });
+        const title = !this.filePath ? $("ui.history.files") : kind === "setting" ? $("ui.history.setting_title") : $("ui.history.title");
+        iconSpan.createSpan({ text: this.filePath ? ` ${title}：` : title });
         titleEl.createSpan({ text: this.filePath, cls: "title-path" });
 
         if (this.root) {
@@ -43,7 +44,7 @@ export class NoteHistoryModal extends Modal {
         }
         this.root = createRoot(contentEl);
         this.root.render(
-            <HistoryView plugin={this.plugin} filePath={this.filePath} kind={kind} />
+            this.filePath ? <HistoryView plugin={this.plugin} filePath={this.filePath} kind={kind} /> : <HistoryPicker plugin={this.plugin} />
         );
     }
 }

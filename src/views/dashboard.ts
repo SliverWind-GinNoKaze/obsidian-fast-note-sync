@@ -8,9 +8,10 @@ import type { AppWithInternal } from "../lib/utils/types";
 import { formatFileSize, isPathExcluded, showSyncNotice } from "../lib/utils/helpers";
 import { formatConnectionTestMessage } from "../lib/ui/connection_test";
 import { floatingActionLabel, runFloatingAction } from "../lib/ui/floating_actions";
+import { FLOATING_BUTTON_ITEMS, isFloatingButtonEnabled, type FloatingButtonId } from "../lib/ui/floating_buttons";
 import { WSClientsModal } from "./ws-clients-modal";
 import { ConflictListModal } from "./conflict-list-modal";
-import { ShareManageModal } from "./share-manage-modal";
+import { NoteHistoryModal } from "./note-history/history-modal";
 import { RecycleBinModal } from "./recycle-bin-modal";
 import { mountSyncLog } from "./sync-log-view";
 import { IntegrityRiskModal } from "./integrity-risk-modal";
@@ -363,25 +364,31 @@ function renderPanel(el: HTMLElement, plugin: FastSync, close?: () => void, prev
   };
 
   const open = (fn: () => void) => () => { close?.(); fn(); };
-  const settings = (rules: boolean) => {
+  const settings = (tab?: "SYNC" | "DEBUG") => {
     const setting = (plugin.app as AppWithInternal).setting;
-    if (rules) plugin.settingTab.activeTab = "SYNC";
+    if (tab) plugin.settingTab.prepareTab(tab);
     setting?.open();
     setting?.openTabById(plugin.manifest.id);
   };
+  let popupConflictsBtn: HTMLButtonElement | null = null;
+  let popupLogBtn: HTMLButtonElement | null = null;
+  let popupFailuresBtn: HTMLButtonElement | null = null;
   if (!close) {
+    bar.insertBefore(test, stop);
+    button($("ui.log.title"), "scroll-text", () => { void plugin.activateLogView(); });
     button($("ui.menu.conflicts"), "git-merge", () => new ConflictListModal(plugin.app, plugin).open());
     button($("ui.system.websocketClients"), "monitor", () => new WSClientsModal(plugin.app, plugin).open());
-    button($("ui.share_manage.title"), "share-2", () => new ShareManageModal(plugin.app, plugin).open());
     button($("ui.recycle_bin.title"), "archive-restore", () => new RecycleBinModal(plugin.app, plugin).open());
-    button($("setting.tab.sync"), "list-filter", open(() => settings(true)));
+    button($("ui.history.files"), "file-clock", () => new NoteHistoryModal(plugin.app, plugin).open());
+    button($("setting.tab.sync"), "list-filter", open(() => settings("SYNC")));
+    button($("ui.tools.debugRecovery"), "bug", open(() => settings("DEBUG")));
   } else {
-    button($("ui.menu.conflicts"), "git-merge", open(() => new ConflictListModal(plugin.app, plugin).open()));
+    popupConflictsBtn = button($("ui.menu.conflicts"), "git-merge", open(() => new ConflictListModal(plugin.app, plugin).open()));
   }
-  button($("ui.menu.settings"), "settings", open(() => settings(false)));
-  button($("ui.log.title"), "scroll-text", open(() => { void plugin.activateLogView(); }));
+  const settingsBtn = button($("ui.menu.settings"), "settings", open(() => settings()));
   if (close) {
-    button($("ui.tools.viewFailures"), "circle-alert", open(() => { void plugin.activateLogView(true); }));
+    popupLogBtn = button($("ui.log.title"), "scroll-text", open(() => { void plugin.activateLogView(); }));
+    popupFailuresBtn = button($("ui.tools.viewFailures"), "circle-alert", open(() => { void plugin.activateLogView(true); }));
   }
 
   const riskBanner = el.createDiv({ cls: "fns-integrity-banner", attr: { role: "alert" } });
@@ -436,11 +443,20 @@ function renderPanel(el: HTMLElement, plugin: FastSync, close?: () => void, prev
     // 完整面板内嵌日志列：直接应用筛选并把日志列滚动到可视区域，不再额外展开侧边栏
     // Full dashboard embeds the log column: apply filters there and scroll it into view
     // instead of opening a duplicate sidebar log view
-    plugin.app.workspace.trigger("fns:log-view-set-filters", filters);
     const logColumn = el.closest(".fns-dashboard-shell")?.querySelector<HTMLElement>(".fns-dashboard-log");
-    logColumn?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    if (!logColumn?.isShown()) {
+      void plugin.activateLogView(false, filters);
+      return;
+    }
+    plugin.app.workspace.trigger("fns:dashboard-log-set-filters", filters);
+    logColumn.scrollIntoView({ block: "nearest", behavior: "smooth" });
   };
   const cumulativeEl = el.createDiv("fns-sync-cumulative");
+  const statsHeader = cumulativeEl.createEl("header");
+  const statsTitle = statsHeader.createDiv("fns-vault-card-head");
+  setIcon(statsTitle.createSpan({ cls: "fns-vault-card-icon", attr: { "aria-hidden": "true" } }), "chart-column");
+  statsTitle.createSpan({ text: $("ui.tools.syncStats") });
+  statsHeader.createDiv({ cls: "fns-cumulative-hint", text: $("ui.tools.syncStatsHint") });
   const makeCumulativePill = (
     parent: HTMLElement,
     opts: {
@@ -585,15 +601,32 @@ function renderPanel(el: HTMLElement, plugin: FastSync, close?: () => void, prev
     plugin.menuManager?.showOneWayMenu(oneWayBannerBtn);
   };
   riskButton($("ui.integrity.later"), () => { plugin.healthManager?.markAllRead(); refreshPanel(); });
-  if (close) button($("ui.tools.openPanel"), "panel-top", open(() => { void plugin.openDashboard(); }), el.createDiv("fns-popup-footer"));
+  if (close && !previewSection) {
+    const footer = el.createDiv("fns-popup-footer");
+    button($("ui.tools.openPanel"), "panel-top", open(() => { void plugin.openDashboard(); }), footer);
+    button($("ui.tools.closePopup"), "x", close, footer).addClass("fns-popup-close");
+  }
   const text = (node: HTMLElement, value: string) => { if (node.textContent !== value) node.setText(value); };
   const refresh = () => {
     const status = display(plugin);
     const busy = plugin.isSyncing || plugin.websocket.oneWayPending;
+    const showBtn = (id: FloatingButtonId) => !close || isFloatingButtonEnabled(plugin.settings, id);
     sync.disabled = modes.disabled = busy;
-    stop.hidden = !busy;
-    pause.hidden = !plugin.websocket.isRegister;
-    resume.hidden = !pause.hidden;
+    sync.toggleClass("fns-hidden", !showBtn("sync"));
+    modes.toggleClass("fns-hidden", !showBtn("modes"));
+    const allowPauseResume = showBtn("pauseResume");
+    stop.hidden = !allowPauseResume || !busy;
+    stop.toggleClass("fns-hidden", !allowPauseResume || !busy);
+    pause.hidden = !allowPauseResume || !plugin.websocket.isRegister;
+    pause.toggleClass("fns-hidden", !allowPauseResume || !plugin.websocket.isRegister);
+    resume.hidden = !allowPauseResume || plugin.websocket.isRegister;
+    resume.toggleClass("fns-hidden", !allowPauseResume || plugin.websocket.isRegister);
+    test.toggleClass("fns-hidden", !showBtn("test"));
+    popupConflictsBtn?.toggleClass("fns-hidden", !showBtn("conflicts"));
+    settingsBtn.toggleClass("fns-hidden", !showBtn("settings"));
+    popupLogBtn?.toggleClass("fns-hidden", !showBtn("log"));
+    popupFailuresBtn?.toggleClass("fns-hidden", !showBtn("failures"));
+    bar.toggleClass("fns-hidden", !!close && !FLOATING_BUTTON_ITEMS.some(item => isFloatingButtonEnabled(plugin.settings, item.id)));
     text(state, status.label);
     state.dataset.tone = status.tone;
     const barState = plugin.statusBarManager?.getState();
