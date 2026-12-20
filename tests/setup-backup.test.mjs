@@ -11,8 +11,9 @@ import ts from "typescript";
 const code = ts.transpileModule(readFileSync(new URL("../src/lib/utils/setup_backup.ts",import.meta.url),"utf8"),{
   compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}
 }).outputText;
+const nodeRequire = createRequire(import.meta.url);
 const exports={};
-runInNewContext(code,{exports,require:createRequire(import.meta.url)});
+runInNewContext(code,{exports,require:spec => spec === "obsidian" ? { Platform: { isDesktop: true } } : nodeRequire(spec)});
 const {backupVault}=exports;
 
 async function fixture(t){

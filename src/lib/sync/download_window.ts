@@ -87,7 +87,8 @@ export class DownloadWindow {
     private active: () => number = () => 1) {}
 
   private limit() {
-    const nav = (typeof window !== "undefined" ? window.navigator : undefined) as (Navigator & { connection?: Connection; deviceMemory?: number }) | undefined;
+    const nav: (Navigator & { connection?: Connection; deviceMemory?: number }) | undefined =
+      typeof window !== "undefined" ? window.navigator : undefined;
     const connection = nav?.connection;
     if (this.pressure() || connection?.saveData || /2g/.test(connection?.effectiveType ?? "")) return 1;
     const small = this.mobile || (nav?.deviceMemory ?? 8) <= 4 || (nav?.hardwareConcurrency ?? 8) <= 2;
