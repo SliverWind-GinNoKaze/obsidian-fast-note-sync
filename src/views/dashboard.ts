@@ -706,12 +706,15 @@ function renderPanel(el: HTMLElement, plugin: FastSync, close?: () => void, prev
 
 class FloatingSectionPreviewModal extends Modal {
   private timer?: number;
-  constructor(app: FastSync["app"], private plugin: FastSync, private section: FloatingPanelSection, private heading: string) {
+  constructor(app: FastSync["app"], private plugin: FastSync, private section: FloatingPanelSection, private heading: string, private description: string) {
     super(app);
   }
   onOpen() {
     this.modalEl.addClass("fns-floating-preview-modal");
     this.titleEl.setText(this.heading);
+    if (this.description) {
+      this.contentEl.createEl("p", { cls: "fns-floating-preview-desc", text: this.description });
+    }
     const host = this.contentEl.createDiv({ cls: "fns-floating-popup fns-floating-popup-preview" });
     const refresh = renderPanel(host, this.plugin, () => this.close(), this.section);
     refresh();
@@ -727,8 +730,8 @@ class FloatingSectionPreviewModal extends Modal {
 }
 
 /** 打开指定悬浮快捷面板组件的样式预览 / Open a style preview for one floating quick-panel section */
-export function openFloatingSectionPreview(plugin: FastSync, section: FloatingPanelSection, heading: string): void {
-  new FloatingSectionPreviewModal(plugin.app, plugin, section, heading).open();
+export function openFloatingSectionPreview(plugin: FastSync, section: FloatingPanelSection, heading: string, description = ""): void {
+  new FloatingSectionPreviewModal(plugin.app, plugin, section, heading, description).open();
 }
 
 export class Dashboard extends ItemView {

@@ -579,14 +579,100 @@
 
 .fns-floating-sections-grid {
   display: grid;
-  grid-template-columns: repeat(2, 32px);
-  grid-auto-rows: 32px;
-  gap: var(--size-2-2);
+  grid-template-columns: repeat(2, auto);
+  gap: var(--size-2-2) var(--size-4-3);
   justify-content: end;
+  align-items: center;
 }
 
-button.fns-status-bar-icon-toggle,
+.fns-floating-section-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
 button.fns-floating-section-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: auto !important;
+  height: 28px !important;
+  min-height: 28px !important;
+  padding: 0 9px !important;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 999px !important;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-muted);
+  font-size: 12px !important;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap !important;
+  opacity: 0.65;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, opacity 0.15s ease, border-color 0.15s ease;
+}
+button.fns-floating-section-toggle:hover {
+  opacity: 1;
+  color: var(--text-normal);
+  background: var(--background-modifier-hover);
+}
+button.fns-floating-section-toggle.is-active {
+  opacity: 1;
+  color: var(--interactive-accent);
+  background: color-mix(in srgb, var(--interactive-accent) 12%, transparent);
+  border-color: color-mix(in srgb, var(--interactive-accent) 45%, var(--background-modifier-border));
+}
+button.fns-floating-section-toggle:focus-visible {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: 2px;
+}
+
+button.fns-floating-section-preview {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px !important;
+  height: 28px !important;
+  min-width: 28px !important;
+  min-height: 28px !important;
+  padding: 0 !important;
+  flex: none;
+  border: 1px solid transparent;
+  border-radius: var(--radius-s) !important;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-muted);
+  opacity: 0.8;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, opacity 0.15s ease;
+}
+button.fns-floating-section-preview .fns-floating-section-preview-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+button.fns-floating-section-preview svg {
+  width: 15px;
+  height: 15px;
+  display: block;
+  flex-shrink: 0;
+}
+button.fns-floating-section-preview:hover {
+  opacity: 1;
+  color: var(--text-normal);
+  background: var(--background-modifier-hover);
+}
+button.fns-floating-section-preview:focus-visible {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: 2px;
+}
+
+button.fns-status-bar-icon-toggle {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -604,10 +690,7 @@ button.fns-floating-section-toggle {
   cursor: pointer;
   transition: background-color 0.15s ease, color 0.15s ease, opacity 0.15s ease, border-color 0.15s ease;
 }
-button.fns-status-bar-icon-toggle .fns-status-bar-icon-toggle-icon,
-button.fns-status-bar-icon-toggle .fns-floating-section-toggle-icon,
-button.fns-floating-section-toggle .fns-status-bar-icon-toggle-icon,
-button.fns-floating-section-toggle .fns-floating-section-toggle-icon {
+button.fns-status-bar-icon-toggle .fns-status-bar-icon-toggle-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -615,33 +698,28 @@ button.fns-floating-section-toggle .fns-floating-section-toggle-icon {
   height: 18px;
   flex-shrink: 0;
 }
-button.fns-status-bar-icon-toggle svg,
-button.fns-floating-section-toggle svg {
+button.fns-status-bar-icon-toggle svg {
   width: 18px;
   height: 18px;
   display: block;
   flex-shrink: 0;
   stroke-width: 1.75;
 }
-button.fns-status-bar-icon-toggle:hover,
-button.fns-floating-section-toggle:hover {
+button.fns-status-bar-icon-toggle:hover {
   opacity: 1;
   color: var(--text-normal);
   background: var(--background-modifier-hover);
 }
-button.fns-status-bar-icon-toggle.is-active,
-button.fns-floating-section-toggle.is-active {
+button.fns-status-bar-icon-toggle.is-active {
   opacity: 1;
   color: var(--interactive-accent);
   background: var(--background-modifier-hover);
   border-color: var(--background-modifier-border);
 }
-button.fns-status-bar-icon-toggle.is-active svg,
-button.fns-floating-section-toggle.is-active svg {
+button.fns-status-bar-icon-toggle.is-active svg {
   stroke-width: 2;
 }
-button.fns-status-bar-icon-toggle:focus-visible,
-button.fns-floating-section-toggle:focus-visible {
+button.fns-status-bar-icon-toggle:focus-visible {
   outline: 2px solid var(--interactive-accent);
   outline-offset: 2px;
 }
@@ -653,6 +731,13 @@ button.fns-floating-section-toggle:focus-visible {
 .modal.fns-floating-preview-modal .modal-content {
   padding-top: 4px;
   overflow: auto;
+}
+.modal.fns-floating-preview-modal .fns-floating-preview-desc {
+  margin: 0 0 10px;
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 .modal.fns-floating-preview-modal .fns-floating-popup-preview {
   position: static;
@@ -681,27 +766,44 @@ button.fns-floating-section-toggle:focus-visible {
 }
 
 .is-mobile .fns-floating-sections-grid {
-  grid-template-columns: repeat(2, 40px);
-  grid-auto-rows: 40px;
+  grid-template-columns: repeat(2, auto);
   justify-content: flex-start;
+  gap: 6px 10px;
 }
 
-.is-mobile button.fns-status-bar-icon-toggle,
 .is-mobile button.fns-floating-section-toggle {
+  height: 34px !important;
+  min-height: 34px !important;
+  padding: 0 10px !important;
+  font-size: 12.5px !important;
+}
+
+.is-mobile button.fns-floating-section-preview {
+  width: 34px !important;
+  height: 34px !important;
+  min-width: 34px !important;
+  min-height: 34px !important;
+}
+.is-mobile button.fns-floating-section-preview .fns-floating-section-preview-icon {
+  width: 18px;
+  height: 18px;
+}
+.is-mobile button.fns-floating-section-preview svg {
+  width: 18px;
+  height: 18px;
+}
+
+.is-mobile button.fns-status-bar-icon-toggle {
   width: 40px !important;
   height: 40px !important;
   min-width: 40px !important;
   min-height: 40px !important;
 }
-.is-mobile button.fns-status-bar-icon-toggle .fns-status-bar-icon-toggle-icon,
-.is-mobile button.fns-status-bar-icon-toggle .fns-floating-section-toggle-icon,
-.is-mobile button.fns-floating-section-toggle .fns-status-bar-icon-toggle-icon,
-.is-mobile button.fns-floating-section-toggle .fns-floating-section-toggle-icon {
+.is-mobile button.fns-status-bar-icon-toggle .fns-status-bar-icon-toggle-icon {
   width: 22px;
   height: 22px;
 }
-.is-mobile button.fns-status-bar-icon-toggle svg,
-.is-mobile button.fns-floating-section-toggle svg {
+.is-mobile button.fns-status-bar-icon-toggle svg {
   width: 22px;
   height: 22px;
 }
