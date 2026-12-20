@@ -1,10 +1,29 @@
-import { App, Component, MarkdownRenderer, Modal, Platform, setIcon, TFile } from "obsidian";
+import { App, Component, MarkdownRenderer, Modal, moment, Platform, setIcon, TFile } from "obsidian";
 import { EditorState, RangeSetBuilder, StateEffect, StateField } from "@codemirror/state";
 import { Decoration, type DecorationSet, drawSelection, EditorView, highlightActiveLine, highlightActiveLineGutter, lineNumbers } from "@codemirror/view";
 import type FastSync from "../main";
 import { $ } from "../i18n/lang";
 import { showSyncNotice } from "../lib/utils/helpers";
 import { resolveConflictWithContent } from "../lib/ui/conflict_resolution";
+
+const tr = (zh: string, en: string) => (moment.locale().startsWith("zh") ? zh : en);
+
+interface IconButtonOptions {
+  cls?: string;
+  text: string;
+  icon: string;
+  attr?: Record<string, string>;
+}
+
+/** 创建左侧带 Lucide 图标的按钮，返回按钮与可更新的标签节点 */
+/** Create a button with a leading Lucide icon and return the button plus updatable label node */
+function createIconButton(parent: HTMLElement, opts: IconButtonOptions): { btn: HTMLButtonElement; labelEl: HTMLSpanElement } {
+  const btn = parent.createEl("button", { cls: opts.cls, attr: opts.attr });
+  const iconEl = btn.createSpan({ cls: "fns-btn-icon", attr: { "aria-hidden": "true" } });
+  setIcon(iconEl, opts.icon);
+  const labelEl = btn.createSpan({ cls: "fns-btn-label", text: opts.text });
+  return { btn, labelEl };
+}
 
 type PreviewMode = "diff" | "rendered";
 
@@ -177,13 +196,10 @@ export class ConflictResolveModal extends Modal {
 
     this.containerEl.addClass("note-history-modal");
     this.modalEl.addClass("conflict-resolve-modal");
-    if (Platform.isMobile || document.body.classList.contains("is-mobile")) {
-      this.modalEl.addClass("is-mobile");
-    }
 
     const { contentEl, titleEl } = this;
     titleEl.empty();
-    titleEl.createSpan({ cls: "conflict-title-main", text: $("ui.conflict.modal_title") || "冲突解决" });
+    titleEl.createSpan({ cls: "conflict-title-main", text: $("ui.conflict.modal_title") || tr("冲突解决", "Resolve Conflicts") });
     titleEl.createSpan({
       cls: "title-path",
       text: this.file.path,
@@ -199,48 +215,46 @@ export class ConflictResolveModal extends Modal {
     this.localChangedLineSet = collectChangedLines(this.localDiffLines, this.hunks.map(h => h.localLine));
     this.remoteChangedLineSet = collectChangedLines(this.remoteDiffLines, this.hunks.map(h => h.remoteLine));
 
-    // Compact description bar (desktop only; hidden on mobile to maximize viewport)
-    container.createDiv({
-      cls: "conflict-resolve-desc",
-      text: $("ui.conflict.modal_desc") || "本地版本和远端版本为只读对照，请在最右侧的「冲突解决版本」中编辑出最终内容，然后点击下方「解决冲突」进行保存和提交。"
-    });
-
-    // Top toolbar: Problem-line Hunk Navigator + View Mode Switcher (Diff vs MarkdownRenderer / CodeMirror)
+    // Top unified toolbar: Hunk Navigator + View Mode Switcher (Diff vs Markdown / Code)
     const toolbar = container.createDiv({ cls: "conflict-resolve-toolbar" });
     const navGroup = toolbar.createDiv({ cls: "conflict-hunk-nav" });
 
     const prevBtn = navGroup.createEl("button", {
-      cls: "conflict-nav-btn",
-      attr: { type: "button", title: "上一处差异", "aria-label": "上一处差异" },
+      cls: "conflict-nav-btn clickable-icon",
+      attr: { type: "button", title: tr("上一处差异", "Previous diff"), "aria-label": tr("上一处差异", "Previous diff") },
     });
     setIcon(prevBtn, "chevron-up");
 
     this.hunkLabelEl = navGroup.createSpan({ cls: "conflict-hunk-label" });
 
     const nextBtn = navGroup.createEl("button", {
-      cls: "conflict-nav-btn",
-      attr: { type: "button", title: "下一处差异", "aria-label": "下一处差异" },
+      cls: "conflict-nav-btn clickable-icon",
+      attr: { type: "button", title: tr("下一处差异", "Next diff"), "aria-label": tr("下一处差异", "Next diff") },
     });
     setIcon(nextBtn, "chevron-down");
 
     prevBtn.addEventListener("click", () => this.stepHunk(-1));
     nextBtn.addEventListener("click", () => this.stepHunk(1));
-    if (this.hunks.length <= 1) {
-      prevBtn.disabled = this.hunks.length === 0;
-      nextBtn.disabled = this.hunks.length === 0;
+    if (this.hunks.length === 0) {
+      prevBtn.disabled = true;
+      nextBtn.disabled = true;
     }
 
     const modeGroup = toolbar.createDiv({ cls: "conflict-mode-switch" });
-    const diffModeBtn = modeGroup.createEl("button", {
+    const diffModeBtn = createIconButton(modeGroup, {
       cls: "conflict-mode-btn is-active",
-      text: "差异对比",
+      text: tr("差异对比", "Diff"),
+      icon: "git-compare",
       attr: { type: "button" },
-    });
-    const renderModeBtn = modeGroup.createEl("button", {
+    }).btn;
+    const renderModeBtn = createIconButton(modeGroup, {
       cls: "conflict-mode-btn",
-      text: this.isMarkdown ? "Markdown 预览" : "代码视图",
+      text: this.isMarkdown ? tr("Markdown 预览", "Markdown") : tr("代码视图", "Code"),
+      icon: this.isMarkdown ? "file-text" : "code",
       attr: { type: "button" },
-    });
+    }).btn;
+
+    let setActiveTab: (idx: number) => void = () => {};
 
     const setPreviewMode = (mode: PreviewMode) => {
       if (this.previewMode === mode) {
@@ -250,13 +264,20 @@ export class ConflictResolveModal extends Modal {
       this.previewMode = mode;
       diffModeBtn.toggleClass("is-active", mode === "diff");
       renderModeBtn.toggleClass("is-active", mode === "rendered");
+      // On narrow screens, if user is on the Merged tab and toggles Diff/Preview, switch to Local tab so preview is visible
+      if (window.innerWidth <= 960 && this.activeTabIdx === 2) {
+        setActiveTab(0);
+      }
       this.applyPreviewMode();
     };
     diffModeBtn.addEventListener("click", () => setPreviewMode("diff"));
     renderModeBtn.addEventListener("click", () => setPreviewMode("rendered"));
 
     // Mobile & narrow-desktop tab bar
-    const tabBar = container.createDiv({ cls: "conflict-resolve-tab-bar" });
+    const tabBar = container.createDiv({
+      cls: "conflict-resolve-tab-bar",
+      attr: { role: "tablist", "aria-label": tr("版本切换", "Version tabs") },
+    });
     const diffWrap = container.createDiv({ cls: "conflict-resolve-diff-wrap" });
 
     // Column 1: Local Version (Diff + Rendered Preview)
@@ -288,22 +309,32 @@ export class ConflictResolveModal extends Modal {
 
     // Tab switching (mobile / narrow screens)
     const colEls = Array.from(diffWrap.children) as HTMLElement[];
+    colEls.forEach((col) => col.setAttribute("role", "tabpanel"));
+    // 英文标签较长，窄屏标签栏使用短标签避免截断 / Short English labels prevent truncation in the narrow tab bar
+    const isEnglish = moment.locale().startsWith("en");
     const tabLabels = [
-      $("ui.conflict.local_title") || "本地版本",
-      $("ui.conflict.server_title") || "远端版本",
-      $("ui.conflict.final_title") || "解决冲突内容",
+      isEnglish ? "Local" : ($("ui.conflict.local_title") || tr("本地版本", "Local")),
+      isEnglish ? "Remote" : ($("ui.conflict.server_title") || tr("远端版本", "Remote")),
+      isEnglish ? "Merged" : ($("ui.conflict.final_title") || tr("解决冲突内容", "Merged")),
     ];
     const tabBtns: HTMLElement[] = [];
 
-    const setActiveTab = (idx: number) => {
+    setActiveTab = (idx: number) => {
       this.activeTabIdx = idx;
-      tabBtns.forEach((btn, i) => btn.toggleClass("is-active", i === idx));
+      tabBtns.forEach((btn, i) => {
+        btn.toggleClass("is-active", i === idx);
+        btn.setAttribute("aria-selected", String(i === idx));
+      });
       colEls.forEach((col, i) => col.toggleClass("tab-active", i === idx));
       window.requestAnimationFrame(() => this.jumpToActiveHunk());
     };
 
     tabLabels.forEach((label, idx) => {
-      const btn = tabBar.createEl("button", { text: label, cls: "conflict-tab-btn", attr: { type: "button" } });
+      const btn = tabBar.createEl("button", {
+        text: label,
+        cls: "conflict-tab-btn",
+        attr: { type: "button", role: "tab", "aria-selected": "false" },
+      });
       tabBtns.push(btn);
       btn.addEventListener("click", () => setActiveTab(idx));
     });
@@ -317,17 +348,19 @@ export class ConflictResolveModal extends Modal {
     // Bottom Actions Bar
     const actionEl = container.createDiv({ cls: "conflict-resolve-actions" });
 
-    const cancelBtn = actionEl.createEl("button", {
-      text: $("ui.button.cancel") || "稍后处理",
+    const cancelBtn = createIconButton(actionEl, {
+      text: $("ui.button.cancel") || tr("取消", "Cancel"),
+      icon: "x",
       attr: { type: "button" },
-    });
+    }).btn;
     cancelBtn.addEventListener("click", () => this.close());
 
-    const resolveBtn = actionEl.createEl("button", {
-      text: $("ui.conflict.menu_item") || "解决冲突",
+    const resolveBtn = createIconButton(actionEl, {
+      text: $("ui.conflict.menu_item") || tr("解决冲突", "Resolve Conflict"),
+      icon: "check",
       cls: "mod-cta",
       attr: { type: "button" },
-    });
+    }).btn;
 
     const handleResolve = async () => {
       if (this.resolved) return;
@@ -406,11 +439,11 @@ export class ConflictResolveModal extends Modal {
   private updateHunkLabel(): void {
     if (!this.hunkLabelEl) return;
     if (this.hunks.length === 0) {
-      this.hunkLabelEl.setText("无行级差异");
+      this.hunkLabelEl.setText(tr("无行级差异", "No diffs"));
       return;
     }
     const h = this.hunks[this.activeHunkIdx] ?? this.hunks[0];
-    this.hunkLabelEl.setText(`差异 ${this.activeHunkIdx + 1}/${this.hunks.length} · L${h.localLine}`);
+    this.hunkLabelEl.setText(`${tr("差异", "Diff")} ${this.activeHunkIdx + 1}/${this.hunks.length} · L${h.localLine}`);
   }
 
   private stepHunk(delta: number): void {
@@ -645,15 +678,25 @@ export class ConflictResolveModal extends Modal {
 
     const btnGroup = header.createDiv({ cls: "col-btn-group" });
     const rawSideText = side === "local" ? this.localContent : this.serverContent;
-    const copyBtn = btnGroup.createEl("button", { text: $("ui.history.copy") || "复制", attr: { type: "button" } });
+    const { btn: copyBtn, labelEl: copyLabel } = createIconButton(btnGroup, {
+      text: $("ui.history.copy") || tr("复制", "Copy"),
+      icon: "copy",
+      attr: { type: "button" },
+    });
     copyBtn.addEventListener("click", () => {
       void navigator.clipboard.writeText(rawSideText).then(() => {
-        copyBtn.setText($("ui.history.copied") || "已复制");
-        window.setTimeout(() => copyBtn.setText($("ui.history.copy") || "复制"), 2000);
+        copyLabel.setText($("ui.history.copied") || tr("已复制", "Copied"));
+        window.setTimeout(() => copyLabel.setText($("ui.history.copy") || tr("复制", "Copy")), 2000);
       }).catch((err) => console.error("Failed to copy diff content:", err));
     });
 
-    const actionBtn = btnGroup.createEl("button", { cls: "conflict-use-btn", text: actionText, attr: { type: "button" } });
+    const actionLabel = actionText.replace(/\s*(?:->|→)\s*$/, "");
+    const actionBtn = createIconButton(btnGroup, {
+      cls: "conflict-use-btn",
+      text: actionLabel,
+      icon: side === "local" ? "arrow-left" : "arrow-right",
+      attr: { type: "button" },
+    }).btn;
     actionBtn.addEventListener("click", () => actionCallback());
 
     // Diff content pane
@@ -711,14 +754,19 @@ export class ConflictResolveModal extends Modal {
     const col = parent.createDiv({ cls: "conflict-diff-col conflict-col-merged" });
 
     const header = col.createDiv({ cls: "conflict-col-header" });
-    header.createDiv({ cls: "col-title", text: $("ui.conflict.final_title") || "解决冲突内容" });
+    const titleEl = header.createDiv({ cls: "col-title" });
+    titleEl.createSpan({ text: $("ui.conflict.final_title") || tr("解决冲突内容", "Resolved Conflict Content") });
 
     const btnGroup = header.createDiv({ cls: "col-btn-group" });
-    const copyBtn = btnGroup.createEl("button", { text: $("ui.history.copy") || "复制", attr: { type: "button" } });
+    const { btn: copyBtn, labelEl: copyLabel } = createIconButton(btnGroup, {
+      text: $("ui.history.copy") || tr("复制", "Copy"),
+      icon: "copy",
+      attr: { type: "button" },
+    });
     copyBtn.addEventListener("click", () => {
       void navigator.clipboard.writeText(this.getMergedContent()).then(() => {
-        copyBtn.setText($("ui.history.copied") || "已复制");
-        window.setTimeout(() => copyBtn.setText($("ui.history.copy") || "复制"), 2000);
+        copyLabel.setText($("ui.history.copied") || tr("已复制", "Copied"));
+        window.setTimeout(() => copyLabel.setText($("ui.history.copy") || tr("复制", "Copy")), 2000);
       }).catch((err) => console.error("Failed to copy editor content:", err));
     });
 

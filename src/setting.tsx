@@ -635,33 +635,33 @@ export class SettingTab extends PluginSettingTab {
 
   private renderHeader(containerEl: HTMLElement) {
     this.closeTabMenu()
-    const isMobile = Platform.isMobile
-    const headerEl = containerEl.createDiv({ cls: isMobile ? "fns-setting-tab-header fns-setting-tab-header--mobile" : "fns-setting-tab-header" })
-    if (!isMobile) {
-      headerEl.setAttribute("role", "tablist")
-      headerEl.setAttribute("aria-label", $("ui.menu.settings"))
-    }
+    const headerEl = containerEl.createDiv({ cls: "fns-setting-tab-header" })
 
-    if (isMobile) {
-      // 移动端使用下拉菜单 / Use a dropdown menu on mobile
-      const picker = headerEl.createEl("button", {
-        cls: "fns-setting-tab-picker",
-        attr: { type: "button", "aria-haspopup": "menu", "aria-expanded": "false" },
-      })
-      picker.createSpan({ cls: "fns-setting-tab-icon", attr: { "aria-hidden": "true" } })
-      picker.createSpan({ cls: "fns-setting-tab-picker-label" })
-      const chevron = picker.createSpan({ cls: "fns-setting-tab-picker-chevron", attr: { "aria-hidden": "true" } })
-      setIcon(chevron, "chevron-down")
-      this.updateMobilePicker(picker)
-      picker.onclick = () => this.openTabMenu(picker)
-      return
-    }
+    // 1. 窄屏下拉菜单（由 Obsidian 窗口宽度 <= 720px 决定显示，平板宽屏自动走顶栏）
+    // Narrow-viewport dropdown picker (shown when Obsidian window width <= 720px; wide tablets use top bar)
+    const picker = headerEl.createEl("button", {
+      cls: "fns-setting-tab-picker",
+      attr: { type: "button", "aria-haspopup": "menu", "aria-expanded": "false" },
+    })
+    picker.createSpan({ cls: "fns-setting-tab-icon", attr: { "aria-hidden": "true" } })
+    picker.createSpan({ cls: "fns-setting-tab-picker-label" })
+    const chevron = picker.createSpan({ cls: "fns-setting-tab-picker-chevron", attr: { "aria-hidden": "true" } })
+    setIcon(chevron, "chevron-down")
+    this.updateMobilePicker(picker)
+    picker.onclick = () => this.openTabMenu(picker)
+
+    // 2. 宽屏顶栏（由 Obsidian 窗口宽度 > 720px 决定显示）
+    // Wide-viewport top tab bar (shown when Obsidian window width > 720px)
+    const tabListEl = headerEl.createDiv({
+      cls: "fns-setting-tab-list",
+      attr: { role: "tablist", "aria-label": $("ui.menu.settings") },
+    })
 
     const tabs = this.getTabs()
     let activeTabEl: HTMLElement | null = null
 
     tabs.forEach((tab) => {
-      const tabEl = headerEl.createEl("button", {
+      const tabEl = tabListEl.createEl("button", {
         cls: "fns-setting-tab-item",
         attr: { type: "button", role: "tab" },
       })
@@ -681,7 +681,7 @@ export class SettingTab extends PluginSettingTab {
 
     // 方向键 / Home / End 在标签间切换，符合 tablist 键盘惯例
     // Arrow keys / Home / End move between tabs following tablist keyboard conventions
-    headerEl.addEventListener("keydown", (event) => {
+    tabListEl.addEventListener("keydown", (event) => {
       if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return
       const ids = this.getTabs().map((tab) => tab.id)
       let index = Math.max(0, ids.indexOf(this.activeTab))
@@ -692,12 +692,12 @@ export class SettingTab extends PluginSettingTab {
       event.preventDefault()
       const next = ids[index]
       this.selectTab(next)
-      headerEl.querySelector<HTMLElement>(`.fns-setting-tab-item[data-tab-id="${next}"]`)?.focus()
+      tabListEl.querySelector<HTMLElement>(`.fns-setting-tab-item[data-tab-id="${next}"]`)?.focus()
     })
 
-    headerEl.scrollLeft = this.headerScrollLeft
-    headerEl.onscroll = () => {
-      this.headerScrollLeft = headerEl.scrollLeft
+    tabListEl.scrollLeft = this.headerScrollLeft
+    tabListEl.onscroll = () => {
+      this.headerScrollLeft = tabListEl.scrollLeft
     }
 
     if (activeTabEl) {
@@ -1001,7 +1001,7 @@ export class SettingTab extends PluginSettingTab {
       }
 
       const resetAllButton = debugDiv.createEl("button")
-      resetAllButton.addClass("mod-cta", "fns-white-text")
+      resetAllButton.addClass("mod-warning", "fns-danger-btn")
       resetAllButton.setText($("setting.debug.reset_all"))
       resetAllButton.onclick = () => {
         new ConfirmModal(
