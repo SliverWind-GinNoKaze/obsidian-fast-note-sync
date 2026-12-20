@@ -535,17 +535,25 @@ test("idle inventory only wakes transfer for a discovered difference and yields 
   let walks=0;
   b.plugin.app.vault.getAllLoadedFiles=()=>{walks++;return [b.file]};
   b.plugin.app.vault.read=async()=>"h";
-  b.events["editor-change"]();
-  await b.idle(1000);
-  assert.equal(walks,0);
+  // Clean restart respects the 30s startup quiet period and persisted 6h schedule.
   await b.idle(16000);
+  assert.equal(walks,0);
+  await b.idle(6*3600000 - 16000);
   assert.equal(walks,1);
   assert.deepEqual(b.calls,[]);
   b.s.begin("q",true,true,false); b.s.finish("q",true);
   await b.idle();
   assert.equal(walks,1);
   b.plugin.fileHashManager.getValidHash=()=>null;
-  await b.idle(6*3600000);
+  // Advance past the 6h interval while editing so the audit is overdue yet must yield.
+  await b.idle(6*3600000 - 315000);
+  assert.equal(walks,1);
+  b.events["editor-change"]();
+  await b.idle(5000);
+  assert.equal(walks,1);
+  assert.deepEqual(b.calls,[]);
+  await b.idle(16000);
+  assert.equal(walks,2);
   assert.deepEqual(b.calls,[false]);
   assert.equal(b.s.begin("fix",true,true,false)[0],b.file);
 });

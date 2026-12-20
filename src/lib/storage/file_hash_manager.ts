@@ -45,12 +45,29 @@ export class FileHashManager {
   // A torn partition has lost its membership. A single ACK (or an empty
   // set) cannot certify the rest. Keep that distinction across restarts.
   private lostMembership = new Set<number>();
+  private static readonly REPAIR_CACHE_TTL_MS = 5 * 60_000;
   private repairFailures = new Map<number, number>();
   private repairPulls = new Set<string>();
   private storageFailures = new Set<string>();
+  private repairCache?: {
+    scope: string;
+    buckets: Set<number>;
+    at: number;
+    remote: Map<string, { contentHash?: string; size?: number }>;
+  };
+  private lastRepairPaused = false;
 
   private pendingMirrors = new Map<number, string>();
   private storageChecks = 0;
+
+  clearRepairCache() {
+    this.repairCache = undefined;
+    this.lastRepairPaused = false;
+  }
+
+  wasRepairPaused() {
+    return this.lastRepairPaused;
+  }
 
   private storageResult(key: string, ok: boolean) {
     if (ok) {
@@ -73,6 +90,7 @@ export class FileHashManager {
   // Only read server inventory. Never infer a deletion or select a winner
   // from a damaged local baseline. Matching paths are independently reusable.
   async repairPartitions(current: () => boolean, pause: () => Promise<boolean>): Promise<boolean> {
+    this.lastRepairPaused = false;
     const p = this.plugin;
     if (this.storageFailures.size && current()) {
       for (const [id, data] of this.pendingMirrors) {
@@ -97,6 +115,14 @@ export class FileHashManager {
     }
     if (!this.quarantined.size || !this.buckets || !current()) return false;
     const ids = new Set(this.quarantined);
+    const sortedIds = [...ids].sort((a, b) => a - b);
+    const s = p.settings;
+    const cacheScope = JSON.stringify([
+      s.api ?? "", s.apiToken ?? "", s.vault ?? "",
+      s.cloudPreviewEnabled ?? false, s.noteSyncLimit ?? 20,
+      s.binarySyncLimitEnabled ?? false, s.attachmentSyncLimit ?? 0,
+      s.syncExcludeFolders ?? "", s.syncExcludeExtensions ?? "", s.syncExcludeWhitelist ?? "",
+    ]);
     const blocked = new Map<number, Set<string>>();
     const block = (id: number, path: string) => {
       if (!blocked.has(id)) blocked.set(id, new Set());
@@ -106,25 +132,49 @@ export class FileHashManager {
     const remote = new Map<string, {contentHash?: string; size?: number}>();
     let count = 0;
     try {
-      for (const kind of ["note", "file"] as const) {
-        if (!current()) return false;
-        const list = await p.api.mirrorInventory(kind);
-        if (!current()) return false;
-        if (!list) throw Error("远端清单不可用");
-        for (const item of list) {
-          if (++count % 100 === 0 && await pause()) return false;
-          if (!ids.has(this.bucket(item.path)) || isPathExcluded(item.path, p)) continue;
-          if (remote.has(item.path) || !item.contentHash || item.path.startsWith("/") ||
-              item.path.split("/").some(part => !part || part === "." || part === "..") ||
-              item.path.includes("\\") || (kind === "note") !== item.path.toLowerCase().endsWith(".md"))
-            throw Error("远端清单不完整");
-          if (kind === "file" && (p.settings.cloudPreviewEnabled || isLargeBinarySyncRisk(item.size ?? 0, p))) continue;
-          if (kind === "note" && (item.size ?? 0) > (p.settings.noteSyncLimit ?? 20) * 1048576) continue;
-          remote.set(item.path, item);
+      const cached = this.repairCache &&
+        this.repairCache.scope === cacheScope &&
+        Date.now() - this.repairCache.at < FileHashManager.REPAIR_CACHE_TTL_MS &&
+        sortedIds.every(id => this.repairCache!.buckets.has(id))
+        ? this.repairCache : undefined;
+      if (cached) {
+        for (const [path, item] of cached.remote) {
+          if (ids.has(this.bucket(path))) remote.set(path, item);
         }
+      } else {
+        this.repairCache = undefined;
+        for (const kind of ["note", "file"] as const) {
+          if (!current()) return false;
+          const list = await p.api.mirrorInventory(kind, sortedIds);
+          if (!current()) return false;
+          if (!list) throw Error("远端清单不可用");
+          for (const item of list) {
+            if (++count % 100 === 0 && await pause()) {
+              this.lastRepairPaused = true;
+              return false;
+            }
+            if (!ids.has(this.bucket(item.path)) || isPathExcluded(item.path, p)) continue;
+            if (remote.has(item.path) || !item.contentHash || item.path.startsWith("/") ||
+                item.path.split("/").some(part => !part || part === "." || part === "..") ||
+                item.path.includes("\\") || (kind === "note") !== item.path.toLowerCase().endsWith(".md"))
+              throw Error("远端清单不完整");
+            if (kind === "file" && (p.settings.cloudPreviewEnabled || isLargeBinarySyncRisk(item.size ?? 0, p))) continue;
+            if (kind === "note" && (item.size ?? 0) > (p.settings.noteSyncLimit ?? 20) * 1048576) continue;
+            remote.set(item.path, item);
+          }
+        }
+        this.repairCache = {
+          scope: cacheScope,
+          buckets: new Set(sortedIds),
+          at: Date.now(),
+          remote: new Map(remote),
+        };
       }
       for (const file of p.app.vault.getFiles()) {
-        if (++count % 100 === 0 && await pause()) return false;
+        if (++count % 100 === 0 && await pause()) {
+          this.lastRepairPaused = true;
+          return false;
+        }
         const path = file.path, id = this.bucket(path);
         if (!ids.has(id) || isPathExcluded(path, p)) continue;
         const item = remote.get(path);
@@ -141,11 +191,17 @@ export class FileHashManager {
             : await readFileSnapshot(p.app, path, {expectedHash:item.contentHash});
           if (!current()) return false;
           if (file.path !== path || file.stat.mtime !== mtime || file.stat.size !== size ||
-              p.app.vault.getFileByPath(path) !== file || this.syncHashMap.has(path)) return false;
+              p.app.vault.getFileByPath(path) !== file || this.syncHashMap.has(path)) {
+            this.lastRepairPaused = true;
+            return false;
+          }
           if (!snapshot || snapshot.hash !== item.contentHash || (!note && snapshot.size !== item.size)) block(id, path);
           else this.setFileHash(path, snapshot.hash, mtime, snapshot.size);
         } catch { block(id, path); }
-        if (await pause()) return false;
+        if (await pause()) {
+          this.lastRepairPaused = true;
+          return false;
+        }
       }
       if (!current()) return false;
       for (const path of remote.keys()) {
@@ -154,11 +210,13 @@ export class FileHashManager {
         block(this.bucket(path), path);
       }
     } catch {
+      this.repairCache = undefined;
       if (!current()) return false;
       for (const id of ids) block(id, "远端清单不可用");
       requests.clear();
     }
     if (!current()) return false;
+    this.repairCache = undefined;
     this.repairPulls = requests;
     const failed = new Set<string>();
     for (const id of ids) {
@@ -210,6 +268,7 @@ export class FileHashManager {
     this.lostMembership.clear();
     this.repairPulls.clear();
     this.repairFailures.clear();
+    this.clearRepairCache();
     this.pendingMirrors.clear();
     this.storageFailures.clear();
     this.storageChecks = 0;
@@ -973,6 +1032,7 @@ export class FileHashManager {
   clearAll(): void {
     this.hashMap.clear();
     this.syncHashMap.clear();
+    this.clearRepairCache();
     this.replaceSnapshot();
   }
 

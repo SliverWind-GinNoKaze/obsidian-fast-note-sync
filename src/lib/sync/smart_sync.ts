@@ -4,6 +4,9 @@ import { dumpError, hashContent, hashContentAsync, hashFileWithSize, isFolderSyn
 
 const MAX_DIRTY = 4096;
 const AUDIT_MS = 5 * 60_000;
+const STARTUP_QUIET_MS = 30_000;
+const REPAIR_RESUME_MS = 20_000;
+const FRAME_DELAY_LIMIT_MS = 36;
 const STATE_SCHEMA = 2;
 type Head = { epoch: string; seq: number };
 type Kind = "note" | "file" | "folder" | "setting";
@@ -27,6 +30,7 @@ export class SmartSync {
   private version = 0;
   private trusted = false;
   private started = false;
+  private startedAt?: number;
   private round?: Round;
   private timer?: number;
   private lastEdit = Date.now();
@@ -43,10 +47,12 @@ export class SmartSync {
   private auditFound = false;
 
   hasConfigBaseline() {
-    return this.configBaseline && this.canResume();
+    return this.configBaseline && (this.canResume() ||
+      (this.configBaselinePolicy === this.policy() && this.canResumeSettings()));
   }
   private baseline?: string;
   private configBaseline = false;
+  private configBaselinePolicy?: string;
   private auditDue = false;
   private configsDue = false;
   private nextRepair = 0;
@@ -94,10 +100,14 @@ export class SmartSync {
       s.noteSyncLimit, this.plugin.app.vault.configDir]));
   }
 
-  private canResume() {
+  private canResumeSettings() {
     const p = this.plugin, s = p.settings;
-    return !!(this.baseline && this.scope === this.scopeKey() && s.smartSync && s.backgroundAudit && !s.manualSyncEnabled &&
-      this.baseline === this.policy() && p.localStorageManager?.getMetadata("isInitSync") === true);
+    return !!(this.scope === this.scopeKey() && s.smartSync && s.backgroundAudit && !s.manualSyncEnabled &&
+      p.localStorageManager?.getMetadata("isInitSync") === true);
+  }
+
+  private canResume() {
+    return !!(this.baseline && this.baseline === this.policy() && this.canResumeSettings());
   }
 
   protectLocal() {
@@ -156,18 +166,22 @@ export class SmartSync {
     this.contentOffset = this.contentCheckedAt = 0;
     this.auditFound = false;
     this.configOffset = this.checked = this.nextRepair = this.lastChecked = this.configFailures = 0;
+    this.lastAudit = Date.now();
     this.configsDue = this.auditDue = false;
     this.interrupted.clear();
     this.held.clear();
     this.replayAfterRepair = false;
     this.auditOffset = 0;
     this.auditPhase = "files";
+    this.plugin.configManager?.clearAuditSnapshot?.();
+    this.plugin.fileHashManager?.clearRepairCache?.();
     try {
       const saved = this.plugin.app.loadLocalStorage(key);
       const state = typeof saved === "string" ? JSON.parse(saved) : null;
       // Old/unversioned state may contain stale retries/dirty flags from older builds.
       // Discard it so the first round does a clean inventory instead of inheriting it.
       if (!state || state.schema !== STATE_SCHEMA) return;
+      const abnormal = !!(state.running || state.interrupted);
       if (Array.isArray(state.held)) for (const path of state.held) if (typeof path === "string") this.held.add(path);
       this.replayAfterRepair = state.replayAfterRepair === true;
       if (state.baseline === this.policy() && Array.isArray(state.paths) && state.paths.length <= MAX_DIRTY &&
@@ -175,8 +189,6 @@ export class SmartSync {
           state.configs.length <= MAX_DIRTY && state.configs.every((x: unknown) => typeof x === "string")) {
         this.baseline = state.baseline;
         this.configBaseline = state.configBaseline === true;
-        this.auditDue = this.canResume();
-        this.configsDue = this.auditDue && this.configBaseline;
       }
       if (this.baseline) {
         if (Number.isSafeInteger(state.contentOffset) && state.contentOffset > 0) this.contentOffset = state.contentOffset;
@@ -184,17 +196,29 @@ export class SmartSync {
       }
       if (Number.isSafeInteger(state.configOffset) && state.configOffset > 0) this.configOffset = state.configOffset;
       if (Number.isFinite(state.lastChecked)) this.lastChecked = state.lastChecked;
+      if (!abnormal) {
+        if (Number.isFinite(state.lastAudit)) this.lastAudit = Math.min(state.lastAudit, Date.now());
+        if (this.configBaseline) {
+          this.configVerifiedAt = Number.isFinite(state.configVerifiedAt)
+            ? Math.min(state.configVerifiedAt, Date.now())
+            : this.lastAudit;
+        }
+      }
       if (Array.isArray(state?.paths) && state.paths.length <= MAX_DIRTY) {
         for (const path of state.paths) if (typeof path === "string") this.paths.set(path, ++this.version);
       }
-      if (state?.running || state?.interrupted) {
+      if (abnormal) {
         for (const path of this.paths.keys()) this.interrupted.add(path);
         this.lastAudit = 0;
+        this.auditDue = true;
+        if (this.configBaseline) this.configsDue = true;
       }
       if (Number.isSafeInteger(state?.offset) && state.offset > 0) {
         this.auditOffset = state.offset;
         this.auditPhase = state.phase === "folders" ? "folders" : state.phase === "tracked" ? "tracked" : "files";
       }
+      if (this.auditOffset > 0 || this.auditPhase !== "files") this.auditDue = true;
+      if (this.configOffset > 0 && this.configBaseline) this.configsDue = true;
       if (Array.isArray(state?.configs) && state.configs.length <= MAX_DIRTY) {
         for (const path of state.configs) if (typeof path === "string") this.configPaths.set(path, ++this.version);
       }
@@ -239,6 +263,7 @@ export class SmartSync {
         schema: STATE_SCHEMA, baseline: this.baseline, configBaseline: this.configBaseline,
         contentOffset: this.contentOffset, contentCheckedAt: this.contentCheckedAt,
         configOffset: this.configOffset, lastChecked: this.lastChecked,
+        lastAudit: this.lastAudit, configVerifiedAt: this.configVerifiedAt,
         running: this.started, interrupted: this.interrupted.size > 0,
         offset: this.auditOffset, phase: this.auditPhase,
         paths: [...this.paths.keys()], configs: [...this.configPaths.keys()], head: this.applied,
@@ -362,9 +387,22 @@ export class SmartSync {
     this.contentCheckedAt = this.contentOffset = 0;
     this.baseline = undefined;
     this.configBaseline = false;
+    this.configBaselinePolicy = undefined;
     this.configsDue = this.auditDue = false;
     this.trusted = false;
     this.configVerifiedAt = undefined;
+    this.configOffset = 0;
+    this.plugin.configManager?.clearAuditSnapshot?.();
+    this.generation++;
+  }
+
+  private invalidateVault() {
+    this.contentPaths = undefined;
+    this.contentCheckedAt = this.contentOffset = 0;
+    this.configBaselinePolicy = this.configBaseline ? this.baseline : undefined;
+    this.baseline = undefined;
+    this.auditDue = false;
+    this.trusted = false;
     this.generation++;
   }
 
@@ -402,14 +440,15 @@ export class SmartSync {
     if (!round || round.context !== context || !round.completeScope) return null;
     round.configs = new Map(this.configPaths);
     const s = this.plugin.settings;
-    if (this.canResume()) for (const path of this.configRetries) {
+    const configResume = this.hasConfigBaseline();
+    if (this.canResume() || configResume) for (const path of this.configRetries) {
       if (path && !round.configs.has(path)) round.configs.set(path, -1);
     }
     const indexed = quick && s.smartSync && !s.manualSyncEnabled && this.started &&
-      ((this.configBaseline && this.canResume()) ||
+      (configResume ||
         (this.configVerifiedAt !== undefined && Date.now() - this.configVerifiedAt < AUDIT_MS)) &&
       !this.plugin.pendingConfigModifies?.size && !this.plugin.pendingConfigDeleteAcks?.size &&
-      (!this.configRetries.size || (this.canResume() && !this.configRetries.has(""))) && !round.rewind?.setting;
+      (!this.configRetries.size || ((this.canResume() || configResume) && !this.configRetries.has(""))) && !round.rewind?.setting;
     round.configInventory = !indexed;
     return indexed ? [...round.configs.keys()] : null;
   }
@@ -442,12 +481,14 @@ export class SmartSync {
       p.registerDomEvent?.(document, "keydown", input);
     }
     p.registerInterval(window.setInterval(() => { void this.idle(); }, 30_000));
+    this.startedAt = Date.now();
     this.started = true;
     this.save();
   }
 
   stop() {
     this.started = false;
+    this.startedAt = undefined;
     this.disconnect();
     this.save();
   }
@@ -455,10 +496,8 @@ export class SmartSync {
   disconnect() {
     this.generation++;
     this.trusted = false;
-    this.configVerifiedAt = undefined;
-    if (this.canResume()) {
-      this.auditDue = true;
-      this.configsDue = this.configBaseline;
+    if (!this.hasConfigBaseline()) {
+      this.configVerifiedAt = undefined;
     }
     this.round = undefined;
     this.checkRemote = undefined;
@@ -658,9 +697,14 @@ export class SmartSync {
     if (!s.syncEnabled || !this.canResume() ||
         (this.contentCheckedAt && Date.now() - this.contentCheckedAt < 6 * 3600000)) return;
     const paths = this.contentPaths ??= p.fileHashManager.getAllPaths();
+    const startOffset = this.contentOffset;
+    const startCheckedAt = this.contentCheckedAt;
+    const saveProgress = () => {
+      if (this.contentOffset !== startOffset && this.canResume() && this.started) this.save();
+    };
     let bytes = 0;
     for (let i = 0; i < 8 && this.contentOffset < paths.length && bytes < 2097152; i++) {
-      if (!current()) return;
+      if (!current()) { saveProgress(); return; }
       const path = paths[this.contentOffset];
       const file = p.app.vault.getFileByPath(path);
       const base = p.fileHashManager.getPathHash(path);
@@ -678,11 +722,11 @@ export class SmartSync {
         hash = note ? await hashContentAsync(await p.app.vault.read(file)) :
           (await hashFileWithSize(p.app, path, base)).hash;
       } catch {
-        if (!current()) return;
+        if (!current()) { saveProgress(); return; }
         // Let the ordinary per-file retry path diagnose persistent read errors.
         hash = "";
       }
-      if (!current()) return;
+      if (!current()) { saveProgress(); return; }
       this.contentOffset++;
       if (file === p.app.vault.getFileByPath(path) && file.stat.mtime === mtime && file.stat.size === size &&
           base === p.fileHashManager.getPathHash(path) && hash !== base) {
@@ -693,12 +737,14 @@ export class SmartSync {
       }
       if (await pause()) return;
     }
+    let completed = false;
     if (this.contentOffset >= paths.length) {
       this.contentOffset = 0;
       this.contentPaths = undefined;
       this.contentCheckedAt = Date.now();
+      completed = true;
     }
-    if (this.contentOffset % 64 === 0) this.save();
+    if (this.contentOffset !== startOffset || this.contentCheckedAt !== startCheckedAt || completed) this.save();
   }
 
   private async idle() {
@@ -729,12 +775,16 @@ export class SmartSync {
         this.scope === this.scopeKey();
       let slice = Date.now(), count = 0;
       const pause = async () => {
+        if (this.editing()) {
+          if (this.started && generation === this.generation) this.save();
+          return true;
+        }
         const start = Date.now();
         await new Promise<void>(resolve => window.setTimeout(resolve, 16));
         slice = Date.now();
         // A long scheduling delay indicates a busy renderer. Let the next
         // idle tick resume, even when no explicit input event was delivered.
-        if (slice - start < 80 && owner()) return false;
+        if (slice - start < FRAME_DELAY_LIMIT_MS && !this.editing() && owner()) return false;
         if (this.started && generation === this.generation) this.save();
         return true;
       };
@@ -742,7 +792,12 @@ export class SmartSync {
       // verification is disabled. It never runs in manual mode.
       if (s.syncEnabled && p.fileHashManager.repairCount?.() && Date.now() >= this.nextRepair) {
         const pull = await p.fileHashManager.repairPartitions(owner, pause);
-        if (!owner()) return;
+        const paused = !!p.fileHashManager.wasRepairPaused?.();
+        if (paused || !owner()) {
+          this.nextRepair = Date.now() + REPAIR_RESUME_MS;
+          this.resumeRepaired();
+          return;
+        }
         this.nextRepair = Date.now() + p.fileHashManager.repairDelay();
         this.resumeRepaired();
         if (pull) { this.reconcile(false); return; }
@@ -753,12 +808,13 @@ export class SmartSync {
         this.reconcile(false);
         return;
       }
-      if (!s.smartSync || !s.backgroundAudit || !owner()) return;
+      if (!s.smartSync || !s.backgroundAudit || this.editing() || !owner()) return;
+      if (this.startedAt !== undefined && Date.now() - this.startedAt < STARTUP_QUIET_MS) return;
       if (this.auditFound) {
         this.auditFound = false;
         if (this.paths.size || this.configPaths.size) { this.reconcile(false); return; }
       }
-      const current = () => owner() && s.backgroundAudit && s.smartSync;
+      const current = () => owner() && !this.editing() && s.backgroundAudit && s.smartSync;
       const due = () => count > 0 && (count % 100 === 0 || Date.now() - slice >= 3);
       const interval = this.canResume() ? 6 * 60 * 60_000 : AUDIT_MS;
       if (s.syncEnabled && (this.auditDue || Date.now() - this.lastAudit >= interval)) {
@@ -817,7 +873,9 @@ export class SmartSync {
         if (structural) {
           // An incomplete walk is never authority to delete. Only the
           // verified inventory path can decide whether this is an absence.
-          this.invalidate();
+          // Preserve config baseline when only the vault has a structural change.
+          this.invalidateVault();
+          this.save();
           if (this.available()) this.reconcile(false);
           return;
         }
@@ -839,12 +897,16 @@ export class SmartSync {
         this.configFailures = 0;
         if (result.missing) {
           this.configBaseline = false;
+          this.configBaselinePolicy = undefined;
           this.configVerifiedAt = undefined;
+          this.configOffset = 0;
+          p.configManager?.clearAuditSnapshot?.();
         }
         if (result.complete && !result.missing) {
           this.configsDue = false;
           this.configOffset = 0;
           this.configVerifiedAt = Date.now();
+          p.configManager?.clearAuditSnapshot?.();
         }
         this.save();
         if (result.missing || result.changed.length) { this.reconcile(false); return; }
@@ -854,6 +916,9 @@ export class SmartSync {
       if (this.configsDue && this.available() && ++this.configFailures === 3) {
         this.configVerifiedAt = undefined;
         this.configBaseline = false;
+        this.configBaselinePolicy = undefined;
+        this.configOffset = 0;
+        this.plugin.configManager?.clearAuditSnapshot?.();
         this.reconcile(false);
       }
       dumpError("Smart sync: idle audit failed", e);
