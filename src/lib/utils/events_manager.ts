@@ -347,8 +347,12 @@ export class EventManager {
   private watchDelete = (file: TAbstractFile, ctx?: unknown) => {
     if (this.plugin.settings.manualSyncEnabled || this.plugin.settings.readonlySyncEnabled) return
 
-    // 检查 WebSocket 认证状态：未认证时排队重试，避免断连/重连瞬间静默丢事件
+    // 检查 WebSocket 认证状态：未认证时若未开启离线删除同步，不得把离线删除排队成重连后的在线删除（应由重连同步从远端恢复）
     if (!this.plugin.websocket || !this.plugin.websocket.isAuth) {
+      if (!this.plugin.settings.offlineDeleteSyncEnabled) {
+        dump(`EventManager: WebSocket offline & offlineDeleteSyncEnabled=false, skipping delete retry for ${file.path}`)
+        return
+      }
       dump(`EventManager: WebSocket not authenticated, queuing delete retry for ${file.path}`)
       this.scheduleAuthRetry(file.path, () => this.watchDelete(file, ctx))
       return

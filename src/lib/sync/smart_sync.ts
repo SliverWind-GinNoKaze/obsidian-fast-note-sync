@@ -592,6 +592,14 @@ export class SmartSync {
     if (this.timer === undefined) this.timer = window.setTimeout(() => this.save(), 300);
   }
 
+  requestMerge(path: string) {
+    if (!path || this.plugin.syncState.direction || this.plugin.websocket?.oneWayPending) return;
+    this.ensureScope();
+    this.paths.set(path, ++this.version);
+    this.save();
+    if (!this.round && this.available()) this.reconcile(false);
+  }
+
   configCandidates(context: string, quick: boolean) {
     const round = this.round;
     if (!round || round.context !== context || !round.completeScope) return null;

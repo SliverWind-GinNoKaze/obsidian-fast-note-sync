@@ -9,6 +9,7 @@ import { $ } from "../../i18n/lang";
 // Classify before async reads so disk latency cannot disguise an import burst.
 // A short gap restores interactive admission even if earlier sends still await ACKs.
 const bursts = new WeakMap<FastSync, {last: number; count: number}>();
+const autoMergeRequested = new WeakMap<FastSync, Map<string, number>>();
 function notePriority(plugin: FastSync, path: string) {
   if (plugin.app.workspace?.getActiveFile?.()?.path === path) return 30;
   const now = Date.now();
@@ -358,7 +359,25 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
                 () => plugin.localStorageManager.setConflictedPaths(plugin.syncState.conflictedPaths),
                 () => plugin.statusBarManager.updateConflictBadge()
               );
+              autoMergeRequested.get(plugin)?.delete(normalizedPath);
               return;
+            }
+
+            const strategy = plugin.settings.offlineSyncStrategy;
+            const autoMergeStrategy = strategy === "ignoreTimeMerge" || strategy === "newTimeMerge";
+            if (autoMergeStrategy && !plugin.syncState.conflictedPaths.has(normalizedPath) && !plugin.settings.readonlySyncEnabled && plugin.websocket?.isAuth && plugin.smartSync?.requestMerge) {
+              let reqMap = autoMergeRequested.get(plugin);
+              if (!reqMap) {
+                reqMap = new Map<string, number>();
+                autoMergeRequested.set(plugin, reqMap);
+              }
+              const lastReq = reqMap.get(normalizedPath) || 0;
+              if (Date.now() - lastReq > 10_000) {
+                reqMap.set(normalizedPath, Date.now());
+                dump(`[FastSync] Local edit diverged under ${strategy}; deferring overwrite to server 3-way merge: ${normalizedPath}`);
+                plugin.smartSync.requestMerge(normalizedPath);
+                return;
+              }
             }
 
             dump(`[FastSync] Skip overwrite, local unsynced edit detected: ${normalizedPath}`);
