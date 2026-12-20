@@ -41,6 +41,7 @@ import {
 } from "./lib/settings/sync_rules_file";
 import { SsoImportModal } from "./views/sso-import-modal";
 import { StatusBarManager } from "./lib/ui/status_bar_manager";
+import { normalizeStatusBarIcons } from "./lib/ui/status_bar_icons";
 import { SyncProgressTracker } from "./lib/sync/sync_progress_tracker";
 import { HealthManager } from "./lib/sync/health_manager";
 
@@ -849,6 +850,7 @@ export default class FastSync extends Plugin {
     this.settings = Object.assign({}, DEFAULT_SETTINGS, data, {
       sharedPaths: Array.isArray(data?.sharedPaths) ? [...data.sharedPaths] : [...DEFAULT_SETTINGS.sharedPaths],
       largeFileNoticeShown: Array.isArray(data?.largeFileNoticeShown) ? [...data.largeFileNoticeShown] : [...DEFAULT_SETTINGS.largeFileNoticeShown],
+      statusBarIcons: normalizeStatusBarIcons(data?.statusBarIcons),
     })
 
     let hasMigration = false
@@ -1057,6 +1059,7 @@ export default class FastSync extends Plugin {
       }
       setLogEnabled(this.settings.logEnabled || "off")
       this.applyMobileToastTop()
+      this.menuManager?.refreshStatusBarIcons()
     } finally {
       this.applyingExternalSettings = false
     }

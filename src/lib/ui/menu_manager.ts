@@ -13,6 +13,7 @@ import { ConflictResolveModal } from '../../views/conflict-resolve-modal';
 import { $ } from "../../i18n/lang";
 import FastSync from "../../main";
 import { StatusBarManager } from './status_bar_manager';
+import { isStatusBarIconEnabled } from './status_bar_icons';
 import { loadConflictData } from './conflict_resolution';
 
 
@@ -32,7 +33,9 @@ export class MenuManager {
   public shareStatusBarItem: HTMLElement;
   public logStatusBarItem: HTMLElement;
   public recycleBinStatusBarItem: HTMLElement;
+  public conflictStatusBarItem: HTMLElement;
   public concurrencyStatusBarItem: HTMLElement;
+  private conflictStatusBarBadge: HTMLElement | null = null;
   private mobileStatusDot: HTMLElement | null = null;
   private mobileHeaderIconStatus: boolean = false;
   private ribbonMutationTimer: number | null = null;
@@ -168,6 +171,22 @@ export class MenuManager {
       void this.plugin.activateRecycleBinView();
     });
 
+    // 初始化 冲突解决 状态栏入口 / Initialize conflict resolution status bar entry
+    this.conflictStatusBarItem = this.plugin.addStatusBarItem();
+    this.conflictStatusBarItem.addClass("mod-clickable", "fns-status-bar-conflict-item");
+    setIcon(this.conflictStatusBarItem, "git-merge");
+    this.conflictStatusBarBadge = this.conflictStatusBarItem.createSpan({
+      cls: "fns-status-bar-failed-badge fns-status-bar-conflict-badge fns-hidden",
+    });
+    this.conflictStatusBarItem.addEventListener("click", () => {
+      void (async () => {
+        const { ConflictListModal } = await import("../../views/conflict-list-modal");
+        new ConflictListModal(this.plugin.app, this.plugin).open();
+      })();
+    });
+
+    this.refreshStatusBarIcons();
+    this.updateConflictStatusBar();
     this.refreshConcurrencyIndicator();
 
     this.plugin.addCommand({
@@ -405,6 +424,8 @@ export class MenuManager {
     this.shareStatusBarItem?.remove();
     this.logStatusBarItem?.remove();
     this.recycleBinStatusBarItem?.remove();
+    this.conflictStatusBarItem?.remove();
+    this.conflictStatusBarBadge = null;
 
     if (this.mobileStatusDot) {
       this.mobileStatusDot.remove();
@@ -463,6 +484,51 @@ export class MenuManager {
   }
 
 
+
+  /**
+   * 按设置刷新所有状态栏图标显隐
+   * Apply visibility of all status bar icons from settings
+   */
+  public refreshStatusBarIcons(): void {
+    const settings = this.plugin.settings;
+    const applyVisibility = (el: HTMLElement | null | undefined, id: Parameters<typeof isStatusBarIconEnabled>[1]) => {
+      if (!el) return;
+      el.toggleClass("fns-hidden", !isStatusBarIconEnabled(settings, id));
+    };
+
+    applyVisibility(this.historyStatusBarItem, "history");
+    applyVisibility(this.shareStatusBarItem, "share");
+    applyVisibility(this.logStatusBarItem, "log");
+    applyVisibility(this.recycleBinStatusBarItem, "recycleBin");
+    applyVisibility(this.conflictStatusBarItem, "conflict");
+    this.statusBarManager?.refreshVisibility();
+    this.updateConflictStatusBar();
+  }
+
+  /**
+   * 更新冲突解决状态栏入口的角标与提示
+   * Update the conflict resolution status bar entry badge and tooltip
+   */
+  public updateConflictStatusBar(): void {
+    if (!this.conflictStatusBarItem) return;
+    const count = this.plugin.syncState.conflictedPaths?.size || 0;
+    const enabled = isStatusBarIconEnabled(this.plugin.settings, "conflict");
+    const badge = this.conflictStatusBarBadge;
+
+    this.conflictStatusBarItem.toggleClass("fns-hidden", !enabled);
+    this.conflictStatusBarItem.toggleClass("has-conflicts", count > 0);
+    if (badge) {
+      badge.toggleClass("fns-hidden", count <= 0);
+      badge.setText(count > 0 ? (count > 99 ? "99+" : String(count)) : "");
+      if (count > 0) badge.setAttribute("title", $("ui.conflict.tooltip", { count }));
+      else badge.removeAttribute("title");
+    }
+    const label = count > 0
+      ? `${$("ui.menu.conflicts")} (${count})`
+      : $("ui.conflict.menu_resolve");
+    this.conflictStatusBarItem.setAttribute("title", label);
+    this.conflictStatusBarItem.setAttribute("aria-label", label);
+  }
 
   /**
    * 刷新并发控制状态栏指示器的显示状态

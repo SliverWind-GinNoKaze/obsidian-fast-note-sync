@@ -17,6 +17,7 @@ import { $ } from "./i18n/lang";
 import FastSync from "./main";
 import { updateVaultName, resetRemoteSyncState } from "./lib/settings/vault_name";
 import { FLOATING_ACTIONS, isFloatingActionId } from "./lib/ui/floating_actions";
+import { STATUS_BAR_ICON_ITEMS, DEFAULT_STATUS_BAR_ICONS, type StatusBarIconVisibility, isStatusBarIconEnabled } from "./lib/ui/status_bar_icons";
 
 
 export interface PluginSettings {
@@ -93,6 +94,8 @@ export interface PluginSettings {
   maxConcurrentUploads: number
   /** 是否在状态栏显示并发控制图标 */
   showConcurrencyIndicator: boolean
+  /** 状态栏图标显示配置 / Status bar icon visibility config */
+  statusBarIcons: StatusBarIconVisibility
   /** 是否显示同步状态指示器（旋转图标）/ Whether to show sync status indicator (spinning icon) */
   dashboardOnStartup: boolean
   floatingStatus: boolean
@@ -184,6 +187,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   concurrencyControlEnabled: true,
   maxConcurrentUploads: 20,
   showConcurrencyIndicator: true,
+  statusBarIcons: { ...DEFAULT_STATUS_BAR_ICONS },
   dashboardOnStartup: false,
   floatingStatus: true,
   floatingCustomActionEnabled: false,
@@ -1411,6 +1415,38 @@ export class SettingTab extends PluginSettingTab {
           }),
         )
       this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.general.mobile_toast_top_desc"))
+    }
+
+    // 状态栏图标显示开关（参考 Notebook Navigator 工具栏按钮切换条）/ Status bar icon visibility toggles
+    const statusIconsSetting = new Setting(set)
+      .setName($("setting.display.status_bar_icons"))
+      .setDesc($("setting.display.status_bar_icons_desc"))
+    statusIconsSetting.controlEl.addClass("fns-status-bar-icons-control")
+    const statusIconsGrid = statusIconsSetting.controlEl.createDiv({
+      cls: "fns-status-bar-icons-grid",
+      attr: { role: "group", "aria-label": $("setting.display.status_bar_icons") },
+    })
+    for (const item of STATUS_BAR_ICON_ITEMS) {
+      const label = $(item.labelKey)
+      const initiallyEnabled = isStatusBarIconEnabled(this.plugin.settings, item.id)
+      const toggleBtn = statusIconsGrid.createEl("button", {
+        cls: "fns-status-bar-icon-toggle",
+        attr: { type: "button", "aria-pressed": String(initiallyEnabled), "aria-label": label, title: label },
+      })
+      toggleBtn.toggleClass("is-active", initiallyEnabled)
+      const iconEl = toggleBtn.createSpan({ cls: "fns-status-bar-icon-toggle-icon", attr: { "aria-hidden": "true" } })
+      setIcon(iconEl, item.icon)
+      toggleBtn.addEventListener("click", async () => {
+        if (!this.plugin.settings.statusBarIcons) {
+          this.plugin.settings.statusBarIcons = { ...DEFAULT_STATUS_BAR_ICONS }
+        }
+        const next = this.plugin.settings.statusBarIcons[item.id] === false
+        this.plugin.settings.statusBarIcons[item.id] = next
+        toggleBtn.toggleClass("is-active", next)
+        toggleBtn.setAttribute("aria-pressed", String(next))
+        this.plugin.menuManager?.refreshStatusBarIcons()
+        await this.plugin.saveSettings()
+      })
     }
 
     new Setting(set).setName($("setting.general.show_share_icon")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>

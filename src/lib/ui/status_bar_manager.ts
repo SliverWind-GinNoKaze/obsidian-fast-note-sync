@@ -3,6 +3,7 @@
 import { setIcon } from 'obsidian';
 import type FastSync from '../../main';
 import { $, getLocale } from '../../i18n/lang';
+import { isStatusBarIconEnabled } from './status_bar_icons';
 
 type ProgressPhase = 'hash' | 'upload' | 'download' | 'idle';
 type StatusState = 'hidden' | 'syncing' | 'completed' | 'failed' | 'cancelled' | 'timeout' | 'message';
@@ -20,8 +21,6 @@ export class StatusBarManager {
   private statusBarProgressBar: HTMLElement | null = null;
   private statusBarPct: HTMLElement | null = null;
   private statusBarCheck: HTMLElement | null = null;
-  // 失败项红点 / Failed-item red dot badge (现在改用只显示未解决的冲突笔记数量)
-  private statusBarFailedBadge: HTMLElement | null = null;
 
   // Progress protection / 进度值保护，确保不回退
   private lastPct = 0;
@@ -75,31 +74,23 @@ export class StatusBarManager {
     // Create percentage or text node / 创建百分比或文本节点
     this.statusBarPct = this.statusBarItem.createDiv("fast-note-sync-progress-text fns-progress-pct");
 
-    // Create failed-item red dot badge, hidden until there are unresolved conflicts.
-    // 创建失败项/冲突项红点，冲突数为 0 时隐藏。
-    this.statusBarFailedBadge = this.statusBarItem.createSpan("fns-status-bar-failed-badge fns-hidden");
-
-    // Clicking / activating the status bar opens the conflict list when conflicts exist.
-    // 点击或键盘激活状态栏时，若存在冲突则直接弹出冲突文件列表窗口。
+    // 状态栏同步状态图标点击跳转到同步日志；冲突入口由独立状态栏按钮提供
+    // Clicking the sync status icon opens the sync log; conflicts have a dedicated status bar button
+    this.statusBarItem.addClass("mod-clickable");
+    this.statusBarItem.setAttribute("role", "button");
+    this.statusBarItem.setAttribute("tabindex", "0");
+    this.statusBarItem.setAttribute("title", $("ui.log.view_log"));
     const activate = () => {
-      const count = this.conflictCount();
-      if (count > 0) {
-        void (async () => {
-          const { ConflictListModal } = await import("../../views/conflict-list-modal");
-          new ConflictListModal(this.plugin.app, this.plugin).open();
-        })();
-      }
+      void this.plugin.activateLogView();
     };
     this.statusBarItem.addEventListener("click", activate);
     this.statusBarItem.addEventListener("keydown", (event) => {
-      if (this.conflictCount() <= 0) return;
       if (event.key !== "Enter" && event.key !== " ") return;
       event.preventDefault();
       activate();
     });
 
-    // Render badge count on init // 初始化时进行一次红点计数更新
-    this.updateConflictBadge();
+    this.refreshVisibility();
   }
 
   /**
@@ -115,7 +106,6 @@ export class StatusBarManager {
     this.statusBarProgressBar = null;
     this.statusBarPct = null;
     this.statusBarCheck = null;
-    this.statusBarFailedBadge = null;
     this.state = 'hidden';
     this.lastPct = 0;
     this.renderedPct = -1;
@@ -152,8 +142,19 @@ export class StatusBarManager {
 
   private showItem(): void {
     if (!this.statusBarItem) return;
+    if (!isStatusBarIconEnabled(this.plugin.settings, "syncStatus")) return;
     this.statusBarItem.removeClass("fns-hidden");
     this.statusBarItem.addClass("fns-status-bar-progress");
+  }
+
+  /** 按设置应用同步状态图标的显隐 / Apply sync status icon visibility from settings */
+  public refreshVisibility(): void {
+    if (!this.statusBarItem) return;
+    if (!isStatusBarIconEnabled(this.plugin.settings, "syncStatus") || this.state === 'hidden') {
+      this.statusBarItem.addClass("fns-hidden");
+      return;
+    }
+    this.showItem();
   }
 
   private setPhase(phase: ProgressPhase, visible: boolean): void {
@@ -225,19 +226,12 @@ export class StatusBarManager {
     return clamped;
   }
 
-  private conflictCount(): number {
-    return this.plugin.syncState.conflictedPaths?.size || 0;
-  }
-
   /**
-   * 统一计算状态栏的 aria-label，避免冲突更新时覆盖同步进度/终态文本
-   * Compute the status bar aria-label in one place so conflict updates never wipe progress/terminal text
+   * 统一计算状态栏的 aria-label，跟随同步进度/终态文本
+   * Compute the status bar aria-label from progress/terminal state
    */
   private refreshItemAria(): void {
     if (!this.statusBarItem) return;
-    const conflict = this.conflictCount() > 0
-      ? $("ui.conflict.tooltip", { count: this.conflictCount() })
-      : "";
     let base = "";
     if (this.state === "syncing") {
       const pct = this.renderedPct >= 0 ? this.renderedPct : this.lastPct;
@@ -246,10 +240,9 @@ export class StatusBarManager {
     } else if (this.state !== "hidden" && this.currentText) {
       base = this.currentText;
     }
-    const label = [base, conflict].filter(Boolean).join(" · ");
-    if (label) {
-      if (this.statusBarItem.getAttribute("aria-label") !== label) {
-        this.statusBarItem.setAttribute("aria-label", label);
+    if (base) {
+      if (this.statusBarItem.getAttribute("aria-label") !== base) {
+        this.statusBarItem.setAttribute("aria-label", base);
       }
     } else if (this.statusBarItem.hasAttribute("aria-label")) {
       this.statusBarItem.removeAttribute("aria-label");
@@ -337,44 +330,11 @@ export class StatusBarManager {
   }
 
   /**
-   * Update the conflict number badge based on unresolved conflictedPaths.
-   * 更新状态栏上的未解决冲突数量角标，排重且未解决前绝对不会消失。
+   * 兼容入口：冲突角标已迁移到独立状态栏冲突按钮
+   * Compatibility entry: conflict badge moved to the dedicated conflict status bar button
    */
   updateConflictBadge(): void {
-    if (!this.statusBarFailedBadge) return;
-    const count = this.conflictCount();
-    if (count > 0) {
-      this.statusBarFailedBadge.removeClass("fns-hidden");
-      this.statusBarFailedBadge.setText(count > 99 ? "99+" : String(count));
-
-      // Use native HTML title attribute on the badge span itself so it triggers a lightweight hover popup and never covers other icons
-      // 在角标 span 自身上使用标准 title 属性，提供轻量级的原生提示，彻底防范 Obsidian 黑色气泡过大覆盖其它邻近按钮
-      const tooltip = $("ui.conflict.tooltip", { count });
-      this.statusBarFailedBadge.setAttribute("title", tooltip);
-
-      if (this.statusBarItem) {
-        this.statusBarItem.removeClass("fns-hidden");
-        this.statusBarItem.addClass("mod-clickable");
-        this.statusBarItem.setAttribute("role", "button");
-        this.statusBarItem.setAttribute("tabindex", "0");
-        this.statusBarItem.setAttribute("title", tooltip);
-        this.refreshItemAria();
-      }
-    } else {
-      this.statusBarFailedBadge.addClass("fns-hidden");
-      this.statusBarFailedBadge.setText("");
-      this.statusBarFailedBadge.removeAttribute("title");
-      if (this.statusBarItem) {
-        this.statusBarItem.removeClass("mod-clickable");
-        this.statusBarItem.removeAttribute("role");
-        this.statusBarItem.removeAttribute("tabindex");
-        this.statusBarItem.removeAttribute("title");
-        if (!this.statusBarItem.hasClass("fns-status-bar-progress")) {
-          this.statusBarItem.addClass("fns-hidden");
-        }
-        this.refreshItemAria();
-      }
-    }
+    this.plugin.menuManager?.updateConflictStatusBar();
   }
 
   /**
@@ -458,17 +418,8 @@ export class StatusBarManager {
     this.setPctText("");
     this.statusBarItem.removeClass("is-syncing");
     this.statusBarItem.dataset.state = "hidden";
-
-    const conflictCount = this.conflictCount();
-    if (conflictCount > 0) {
-      // Keep status bar container visible for the conflict badge, but clear texts and progress metrics
-      // 若仍有冲突，仅清除前置文本（如“同步完成”）和进度指示，保证状态栏容器始终可见，使红点角标常驻
-      this.statusBarItem.removeClass("fns-status-bar-progress");
-      this.updateConflictBadge();
-    } else {
-      this.statusBarItem.addClass("fns-hidden");
-      this.statusBarItem.removeClass("fns-status-bar-progress");
-    }
+    this.statusBarItem.addClass("fns-hidden");
+    this.statusBarItem.removeClass("fns-status-bar-progress");
     this.refreshItemAria();
   }
 
