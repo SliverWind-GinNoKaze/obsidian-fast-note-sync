@@ -632,12 +632,14 @@ button.fns-floating-section-toggle .fns-floating-section-toggle-icon svg {
 button.fns-floating-section-toggle .fns-floating-section-toggle-label {
   line-height: 1;
 }
-button.fns-floating-section-toggle:hover {
+body .modal button.fns-floating-section-toggle:hover,
+body .workspace-leaf-content button.fns-floating-section-toggle:hover {
   opacity: 1;
   color: var(--text-normal);
   background: var(--background-modifier-hover);
 }
-button.fns-floating-section-toggle.is-active {
+body .modal button.fns-floating-section-toggle.is-active,
+body .workspace-leaf-content button.fns-floating-section-toggle.is-active {
   opacity: 1;
   color: var(--interactive-accent);
   background: color-mix(in srgb, var(--interactive-accent) 12%, transparent);
@@ -682,7 +684,8 @@ button.fns-floating-section-preview svg {
   display: block;
   flex-shrink: 0;
 }
-button.fns-floating-section-preview:hover {
+body .modal button.fns-floating-section-preview:hover,
+body .workspace-leaf-content button.fns-floating-section-preview:hover {
   opacity: 1;
   color: var(--text-normal);
   background: var(--background-modifier-hover);
@@ -726,12 +729,14 @@ button.fns-status-bar-icon-toggle svg {
   flex-shrink: 0;
   stroke-width: 1.75;
 }
-button.fns-status-bar-icon-toggle:hover {
+body .modal button.fns-status-bar-icon-toggle:hover,
+body .workspace-leaf-content button.fns-status-bar-icon-toggle:hover {
   opacity: 1;
   color: var(--text-normal);
   background: var(--background-modifier-hover);
 }
-button.fns-status-bar-icon-toggle.is-active {
+body .modal button.fns-status-bar-icon-toggle.is-active,
+body .workspace-leaf-content button.fns-status-bar-icon-toggle.is-active {
   opacity: 1;
   color: var(--interactive-accent);
   background: var(--background-modifier-hover);
@@ -1182,10 +1187,10 @@ button.conflict-nav-btn svg {
   color: var(--text-normal);
   stroke: currentColor;
 }
-button.conflict-nav-btn:hover:not(:disabled) {
+body .modal.conflict-resolve-modal button.conflict-nav-btn:hover:not(:disabled) {
   background: var(--background-modifier-hover);
 }
-button.conflict-nav-btn:disabled {
+body .modal.conflict-resolve-modal button.conflict-nav-btn:disabled {
   opacity: 0.4;
   cursor: not-allowed;
 }
@@ -7976,11 +7981,11 @@ body .modal.fns-setup button.fns-setup-step-nav {
 .modal.fns-setup button.fns-setup-step-nav .fns-setup-step-nav-label {
   line-height: 1;
 }
-.modal.fns-setup button.fns-setup-step-nav:hover:not(:disabled) {
+body .modal.fns-setup button.fns-setup-step-nav:hover:not(:disabled) {
   color: var(--text-normal);
   background: var(--background-modifier-hover);
 }
-.modal.fns-setup button.fns-setup-step-nav:disabled {
+body .modal.fns-setup button.fns-setup-step-nav:disabled {
   opacity: 0.35;
   cursor: not-allowed;
 }
