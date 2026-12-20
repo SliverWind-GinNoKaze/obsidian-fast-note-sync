@@ -256,6 +256,15 @@ function orderedConfigChange<T extends { path: string; context?: string }>(
     };
 }
 
+function isConfigBaselineConfirmed(plugin: FastSync, path: string, hash: string): boolean {
+    const manager = plugin.configHashManager;
+    if (!manager) return false;
+    if (typeof manager.hasConfirmedBaseline === "function") {
+        return manager.hasConfirmedBaseline(path, hash);
+    }
+    return !!manager.wasConfirmed?.(path, hash);
+}
+
 export const receiveConfigSyncModify = orderedConfigChange(async function (data: ReceiveMessage, plugin: FastSync, current: () => boolean) {
     if (plugin.settings.configSyncEnabled == false) return;
 
@@ -281,7 +290,7 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
                 const value = key === null ? null : plugin.localStorageManager.getItemValue(key);
                 if (value !== null && value !== data.content &&
                     (plugin.pendingConfigModifies.has(normalizedPath) ||
-                     !plugin.configHashManager.wasConfirmed?.(normalizedPath, hashContent(value)))) {
+                     !isConfigBaselineConfirmed(plugin, normalizedPath, hashContent(value)))) {
                     throw Error("此设备的设置有未同步的变化，已保留：" + normalizedPath);
                 }
             }
@@ -326,7 +335,7 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
                 localContentHash = localSnapshot?.hash ?? null;
                 hasDivergedSinceLastSync = localContentHash !== knownBaseHash ||
                     (!!plugin.smartSync?.protectLocal?.() && (!knownBaseHash ||
-                        !plugin.configHashManager.wasConfirmed?.(normalizedPath, knownBaseHash)));
+                        !isConfigBaselineConfirmed(plugin, normalizedPath, knownBaseHash)));
             }
         }
 
@@ -636,7 +645,7 @@ export const receiveConfigSyncDelete = orderedConfigChange(async function (data:
                 const base = plugin.configHashManager.getPathHash(normalizedPath);
                 const snapshot = await configRead(normalizedPath, () => readFileSnapshot(plugin.app, normalizedPath), 30000);
                 if (!current()) return;
-                if (!base || snapshot?.hash !== base || !plugin.configHashManager.wasConfirmed?.(normalizedPath, base) || plugin.pendingConfigModifies.has(normalizedPath)) {
+                if (!base || snapshot?.hash !== base || !isConfigBaselineConfirmed(plugin, normalizedPath, base) || plugin.pendingConfigModifies.has(normalizedPath)) {
                     throw Error("配置文件有未核实的变化，已保留：" + normalizedPath);
                 }
             }

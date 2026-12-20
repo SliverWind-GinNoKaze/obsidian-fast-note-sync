@@ -1098,6 +1098,84 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
       plugin.recordSyncCompleted("file", data.pageIndex, data.context ?? "");
       return;
     }
+
+    // Pre-download target verification under protectLocal():
+    // Check local divergence or convergence before issuing FileChunkDownload so we
+    // never waste network bandwidth or RAM downloading chunks we cannot safely install.
+    if (plugin.syncState?.direction !== "pull" && plugin.smartSync?.protectLocal?.()) {
+      const existingFile = plugin.app.vault.getFileByPath(normalizedPath);
+      if (existingFile instanceof TFile) {
+        const context = plugin.syncState?.activeSyncContext;
+        const socket = plugin.websocket?.ws;
+        const { mtime, size } = existingFile.stat;
+        const base = plugin.fileHashManager.getPathHash(normalizedPath);
+        let local: { hash: string; size: number };
+        try {
+          local = await hashFileWithSize(plugin.app, normalizedPath, base ?? data.contentHash ?? undefined);
+        } catch (e) {
+          dumpError(`[FastSync] Failed to verify local attachment before download: ${normalizedPath}`, e);
+          SyncLogManager.getInstance().addLog("receive", "FileDownloadConflict",
+            `下载前校验本地附件失败，已保留本地文件：${formatDownloadError(e)}`, "error", normalizedPath);
+          plugin.fileSyncTasks.failed++;
+          plugin.smartSync?.retryTransfer(normalizedPath);
+          plugin.concurrencyLimiter.releaseSlot(slotKey);
+          plugin.recordSyncCompleted("file", data.pageIndex, data.context ?? "");
+          return;
+        }
+
+        if (isPluginUnloading || plugin.unloaded || !plugin.websocket.isConnected() || plugin.websocket?.ws !== socket ||
+            context !== plugin.syncState?.activeSyncContext) {
+          plugin.concurrencyLimiter.releaseSlot(slotKey);
+          return;
+        }
+        if (request.deleted || !plugin.settings.syncEnabled || isPathExcluded(normalizedPath, plugin)) {
+          plugin.concurrencyLimiter.releaseSlot(slotKey);
+          plugin.recordSyncCompleted("file", data.pageIndex, data.context ?? "");
+          return;
+        }
+
+        const currentFile = plugin.app.vault.getFileByPath(normalizedPath);
+        const statStable = currentFile === existingFile &&
+          currentFile.stat.mtime === mtime && currentFile.stat.size === size;
+
+        const matchesIncoming = statStable &&
+          Boolean(data.contentHash) &&
+          local.hash === data.contentHash &&
+          (!(data.size > 0) || local.size === data.size);
+
+        if (matchesIncoming) {
+          const effectiveMtime = existingFile.stat.mtime || data.mtime || 0;
+          const effectiveSize = local.size || existingFile.stat.size || data.size || 0;
+          plugin.fileHashManager.setFileHash(normalizedPath, data.contentHash, effectiveMtime, effectiveSize);
+          plugin.lastSyncMtime?.set(normalizedPath, effectiveMtime);
+          plugin.syncState?.pendingFileSendSnapshots?.delete(normalizedPath);
+          plugin.pendingUploadHashes?.delete(normalizedPath);
+          plugin.localStorageManager?.savePending?.('pendingUploadHashes', plugin.pendingUploadHashes);
+          plugin.websocket?.confirmApplied?.(data.receipt);
+          dump(`[FastSync] Attachment already matches server hash, skipping download: ${normalizedPath}`);
+          plugin.concurrencyLimiter.releaseSlot(slotKey);
+          plugin.recordSyncCompleted('file', data.pageIndex, data.context ?? "");
+          return;
+        }
+
+        const localDiverged = !statStable ||
+          base === null ||
+          local.hash !== base ||
+          Boolean(plugin.pendingUploadHashes?.has(normalizedPath));
+
+        if (localDiverged) {
+          dump(`[FastSync] Skip attachment download, local unsynced edit detected: ${normalizedPath}`);
+          SyncLogManager.getInstance().addLog("receive", "FileDownloadConflict",
+            `本地附件有未核实的变化，跳过下载并保留本地文件：${normalizedPath}`, "cancelled", normalizedPath);
+          plugin.fileSyncTasks.failed++;
+          plugin.smartSync?.retryTransfer(normalizedPath);
+          plugin.concurrencyLimiter.releaseSlot(slotKey);
+          plugin.recordSyncCompleted('file', data.pageIndex, data.context ?? "");
+          return;
+        }
+      }
+    }
+
     dump(`Receive file sync update(download): `, normalizedPath);
     const localSnapshot = captureLocalFileSnapshot(plugin, normalizedPath);
     const tempKey = `temp_${normalizedPath}`;
