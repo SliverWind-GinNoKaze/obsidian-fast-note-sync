@@ -149,6 +149,15 @@ export class ConfigManager {
     return false;
   }
 
+  public noteRawWrite(path: string): void {
+    if (!path) return;
+    const normalized = normalizePath(path);
+    if (!this.plugin.settings.configSyncEnabled || !isPathInConfigSyncDirs(normalized, this.plugin)) return;
+    if (normalized.split("/").some(part => part === ".git" || part === ".DS_Store")) return;
+    if (this.plugin.ignoredConfigFiles?.has(normalized) || this.plugin.lastSyncPathDeleted?.has(normalized)) return;
+    this.lastRawEventAt = Date.now();
+  }
+
   public async handleRawEvent(path: string, eventEnter = false): Promise<void> {
     const normalized = normalizePath(path);
     if (!this.plugin.settings.configSyncEnabled || !isPathInConfigSyncDirs(normalized, this.plugin)) return;
