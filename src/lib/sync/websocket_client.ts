@@ -5,6 +5,7 @@ const safeMoment = moment as unknown as (inp?: unknown) => { format(format: stri
 
 // WebSocket 连接常量
 const RECONNECT_BASE_DELAY = 1000; // 重连基础延迟 (毫秒)
+const BUFFER_DRAIN_STALL_TIMEOUT_MS = 30000; // 发送缓冲区无进展超时 (毫秒)
 const NON_RECONNECT_REASONS = new Set([
   "AuthorizationFaild",
   "ClientClose",
@@ -58,6 +59,7 @@ export class WebSocketClient {
   // 是否已经在本轮重连失败序列中提示过用户（首次达到原上限第 16 次时提示一次，重连成功后重置）
   private hasNotifiedReconnectFailure = false;
   public count = 0;
+  public bufferDrainStallTimeoutMs = BUFFER_DRAIN_STALL_TIMEOUT_MS;
   private registerPromise: Promise<void> | null = null;
   private registerGeneration = 0;
   private incomingBinaryChain: Promise<void> = Promise.resolve();
@@ -404,10 +406,49 @@ export class WebSocketClient {
     void this.register();
   }
 
-  private async waitForBufferDrain(ws: WebSocket, maxBufferSize = 5 * 1024 * 1024): Promise<void> {
-    while (this.ws === ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount > maxBufferSize) {
-      await new Promise(resolve => window.setTimeout(resolve, 50));
+  private forceCloseStalledSocket(ws: WebSocket, reason: string): void {
+    if (this.ws !== ws) return;
+    dumpError(`WebSocket buffer drain stalled, force-closing socket (${reason})`, {
+      bufferedAmount: ws.bufferedAmount,
+      readyState: ws.readyState,
+    });
+    this.cleanupWebSocket(ws);
+    this.isAuth = false;
+    this.useProtobuf = false;
+    this.isOpen = false;
+    this.notifyStatusChange(false);
+    this.options.onClose?.(this, 1006, reason);
+    if (this.isRegister) {
+      this.checkReconnect();
     }
+  }
+
+  private async waitForBufferDrain(
+    ws: WebSocket,
+    maxBufferSize = 5 * 1024 * 1024,
+    stallTimeoutMs = this.bufferDrainStallTimeoutMs
+  ): Promise<boolean> {
+    let lastBuffered = ws.bufferedAmount;
+    let lastProgressAt = Date.now();
+    while (this.ws === ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount > maxBufferSize) {
+      const currentBuffered = ws.bufferedAmount;
+      if (currentBuffered < lastBuffered) {
+        lastBuffered = currentBuffered;
+        lastProgressAt = Date.now();
+      } else {
+        if (currentBuffered > lastBuffered) {
+          lastBuffered = currentBuffered;
+        }
+        if (Date.now() - lastProgressAt >= stallTimeoutMs) {
+          this.forceCloseStalledSocket(ws, "BufferDrainStall");
+          return false;
+        }
+      }
+      const remaining = stallTimeoutMs - (Date.now() - lastProgressAt);
+      const waitMs = Math.max(1, Math.min(50, remaining));
+      await new Promise(resolve => window.setTimeout(resolve, waitMs));
+    }
+    return this.ws === ws && ws.readyState === WebSocket.OPEN;
   }
 
   public async SendMessage(action: string, data: unknown, before?: () => boolean, after?: () => void): Promise<boolean> {
@@ -421,7 +462,11 @@ export class WebSocketClient {
       return false;
     }
 
-    await this.waitForBufferDrain(ws);
+    const drained = await this.waitForBufferDrain(ws);
+    if (!drained) {
+      dump(`Service disconnected or stalled during buffer drain, message dropped: ${action}`);
+      return false;
+    }
 
     if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) {
       dump(`Service disconnected during buffer drain, message dropped: ${action}`);
@@ -529,13 +574,35 @@ export class WebSocketClient {
     try {
       // Target about 60 ms of queued payload. bufferedAmount estimates local drain,
       // not remote receipt. Text and control messages bypass this binary lane.
+      let lastBuffered = ws.bufferedAmount;
+      let lastProgressAt = Date.now();
+      const stallTimeoutMs = this.bufferDrainStallTimeoutMs;
       while (this.ws === ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount > lane.budget) {
         if (before?.()) return 'cancelled';
         const bytes = ws.bufferedAmount;
+        if (bytes < lastBuffered) {
+          lastBuffered = bytes;
+          lastProgressAt = Date.now();
+        } else {
+          if (bytes > lastBuffered) {
+            lastBuffered = bytes;
+          }
+          if (Date.now() - lastProgressAt >= stallTimeoutMs) {
+            this.forceCloseStalledSocket(ws, "BinaryBufferDrainStall");
+            return 'closed';
+          }
+        }
         const start = performance.now();
-        await new Promise(resolve => window.setTimeout(resolve, 16));
+        const remaining = stallTimeoutMs - (Date.now() - lastProgressAt);
+        const waitMs = Math.max(1, Math.min(16, remaining));
+        await new Promise(resolve => window.setTimeout(resolve, waitMs));
         const elapsed = Math.max(1, performance.now() - start);
-        const drained = Math.max(0, bytes - ws.bufferedAmount);
+        const currentBuffered = ws.bufferedAmount;
+        const drained = Math.max(0, bytes - currentBuffered);
+        if (currentBuffered < lastBuffered) {
+          lastBuffered = currentBuffered;
+          lastProgressAt = Date.now();
+        }
         const target = Math.min(2 * 1024 * 1024, Math.max(64 * 1024, drained * 60 / elapsed));
         lane.budget = (lane.budget + target) / 2;
       }
