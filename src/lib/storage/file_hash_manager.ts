@@ -4,6 +4,33 @@ import type FastSync from "../../main";
 /** Persisted hash partition schema version; incompatible versions are discarded. */
 const HASH_SCHEMA_VERSION = 2;
 
+const LOCAL_STORAGE_QUOTA_NOTICE =
+  "本地存储配额（localStorage）已满，可能导致同步索引写入失败；请清理其他插件的缓存或重建同步索引。";
+
+/**
+ * 判断错误是否为浏览器/Electron localStorage 配额耗尽错误
+ * Check whether an error thrown by localStorage is a quota exhaustion error.
+ */
+export function isQuotaExceededError(error: unknown): boolean {
+  if (typeof error === "string") {
+    return /quota/i.test(error);
+  }
+  if (!error || typeof error !== "object") {
+    return false;
+  }
+  const err = error as { name?: unknown; code?: unknown; message?: unknown };
+  if (err.name === "QuotaExceededError" || err.name === "NS_ERROR_DOM_QUOTA_REACHED") {
+    return true;
+  }
+  if (err.code === 22 || err.code === 1014) {
+    return true;
+  }
+  if (typeof err.message === "string" && /quota/i.test(err.message)) {
+    return true;
+  }
+  return false;
+}
+
 
 /**
  * 哈希缓存结构
@@ -59,6 +86,7 @@ export class FileHashManager {
 
   private pendingMirrors = new Map<number, string>();
   private storageChecks = 0;
+  private lastStorageErrorWasQuota = false;
   private manualRepairBypass = new Set<string>();
 
   clearRepairCache() {
@@ -70,13 +98,19 @@ export class FileHashManager {
     return this.lastRepairPaused;
   }
 
-  private storageResult(key: string, ok: boolean) {
+  private storageResult(key: string, ok: boolean, error?: unknown) {
     if (ok) {
       this.storageFailures.delete(key);
-      if (!this.storageFailures.size) this.storageChecks = 0;
+      if (!this.storageFailures.size) {
+        this.storageChecks = 0;
+        this.lastStorageErrorWasQuota = false;
+      }
       return;
     }
     this.storageFailures.add(key);
+    if (error !== undefined) {
+      this.lastStorageErrorWasQuota = isQuotaExceededError(error);
+    }
   }
 
   repairDelay() {
@@ -114,12 +148,20 @@ export class FileHashManager {
         try {
           p.app.saveLocalStorage(this.revisionKey, JSON.stringify(this.revisions));
           this.storageResult("revision", true);
-        } catch { this.storageResult("revision", false); }
+        } catch (error) { this.storageResult("revision", false, error); }
       }
       if (this.storageFailures.size && this.changed.size) this.saveBuckets();
-      if (!this.storageFailures.size) this.storageChecks = 0;
-      else if (++this.storageChecks === 3)
-        showSyncNotice("多次保存同步记录失败，请检查本机存储空间和权限。", 6000, {tone:"warning"});
+      if (!this.storageFailures.size) {
+        this.storageChecks = 0;
+        this.lastStorageErrorWasQuota = false;
+      } else if (++this.storageChecks === 3) {
+        if (this.lastStorageErrorWasQuota) {
+          dump("[IndexRecovery] localStorage quota exceeded while persisting sync hash index");
+          showSyncNotice(LOCAL_STORAGE_QUOTA_NOTICE, 6000, { tone: "warning" });
+        } else {
+          showSyncNotice("多次保存同步记录失败，请检查本机存储空间和权限。", 6000, { tone: "warning" });
+        }
+      }
     }
     if (!this.quarantined.size || !this.buckets || !current()) return false;
     const ids = new Set(this.quarantined);
@@ -281,6 +323,7 @@ export class FileHashManager {
     this.pendingMirrors.clear();
     this.storageFailures.clear();
     this.storageChecks = 0;
+    this.lastStorageErrorWasQuota = false;
     this.migratedLegacy = false;
     try {
       for (let i = 0; i < 64; i++) this.plugin.app.saveLocalStorage("fns-hash-part-v1-" + i, null);
@@ -310,7 +353,7 @@ export class FileHashManager {
     try { this.plugin.app.saveLocalStorage(this.revisionKey, JSON.stringify(this.revisions)); this.storageResult("revision", true); }
     catch (error) {
       dump("Cannot mark pending hash partition", error);
-      this.storageResult("revision", false);
+      this.storageResult("revision", false, error);
     }
   }
   // FNV-1a over the header and the exact serialized rows (accidental damage).
@@ -507,7 +550,7 @@ export class FileHashManager {
       } catch (e) {
         try { this.plugin.app.saveLocalStorage(key, null); } catch { /* quota */ }
         this.pendingMirrors.set(id, data);
-        this.storageResult(key, false);
+        this.storageResult(key, false, e);
         this.isDirty = true;
         dump("Hash cache write failed", e);
       }
@@ -519,7 +562,12 @@ export class FileHashManager {
       try { this.plugin.app.saveLocalStorage("fns-hash-parts-v1", [...this.partIds]); }
       catch (error) {
         try { this.plugin.app.saveLocalStorage("fns-hash-parts-v1", null); } catch { /* use disk */ }
-        dump("Hash index write failed", error);
+        if (isQuotaExceededError(error)) {
+          this.lastStorageErrorWasQuota = true;
+          dump("[IndexRecovery] localStorage quota exceeded while saving hash part index", error);
+        } else {
+          dump("Hash index write failed", error);
+        }
       }
     }
   }
@@ -985,10 +1033,17 @@ export class FileHashManager {
 
     try {
       this.plugin.app.saveLocalStorage(this.storageKey, data);
+      if (!this.storageFailures.size) this.lastStorageErrorWasQuota = false;
     } catch (error) {
+      this.lastStorageErrorWasQuota = isQuotaExceededError(error);
       dump("FileHashManager: 保存到 localStorage 失败", error);
-      const msg = error instanceof Error ? error.message : String(error);
-      showSyncNotice(`保存文件哈希映射失败: ${msg}`, 2500, { tone: "error" });
+      if (this.lastStorageErrorWasQuota) {
+        dump("[IndexRecovery] localStorage quota exceeded while saving fileHashMap");
+        showSyncNotice(LOCAL_STORAGE_QUOTA_NOTICE, 6000, { tone: "warning" });
+      } else {
+        const msg = error instanceof Error ? error.message : String(error);
+        showSyncNotice(`保存文件哈希映射失败: ${msg}`, 2500, { tone: "error" });
+      }
     }
 
     // 即使 localStorage 写入失败 (如配额)，镜像写入也照常进行
@@ -1026,8 +1081,13 @@ export class FileHashManager {
 
     try {
       this.plugin.app.saveLocalStorage(this.syncStorageKey, data);
+      if (!this.storageFailures.size) this.lastStorageErrorWasQuota = false;
     } catch (error) {
+      this.lastStorageErrorWasQuota = isQuotaExceededError(error);
       dump("FileHashManager: 保存同步基准哈希表到 localStorage 失败", error);
+      if (this.lastStorageErrorWasQuota) {
+        dump("[IndexRecovery] localStorage quota exceeded while saving syncHashMap");
+      }
     }
 
     this.syncMirror.scheduleWrite(data);
