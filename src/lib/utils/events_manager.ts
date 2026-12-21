@@ -36,6 +36,8 @@ export class EventManager {
   private plugin: FastSync
   private rawEventTimers: Map<string, number> = new Map()
   private authRetryTimers = new Map<string, { timer: number; retry: () => void }>()
+  // 同步轮次进行期间暂存的本地 vault 事件队列（按路径合并，避免与活跃同步竞态）
+  private deferredVaultEvents: Map<string, () => void> = new Map()
   // 保存待处理的重命名文件的路径，用于跳过同时触发的 modify 事件
   private pendingRenamePaths: Set<string> = new Set()
   // 追踪链式重命名的原始路径映射 (newPath -> originalOldPath)，用于 A -> B -> C 折叠为 A -> C
@@ -152,6 +154,7 @@ export class EventManager {
     this.rawEventTimers.clear()
     this.authRetryTimers.forEach(({ timer }) => window.clearTimeout(timer))
     this.authRetryTimers.clear()
+    this.deferredVaultEvents.clear()
     this.pendingRenamePaths.clear()
     this.pendingRenameOrigin.clear()
   }
@@ -270,6 +273,81 @@ export class EventManager {
     }
   }
 
+  public flushDeferredVaultEvents(): void {
+    if (
+      this.plugin.isSyncing ||
+      this.plugin.syncState?.direction ||
+      this.plugin.websocket?.oneWayPending ||
+      !this.plugin.websocket?.isAuth ||
+      this.plugin.settings.manualSyncEnabled ||
+      this.plugin.settings.readonlySyncEnabled
+    ) {
+      return
+    }
+    if (this.deferredVaultEvents.size === 0) return
+
+    const entries = Array.from(this.deferredVaultEvents.entries())
+    this.deferredVaultEvents.clear()
+    dump(`EventManager: flushing ${entries.length} deferred vault event(s)`)
+    for (const [path, replay] of entries) {
+      try {
+        replay()
+      } catch (error) {
+        dump(`EventManager: deferred vault event failed for ${path}`, error)
+      }
+    }
+  }
+
+  private shouldDeferVaultEvent(): boolean {
+    return Boolean(this.plugin.isSyncing && !this.plugin.syncState?.direction)
+  }
+
+  private deferModify(file: TAbstractFile, ctx?: unknown): void {
+    if (this.plugin.isIgnoredFile?.(file.path)) return
+    const path = file.path
+    this.clearTimer(path)
+    dump(`EventManager: sync in progress, deferring modify for ${path}`)
+    this.deferredVaultEvents.set(path, () => {
+      const getByPath = this.plugin.app?.vault?.getAbstractFileByPath
+      const currentFile = typeof getByPath === "function" ? getByPath.call(this.plugin.app.vault, path) : file
+      if (!currentFile) {
+        dump(`EventManager: deferred modify skipped (file no longer exists): ${path}`)
+        return
+      }
+      this.watchModify(currentFile, ctx)
+    })
+  }
+
+  private deferDelete(file: TAbstractFile, ctx?: unknown): void {
+    const normalizedPath = normalizePath(file.path)
+    if (this.plugin.isIgnoredFile?.(file.path) || this.plugin.lastSyncPathDeleted?.has(normalizedPath)) return
+    const path = file.path
+    this.clearTimer(path)
+    dump(`EventManager: sync in progress, deferring delete for ${path}`)
+    this.deferredVaultEvents.set(path, () => {
+      this.watchDelete(file, ctx)
+    })
+  }
+
+  private deferRename(file: TAbstractFile, effectiveOldPath: string, ctx?: unknown): void {
+    const newPath = file.path
+    this.pendingRenameOrigin.set(newPath, effectiveOldPath)
+    this.pendingRenamePaths.add(newPath)
+    dump(`EventManager: sync in progress, deferring rename for ${effectiveOldPath} -> ${newPath}`)
+    this.deferredVaultEvents.set(newPath, () => {
+      const origin = this.pendingRenameOrigin.get(newPath) ?? effectiveOldPath
+      this.pendingRenameOrigin.delete(newPath)
+      this.pendingRenamePaths.delete(newPath)
+      const getByPath = this.plugin.app?.vault?.getAbstractFileByPath
+      const currentFile = typeof getByPath === "function" ? getByPath.call(this.plugin.app.vault, newPath) : file
+      if (!currentFile) {
+        dump(`EventManager: deferred rename skipped (target no longer exists): ${origin} -> ${newPath}`)
+        return
+      }
+      this.watchRename(currentFile, origin, ctx)
+    })
+  }
+
   private clearAuthRetryTimer(key: string) {
     const existing = this.authRetryTimers.get(key)
     if (existing !== undefined) {
@@ -331,7 +409,17 @@ export class EventManager {
       return
     }
 
+    if (this.shouldDeferVaultEvent()) {
+      this.deferModify(file, ctx)
+      return
+    }
+    this.deferredVaultEvents.delete(file.path)
+
     this.runWithDelay(file.path, async () => {
+      if (this.shouldDeferVaultEvent()) {
+        this.deferModify(file, ctx)
+        return
+      }
       if (file instanceof TFile) {
         if (this.isMarkdownPath(file.path)) {
           await noteModify(file, this.plugin, true)
@@ -359,7 +447,17 @@ export class EventManager {
     }
     this.clearAuthRetryTimer(file.path)
 
+    if (this.shouldDeferVaultEvent()) {
+      this.deferDelete(file, ctx)
+      return
+    }
+    this.deferredVaultEvents.delete(file.path)
+
     this.runWithDelay(file.path, async () => {
+      if (this.shouldDeferVaultEvent()) {
+        this.deferDelete(file, ctx)
+        return
+      }
       if (file instanceof TFile) {
         if (this.isMarkdownPath(file.path)) {
           await noteDelete(file, this.plugin, true)
@@ -396,12 +494,32 @@ export class EventManager {
       return
     }
 
+    if (this.shouldDeferVaultEvent()) {
+      const normalizedNewPath = normalizePath(file.path)
+      if (this.plugin.isIgnoredFile?.(file.path) || this.plugin.lastSyncPathRenamed?.has(normalizedNewPath)) {
+        return
+      }
+      this.clearAuthRetryTimer(oldFile)
+      this.clearAuthRetryTimer(file.path)
+      this.clearTimer(oldFile)
+      this.clearTimer(file.path)
+      this.deferredVaultEvents.delete(oldFile)
+      this.deferredVaultEvents.delete(file.path)
+      if (effectiveOldPath === file.path) {
+        return
+      }
+      this.deferRename(file, effectiveOldPath, ctx)
+      return
+    }
+
     this.clearAuthRetryTimer(oldFile)
     this.clearAuthRetryTimer(file.path)
 
     // 清除旧路径和新路径上可能存在的定时器，并释放旧目标路径的 pendingRenamePaths
     this.clearTimer(oldFile)
     this.clearTimer(file.path)
+    this.deferredVaultEvents.delete(oldFile)
+    this.deferredVaultEvents.delete(file.path)
 
     // A -> B -> A 改回原路径，无需发送重命名
     if (effectiveOldPath === file.path) {
@@ -466,6 +584,13 @@ export class EventManager {
     } else {
       const timer = window.setTimeout(() => {
         this.rawEventTimers.delete(file.path)
+        if (this.shouldDeferVaultEvent()) {
+          const origin = this.pendingRenameOrigin.get(file.path) ?? effectiveOldPath
+          this.pendingRenameOrigin.delete(file.path)
+          this.pendingRenamePaths.delete(file.path)
+          this.deferRename(file, origin, ctx)
+          return
+        }
         this.pendingRenameOrigin.delete(file.path)
         void executeRename()
       }, delay)
