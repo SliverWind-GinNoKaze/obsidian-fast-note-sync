@@ -292,10 +292,14 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
     if (plugin.websocket?.forceReconnectStalledSync) {
       plugin.websocket.forceReconnectStalledSync();
     } else {
+      const stalledDirection = plugin.syncState.direction;
       plugin.syncState.activeSyncContext = null;
       plugin.isSyncing = false;
       plugin.isSyncRequesting = false;
       plugin.progressTracker.forceComplete(false);
+      if (!stalledDirection && plugin.websocket?.isAuth && (!plugin.websocket.isConnected || plugin.websocket.isConnected())) {
+        plugin.eventManager?.flushDeferredVaultEvents?.();
+      }
     }
     plugin.updateStatusBar($("ui.menu.reconnecting") || $("ui.status.timeout_partial"));
     return;
@@ -309,6 +313,7 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
       }
     }
     dump(`Sync inactivity timeout after ${SYNC_STALL_TIMEOUT_MS}ms. Tasks: note=${JSON.stringify(plugin.noteSyncTasks)}, file=${JSON.stringify(plugin.fileSyncTasks)}, folder=${JSON.stringify(plugin.folderSyncTasks)}, config=${JSON.stringify(plugin.configSyncTasks)}`);
+    const timedOutDirection = plugin.syncState.direction;
     plugin.syncState.activeSyncContext = null;
     plugin.isSyncing = false;
     plugin.isSyncRequesting = false;
@@ -330,6 +335,8 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
     plugin.updateStatusBar($("ui.status.timeout_partial"));
     if (ws && ws.readyState === WebSocket.OPEN && plugin.websocket?.forceReconnectStalledSync) {
       plugin.websocket.forceReconnectStalledSync();
+    } else if (!timedOutDirection && plugin.websocket?.isAuth && (!plugin.websocket.isConnected || plugin.websocket.isConnected())) {
+      plugin.eventManager?.flushDeferredVaultEvents?.();
     }
     return;
   }
@@ -544,6 +551,8 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
     void plugin.shareIndicatorManager?.syncWithServer();
     // 补发同步期间的本地配置变更。 / Replay local config edits deferred during the round.
     if (!direction) void plugin.configManager.flushPendingChanges().catch(error => dumpError("Deferred config sync failed", error));
+    // 补发同步期间暂存的本地 vault 事件。 / Replay local vault events deferred during the round.
+    if (!direction) plugin.eventManager?.flushDeferredVaultEvents?.();
 
   } else {
     // --- 强制完成逻辑与 90% 补偿 ---
@@ -1908,6 +1917,9 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     if (plugin.syncState.activeSyncContext === null) {
       plugin.isSyncing = false;
       plugin.isSyncRequesting = false;
+      if (!direction && plugin.websocket?.isAuth && (!plugin.websocket.isConnected || plugin.websocket.isConnected())) {
+        plugin.eventManager?.flushDeferredVaultEvents?.();
+      }
     }
   }
 };
@@ -1974,6 +1986,10 @@ export function cancelSync(plugin: FastSync, silent = false, preservePending = f
 
   if (silent) {
     return;
+  }
+
+  if (!direction && plugin.websocket?.isAuth && (!plugin.websocket.isConnected || plugin.websocket.isConnected())) {
+    plugin.eventManager?.flushDeferredVaultEvents?.();
   }
 
   plugin.updateStatusBar($("ui.status.cancelled") || "Sync Cancelled");
