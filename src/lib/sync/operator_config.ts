@@ -26,6 +26,47 @@ const transientConfigReadAttempts = new Map<string, number>();
 const MAX_SILENT_CONFIG_RETRIES = 3;
 const SILENT_CONFIG_RETRY_DELAYS = [1500, 4000, 8000];
 
+// 实时配置写操作 ACK 看门狗：防止 SettingModify/SettingDelete 丢 ACK 时长期占用并发槽位
+const LIVE_CONFIG_ACK_TIMEOUT_MS = 30000;
+const configAckTimers = new WeakMap<FastSync, Map<string, number>>();
+
+function getConfigAckTimeoutMs(plugin: FastSync): number {
+    const custom = (plugin as FastSync & { liveAckTimeoutMs?: number }).liveAckTimeoutMs;
+    return typeof custom === "number" && custom > 0 ? custom : LIVE_CONFIG_ACK_TIMEOUT_MS;
+}
+
+function clearConfigAckWatchdog(plugin: FastSync, key: string): void {
+    const timers = configAckTimers.get(plugin);
+    const timer = timers?.get(key);
+    if (timer !== undefined) {
+        window.clearTimeout(timer);
+        timers?.delete(key);
+    }
+}
+
+export function clearAllConfigAckWatchdogs(plugin: FastSync): void {
+    const timers = configAckTimers.get(plugin);
+    if (timers) {
+        for (const timer of timers.values()) window.clearTimeout(timer);
+        timers.clear();
+    }
+}
+
+function scheduleConfigAckWatchdog(plugin: FastSync, key: string, onTimeout: () => void): void {
+    clearConfigAckWatchdog(plugin, key);
+    let timers = configAckTimers.get(plugin);
+    if (!timers) {
+        timers = new Map<string, number>();
+        configAckTimers.set(plugin, timers);
+    }
+    const timer = window.setTimeout(() => {
+        configAckTimers.get(plugin)?.delete(key);
+        if (plugin.unloaded) return;
+        onTimeout();
+    }, getConfigAckTimeoutMs(plugin));
+    timers.set(key, timer);
+}
+
 // .obsidian 目录内允许通过 SettingSync 同步的 UTF-8 文本配置/字典/样式扩展名（Issue #278）
 const CONFIG_TEXT_EXT_RE = /\.(json|jsonc|jsonl|js|mjs|cjs|css|md|canvas|base|yaml|yml|txt|csv|ts|svg|html|htm|xml|toml|ini|conf|cfg|properties|env|dict|aff|dic|plist|sh|bat|ps1|lua|py|rb|sql|graphql|gql|scss|less|styl)$/i;
 
@@ -265,6 +306,12 @@ export const configModify = async function (path: string, plugin: FastSync, even
         if (!sent) {
             plugin.smartSync?.retryTransfer(normalizedPath, true);
             plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+        } else {
+            scheduleConfigAckWatchdog(plugin, `modify:${normalizedPath}`, () => {
+                dump(`[LiveAckWatchdog] SettingModifyAck timeout for ${normalizedPath}; releasing slot`);
+                plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+                plugin.smartSync?.retryTransfer(normalizedPath, true);
+            });
         }
     } finally {
         plugin.removeIgnoredConfigFile(normalizedPath);
@@ -308,6 +355,13 @@ export const configDelete = async function (path: string, plugin: FastSync, even
         if (!sent) {
             plugin.smartSync?.retryTransfer(normalizedPath, true);
             plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+        } else {
+            scheduleConfigAckWatchdog(plugin, `delete:${normalizedPath}`, () => {
+                dump(`[LiveAckWatchdog] SettingDeleteAck timeout for ${normalizedPath}; releasing slot`);
+                plugin.pendingConfigDeleteAcks.delete(normalizedPath);
+                plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+                plugin.smartSync?.retryTransfer(normalizedPath, true);
+            });
         }
     } finally {
         plugin.removeIgnoredConfigFile(normalizedPath);
@@ -838,6 +892,7 @@ export const receiveConfigModifyAck = async function (data: { lastTime?: number;
     const normalizedPath = data.path ? (isVirtual ? data.path : normalizePath(data.path)) : "";
 
     if (normalizedPath) {
+        clearConfigAckWatchdog(plugin, `modify:${normalizedPath}`);
         const contentHash = plugin.pendingConfigModifies.get(normalizedPath);
         if (contentHash !== undefined) {
             if (plugin.configHashManager && plugin.configHashManager.isReady()) {
@@ -893,6 +948,9 @@ export const receiveConfigDeleteAck = function (data: { lastTime?: number; path?
     const isVirtual = !!data.path && data.path.startsWith(plugin.localStorageManager.syncPathPrefix);
     const normalizedPath = data.path ? (isVirtual ? data.path : normalizePath(data.path)) : "";
 
+    if (normalizedPath) {
+        clearConfigAckWatchdog(plugin, `delete:${normalizedPath}`);
+    }
     if (normalizedPath && plugin.pendingConfigDeleteAcks.has(normalizedPath)) {
         if (plugin.configHashManager && plugin.configHashManager.isReady()) {
             plugin.configHashManager.removeFileHash(normalizedPath);
@@ -1267,13 +1325,15 @@ export const configReload = async function (path: string, plugin: FastSync, _eve
                         if (plugin.configManager) {
                             plugin.configManager.enabledPlugins = new Set(newP);
                         }
+                        const selfId = plugin.manifest?.id || "fast-note-sync-rev";
+                        const protectedPluginIds = new Set(["hot-reload", "fast-note-sync", selfId]);
                         for (const id of toE) {
-                            if (id !== "hot-reload" && id !== "fast-note-sync") {
+                            if (!protectedPluginIds.has(id)) {
                                 pluginsToReload.add(id);
                             }
                         }
                         for (const id of toD) {
-                            if (id !== "hot-reload" && id !== "fast-note-sync") {
+                            if (!protectedPluginIds.has(id)) {
                                 try {
                                     await app.plugins.disablePlugin(id);
                                 } catch (e) {
@@ -1308,9 +1368,9 @@ export const configReload = async function (path: string, plugin: FastSync, _eve
                 }
             }
 
-            // 将 fast-note-sync 移到最后处理，确保其他插件先重载
+            // 将本插件移到最后处理，确保其他插件先重载
             const sortedPlugins = Array.from(pluginsToReload);
-            const selfId = "fast-note-sync";
+            const selfId = plugin.manifest?.id || "fast-note-sync-rev";
             if (sortedPlugins.includes(selfId)) {
                 const index = sortedPlugins.indexOf(selfId);
                 sortedPlugins.splice(index, 1);

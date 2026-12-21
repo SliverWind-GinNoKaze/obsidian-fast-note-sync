@@ -13,6 +13,31 @@ const autoMergeRequested = new WeakMap<FastSync, Map<string, number>>();
 const LIVE_NOTE_ACK_TIMEOUT_MS = 30000;
 const noteAckTimers = new WeakMap<FastSync, Map<string, number>>();
 const noteAckDecay = new WeakMap<FastSync, Map<string, number>>();
+const noteOpAckTimers = new WeakMap<FastSync, Map<string, number>>();
+
+function clearNoteOpAckWatchdog(plugin: FastSync, key: string): void {
+  const timers = noteOpAckTimers.get(plugin);
+  const timer = timers?.get(key);
+  if (timer !== undefined) {
+    window.clearTimeout(timer);
+    timers?.delete(key);
+  }
+}
+
+function scheduleNoteOpAckWatchdog(plugin: FastSync, key: string, onTimeout: () => void): void {
+  clearNoteOpAckWatchdog(plugin, key);
+  let timers = noteOpAckTimers.get(plugin);
+  if (!timers) {
+    timers = new Map<string, number>();
+    noteOpAckTimers.set(plugin, timers);
+  }
+  const timer = window.setTimeout(() => {
+    noteOpAckTimers.get(plugin)?.delete(key);
+    if (plugin.unloaded) return;
+    onTimeout();
+  }, getNoteAckTimeoutMs(plugin));
+  timers.set(key, timer);
+}
 
 function getNoteAckTimeoutMs(plugin: FastSync): number {
   const custom = (plugin as FastSync & { liveAckTimeoutMs?: number }).liveAckTimeoutMs;
@@ -40,6 +65,11 @@ export function clearAllNoteAckWatchdogs(plugin: FastSync): void {
   if (timers) {
     for (const timer of timers.values()) window.clearTimeout(timer);
     timers.clear();
+  }
+  const opTimers = noteOpAckTimers.get(plugin);
+  if (opTimers) {
+    for (const timer of opTimers.values()) window.clearTimeout(timer);
+    opTimers.clear();
   }
   noteAckDecay.get(plugin)?.clear();
 }
@@ -259,6 +289,13 @@ export const noteDelete = async function (file: TAbstractFile, plugin: FastSync,
       plugin.concurrencyLimiter.releaseSlot(normalizedPath);
       return;
     }
+    scheduleNoteOpAckWatchdog(plugin, `delete:${normalizedPath}`, () => {
+      if (!plugin.pendingNoteDeleteAcks.has(normalizedPath)) return;
+      dump(`[LiveAckWatchdog] NoteDeleteAck timeout for ${normalizedPath}; releasing slot`);
+      plugin.pendingNoteDeleteAcks.delete(normalizedPath);
+      plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+      plugin.smartSync?.retryTransfer(normalizedPath);
+    });
     dump(`Note delete send`, normalizedPath);
   }, { maxRetries: 3, retryInterval: 50 });
 };
@@ -296,6 +333,13 @@ export const noteDeleteByPath = async function (filePath: string, plugin: FastSy
       plugin.concurrencyLimiter.releaseSlot(normalizedPath);
       return;
     }
+    scheduleNoteOpAckWatchdog(plugin, `delete:${normalizedPath}`, () => {
+      if (!plugin.pendingNoteDeleteAcks.has(normalizedPath)) return;
+      dump(`[LiveAckWatchdog] NoteDeleteAck timeout for ${normalizedPath}; releasing slot`);
+      plugin.pendingNoteDeleteAcks.delete(normalizedPath);
+      plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+      plugin.smartSync?.retryTransfer(normalizedPath);
+    });
     dump(`Note delete by path send`, normalizedPath);
   }, { maxRetries: 3, retryInterval: 50 });
 };
@@ -356,13 +400,21 @@ export const noteRename = async function (file: TAbstractFile, oldfile: string, 
     if (!acquired) return;
 
     // 将重命名信息存入 Map（key 为 newPath），等待服务端 NoteRenameAck 按 path 精确匹配后再更新 hashManager
-    plugin.pendingNoteRenames.set(normalizedNewPath, { oldPath: normalizedOldPath, newPath: normalizedNewPath, contentHash });
+    const pendingRename = { oldPath: normalizedOldPath, newPath: normalizedNewPath, contentHash };
+    plugin.pendingNoteRenames.set(normalizedNewPath, pendingRename);
     const sent = await plugin.websocket.SendMessage("NoteRename", data);
     if (!sent) {
       plugin.pendingNoteRenames.delete(normalizedNewPath);
       plugin.concurrencyLimiter.releaseSlot(normalizedNewPath, "note");
       return;
     }
+    scheduleNoteOpAckWatchdog(plugin, `rename:${normalizedNewPath}`, () => {
+      if (plugin.pendingNoteRenames.get(normalizedNewPath) !== pendingRename) return;
+      dump(`[LiveAckWatchdog] NoteRenameAck timeout for ${normalizedNewPath}; releasing slot`);
+      plugin.pendingNoteRenames.delete(normalizedNewPath);
+      plugin.concurrencyLimiter.releaseSlot(normalizedNewPath, "note");
+      plugin.smartSync?.retryTransfer(normalizedNewPath);
+    });
     dump(`Note rename send`, data.path, data.pathHash);
   }, { maxRetries: 5, retryInterval: 50 });
 };
@@ -1093,6 +1145,7 @@ export const receiveNoteRenameAck = function (data: { lastTime?: number; path?: 
     }
   }
   if (pending) {
+    clearNoteOpAckWatchdog(plugin, `rename:${normalizePath(pending.newPath)}`);
     plugin.fileHashManager.removeFileHash(pending.oldPath);
     const file = plugin.app.vault.getFileByPath(normalizePath(pending.newPath));
     plugin.fileHashManager.setFileHash(pending.newPath, pending.contentHash, file?.stat.mtime || 0, file?.stat.size || 0);
@@ -1104,6 +1157,9 @@ export const receiveNoteRenameAck = function (data: { lastTime?: number; path?: 
 // 收到 NoteDeleteAck，仅当路径仍在 pending set 中时才从 hashManager 移除
 export const receiveNoteDeleteAck = function (data: { lastTime?: number; path?: string }, plugin: FastSync) {
   const normalizedPath = data.path ? normalizePath(data.path) : "";
+  if (normalizedPath) {
+    clearNoteOpAckWatchdog(plugin, `delete:${normalizedPath}`);
+  }
   if (normalizedPath && plugin.pendingNoteDeleteAcks.has(normalizedPath)) {
     plugin.fileHashManager.removeFileHash(normalizedPath);
     plugin.pendingNoteDeleteAcks.delete(normalizedPath);

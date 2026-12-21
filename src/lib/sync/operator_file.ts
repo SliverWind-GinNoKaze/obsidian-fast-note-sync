@@ -76,6 +76,31 @@ let liveDownloadStallPlugin: FastSync | null = null;
 const LIVE_FILE_ACK_TIMEOUT_MS = 30000;
 const fileAckTimers = new WeakMap<FastSync, Map<string, number>>();
 const fileAckDecay = new WeakMap<FastSync, Map<string, number>>();
+const fileOpAckTimers = new WeakMap<FastSync, Map<string, number>>();
+
+function clearFileOpAckWatchdog(plugin: FastSync, key: string): void {
+  const timers = fileOpAckTimers.get(plugin);
+  const timer = timers?.get(key);
+  if (timer !== undefined) {
+    window.clearTimeout(timer);
+    timers?.delete(key);
+  }
+}
+
+function scheduleFileOpAckWatchdog(plugin: FastSync, key: string, onTimeout: () => void): void {
+  clearFileOpAckWatchdog(plugin, key);
+  let timers = fileOpAckTimers.get(plugin);
+  if (!timers) {
+    timers = new Map<string, number>();
+    fileOpAckTimers.set(plugin, timers);
+  }
+  const timer = window.setTimeout(() => {
+    fileOpAckTimers.get(plugin)?.delete(key);
+    if (isPluginUnloading || plugin.unloaded) return;
+    onTimeout();
+  }, getFileAckTimeoutMs(plugin));
+  timers.set(key, timer);
+}
 
 function getFileAckTimeoutMs(plugin: FastSync): number {
   const custom = (plugin as FastSync & { liveAckTimeoutMs?: number }).liveAckTimeoutMs;
@@ -103,6 +128,11 @@ export function clearAllFileAckWatchdogs(plugin: FastSync): void {
   if (timers) {
     for (const timer of timers.values()) window.clearTimeout(timer);
     timers.clear();
+  }
+  const opTimers = fileOpAckTimers.get(plugin);
+  if (opTimers) {
+    for (const timer of opTimers.values()) window.clearTimeout(timer);
+    opTimers.clear();
   }
   fileAckDecay.get(plugin)?.clear();
 }
@@ -552,7 +582,9 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
       ...(baseHash !== null ? { baseHash } : { baseHashMissing: true }),
     };
 
-    const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedPath, false, size >= LARGE_TRANSFER ? -20 : 0, "default", true);
+    const basePriority = size >= LARGE_TRANSFER ? -20 : 0;
+    const priority = Math.max(-60, basePriority - getFileDecayCount(plugin, normalizedPath) * 10);
+    const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedPath, false, priority, "default", true);
     if (!acquired) return;
 
     const earlier = plugin.syncState.pendingFileSendSnapshots.get(normalizedPath);
@@ -560,7 +592,8 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
       earlier.dirty = true;
       return;
     }
-    plugin.syncState.pendingFileSendSnapshots.set(normalizedPath, {hash: contentHash, mtime, size});
+    const checkSnapshot = {hash: contentHash, mtime, size};
+    plugin.syncState.pendingFileSendSnapshots.set(normalizedPath, checkSnapshot);
     plugin.pendingFileDeleteAcks.delete(normalizedPath);
     plugin.pendingUploadHashes.set(normalizedPath, contentHash);
     plugin.localStorageManager.savePending('pendingUploadHashes', plugin.pendingUploadHashes);
@@ -576,6 +609,7 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
       }
     }
     if (!sent) return;
+    scheduleFileAckWatchdog(plugin, normalizedPath, checkSnapshot);
     dump(`File modify check sent`, data.path, data.contentHash);
   }, { maxRetries: 5, retryInterval: 50 });
 };
@@ -599,6 +633,7 @@ export const fileDelete = async function (file: TAbstractFile, plugin: FastSync,
 
   await plugin.lockManager.withLock(normalizedPath, async () => {
     plugin.syncState.pendingFileSendSnapshots.delete(normalizedPath);
+    clearFileAckWatchdog(plugin, normalizedPath, false);
     const existsOnServer = plugin.fileHashManager.getPathHash(normalizedPath) !== null;
 
     if (activeUploadsMap.has(normalizedPath)) {
@@ -632,6 +667,13 @@ export const fileDelete = async function (file: TAbstractFile, plugin: FastSync,
       plugin.concurrencyLimiter.releaseSlot(normalizedPath);
       return;
     }
+    scheduleFileOpAckWatchdog(plugin, `delete:${normalizedPath}`, () => {
+      if (!plugin.pendingFileDeleteAcks.has(normalizedPath)) return;
+      dump(`[LiveAckWatchdog] FileDeleteAck timeout for ${normalizedPath}; releasing slot`);
+      plugin.pendingFileDeleteAcks.delete(normalizedPath);
+      plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+      plugin.smartSync?.retryTransfer(normalizedPath);
+    });
     dump(`File delete send`, normalizedPath);
   }, { maxRetries: 3, retryInterval: 50 });
 };
@@ -649,6 +691,7 @@ export const fileDeleteByPath = async function (filePath: string, plugin: FastSy
 
   await plugin.lockManager.withLock(normalizedPath, async () => {
     plugin.syncState.pendingFileSendSnapshots.delete(normalizedPath);
+    clearFileAckWatchdog(plugin, normalizedPath, false);
     const existsOnServer = plugin.fileHashManager.getPathHash(normalizedPath) !== null;
 
     if (activeUploadsMap.has(normalizedPath)) {
@@ -678,6 +721,13 @@ export const fileDeleteByPath = async function (filePath: string, plugin: FastSy
       plugin.concurrencyLimiter.releaseSlot(normalizedPath);
       return;
     }
+    scheduleFileOpAckWatchdog(plugin, `delete:${normalizedPath}`, () => {
+      if (!plugin.pendingFileDeleteAcks.has(normalizedPath)) return;
+      dump(`[LiveAckWatchdog] FileDeleteAck timeout for ${normalizedPath}; releasing slot`);
+      plugin.pendingFileDeleteAcks.delete(normalizedPath);
+      plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+      plugin.smartSync?.retryTransfer(normalizedPath);
+    });
     dump(`File delete by path send`, normalizedPath);
   }, { maxRetries: 3, retryInterval: 50 });
 };
@@ -761,6 +811,15 @@ export const fileRename = async function (file: TAbstractFile, oldfile: string, 
       const idx = plugin.pendingFileRenames.indexOf(pendingEntry);
       if (idx !== -1) plugin.pendingFileRenames.splice(idx, 1);
       plugin.concurrencyLimiter.releaseSlot(normalizedNewPath, "file");
+    } else {
+      scheduleFileOpAckWatchdog(plugin, `rename:${normalizedNewPath}`, () => {
+        const idx = plugin.pendingFileRenames.indexOf(pendingEntry);
+        if (idx === -1) return;
+        dump(`[LiveAckWatchdog] FileRenameAck timeout for ${normalizedNewPath}; releasing slot`);
+        plugin.pendingFileRenames.splice(idx, 1);
+        plugin.concurrencyLimiter.releaseSlot(normalizedNewPath, "file");
+        plugin.smartSync?.retryTransfer(normalizedNewPath);
+      });
     }
   }, { maxRetries: 5, retryInterval: 50 });
 };
@@ -780,6 +839,7 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
 
   const previous = plugin.syncState.pendingFileSendSnapshots.get(normalizedPath);
   if (previous?.sessionId === data.sessionId && data.sessionId) return;
+  clearFileAckWatchdog(plugin, normalizedPath, false);
   if (isSyncRoundUpload && previous) {
     if (previous.context === incomingContext) return;
     // A concurrent live upload owns this path. Do not let its ACK complete this page.
@@ -2220,6 +2280,7 @@ export const receiveFileRenameAck = function (data: { lastTime?: number; path?: 
   }
 
   if (pending) {
+    clearFileOpAckWatchdog(plugin, `rename:${normalizePath(pending.newPath)}`);
     const file = plugin.app.vault.getFileByPath(normalizePath(pending.newPath));
     plugin.fileHashManager.setFileHash(pending.newPath, pending.contentHash, file?.stat.mtime || 0, file?.stat.size || 0);
     plugin.fileHashManager.removeFileHash(pending.oldPath);
@@ -2299,6 +2360,9 @@ export const receiveFileUploadAck = function (data: { lastTime?: number; path?: 
 // 收到 FileDeleteAck，仅当路径仍在 pending set 中时才从 hashManager 移除
 export const receiveFileDeleteAck = function (data: { lastTime?: number; path?: string }, plugin: FastSync) {
   const normalizedPath = data.path ? normalizePath(data.path) : "";
+  if (normalizedPath) {
+    clearFileOpAckWatchdog(plugin, `delete:${normalizedPath}`);
+  }
   if (normalizedPath && plugin.pendingFileDeleteAcks.has(normalizedPath)) {
     plugin.fileHashManager.removeFileHash(normalizedPath);
     plugin.pendingFileDeleteAcks.delete(normalizedPath);

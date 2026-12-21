@@ -195,6 +195,10 @@ function createHarness() {
         return {
           clearAllNoteAckWatchdogs: noop,
         };
+      case "./operator_config":
+        return {
+          clearAllConfigAckWatchdogs: noop,
+        };
       case "../utils/helpers":
         return {
           dump: noop,
@@ -385,6 +389,8 @@ test("onOnline force-reconnects even when ws.readyState === OPEN, while respecti
   assert.equal(h.createdSockets.length, 1);
   const firstSocket = h.createdSockets[0];
   firstSocket.triggerOpen();
+  firstSocket.triggerMessage('Authorization|{"code":200,"data":{}}');
+  await h.flushMicrotasks();
   assert.equal(firstSocket.readyState, h.FakeWebSocket.OPEN);
   assert.equal(h.wsManager.isConnected(), true);
 
@@ -412,6 +418,8 @@ test("visibility hidden >= 45s force-reconnects OPEN socket, while brief hidden 
   await h.wsManager.register();
   const firstSocket = h.createdSockets[0];
   firstSocket.triggerOpen();
+  firstSocket.triggerMessage('Authorization|{"code":200,"data":{}}');
+  await h.flushMicrotasks();
   assert.equal(firstSocket.readyState, h.FakeWebSocket.OPEN);
   assert.equal(h.wsManager.isConnected(), true);
 
@@ -446,6 +454,8 @@ test("visibility hidden >= 45s force-reconnects OPEN socket, while brief hidden 
   // 3. Mobile blur >= 45s then focus also force-reconnects OPEN socket
   const secondSocket = h.createdSockets[1];
   secondSocket.triggerOpen();
+  secondSocket.triggerMessage('Authorization|{"code":200,"data":{}}');
+  await h.flushMicrotasks();
   h.dispatchWindow("blur");
   h.advanceTime(50_000);
   h.dispatchWindow("focus");

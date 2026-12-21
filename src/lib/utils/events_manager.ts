@@ -2,7 +2,7 @@ import { TAbstractFile, Platform, TFile, TFolder, Menu, MenuItem, normalizePath,
 
 import { noteModify, noteDelete, noteRename, noteDeleteByPath } from "../sync/operator_note";
 import { fileModify, fileDelete, fileRename, fileDeleteByPath } from "../sync/operator_file";
-import { folderModify, folderDelete, folderRename } from "../sync/operator_folder";
+import { folderModify, folderDelete, folderRename, folderDeleteByPath } from "../sync/operator_folder";
 import { NoteHistoryModal } from "../../views/note-history/history-modal";
 import { dump, configIsPathExcluded, getConfigSyncCustomDirs, isPathInConfigSyncDirs } from "./helpers";
 import { configShouldSyncFile } from "../sync/operator_config";
@@ -399,7 +399,21 @@ export class EventManager {
     const normalizedPath = normalizePath(file.path)
     if (this.plugin.isIgnoredFile?.(file.path) || this.plugin.lastSyncPathDeleted?.has(normalizedPath)) return
     const path = file.path
+    const origin = this.pendingRenameOrigin.get(path)
     this.clearTimer(path)
+    if (origin && origin !== path) {
+      this.deferredVaultEvents.delete(path)
+      dump(`EventManager: sync in progress, collapsing deferred rename+delete (${origin} -> ${path}) to delete ${origin}`)
+      this.deferredVaultEvents.set(origin, () => {
+        if (file instanceof TFile) {
+          if (this.isMarkdownPath(origin)) void noteDeleteByPath(origin, this.plugin)
+          else void fileDeleteByPath(origin, this.plugin)
+        } else if (file instanceof TFolder) {
+          void folderDeleteByPath(origin, this.plugin)
+        }
+      })
+      return
+    }
     dump(`EventManager: sync in progress, deferring delete for ${path}`)
     this.deferredVaultEvents.set(path, () => {
       this.watchDelete(file, ctx)
@@ -532,6 +546,34 @@ export class EventManager {
     }
     this.deferredVaultEvents.delete(file.path)
 
+    const renameOrigin = this.pendingRenameOrigin.get(file.path)
+    this.pendingRenameOrigin.delete(file.path)
+    this.pendingRenamePaths.delete(file.path)
+    if (renameOrigin && renameOrigin !== file.path) {
+      this.clearTimer(file.path)
+      dump(`EventManager: collapsing pending rename+delete (${renameOrigin} -> ${file.path}) to delete ${renameOrigin}`)
+      this.runWithDelay(renameOrigin, async () => {
+        if (this.shouldDeferVaultEvent()) {
+          this.deferredVaultEvents.set(renameOrigin, () => {
+            if (file instanceof TFile) {
+              if (this.isMarkdownPath(renameOrigin)) void noteDeleteByPath(renameOrigin, this.plugin)
+              else void fileDeleteByPath(renameOrigin, this.plugin)
+            } else if (file instanceof TFolder) {
+              void folderDeleteByPath(renameOrigin, this.plugin)
+            }
+          })
+          return
+        }
+        if (file instanceof TFile) {
+          if (this.isMarkdownPath(renameOrigin)) await noteDeleteByPath(renameOrigin, this.plugin)
+          else await fileDeleteByPath(renameOrigin, this.plugin)
+        } else if (file instanceof TFolder) {
+          await folderDeleteByPath(renameOrigin, this.plugin)
+        }
+      })
+      return
+    }
+
     this.runWithDelay(file.path, async () => {
       if (this.shouldDeferVaultEvent()) {
         this.deferDelete(file, ctx)
@@ -582,9 +624,13 @@ export class EventManager {
       this.clearAuthRetryTimer(file.path)
       this.clearTimer(oldFile)
       this.clearTimer(file.path)
+      this.pendingRenameOrigin.delete(oldFile)
+      this.pendingRenamePaths.delete(oldFile)
       this.deferredVaultEvents.delete(oldFile)
       this.deferredVaultEvents.delete(file.path)
       if (effectiveOldPath === file.path) {
+        this.pendingRenameOrigin.delete(file.path)
+        this.pendingRenamePaths.delete(file.path)
         return
       }
       this.deferRename(file, effectiveOldPath, ctx)
@@ -597,11 +643,15 @@ export class EventManager {
     // 清除旧路径和新路径上可能存在的定时器，并释放旧目标路径的 pendingRenamePaths
     this.clearTimer(oldFile)
     this.clearTimer(file.path)
+    this.pendingRenameOrigin.delete(oldFile)
+    this.pendingRenamePaths.delete(oldFile)
     this.deferredVaultEvents.delete(oldFile)
     this.deferredVaultEvents.delete(file.path)
 
     // A -> B -> A 改回原路径，无需发送重命名
     if (effectiveOldPath === file.path) {
+      this.pendingRenameOrigin.delete(file.path)
+      this.pendingRenamePaths.delete(file.path)
       return
     }
 

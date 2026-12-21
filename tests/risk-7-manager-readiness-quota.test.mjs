@@ -74,6 +74,10 @@ function loadWebSocketEnv() {
         return {
           clearAllNoteAckWatchdogs: () => undefined,
         };
+      case "./operator_config":
+        return {
+          clearAllConfigAckWatchdogs: () => undefined,
+        };
       case "../../pb/protobuf_mapper":
         return {
           enSendDTOToProtobuf: () => null,

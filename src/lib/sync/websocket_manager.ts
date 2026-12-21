@@ -2,6 +2,7 @@ import { moment, Platform, normalizePath } from "obsidian";
 
 import { confirmUploadPrefix, failWindowDownload, handleFileChunkDownload, BINARY_PREFIX_FILE_SYNC, clearUploadQueue, clearAllFileAckWatchdogs, receiveFileUploadSessionNotFound, resetFileDownloadSessions } from "./operator_file";
 import { clearAllNoteAckWatchdogs } from "./operator_note";
+import { clearAllConfigAckWatchdogs } from "./operator_config";
 import { dump, dumpError, addRandomParam, showSyncNotice, safeStringify, conflictDirectory, conflictScope, ensureConflictDirectory, conflictBackupStem, isPathExcluded, isFolderSyncPathExcluded, configIsPathExcluded } from "../utils/helpers";
 import { enSendDTOToProtobuf, deReceivePacket } from "../../pb/protobuf_mapper";
 import { cancelSync, handleSync, receiveOperators, startupSync, startupFullSync, startupInventorySync, settleAllBatchSendSessionsOnClose } from "./operator";
@@ -154,6 +155,18 @@ export class WebSocketManager {
   // with other plugins loading at Obsidian startup — it should not be re-applied on every reconnect.
   private hasAppliedStartupDelay = false;
 
+  // WebSocket 建连后发送 Authorization 的鉴权超时保护（默认 6 秒）
+  public authTimeoutMs = 6000;
+  private authTimeoutTimer: number | null = null;
+  private hasNotifiedAuthTimeout = false;
+
+  private clearAuthTimeout(): void {
+    if (this.authTimeoutTimer !== null) {
+      window.clearTimeout(this.authTimeoutTimer);
+      this.authTimeoutTimer = null;
+    }
+  }
+
   // --- 轻量事件总线，用于分批发送时等待服务端 BatchAck ---
   // Lightweight event bus for awaiting server BatchAck during batch send
   private _listeners: Map<string, Set<(...args: unknown[]) => void>> = new Map();
@@ -231,6 +244,18 @@ export class WebSocketManager {
       onOpen: (client) => {
         client.Send(WSAction.ClientReceiveAuth, this.plugin.settings.apiToken);
         dump("Service authorization");
+        this.clearAuthTimeout();
+        const openedWs = client.ws;
+        this.authTimeoutTimer = window.setTimeout(() => {
+          this.authTimeoutTimer = null;
+          if (this.client.ws !== openedWs || this.client.isAuth || !this.client.isOpen) return;
+          dump("Service authorization timeout:", { timeoutMs: this.authTimeoutMs });
+          if (!this.hasNotifiedAuthTimeout) {
+            this.hasNotifiedAuthTimeout = true;
+            showSyncNotice("同步服务鉴权超时，请检查网络连接或服务端状态", 5000, { tone: "warning" });
+          }
+          this.client.forceReconnect("auth-timeout");
+        }, this.authTimeoutMs);
       },
       onClose: (_client, _code, _reason) => {
         this.endTemporary();
@@ -290,9 +315,11 @@ export class WebSocketManager {
     this.plugin.syncState.syncDownChunkNum = 50;
     this.plugin.syncState.negotiated = false;
 
+    this.clearAuthTimeout();
     resetFileDownloadSessions(this.plugin);
     clearAllNoteAckWatchdogs(this.plugin);
     clearAllFileAckWatchdogs(this.plugin);
+    clearAllConfigAckWatchdogs(this.plugin);
     clearUploadQueue();
     this.plugin.concurrencyLimiter.clear();
     settleAllBatchSendSessionsOnClose();
@@ -353,6 +380,8 @@ export class WebSocketManager {
     return this.client.register();
   }
   public unRegister(setUnregistered = false) {
+    this.clearAuthTimeout();
+    if (setUnregistered) this.hasNotifiedAuthTimeout = false;
     if (this.temporary) this.endTemporary();
     else this.client.unRegister(setUnregistered);
     this.resetConnectionRuntimeState();
@@ -537,11 +566,13 @@ export class WebSocketManager {
     }
 
     if (msgAction === WSAction.ClientReceiveAuth) {
+      this.clearAuthTimeout();
       if (data.code <= 0 || data.code >= 300) {
         if (this.temporary) this.unRegister(true);
         showSyncNotice(formatAuthorizationError(data), 6000, { tone: "error" });
         return;
       } else {
+        this.hasNotifiedAuthTimeout = false;
         // A duplicate success on this socket must not schedule another
         // startup inventory. A real reconnect clears isAuth on open.
         if (this.client.isAuth) return;
@@ -768,11 +799,15 @@ export class WebSocketManager {
     }
 
     if (msgAction.startsWith("Note")) {
-      this.plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+      this.plugin.concurrencyLimiter.releaseSlot(normalizedPath, msgAction.includes("Rename") ? "note" : "default");
       if (rawPathStr && rawPathStr !== normalizedPath) {
-        this.plugin.concurrencyLimiter.releaseSlot(rawPathStr);
+        this.plugin.concurrencyLimiter.releaseSlot(rawPathStr, msgAction.includes("Rename") ? "note" : "default");
       }
       this.plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
+      this.plugin.pendingNoteDeleteAcks.delete(normalizedPath);
+      if (msgAction.includes("Rename")) {
+        this.plugin.pendingNoteRenames.delete(normalizedPath);
+      }
       const wasSyncPush =
         this.plugin.syncState.pendingNotePushPaths.delete(normalizedPath) ||
         (rawPathStr !== null && this.plugin.syncState.pendingNotePushPaths.delete(rawPathStr)) ||
@@ -819,7 +854,12 @@ export class WebSocketManager {
 
     if (msgAction.startsWith("File")) {
       this.plugin.syncState.pendingFileSendSnapshots.delete(normalizedPath);
-      this.plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+      this.plugin.pendingFileDeleteAcks.delete(normalizedPath);
+      if (msgAction.includes("Rename")) {
+        const idx = this.plugin.pendingFileRenames.findIndex(item => normalizePath(item.newPath) === normalizedPath);
+        if (idx !== -1) this.plugin.pendingFileRenames.splice(idx, 1);
+      }
+      this.plugin.concurrencyLimiter.releaseSlot(normalizedPath, msgAction.includes("Rename") ? "file" : "default");
       this.plugin.concurrencyLimiter.releaseSlot(`download_${normalizedPath}`);
       if (rawPathStr && rawPathStr !== normalizedPath) {
         this.plugin.concurrencyLimiter.releaseSlot(rawPathStr);

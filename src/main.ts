@@ -27,7 +27,7 @@ import { MenuManager } from "./lib/ui/menu_manager";
 import { LockManager } from "./lib/sync/lock_manager";
 import { SmartSync } from "./lib/sync/smart_sync";
 import { handleSync, cancelSync } from "./lib/sync/operator";
-import { cleanupConfigReloadTimer } from "./lib/sync/operator_config";
+import { cleanupConfigReloadTimer, clearAllConfigAckWatchdogs } from "./lib/sync/operator_config";
 import { HttpApiService } from "./lib/api/http_api_service";
 import { SyncState } from "./lib/sync/sync_state";
 import { resetRemoteSyncState } from "./lib/settings/vault_name";
@@ -831,6 +831,7 @@ export default class FastSync extends Plugin {
     resetFileDownloadSessions(this)
     clearAllNoteAckWatchdogs(this)
     clearAllFileAckWatchdogs(this)
+    clearAllConfigAckWatchdogs(this)
     this.progressTracker.dispose()
     this.eventManager?.stop()
     this.localStorageManager?.stopWatch()
@@ -1279,6 +1280,12 @@ export default class FastSync extends Plugin {
     if (forceRegister && this.settings.api && this.settings.apiToken) {
       const shouldResetConnection = this.wsSettingChange;
       if (shouldResetConnection) {
+        this.eventManager?.clearPendingEvents();
+        this.configManager?.clearPendingChanges();
+        cleanupConfigReloadTimer();
+        clearAllNoteAckWatchdogs(this);
+        clearAllFileAckWatchdogs(this);
+        clearAllConfigAckWatchdogs(this);
         this.clearIgnoredTracking();
         this.lastSyncMtime.clear();
         this.lastSyncPathDeleted.clear();
@@ -1345,6 +1352,12 @@ export default class FastSync extends Plugin {
         this.syncTimer = null;
       }
       this.websocket?.unRegister();
+      this.eventManager?.clearPendingEvents();
+      this.configManager?.clearPendingChanges();
+      cleanupConfigReloadTimer();
+      clearAllNoteAckWatchdogs(this);
+      clearAllFileAckWatchdogs(this);
+      clearAllConfigAckWatchdogs(this);
       this.clearIgnoredTracking();
       this.lastSyncMtime.clear();
       this.lastSyncPathDeleted.clear();
