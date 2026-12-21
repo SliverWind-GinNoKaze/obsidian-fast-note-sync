@@ -32,6 +32,9 @@ export class EventManager {
   private static readonly MAX_REGISTER_RETRIES = 1800
   private static readonly AUTH_RETRY_INTERVAL_MS = 1500
   private static readonly MAX_AUTH_RETRIES = 40
+  private static readonly WAKE_CHECK_INTERVAL_MS = 15000
+  private static readonly WAKE_JUMP_THRESHOLD_MS = 45000
+  private static readonly HIDDEN_FORCE_RECONNECT_MS = 45000
 
   private plugin: FastSync
   private rawEventTimers: Map<string, number> = new Map()
@@ -42,6 +45,10 @@ export class EventManager {
   private pendingRenameOrigin: Map<string, string> = new Map()
   private blurTimer: number | null = null
   private resumeTimer: number | null = null
+  private wakeCheckTimer: number | null = null
+  private lastWakeTickAt: number = 0
+  private hiddenAt: number | null = null
+  private pendingForceResume: boolean = false
   private registerRetryTimer: number | null = null
   private registerRetryCount: number = 0
   private isRegistered: boolean = false
@@ -114,6 +121,7 @@ export class EventManager {
     window.addEventListener("online", this.onOnline)
     window.addEventListener("offline", this.onOffline)
     this.windowListenersAttached = true
+    this.startWakeDetector()
 
     // --- Custom Hidden Config Sync Dirs (Issue #288) ---
     this.watchCustomHiddenDirs()
@@ -162,6 +170,9 @@ export class EventManager {
    */
   public stop() {
     this.clearPendingEvents()
+    this.stopWakeDetector()
+    this.hiddenAt = null
+    this.pendingForceResume = false
     if (this.registerRetryTimer !== null) {
       window.clearTimeout(this.registerRetryTimer)
       this.registerRetryTimer = null
@@ -176,20 +187,80 @@ export class EventManager {
     }
   }
 
+  private startWakeDetector() {
+    this.stopWakeDetector()
+    this.lastWakeTickAt = Date.now()
+    this.wakeCheckTimer = window.setInterval(this.onWakeCheckTick, EventManager.WAKE_CHECK_INTERVAL_MS)
+  }
+
+  private stopWakeDetector() {
+    if (this.wakeCheckTimer !== null) {
+      window.clearInterval(this.wakeCheckTimer)
+      this.wakeCheckTimer = null
+    }
+  }
+
+  private onWakeCheckTick = () => {
+    const now = Date.now()
+    const elapsed = now - this.lastWakeTickAt
+    this.lastWakeTickAt = now
+    if (elapsed > EventManager.WAKE_JUMP_THRESHOLD_MS) {
+      dump(`EventManager: clock jump detected (${elapsed}ms), forcing WebSocket reconnect`)
+      this.triggerForceReconnect("wake-clock-jump")
+    }
+  }
+
+  private triggerForceReconnect(reason: string) {
+    if (this.resumeTimer !== null) {
+      window.clearTimeout(this.resumeTimer)
+      this.resumeTimer = null
+    }
+    this.hiddenAt = null
+    this.pendingForceResume = false
+    if (this.wakeCheckTimer !== null) {
+      this.lastWakeTickAt = Date.now()
+    }
+    const ws = this.plugin.websocket
+    if (!ws) return
+    if (typeof ws.forceReconnect === "function") {
+      ws.forceReconnect(reason)
+    } else if (typeof ws.forceReconnectStalledSync === "function") {
+      ws.forceReconnectStalledSync()
+    } else {
+      ws.triggerReconnect()
+    }
+  }
+
   /**
    * 回到前台后的重连：focus 与 visibilitychange 通常会连着各触发一次，
-   * 默认等待 1 秒，移动端实验模式等待 80 毫秒，只在连接断开时重连，避免一次切前台触发两轮同步。
+   * 默认等待 1 秒，移动端实验模式等待 80 毫秒。若后台停留 >= 45 秒（可能存在半开僵尸连接）则强制重连；
+   * 若仅短暂切换前台且连接存活，则保持现有健康连接，避免一次切前台触发两轮同步。
    * Foreground resume reconnect: focus and visibilitychange usually both fire, so debounce
-   * for 1s (80ms on mobile with fast resume enabled) and only reconnect when the socket is actually down — one resume, one sync.
+   * for 1s (80ms on mobile with fast resume enabled). Force reconnect if hidden/blurred >= 45s
+   * (OS freeze / NAT drop risk), otherwise keep a healthy live socket — one resume, one sync.
    */
   private scheduleResumeReconnect(source: string) {
     if (this.blurTimer !== null) {
       window.clearTimeout(this.blurTimer)
       this.blurTimer = null
     }
+    if (this.hiddenAt !== null) {
+      const hiddenDuration = Date.now() - this.hiddenAt
+      if (hiddenDuration >= EventManager.HIDDEN_FORCE_RECONNECT_MS) {
+        this.pendingForceResume = true
+      }
+      this.hiddenAt = null
+    }
     if (this.resumeTimer !== null) window.clearTimeout(this.resumeTimer)
     this.resumeTimer = window.setTimeout(() => {
       this.resumeTimer = null
+      const shouldForce = this.pendingForceResume
+      this.pendingForceResume = false
+      if (shouldForce) {
+        dump(`Resume reconnect (${source}): hidden >= ${EventManager.HIDDEN_FORCE_RECONNECT_MS}ms, forcing reconnect`)
+        this.triggerForceReconnect(`resume-${source}`)
+        return
+      }
       if (this.plugin.websocket?.isConnected()) {
         dump(`Resume reconnect skipped (${source}): connection still alive`)
         return
@@ -200,9 +271,7 @@ export class EventManager {
 
   private onOnline = () => {
     dump(`Network restored (Event).`)
-    if (this.plugin.websocket) {
-      this.plugin.websocket.triggerReconnect()
-    }
+    this.triggerForceReconnect("online")
   }
 
   private onOffline = () => {
@@ -230,6 +299,9 @@ export class EventManager {
   private onWindowBlur = () => {
     dump("Obsidian Mobile Blur")
     if (Platform.isMobile) {
+      if (this.hiddenAt === null) {
+        this.hiddenAt = Date.now()
+      }
       if (this.plugin.settings.mobileBlurPauseEnabled) {
         dump("Obsidian Mobile Plugin Blur (Waiting 30s)")
         if (this.blurTimer !== null) window.clearTimeout(this.blurTimer)
@@ -244,6 +316,9 @@ export class EventManager {
 
   private onVisibilityChange = () => {
     if (document.visibilityState === "hidden") {
+      if (this.hiddenAt === null) {
+        this.hiddenAt = Date.now()
+      }
       if (this.plugin.settings.autoPauseMinimized) {
         dump("Obsidian 已最小化，自动暂停同步")
         this.plugin.websocket?.unRegister()

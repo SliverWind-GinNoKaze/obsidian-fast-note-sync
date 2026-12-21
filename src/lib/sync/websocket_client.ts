@@ -52,6 +52,7 @@ export class WebSocketClient {
   public isOpen = false;
   public isAuth = false;
   public useProtobuf = false;
+  public lastReceiveAt = 0;
   public checkConnection = 0;
   public checkReConnectTimeout = 0;
   public timeConnect = 0;
@@ -150,11 +151,14 @@ export class WebSocketClient {
       return;
     }
 
-    this.registerPromise = this._doRegister();
+    const promise = this._doRegister();
+    this.registerPromise = promise;
     try {
-      await this.registerPromise;
+      await promise;
     } finally {
-      this.registerPromise = null;
+      if (this.registerPromise === promise) {
+        this.registerPromise = null;
+      }
     }
   }
 
@@ -217,6 +221,7 @@ export class WebSocketClient {
         this.isAuth = false;
         this.useProtobuf = false;
         this.isOpen = true;
+        this.lastReceiveAt = Date.now();
         dump("Service connected", {
           timestamp: safeMoment().format("YYYY-MM-DD HH:mm:ss.SSS"),
           url: wsUrl
@@ -230,6 +235,7 @@ export class WebSocketClient {
         this.isAuth = false;
         this.useProtobuf = false;
         this.isOpen = false;
+        this.lastReceiveAt = 0;
         this.notifyStatusChange(false);
 
         dump("Service close details:", {
@@ -255,6 +261,7 @@ export class WebSocketClient {
 
       ws.onmessage = (event: MessageEvent) => {
         if (this.ws !== ws) return;
+        this.lastReceiveAt = Date.now();
         if (event.data instanceof ArrayBuffer || event.data instanceof Blob) {
           const rawData = event.data;
           // 通过 FIFO 队列串行化 Blob 异步转换，确保二进制帧绝不乱序
@@ -353,12 +360,14 @@ export class WebSocketClient {
 
   public unRegister(setUnregistered = false) {
     this.registerGeneration++;
+    this.registerPromise = null;
     window.clearTimeout(this.checkReConnectTimeout);
     this.timeConnect = 0;
     this.hasNotifiedReconnectFailure = false;
     this.isOpen = false;
     this.isAuth = false;
     this.useProtobuf = false;
+    this.lastReceiveAt = 0;
     if (setUnregistered) {
       this.isRegister = false;
     }
@@ -402,6 +411,38 @@ export class WebSocketClient {
     this.hasNotifiedReconnectFailure = false;
     window.clearTimeout(this.checkReConnectTimeout);
     void this.register();
+  }
+
+  public forceReconnect(reason = "force"): void {
+    if (!this.isRegister) {
+      dump(`WebSocket forceReconnect skipped (${reason}): not registered`);
+      return;
+    }
+    dump(`Force reconnecting WebSocket (${reason})`);
+    if (this.ws || this.isOpen || this.isAuth || this.registerPromise) {
+      this.unRegister(false);
+    }
+    this.triggerReconnect();
+  }
+
+  public reconnectIfStale(staleMs = 45000, reason = "stale"): boolean {
+    if (!this.isRegister) {
+      return false;
+    }
+    if (!this.isConnected()) {
+      if (this.ws || this.registerPromise) {
+        this.forceReconnect(reason);
+      } else {
+        this.triggerReconnect();
+      }
+      return true;
+    }
+    const isStale = this.lastReceiveAt === 0 || Date.now() - this.lastReceiveAt > staleMs;
+    if (isStale) {
+      this.forceReconnect(reason);
+      return true;
+    }
+    return false;
   }
 
   private async waitForBufferDrain(ws: WebSocket, maxBufferSize = 5 * 1024 * 1024): Promise<void> {
