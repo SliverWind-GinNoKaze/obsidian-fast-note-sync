@@ -1,6 +1,7 @@
 import { moment, Platform, normalizePath } from "obsidian";
 
-import { confirmUploadPrefix, failWindowDownload, handleFileChunkDownload, BINARY_PREFIX_FILE_SYNC, clearUploadQueue, receiveFileUploadSessionNotFound, resetFileDownloadSessions } from "./operator_file";
+import { confirmUploadPrefix, failWindowDownload, handleFileChunkDownload, BINARY_PREFIX_FILE_SYNC, clearUploadQueue, clearAllFileAckWatchdogs, receiveFileUploadSessionNotFound, resetFileDownloadSessions } from "./operator_file";
+import { clearAllNoteAckWatchdogs } from "./operator_note";
 import { dump, dumpError, addRandomParam, showSyncNotice, safeStringify, conflictDirectory, conflictScope, ensureConflictDirectory, conflictBackupStem, isPathExcluded, isFolderSyncPathExcluded, configIsPathExcluded } from "../utils/helpers";
 import { enSendDTOToProtobuf, deReceivePacket } from "../../pb/protobuf_mapper";
 import { cancelSync, handleSync, receiveOperators, startupSync, startupFullSync, startupInventorySync, settleAllBatchSendSessionsOnClose } from "./operator";
@@ -290,6 +291,8 @@ export class WebSocketManager {
     this.plugin.syncState.negotiated = false;
 
     resetFileDownloadSessions(this.plugin);
+    clearAllNoteAckWatchdogs(this.plugin);
+    clearAllFileAckWatchdogs(this.plugin);
     clearUploadQueue();
     this.plugin.concurrencyLimiter.clear();
     settleAllBatchSendSessionsOnClose();

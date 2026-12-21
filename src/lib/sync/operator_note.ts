@@ -10,13 +10,95 @@ import { $ } from "../../i18n/lang";
 // A short gap restores interactive admission even if earlier sends still await ACKs.
 const bursts = new WeakMap<FastSync, {last: number; count: number}>();
 const autoMergeRequested = new WeakMap<FastSync, Map<string, number>>();
-function notePriority(plugin: FastSync, path: string) {
-  if (plugin.app.workspace?.getActiveFile?.()?.path === path) return 30;
-  const now = Date.now();
-  const burst = bursts.get(plugin);
-  const count = burst && now >= burst.last && now - burst.last < 100 ? burst.count + 1 : 1;
-  bursts.set(plugin, {last: now, count});
-  return count > 8 ? 5 : 20;
+const LIVE_NOTE_ACK_TIMEOUT_MS = 30000;
+const noteAckTimers = new WeakMap<FastSync, Map<string, number>>();
+const noteAckDecay = new WeakMap<FastSync, Map<string, number>>();
+
+function getNoteAckTimeoutMs(plugin: FastSync): number {
+  const custom = (plugin as FastSync & { liveAckTimeoutMs?: number }).liveAckTimeoutMs;
+  return typeof custom === "number" && custom > 0 ? custom : LIVE_NOTE_ACK_TIMEOUT_MS;
+}
+
+function getNoteDecayCount(plugin: FastSync, path: string): number {
+  return noteAckDecay.get(plugin)?.get(path) ?? 0;
+}
+
+function clearNoteAckWatchdog(plugin: FastSync, path: string, resetDecay = false): void {
+  const timers = noteAckTimers.get(plugin);
+  const timer = timers?.get(path);
+  if (timer !== undefined) {
+    window.clearTimeout(timer);
+    timers?.delete(path);
+  }
+  if (resetDecay) {
+    noteAckDecay.get(plugin)?.delete(path);
+  }
+}
+
+export function clearAllNoteAckWatchdogs(plugin: FastSync): void {
+  const timers = noteAckTimers.get(plugin);
+  if (timers) {
+    for (const timer of timers.values()) window.clearTimeout(timer);
+    timers.clear();
+  }
+  noteAckDecay.get(plugin)?.clear();
+}
+
+function scheduleNoteAckWatchdog(
+  plugin: FastSync,
+  normalizedPath: string,
+  snapshot: { hash: string; mtime: number; size: number; dirty?: boolean }
+): void {
+  clearNoteAckWatchdog(plugin, normalizedPath, false);
+  let timers = noteAckTimers.get(plugin);
+  if (!timers) {
+    timers = new Map<string, number>();
+    noteAckTimers.set(plugin, timers);
+  }
+  const timer = window.setTimeout(() => {
+    noteAckTimers.get(plugin)?.delete(normalizedPath);
+    if (plugin.unloaded) return;
+    if (plugin.syncState.pendingNoteSendSnapshots.get(normalizedPath) !== snapshot) return;
+    plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
+    plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+    let decays = noteAckDecay.get(plugin);
+    if (!decays) {
+      decays = new Map<string, number>();
+      noteAckDecay.set(plugin, decays);
+    }
+    const nextDecay = (decays.get(normalizedPath) ?? 0) + 1;
+    decays.set(normalizedPath, nextDecay);
+    dump(`[LiveAckWatchdog] NoteModifyAck timeout (${nextDecay}x) for ${normalizedPath}; releasing slot & decaying priority`);
+    plugin.smartSync?.retryTransfer(normalizedPath);
+    if (snapshot.dirty && plugin.websocket?.isAuth) {
+      const latest = plugin.app.vault.getFileByPath(normalizedPath);
+      if (latest instanceof TFile) {
+        window.setTimeout(() => {
+          if (!plugin.unloaded && plugin.websocket?.isAuth) {
+            void noteModify(latest, plugin, false);
+          }
+        }, Math.min(5000, 500 * nextDecay));
+      }
+    }
+  }, getNoteAckTimeoutMs(plugin));
+  timers.set(normalizedPath, timer);
+}
+
+function notePriority(plugin: FastSync, path: string): { priority: number; bulk: boolean } {
+  const decay = getNoteDecayCount(plugin, path);
+  let base: number;
+  if (plugin.app.workspace?.getActiveFile?.()?.path === path) {
+    base = 30;
+  } else {
+    const now = Date.now();
+    const burst = bursts.get(plugin);
+    const count = burst && now >= burst.last && now - burst.last < 100 ? burst.count + 1 : 1;
+    bursts.set(plugin, {last: now, count});
+    base = count > 8 ? 5 : 20;
+  }
+  // 随 ACK 超时次数递增持续降低优先级并降级为 bulk，防止慢/异常文件阻塞其他正常文件同步
+  const priority = Math.max(-30, base - decay * 10);
+  return { priority, bulk: priority <= 5 || decay > 0 };
 }
 
 /**
@@ -37,7 +119,7 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
     return;
   }
 
-  const priority = notePriority(plugin, normalizedPath);
+  const { priority, bulk } = notePriority(plugin, normalizedPath);
   await plugin.lockManager.withLock(normalizedPath, async () => {
     const latestFile = plugin.app.vault.getFileByPath(normalizedPath);
     if (!(latestFile instanceof TFile)) return;
@@ -53,7 +135,7 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
 
     // Admit before reading so a directory import cannot start hundreds of
     // concurrent reads. Only an accepted send transfers ownership to its ACK.
-    const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedPath, false, priority, "default", priority === 5);
+    const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedPath, false, priority, "default", bulk);
     if (!acquired) return;
     let ownedByAck = false;
     try {
@@ -108,11 +190,12 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
         plugin.pendingNoteModifies.set(normalizedPath, contentHash);
         plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
       }
-      plugin.syncState.pendingNoteSendSnapshots.set(normalizedPath, {
+      const sentSnapshot = {
         hash: contentHash,
         mtime: finalMtime,
         size: finalSize,
-      });
+      };
+      plugin.syncState.pendingNoteSendSnapshots.set(normalizedPath, sentSnapshot);
 
       let sent;
       try {
@@ -127,6 +210,7 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
         return;
       }
       dump(`Note modify send`, data.path, data.contentHash, data.mtime, data.pathHash);
+      scheduleNoteAckWatchdog(plugin, normalizedPath, sentSnapshot);
       ownedByAck = true;
     } finally {
       if (!ownedByAck) plugin.concurrencyLimiter.releaseSlot(normalizedPath);
@@ -156,6 +240,7 @@ export const noteDelete = async function (file: TAbstractFile, plugin: FastSync,
     // 清理可能存在的待确认上传记录，避免 pending map 内存泄漏
     plugin.pendingNoteModifies.delete(normalizedPath);
     plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
+    clearNoteAckWatchdog(plugin, normalizedPath, false);
     plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
 
     const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedPath, false, 20);
@@ -194,6 +279,7 @@ export const noteDeleteByPath = async function (filePath: string, plugin: FastSy
     // 清理可能存在的待确认上传记录，避免 pending map 内存泄漏
     plugin.pendingNoteModifies.delete(normalizedPath);
     plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
+    clearNoteAckWatchdog(plugin, normalizedPath, false);
     plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
 
     const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedPath, false, 20);
@@ -351,6 +437,7 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
               plugin.lastSyncMtime.set(normalizedPath, data.mtime || file.stat.mtime);
               plugin.pendingNoteModifies.delete(normalizedPath);
               plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
+              clearNoteAckWatchdog(plugin, normalizedPath, false);
               plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
               plugin.pendingNoteDeleteAcks.delete(normalizedPath);
               SyncLogManager.getInstance().resolveFailures?.(["NoteManualMergeConflict","NoteModifyConflict","NoteModify"],normalizedPath);
@@ -913,6 +1000,9 @@ export const receiveNoteSyncRename = async function (data: { path: string, oldPa
 // 收到 NoteModifyAck，将 pending hash 转移到正式 hashManager
 export const receiveNoteModifyAck = function (data: { lastTime?: number; path?: string }, plugin: FastSync) {
   const normalizedPath = data.path ? normalizePath(data.path) : "";
+  if (normalizedPath) {
+    clearNoteAckWatchdog(plugin, normalizedPath, true);
+  }
 
   // P2-3: 仅当本次 ACK 对应同步轮次 NeedPush 上传时才推进同步进度，避免实时编辑 ACK 污染同步计数
   const wasSyncPush = normalizedPath !== "" && (

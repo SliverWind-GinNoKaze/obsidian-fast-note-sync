@@ -72,6 +72,82 @@ const LIVE_DOWNLOAD_STALL_IDLE_TIMEOUT_MS = 120000;
 let liveDownloadStallTimer: number | null = null;
 let liveDownloadStallPlugin: FastSync | null = null;
 
+// 实时附件上传 ACK 看门狗与渐进降级优先级：单文件丢 ACK 超时后主动释放槽位并逐次降低优先级，防止阻塞其他文件同步
+const LIVE_FILE_ACK_TIMEOUT_MS = 30000;
+const fileAckTimers = new WeakMap<FastSync, Map<string, number>>();
+const fileAckDecay = new WeakMap<FastSync, Map<string, number>>();
+
+function getFileAckTimeoutMs(plugin: FastSync): number {
+  const custom = (plugin as FastSync & { liveAckTimeoutMs?: number }).liveAckTimeoutMs;
+  return typeof custom === "number" && custom > 0 ? custom : LIVE_FILE_ACK_TIMEOUT_MS;
+}
+
+function getFileDecayCount(plugin: FastSync, path: string): number {
+  return fileAckDecay.get(plugin)?.get(path) ?? 0;
+}
+
+function clearFileAckWatchdog(plugin: FastSync, path: string, resetDecay = false): void {
+  const timers = fileAckTimers.get(plugin);
+  const timer = timers?.get(path);
+  if (timer !== undefined) {
+    window.clearTimeout(timer);
+    timers?.delete(path);
+  }
+  if (resetDecay) {
+    fileAckDecay.get(plugin)?.delete(path);
+  }
+}
+
+export function clearAllFileAckWatchdogs(plugin: FastSync): void {
+  const timers = fileAckTimers.get(plugin);
+  if (timers) {
+    for (const timer of timers.values()) window.clearTimeout(timer);
+    timers.clear();
+  }
+  fileAckDecay.get(plugin)?.clear();
+}
+
+function scheduleFileAckWatchdog(
+  plugin: FastSync,
+  normalizedPath: string,
+  snapshot: { hash: string; mtime: number; size: number; dirty?: boolean; sessionId?: string }
+): void {
+  clearFileAckWatchdog(plugin, normalizedPath, false);
+  let timers = fileAckTimers.get(plugin);
+  if (!timers) {
+    timers = new Map<string, number>();
+    fileAckTimers.set(plugin, timers);
+  }
+  const timer = window.setTimeout(() => {
+    fileAckTimers.get(plugin)?.delete(normalizedPath);
+    if (isPluginUnloading || plugin.unloaded) return;
+    if (plugin.syncState.pendingFileSendSnapshots.get(normalizedPath) !== snapshot) return;
+    if (activeUploadsMap.has(normalizedPath)) return;
+    plugin.syncState.pendingFileSendSnapshots.delete(normalizedPath);
+    plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+    let decays = fileAckDecay.get(plugin);
+    if (!decays) {
+      decays = new Map<string, number>();
+      fileAckDecay.set(plugin, decays);
+    }
+    const nextDecay = (decays.get(normalizedPath) ?? 0) + 1;
+    decays.set(normalizedPath, nextDecay);
+    dump(`[LiveAckWatchdog] FileUploadAck timeout (${nextDecay}x) for ${normalizedPath}; releasing slot & decaying priority`);
+    plugin.smartSync?.retryTransfer(normalizedPath);
+    if (snapshot.dirty && plugin.websocket?.isAuth) {
+      const latest = plugin.app.vault.getFileByPath(normalizedPath);
+      if (latest instanceof TFile) {
+        window.setTimeout(() => {
+          if (!isPluginUnloading && !plugin.unloaded && plugin.websocket?.isAuth) {
+            void fileModify(latest, plugin, false);
+          }
+        }, Math.min(5000, 500 * nextDecay));
+      }
+    }
+  }, getFileAckTimeoutMs(plugin));
+  timers.set(normalizedPath, timer);
+}
+
 function stopLiveDownloadStallWatchdog(): void {
   if (liveDownloadStallTimer !== null) {
     if (typeof window.clearInterval === "function") {
@@ -772,7 +848,10 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
     const checkpointKey = `fns-${vaultName}-uploadSession-${data.pathHash}`;
 
     try {
-      const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedPath, false, file.stat.size >= LARGE_TRANSFER ? -20 : 10, "default", true);
+      const fileDecay = getFileDecayCount(plugin, normalizedPath);
+      const basePriority = file.stat.size >= LARGE_TRANSFER ? -20 : 10;
+      const uploadPriority = Math.max(-60, basePriority - fileDecay * 10);
+      const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedPath, false, uploadPriority, "default", true);
       if (!acquired) {
         plugin.totalChunksToUpload = Math.max(0, plugin.totalChunksToUpload - actualTotalChunks);
         plugin.syncState.pendingFilePushPaths.delete(normalizedPath);
@@ -983,6 +1062,10 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
 
       // 手动置空辅助 GC
       content = null;
+      const pendingSnapshot = plugin.syncState.pendingFileSendSnapshots.get(normalizedPath);
+      if (pendingSnapshot && !isSyncRoundUpload) {
+        scheduleFileAckWatchdog(plugin, normalizedPath, pendingSnapshot);
+      }
 
       // 上传完成后，如果开启了附件云预览 - 上传后删除，则安全删除本地附件（P0-1）
       if (!directionalUpload && plugin.settings.cloudPreviewEnabled && plugin.settings.cloudPreviewAutoDeleteLocal) {
@@ -2176,6 +2259,9 @@ export function confirmUploadPrefix(plugin: FastSync, data: Record<string, unkno
 // 收到 FileUploadAck，将 pending hash 转移到正式 hashManager
 export const receiveFileUploadAck = function (data: { lastTime?: number; path?: string; pathHash?: string }, plugin: FastSync) {
   const normalizedPath = data.path ? normalizePath(data.path) : "";
+  if (normalizedPath) {
+    clearFileAckWatchdog(plugin, normalizedPath, true);
+  }
   if (normalizedPath) {
     const snapshot = plugin.syncState.pendingFileSendSnapshots.get(normalizedPath);
     plugin.syncState.pendingFileSendSnapshots.delete(normalizedPath);

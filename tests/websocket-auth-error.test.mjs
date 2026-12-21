@@ -43,8 +43,13 @@ const requireStub = (id) => {
         handleFileChunkDownload: () => undefined,
         BINARY_PREFIX_FILE_SYNC: "00",
         clearUploadQueue: () => undefined,
+        clearAllFileAckWatchdogs: () => undefined,
         receiveFileUploadSessionNotFound: () => undefined,
         resetFileDownloadSessions: () => undefined,
+      };
+    case "./operator_note":
+      return {
+        clearAllNoteAckWatchdogs: () => undefined,
       };
     case "../../pb/protobuf_mapper":
       return {

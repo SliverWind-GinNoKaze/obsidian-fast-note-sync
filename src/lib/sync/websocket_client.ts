@@ -5,6 +5,7 @@ const safeMoment = moment as unknown as (inp?: unknown) => { format(format: stri
 
 // WebSocket 连接常量
 const RECONNECT_BASE_DELAY = 1000; // 重连基础延迟 (毫秒)
+const CONNECT_TIMEOUT_MS = 6000; // WebSocket 握手超时 (毫秒)，避免弱网/认证页卡死在 CONNECTING
 const BUFFER_DRAIN_STALL_TIMEOUT_MS = 30000; // 发送缓冲区无进展超时 (毫秒)
 const NON_RECONNECT_REASONS = new Set([
   "AuthorizationFaild",
@@ -60,6 +61,9 @@ export class WebSocketClient {
   // 是否已经在本轮重连失败序列中提示过用户（首次达到原上限第 16 次时提示一次，重连成功后重置）
   private hasNotifiedReconnectFailure = false;
   public count = 0;
+  public connectTimeoutMs = CONNECT_TIMEOUT_MS;
+  private connectTimeoutTimer: number | null = null;
+  private hasNotifiedConnectTimeout = false;
   public bufferDrainStallTimeoutMs = BUFFER_DRAIN_STALL_TIMEOUT_MS;
   private registerPromise: Promise<void> | null = null;
   private registerGeneration = 0;
@@ -198,6 +202,30 @@ export class WebSocketClient {
       this.ws = ws;
       this.incomingBinaryChain = Promise.resolve();
       ws.binaryType = "arraybuffer";
+      if (this.connectTimeoutTimer !== null) {
+        window.clearTimeout(this.connectTimeoutTimer);
+      }
+      this.connectTimeoutTimer = window.setTimeout(() => {
+        this.connectTimeoutTimer = null;
+        if (this.ws !== ws || ws.readyState !== WebSocket.CONNECTING) return;
+        dump("WebSocket connect handshake timeout:", {
+          timeoutMs: this.connectTimeoutMs,
+          url: wsUrl,
+        });
+        this.cleanupWebSocket(ws);
+        this.isOpen = false;
+        this.isAuth = false;
+        this.useProtobuf = false;
+        this.lastReceiveAt = 0;
+        this.notifyStatusChange(false);
+        if (!this.hasNotifiedConnectTimeout) {
+          this.hasNotifiedConnectTimeout = true;
+          showSyncNotice("连接同步服务超时，请检查网络连接或服务地址是否可达", 5000, { tone: "warning" });
+        }
+        if (this.isRegister) {
+          this.checkReconnect();
+        }
+      }, this.connectTimeoutMs);
       if (!Number.isFinite(this.count) || this.count < 0) {
         this.count = 0;
       }
@@ -218,6 +246,11 @@ export class WebSocketClient {
 
       ws.onopen = (_e: Event): void => {
         if (this.ws !== ws) return;
+        if (this.connectTimeoutTimer !== null) {
+          window.clearTimeout(this.connectTimeoutTimer);
+          this.connectTimeoutTimer = null;
+        }
+        this.hasNotifiedConnectTimeout = false;
         this.timeConnect = 0;
         this.hasNotifiedReconnectFailure = false;
         this.isAuth = false;
@@ -233,6 +266,10 @@ export class WebSocketClient {
 
       ws.onclose = (e: CloseEvent) => {
         if (this.ws !== ws) return;
+        if (this.connectTimeoutTimer !== null) {
+          window.clearTimeout(this.connectTimeoutTimer);
+          this.connectTimeoutTimer = null;
+        }
         this.ws = null;
         this.isAuth = false;
         this.useProtobuf = false;
@@ -341,6 +378,11 @@ export class WebSocketClient {
   private cleanupWebSocket(ws: WebSocket) {
     if (!ws) return;
 
+    if (ws === this.ws && this.connectTimeoutTimer !== null) {
+      window.clearTimeout(this.connectTimeoutTimer);
+      this.connectTimeoutTimer = null;
+    }
+
     ws.onopen = null;
     ws.onmessage = null;
     ws.onerror = null;
@@ -363,6 +405,11 @@ export class WebSocketClient {
   public unRegister(setUnregistered = false) {
     this.registerGeneration++;
     this.registerPromise = null;
+    if (this.connectTimeoutTimer !== null) {
+      window.clearTimeout(this.connectTimeoutTimer);
+      this.connectTimeoutTimer = null;
+    }
+    this.hasNotifiedConnectTimeout = false;
     window.clearTimeout(this.checkReConnectTimeout);
     this.timeConnect = 0;
     this.hasNotifiedReconnectFailure = false;

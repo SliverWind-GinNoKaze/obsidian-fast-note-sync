@@ -2,7 +2,8 @@ import { SyncGuide, defaultExclusions, tr } from "./views/sync-guide";
 import { Plugin, Platform, addIcon, normalizePath } from "obsidian";
 
 import { dump, dumpError, checkAndNotifyCaseConflict, setLogEnabled, isPathOrSubPathMatch, clearRegexCache, parseRules, stringifyRules, getPluginDir, getSyncRulesFilePath, showSyncNotice, loadApiToken, saveApiToken, loadApiUrl, saveApiUrl, loadVault, saveVault, loadAutoRedirect, saveAutoRedirect, loadWsPreProbe, saveWsPreProbe, obfuscateToken } from "./lib/utils/helpers";
-import { clearAllTempChunks, abortAllFileOperations, resetFileOperations, resetFileDownloadSessions } from "./lib/sync/operator_file";
+import { clearAllTempChunks, abortAllFileOperations, resetFileOperations, resetFileDownloadSessions, clearAllFileAckWatchdogs } from "./lib/sync/operator_file";
+import { clearAllNoteAckWatchdogs } from "./lib/sync/operator_note";
 import { SettingTab, PluginSettings, DEFAULT_SETTINGS } from "./setting";
 import { SyncLogView, SYNC_LOG_VIEW_TYPE } from "./views/sync-log-view";
 import { ShareIndicatorManager } from "./lib/ui/share_indicator_manager";
@@ -343,7 +344,8 @@ export default class FastSync extends Plugin {
       platformName = "Android";
     }
 
-    const clientMetadata = customName ?? String(this.localStorageManager.getMetadata("clientName") || "");
+    const storedClientName = this.localStorageManager.getMetadata("clientName");
+    const clientMetadata = customName ?? (typeof storedClientName === "string" ? storedClientName : "");
     return clientMetadata + (clientMetadata !== "" && platformName !== "" ? " " + platformName : platformName);
   }
 
@@ -827,14 +829,17 @@ export default class FastSync extends Plugin {
     cancelSync(this, true, true)
     abortAllFileOperations()
     resetFileDownloadSessions(this)
+    clearAllNoteAckWatchdogs(this)
+    clearAllFileAckWatchdogs(this)
     this.progressTracker.dispose()
     this.eventManager?.stop()
     this.localStorageManager?.stopWatch()
     this.shareIndicatorManager?.unload()
     this.menuManager?.unload()
     this.statusBarManager?.unload()
-    // 清理配置重载模块级计时器，避免插件卸载后仍触发回调
+    // 清理配置重载模块级计时器与 ConfigManager 待刷队列，避免插件卸载后仍触发回调
     cleanupConfigReloadTimer()
+    this.configManager?.clearPendingChanges()
     // 卸载前强制落盘防抖累积的哈希/快照写入，避免丢失
     this.fileHashManager?.flush()
     this.configHashManager?.flush()

@@ -150,39 +150,65 @@ export const sanitizeFileName = function (name: string): string {
 }
 
 /**
- * 跨平台通用非法文件名字符（Windows/Android 合并后的 Obsidian 规则）
- * Cross-platform portable invalid filename characters (union of Obsidian Windows/Android rules)
+ * 跨平台通用非法文件名字符（Linux ∩ macOS ∩ Windows ∩ Android ∩ iOS 合法字符交集）
+ * Cross-platform portable invalid filename characters (strict intersection of OS-legal names)
  */
 export const PORTABLE_INVALID_FILENAME_CHARS = '\\/:*?"<>|';
+const WINDOWS_RESERVED_BASENAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
+
+function isControlCharCode(code: number): boolean {
+  return code >= 0x00 && code <= 0x1f;
+}
+
+function stripControlChars(name: string): string {
+  let out = "";
+  for (let i = 0; i < name.length; i++) {
+    if (!isControlCharCode(name.charCodeAt(i))) {
+      out += name[i];
+    }
+  }
+  return out;
+}
 
 /**
  * 查找文件名中的跨平台非法字符（去重）
  * Find portable forbidden characters in a file name (deduplicated)
  */
 export const findPortableInvalidFileNameChars = function (name: string): string[] {
-  const found = name.match(/[\\/:*?"<>|]/g) ?? [];
+  const found: string[] = [];
+  for (let i = 0; i < name.length; i++) {
+    const ch = name[i];
+    if (PORTABLE_INVALID_FILENAME_CHARS.includes(ch) || isControlCharCode(name.charCodeAt(i))) {
+      found.push(ch);
+    }
+  }
   return Array.from(new Set(found));
 };
 
 /**
- * 校验文件名是否符合跨平台可用规则
- * Validate a file name against portable naming rules
+ * 校验文件名是否符合跨平台可用规则（含各操作系统禁止符号交集、控制字符、尾部点/空格与 Windows 保留设备名）
+ * Validate a file name against portable naming rules across all major operating systems
  */
 export const isPortableFileNameValid = function (name: string): boolean {
   if (!name || name === "." || name === "..") return false;
   if (findPortableInvalidFileNameChars(name).length > 0) return false;
   if (/[. ]$/.test(name)) return false;
+  if (WINDOWS_RESERVED_BASENAME_RE.test(name)) return false;
   return true;
 };
 
 /**
- * 去除文件名中的跨平台非法字符与尾部点/空格
- * Remove portable forbidden characters and trailing dot/space from a file name
+ * 去除文件名中的跨平台非法字符、控制字符、尾部点/空格，并规避 Windows 保留设备名
+ * Remove portable forbidden characters, control chars, trailing dot/space, and reserved device names
  */
 export const sanitizePortableFileName = function (name: string): string {
-  return name
+  const cleaned = stripControlChars(name)
     .replace(/[\\/:*?"<>|]/g, "")
     .replace(/[. ]+$/, "");
+  if (WINDOWS_RESERVED_BASENAME_RE.test(cleaned)) {
+    return "_" + cleaned;
+  }
+  return cleaned;
 };
 
 /**

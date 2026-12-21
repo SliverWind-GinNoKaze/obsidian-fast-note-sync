@@ -21,6 +21,26 @@ const OFFLINE_TOMBSTONE_GUARD_MS = 90 * 24 * 60 * 60 * 1000;
 // 串行化离线守护弹窗队列，避免 note 与 file 并发 SyncEnd 时弹窗重叠
 let offlineGuardPromptQueue: Promise<void> = Promise.resolve();
 
+// 正在同步期间用户手动触发的续跑同步请求（避免点击全量/快速同步被静默吞掉）
+interface QueuedManualSync {
+  isLoadLastTime: boolean;
+  syncMode: SyncMode;
+  deepScan: boolean;
+}
+const queuedManualSyncMap = new WeakMap<FastSync, QueuedManualSync>();
+
+function consumeQueuedManualSync(plugin: FastSync): void {
+  const next = queuedManualSyncMap.get(plugin);
+  if (!next) return;
+  queuedManualSyncMap.delete(plugin);
+  if (plugin.unloaded || plugin.isSyncing || !plugin.websocket?.isAuth) return;
+  window.setTimeout(() => {
+    if (!plugin.unloaded && !plugin.isSyncing && plugin.websocket?.isAuth) {
+      void handleSync(plugin, next.isLoadLastTime, next.syncMode, undefined, next.deepScan, true);
+    }
+  }, 50);
+}
+
 // 上一次扫描停滞下载会话的时间戳，节流避免每 100ms 重复遍历
 let lastStallScanTime = 0;
 
@@ -553,6 +573,8 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
     if (!direction) void plugin.configManager.flushPendingChanges().catch(error => dumpError("Deferred config sync failed", error));
     // 补发同步期间暂存的本地 vault 事件。 / Replay local vault events deferred during the round.
     if (!direction) plugin.eventManager?.flushDeferredVaultEvents?.();
+    // 若同步期间用户手动触发了新的同步请求，本轮结束后立即接力执行
+    if (!direction) consumeQueuedManualSync(plugin);
 
   } else {
     // --- 强制完成逻辑与 90% 补偿 ---
@@ -899,6 +921,15 @@ function scanRecovery(plugin: FastSync, context: string, mirror: boolean) {
 /** 启动全量/增量同步 */
 export const handleSync = async function (plugin: FastSync, isLoadLastTime: boolean = true, syncMode: SyncMode = "auto", direction?: "pull" | "push", deepScan = false, manual = true) {
   if ((!direction && plugin.websocket?.oneWayPending) || plugin.isSyncing) {
+    if (manual && !direction && plugin.isSyncing && !plugin.websocket?.oneWayPending) {
+      const prev = queuedManualSyncMap.get(plugin);
+      queuedManualSyncMap.set(plugin, {
+        isLoadLastTime: prev ? (prev.isLoadLastTime && isLoadLastTime) : isLoadLastTime,
+        syncMode: prev && prev.syncMode !== syncMode ? "auto" : syncMode,
+        deepScan: prev ? (prev.deepScan || deepScan) : deepScan,
+      });
+      showSyncNotice("当前正在同步，本轮结束后将自动执行", 2500, { tone: "info" });
+    }
     dump("Sync already in progress, skipping");
     return;
   }
@@ -1294,6 +1325,12 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
                       })
                     ]);
                     if (plugin.syncState.activeSyncContext !== context || isPluginUnloading) return;
+                    // 读后复检 mtime/size：若扫描期间用户或插件改写了该笔记，不写入错配的 (newHash, oldMtime) 缓存
+                    const latestNote = plugin.app.vault.getFileByPath?.(notePath) ?? file;
+                    if (latestNote instanceof TFile && (latestNote.stat.mtime !== noteMtime || latestNote.stat.size !== noteSize)) {
+                      plugin.smartSync?.retryTransfer(notePath);
+                      return;
+                    }
                     SyncLogManager.getInstance().resolveFailures?.(["ScanRetry"],notePath);
                     plugin.scannedNoteHashes.set(notePath, { hash: contentHash, mtime: noteMtime, size: noteSize });
                     const baseHash = plugin.fileHashManager.getPathHash(notePath);
@@ -1985,6 +2022,7 @@ export function cancelSync(plugin: FastSync, silent = false, preservePending = f
   plugin.isSyncing = false;
 
   if (silent) {
+    queuedManualSyncMap.delete(plugin);
     return;
   }
 

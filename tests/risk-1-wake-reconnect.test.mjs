@@ -187,8 +187,13 @@ function createHarness() {
           handleFileChunkDownload: noop,
           BINARY_PREFIX_FILE_SYNC: "00",
           clearUploadQueue: noop,
+          clearAllFileAckWatchdogs: noop,
           receiveFileUploadSessionNotFound: noop,
           resetFileDownloadSessions: noop,
+        };
+      case "./operator_note":
+        return {
+          clearAllNoteAckWatchdogs: noop,
         };
       case "../utils/helpers":
         return {
