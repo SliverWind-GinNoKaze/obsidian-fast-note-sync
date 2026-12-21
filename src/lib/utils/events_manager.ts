@@ -475,22 +475,32 @@ export class EventManager {
 
   private watchRaw = (path: string, ctx?: unknown) => {
     if (!path) return
+    if (!this.plugin.settings.configSyncEnabled) return
+
+    const normalized = normalizePath(path)
+    // 路径安全性校验
+    if (!isPathInConfigSyncDirs(normalized, this.plugin)) return
+    if (configIsPathExcluded(normalized, this.plugin) || !configShouldSyncFile(normalized, this.plugin)) return
+    if (this.plugin.ignoredConfigFiles?.has(normalized) || this.plugin.lastSyncPathDeleted?.has(normalized)) return
+
+    // 在 WebSocket 认证完成前及手动模式下也记录配置写入与脏路径，
+    // 避免启动期第三方插件写盘被热索引 smartSync 遗漏或绕过启动期静默等待
+    if (!this.plugin.settings.readonlySyncEnabled) {
+      this.plugin.configManager?.noteRawWrite?.(normalized)
+      this.plugin.smartSync?.configChanged?.(normalized)
+    }
 
     // 检查 WebSocket 认证状态
     if (!this.plugin.websocket || !this.plugin.websocket.isAuth) {
       return
     }
     if (this.plugin.settings.manualSyncEnabled || this.plugin.settings.readonlySyncEnabled) return
-    // 路径安全性校验
-    if (!isPathInConfigSyncDirs(path, this.plugin)) return
 
-    if (configIsPathExcluded(path, this.plugin) || !configShouldSyncFile(path, this.plugin)) return
-    this.plugin.smartSync?.configChanged(normalizePath(path))
     this.runWithDelay(
-      path,
+      normalized,
       async () => {
         if (this.plugin.configManager) {
-          await this.plugin.configManager.handleRawEvent(normalizePath(path), true)
+          await this.plugin.configManager.handleRawEvent(normalized, true)
         }
       },
       300,
