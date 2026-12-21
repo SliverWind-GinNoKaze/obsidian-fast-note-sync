@@ -37,6 +37,104 @@ export type LogGroup = SyncLog & {entries?: SyncLog[]; realtimeOnline?: boolean}
 
 export const REALTIME_ONLINE_GROUP_ID = "fns-realtime-online";
 
+export type FileSyncCategory = "note" | "attachment" | "config";
+
+const NON_FILE_TRANSFER_ACTIONS = new Set([
+    "ScanRetry",
+    "TransferRetry",
+    "IndexRecovery",
+    "ScanExcluded",
+]);
+
+export function isFileSyncLog(log: SyncLog): log is SyncLog & { path: string; category: FileSyncCategory } {
+    return (
+        log.status === "success" &&
+        typeof log.path === "string" &&
+        log.path.length > 0 &&
+        (log.category === "note" || log.category === "attachment" || log.category === "config") &&
+        !NON_FILE_TRANSFER_ACTIONS.has(log.action)
+    );
+}
+
+export function getFileSyncDirection(log: SyncLog): "upload" | "download" | null {
+    const action = log.action;
+    if (/Conflict|Delete|Clear|Rename/i.test(action)) return null;
+    if (/Upload|NeedPush|RePush/i.test(action)) return "upload";
+    if (/Download|ConfigApplied|PeerApplied/i.test(action)) return "download";
+    if (/Sync(?:Modify|Mtime|Update)/i.test(action)) return "download";
+    if (/Modify|Update|Mtime/i.test(action)) {
+        return log.type === "receive" && !/Ack$/i.test(action) ? "download" : "upload";
+    }
+    if (log.type === "send") return "upload";
+    if (log.type === "receive") return "download";
+    return null;
+}
+
+/**
+ * 统计日志条目中实际同步的文件数量（按路径去重，不把协议控制/扫描/分块条数当成文件数）。
+ * Count distinct synced files represented by log entries rather than raw protocol/chunk blocks.
+ */
+export function countSyncedFiles(entries: SyncLog[]): number {
+    const files = new Set<string>();
+    for (const entry of entries) {
+        if (isFileSyncLog(entry)) {
+            files.add(entry.path);
+        }
+    }
+    return files.size;
+}
+
+export interface CumulativeDirectionCounts {
+    all: number;
+    note: number;
+    attachment: number;
+    config: number;
+}
+
+export interface CumulativeFileStats {
+    total: CumulativeDirectionCounts;
+    upload: CumulativeDirectionCounts;
+    download: CumulativeDirectionCounts;
+}
+
+/**
+ * 按实际同步文件（去重路径）汇总累计统计，避免把分块/协议轮次或重复汇总块计入文件数量。
+ */
+export function computeCumulativeFileStats(logs: SyncLog[], vault?: string): CumulativeFileStats {
+    const makeBuckets = () => ({
+        note: new Set<string>(),
+        attachment: new Set<string>(),
+        config: new Set<string>(),
+    });
+    const uploadSets = makeBuckets();
+    const downloadSets = makeBuckets();
+    const totalSets = makeBuckets();
+
+    for (const log of logRows(logs, false)) {
+        if (vault && log.vault && log.vault !== vault) continue;
+        if (!isFileSyncLog(log)) continue;
+        const dir = getFileSyncDirection(log);
+        if (!dir) continue;
+        const cat = log.category;
+        if (dir === "upload") uploadSets[cat].add(log.path);
+        else downloadSets[cat].add(log.path);
+        totalSets[cat].add(log.path);
+    }
+
+    const toCounts = (sets: ReturnType<typeof makeBuckets>): CumulativeDirectionCounts => {
+        const note = sets.note.size;
+        const attachment = sets.attachment.size;
+        const config = sets.config.size;
+        return { all: note + attachment + config, note, attachment, config };
+    };
+
+    return {
+        total: toCounts(totalSets),
+        upload: toCounts(uploadSets),
+        download: toCounts(downloadSets),
+    };
+}
+
 // Collapse before pagination. Keep failures and conflicts individually actionable.
 export function groupAutomatic(logs: SyncLog[]): LogGroup[] {
     const result: LogGroup[] = [];

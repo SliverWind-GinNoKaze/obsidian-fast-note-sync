@@ -572,7 +572,7 @@ export default {
   "ui.log.failed_count": "Failed to sync · ${count}",
   "ui.log.expand_all": "Expand all",
   "ui.log.collapse_all": "Collapse all",
-  "ui.log.automatic": "Automatic sync · ${count} entries",
+  "ui.log.automatic": "Automatic sync · ${count} files",
   "ui.log.action.ConfigScanStats": "Settings scan statistics",
   "ui.log.action.IndexRecovery": "Sync index recovery",
   "ui.log.action.ScanRetry": "File scan retry",

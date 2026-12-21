@@ -6,8 +6,9 @@ import * as React from "react";
 const safeMoment = moment as unknown as (inp?: unknown) => { format(format: string): string };
 
 import { SyncLogManager, SyncLog, type LogFilterRequest } from "../lib/sync/sync_log_manager";
+import { retrySingleFile } from "../lib/sync/operator";
 import { MenuItemWithDom, MenuItemWithInternal } from "../lib/utils/types";
-import { groupAutomatic, LogGroup, logRows, pinRealtimeGroup } from "../lib/ui/log_rows";
+import { countSyncedFiles, groupAutomatic, LogGroup, logRows, pinRealtimeGroup } from "../lib/ui/log_rows";
 import { $, logActionLabel, logMessageLabel } from "../i18n/lang";
 import { LucideIcon } from "./note-history/lucide-icon";
 import { NoteHistoryModal, SettingHistoryModal } from "./note-history/history-modal";
@@ -574,7 +575,54 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
     const [currentPage, setCurrentPage] = React.useState<number>(1);
     const pageSize = 20;
 
+    const [retryingPaths, setRetryingPaths] = React.useState<Record<string, boolean>>({});
+    const handleRetrySingleFile = React.useCallback(async (log: SyncLog) => {
+        const targetPath = log.path;
+        if (!targetPath) return;
+        setRetryingPaths(prev => ({ ...prev, [targetPath]: true }));
+        try {
+            await retrySingleFile(plugin, targetPath, log.category);
+        } finally {
+            setRetryingPaths(prev => {
+                if (!prev[targetPath]) return prev;
+                const next = { ...prev };
+                delete next[targetPath];
+                return next;
+            });
+        }
+    }, [plugin]);
+
     const logContainer = React.useRef<HTMLDivElement>(null);
+    // 动态采样当前所属 Obsidian 面板的真实渲染背景色，使过程串遮罩与吸顶栏在任意主题/侧边栏设置下都无缝融入页面背景
+    React.useEffect(() => {
+        const el = logContainer.current;
+        if (!el) return;
+        const win = el.win;
+        const syncSurface = () => {
+            let cursor: HTMLElement | null = el.parentElement;
+            let resolved = "";
+            while (cursor && cursor !== el.ownerDocument.documentElement) {
+                const bg = win.getComputedStyle(cursor).backgroundColor;
+                if (bg && bg !== "rgba(0, 0, 0, 0)" && bg !== "transparent") {
+                    resolved = bg;
+                    break;
+                }
+                cursor = cursor.parentElement;
+            }
+            if (resolved) {
+                el.style.setProperty("--fns-log-surface", resolved);
+            } else {
+                el.style.removeProperty("--fns-log-surface");
+            }
+        };
+        syncSurface();
+        const ref = plugin.app.workspace.on("css-change", syncSurface);
+        const layoutRef = plugin.app.workspace.on("layout-change", syncSurface);
+        return () => {
+            plugin.app.workspace.offref(ref);
+            plugin.app.workspace.offref(layoutRef);
+        };
+    }, [plugin.app.workspace]);
     React.useEffect(() => {
         const el = logContainer.current;
         if (!el) return;
@@ -1185,7 +1233,8 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
                         if (log.entries) {
                             const limit = expanded[log.id] ?? 0;
                             const open = limit > 0;
-                            const count = log.entries.length;
+                            const entryCount = log.entries.length;
+                            const fileCount = countSyncedFiles(log.entries);
                             const isRealtimePinned = !!log.realtimeOnline;
                             return (
                                 <div
@@ -1213,10 +1262,10 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
                                             <span className="fns-log-auto-label">
                                                 {isRealtimePinned
                                                     ? $("ui.log.realtime_online")
-                                                    : $("ui.log.automatic", { count: String(count) })}
+                                                    : $("ui.log.automatic", { count: String(fileCount) })}
                                             </span>
-                                            {isRealtimePinned && count > 0 && (
-                                                <span className="fns-log-auto-count">{count}</span>
+                                            {isRealtimePinned && fileCount > 0 && (
+                                                <span className="fns-log-auto-count">{fileCount}</span>
                                             )}
                                             {log.timestamp > 0 && (
                                                 <time className="fns-log-auto-time">
@@ -1227,10 +1276,10 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
                                     </div>
                                     {open && (
                                         <div className="fns-log-auto-entries">
-                                            {count > 0 ? (
+                                            {entryCount > 0 ? (
                                                 <>
                                                     {log.entries.slice(0, limit).map(renderRow)}
-                                                    {limit < count && (
+                                                    {limit < entryCount && (
                                                         <button
                                                             type="button"
                                                             className="fns-log-auto-more"
@@ -1238,7 +1287,7 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
                                                                 setExpanded(prev => ({ ...prev, [log.id]: limit + pageSize }))
                                                             }
                                                         >
-                                                            {$("ui.log.more_entries")} · {limit}/{count}
+                                                            {$("ui.log.more_entries")} · {limit}/{entryCount}
                                                         </button>
                                                     )}
                                                 </>
@@ -1380,6 +1429,22 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
                                     <div className="fns-sync-log-header-right">
                                         {log.progress !== undefined && (log.status === 'pending' || (developer && log.status === 'success' && log.progress === 100)) && (
                                             <span className="fns-sync-log-progress-percentage">{log.action.startsWith("VaultScanning") ? $("ui.log.overall_progress") + " " : ""}{log.progress}%</span>
+                                        )}
+                                        {!log.resolvedAt && log.status === "error" && log.path && (
+                                            <button
+                                                type="button"
+                                                className={`fns-log-retry-btn${retryingPaths[log.path] ? " is-retrying" : ""}`}
+                                                disabled={!!retryingPaths[log.path]}
+                                                title={`重试 · ${log.path}`}
+                                                aria-label={`重试 · ${log.path}`}
+                                                onClick={(e) => {
+                                                    e.stopPropagation();
+                                                    void handleRetrySingleFile(log);
+                                                }}
+                                            >
+                                                <LucideIcon icon="refresh-cw" size={12} />
+                                                <span>{retryingPaths[log.path] ? "重试中…" : "重试"}</span>
+                                            </button>
                                         )}
                                         {log.resolvedAt ? <ResolvedTag log={log} /> : (log.status === "error" || log.status === "cancelled") && (
                                             <span className={`fns-sync-log-status-tag status-${log.status}`}>

@@ -644,7 +644,7 @@ export default {
   "ui.log.failed_count": "${count} 项同步失败",
   "ui.log.expand_all": "全部展开",
   "ui.log.collapse_all": "全部收起",
-  "ui.log.automatic": "自动同步 · ${count} 条",
+  "ui.log.automatic": "自动同步 · ${count} 个文件",
   "ui.log.action.ConfigScanStats": "配置检索统计",
   "ui.log.action.IndexRecovery": "同步索引恢复",
   "ui.log.action.ScanRetry": "文件检索待重试",

@@ -59,6 +59,7 @@ export class FileHashManager {
 
   private pendingMirrors = new Map<number, string>();
   private storageChecks = 0;
+  private manualRepairBypass = new Set<string>();
 
   clearRepairCache() {
     this.repairCache = undefined;
@@ -83,7 +84,14 @@ export class FileHashManager {
   }
   repairCount() { return this.quarantined.size + this.storageFailures.size; }
   awaitingRepair(path: string) {
+    if (this.manualRepairBypass?.has(path)) return false;
     return !!this.quarantined?.size && this.quarantined.has(this.bucket(path)) && !this.syncHashMap.has(path);
+  }
+  /** 用户主动点击单文件重试时，放行该单个路径的隔离锁，待服务端 ACK 写回正式基准后自动收敛。 */
+  releaseRepairHold(path: string) {
+    if (!this.manualRepairBypass) this.manualRepairBypass = new Set();
+    this.manualRepairBypass.add(path);
+    this.repairPulls?.delete(path);
   }
   recoveryPulls() { return [...(this.repairPulls ?? [])].filter(path => this.requiresVerification(path)); }
 

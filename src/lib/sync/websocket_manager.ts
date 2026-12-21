@@ -357,6 +357,39 @@ export class WebSocketManager {
   public triggerReconnect() {
     if (this.isRegister && !this.temporary) this.client.triggerReconnect();
   }
+  /**
+   * 同步在等待服务端响应阶段长时间无回报（典型为半开/僵尸连接卡在 50%）时，
+   * 主动断开旧 socket 并立即触发重连，由重连后的新会话自动恢复同步。
+   */
+  public forceReconnectStalledSync() {
+    if (this.temporary || !this.isRegister) return;
+    dump("[WebSocket] Force reconnecting stalled sync connection");
+    this.client.unRegister(false);
+    this.resetConnectionRuntimeState();
+    this.client.triggerReconnect();
+  }
+  /**
+   * 等待 Obsidian 启动期其他插件加载造成的主线程高峰回落，最多等待 maxWaitMs，
+   * 避免在事件循环严重卡顿时发起首轮扫描和 WebSocket 同步导致超时或假死。
+   */
+  private async waitForMainThreadQuiescence(isStillValid: () => boolean, maxWaitMs = 2500): Promise<void> {
+    const start = Date.now();
+    const probeMs = 120;
+    const lagThresholdMs = 80;
+    let calmTicks = 0;
+    while (isStillValid() && Date.now() - start < maxWaitMs) {
+      const tickStart = Date.now();
+      await new Promise<void>((resolve) => window.setTimeout(resolve, probeMs));
+      if (!isStillValid()) return;
+      const lag = Date.now() - tickStart - probeMs;
+      if (lag <= lagThresholdMs) {
+        calmTicks++;
+        if (calmTicks >= 2) return;
+      } else {
+        calmTicks = 0;
+      }
+    }
+  }
   public SendMessage(action: WSAction.WSSendAction, data: unknown, before?: () => boolean, after?: () => void, context?: string): Promise<boolean> {
     if (LIVE_EDIT_ACTIONS.has(action) && (this.plugin.syncState.direction === "pull" || (this.temporary && !context))) return Promise.resolve(false);
     const injectedData = this.injectContext(action, data, context);
@@ -835,10 +868,17 @@ export class WebSocketManager {
       dump(`[Negotiation] StartHandle entered without pv2 negotiation — treating server as v1 (stop-and-wait fallback)`);
     }
 
-    if (!this.temporary && this.plugin.settings.startupDelay > 0 && !this.hasAppliedStartupDelay) {
+    if (!this.temporary && !this.hasAppliedStartupDelay) {
       this.hasAppliedStartupDelay = true;
-      dump(`Startup delay: ${this.plugin.settings.startupDelay}ms`);
-      await new Promise((resolve) => window.setTimeout(resolve, this.plugin.settings.startupDelay));
+      if (this.plugin.settings.startupDelay > 0) {
+        dump(`Startup delay: ${this.plugin.settings.startupDelay}ms`);
+        await new Promise((resolve) => window.setTimeout(resolve, this.plugin.settings.startupDelay));
+      }
+      if (!isStillValid()) {
+        dump(`Service start handle cancelled, id: ${handleId}`);
+        return;
+      }
+      await this.waitForMainThreadQuiescence(isStillValid, 2500);
     }
 
     if (!isStillValid()) {

@@ -1,10 +1,10 @@
 import { prepareMirror } from "./mirror";
 import { TFolder, TFile, normalizePath } from "obsidian";
 
-import { receiveFileUpload, receiveFileSyncUpdate, receiveFileSyncDelete, receiveFileSyncMtime, receiveFileSyncChunkDownload, receiveFileSyncEnd, checkAndUploadAttachments, receiveFileSyncRename, receiveFileRenameAck, receiveFileUploadAck, receiveFileDeleteAck, isPluginUnloading, resetFileDownloadSessions, failStalledFileDownloadSessions } from "./operator_file";
-import { hashQueue, hashContent, hashContentAsync, dump, dumpError, isPathExcluded, isFolderSyncPathExcluded, configIsPathExcluded, getConfigSyncCustomDirs, generateUUID, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, hashFileWithSize, readFileSnapshot, formatFileSize, yieldToMain, conflictDirectory, conflictBackupStem, sleep } from "../utils/helpers";
-import { receiveConfigSyncModify, receiveConfigUpload, receiveConfigSyncMtime, receiveConfigSyncDelete, receiveConfigSyncEnd, configRead, configAllPaths, configShouldSyncFile, receiveConfigSyncClear, receiveConfigModifyAck, receiveConfigDeleteAck } from "./operator_config";
-import { receiveNoteSyncModify, receiveNoteUpload, receiveNoteSyncMtime, receiveNoteSyncDelete, receiveNoteSyncEnd, receiveNoteSyncRename, receiveNoteModifyAck, receiveNoteRenameAck, receiveNoteDeleteAck } from "./operator_note";
+import { fileModify, receiveFileUpload, receiveFileSyncUpdate, receiveFileSyncDelete, receiveFileSyncMtime, receiveFileSyncChunkDownload, receiveFileSyncEnd, checkAndUploadAttachments, receiveFileSyncRename, receiveFileRenameAck, receiveFileUploadAck, receiveFileDeleteAck, isPluginUnloading, resetFileDownloadSessions, failStalledFileDownloadSessions } from "./operator_file";
+import { hashQueue, hashContent, hashContentAsync, dump, dumpError, isPathExcluded, isFolderSyncPathExcluded, configIsPathExcluded, isPathInConfigSyncDirs, getConfigSyncCustomDirs, generateUUID, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, hashFileWithSize, formatFileSize, yieldToMain, conflictDirectory, conflictBackupStem, sleep } from "../utils/helpers";
+import { configModify, receiveConfigSyncModify, receiveConfigUpload, receiveConfigSyncMtime, receiveConfigSyncDelete, receiveConfigSyncEnd, configRead, readStableConfigSnapshot, configAllPaths, configShouldSyncFile, receiveConfigSyncClear, receiveConfigModifyAck, receiveConfigDeleteAck } from "./operator_config";
+import { noteModify, receiveNoteSyncModify, receiveNoteUpload, receiveNoteSyncMtime, receiveNoteSyncDelete, receiveNoteSyncEnd, receiveNoteSyncRename, receiveNoteModifyAck, receiveNoteRenameAck, receiveNoteDeleteAck } from "./operator_note";
 import { SyncMode, SnapFile, SnapFolder, SyncEndData, PathHashFile, NoteSyncData, FileSyncData, ConfigSyncData, FolderSyncData } from "../utils/types";
 import { receiveFolderSyncModify, receiveFolderSyncDelete, receiveFolderSyncRename, receiveFolderSyncEnd, receiveFolderModifyAck, receiveFolderRenameAck, receiveFolderDeleteAck } from "./operator_folder";
 import { FileCloudPreview } from "../storage/file_cloud_preview";
@@ -71,6 +71,103 @@ export const startupSync = (plugin: FastSync, manual = true) =>
   handleSync(plugin, plugin.localStorageManager.getMetadata("isInitSync") === true, "auto", undefined, false, manual);
 export const startupInventorySync = (plugin: FastSync) => handleSync(plugin, false);
 export const startupFullSync = (plugin: FastSync) => handleSync(plugin, false, "auto", undefined, true);
+
+/**
+ * 仅针对单个失败/暂停重试的文件执行定向同步，不触发全库扫描。
+ * Retry synchronization for a single failed/paused path without running a full vault scan.
+ */
+export const retrySingleFile = async (
+  plugin: FastSync,
+  rawPath: string,
+  category?: string
+): Promise<boolean> => {
+  const normalizedPath = normalizePath(rawPath);
+  if (!normalizedPath) return false;
+  const connected = plugin.websocket?.isConnected
+    ? plugin.websocket.isAuth && plugin.websocket.isConnected()
+    : plugin.menuManager?.ribbonIconStatus;
+  if (!connected) {
+    plugin.websocket?.triggerReconnect?.();
+    showSyncNotice($("ui.menu.reconnecting") || "正在重连同步服务…", 2500, { tone: "warning" });
+    return false;
+  }
+
+  plugin.smartSync?.resetPathRetry?.(normalizedPath);
+  const shortName = normalizedPath.split("/").pop() || normalizedPath;
+  const isConfig = category === "config" || isPathInConfigSyncDirs(normalizedPath, plugin);
+  const isNote = !isConfig && (category === "note" || normalizedPath.toLowerCase().endsWith(".md"));
+
+  try {
+    if (isConfig) {
+      if (!plugin.settings.configSyncEnabled) {
+        showSyncNotice("未开启配置同步", 2500, { tone: "warning" });
+        return false;
+      }
+      const exists = await configRead(normalizedPath, () => plugin.app.vault.adapter.exists(normalizedPath)).catch(() => false);
+      if (exists) {
+        await configModify(normalizedPath, plugin, false);
+      } else {
+        await plugin.websocket.SendMessage("SettingSync", {
+          vault: plugin.settings.vault,
+          lastTime: Number(plugin.localStorageManager.getMetadata("lastConfigSyncTime")) || 0,
+          settings: [],
+          missingSettings: [{ path: normalizedPath, pathHash: hashContent(normalizedPath) }],
+          batchIndex: 0,
+          totalBatches: 1,
+        });
+      }
+    } else {
+      if (!plugin.settings.syncEnabled) {
+        showSyncNotice("未开启同步", 2500, { tone: "warning" });
+        return false;
+      }
+      if (plugin.fileHashManager?.awaitingRepair?.(normalizedPath)) {
+        const active = () => !isPluginUnloading && !!plugin.websocket?.isAuth;
+        await plugin.fileHashManager.repairPartitions?.(active, async () => false).catch(() => false);
+        if (plugin.fileHashManager.awaitingRepair(normalizedPath)) {
+          plugin.fileHashManager.releaseRepairHold?.(normalizedPath);
+        }
+      }
+      const abstractFile = plugin.app.vault.getAbstractFileByPath(normalizedPath);
+      if (abstractFile instanceof TFile) {
+        if (isNote) {
+          await noteModify(abstractFile, plugin, false);
+        } else {
+          await fileModify(abstractFile, plugin, false);
+        }
+      } else if (isNote) {
+        await plugin.websocket.SendMessage("NoteSync", {
+          vault: plugin.settings.vault,
+          lastTime: Number(plugin.localStorageManager.getMetadata("lastNoteSyncTime")) || 0,
+          notes: [],
+          missingNotes: [{ path: normalizedPath, pathHash: hashContent(normalizedPath) }],
+          batchIndex: 0,
+          totalBatches: 1,
+        });
+      } else {
+        await plugin.websocket.SendMessage("FileSync", {
+          vault: plugin.settings.vault,
+          lastTime: Number(plugin.localStorageManager.getMetadata("lastFileSyncTime")) || 0,
+          files: [],
+          missingFiles: [{ path: normalizedPath, pathHash: hashContent(normalizedPath) }],
+          batchIndex: 0,
+          totalBatches: 1,
+        });
+      }
+    }
+
+    SyncLogManager.getInstance().resolveFailures?.(
+      ["TransferRetry", "ScanRetry", "IndexRecovery", "ConfigModify", "ConfigDelete", "FileUpload", "FileDownload", "NoteModify"],
+      normalizedPath
+    );
+    showSyncNotice(`已重新同步 · ${shortName}`, 2500, { tone: "success" });
+    return true;
+  } catch (error) {
+    dumpError(`[RetrySingleFile] Failed for ${normalizedPath}:`, error);
+    showSyncNotice(`重试失败 · ${shortName} · ${error instanceof Error ? error.message : String(error)}`, 4000, { tone: "error" });
+    return false;
+  }
+};
 
 export const resetSettingSyncTime = async (plugin: FastSync, silent = false) => {
   plugin.localStorageManager.clearSyncTime();
@@ -165,10 +262,45 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
     failStalledFileDownloadSessions(plugin, 120000);
   }
 
-  // 活跃度看门狗（P0-6 / PR #280 / #284 / #285）：仅当连续 300s 没有任何同步进度/分片收发活动时
-  // 才判定停滞超时，不再用固定 300s 总时长截断正常推进中的超大型首次同步
+  const ws = plugin.websocket.ws;
+  const bufferedAmount = ws && ws.readyState === WebSocket.OPEN ? ws.bufferedAmount : 0;
+  const bufferCleared = bufferedAmount === 0;
+
+  // 活跃度看门狗（P0-6 / PR #280 / #284 / #285）：
+  // 1) 上传清单已全部写出、缓冲区已清空，但仍停留在 upload 阶段（等待服务端 *SyncEnd，典型表现为卡在 50%）
+  //    且连续 45s 无任何服务端回报时，判定为半开/僵尸连接，主动重连并自动恢复同步，不再干等 5 分钟。
+  // 2) 下载/处理阶段保持 300s 活跃度看门狗，避免误杀慢速大文件传输；触发后若连接仍处于 OPEN 状态也一并重连。
+  const SYNC_END_WAIT_TIMEOUT_MS = 45000;
   const SYNC_STALL_TIMEOUT_MS = 300000;
   const lastActivity = Math.max(syncStartTime || 0, plugin.progressTracker.getLastActivityTime());
+  const currentPhase = plugin.progressTracker.getPhase?.();
+  const stalledAwaitingSyncEnd =
+    !plugin.isSyncRequesting &&
+    bufferCleared &&
+    currentPhase === "upload" &&
+    now - lastActivity > SYNC_END_WAIT_TIMEOUT_MS;
+
+  if (stalledAwaitingSyncEnd) {
+    if (intervalId) {
+      window.clearInterval(intervalId);
+      if (plugin.syncState.progressCheckIntervalId === intervalId) {
+        plugin.syncState.progressCheckIntervalId = null;
+      }
+    }
+    dump(`SyncEnd response timeout after ${SYNC_END_WAIT_TIMEOUT_MS}ms (phase=upload); reconnecting stalled socket.`);
+    SyncLogManager.getInstance().addLog("info", "SyncTimeout", "等待服务端同步响应超时，正在自动重连并恢复同步", "error");
+    if (plugin.websocket?.forceReconnectStalledSync) {
+      plugin.websocket.forceReconnectStalledSync();
+    } else {
+      plugin.syncState.activeSyncContext = null;
+      plugin.isSyncing = false;
+      plugin.isSyncRequesting = false;
+      plugin.progressTracker.forceComplete(false);
+    }
+    plugin.updateStatusBar($("ui.menu.reconnecting") || $("ui.status.timeout_partial"));
+    return;
+  }
+
   if (now - lastActivity > SYNC_STALL_TIMEOUT_MS) {
     if (intervalId) {
       window.clearInterval(intervalId);
@@ -196,11 +328,11 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
     SyncLogManager.getInstance().addLog("info", "SyncTimeout", $("ui.status.timeout_partial"), "error");
     // 超时总是未完成，不能因没有附件下载就显示成功。 / Timeout is never success.
     plugin.updateStatusBar($("ui.status.timeout_partial"));
+    if (ws && ws.readyState === WebSocket.OPEN && plugin.websocket?.forceReconnectStalledSync) {
+      plugin.websocket.forceReconnectStalledSync();
+    }
     return;
   }
-
-  const ws = plugin.websocket.ws;
-  const bufferedAmount = ws && ws.readyState === WebSocket.OPEN ? ws.bufferedAmount : 0;
 
   // 模块进度的完成判定：使用新版基于 SyncPage 的 isTypeFullyDone 进行精确判断
   const noteSyncDone = plugin.progressTracker.isTypeFullyDone('note');
@@ -212,7 +344,6 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
     (!plugin.settings.configSyncEnabled || configSyncDone);
 
   const allDownloadsComplete = plugin.fileDownloadSessions.size === 0;
-  const bufferCleared = bufferedAmount === 0;
 
   // 计算整体权重进度
   const overallPercentage = plugin.progressTracker.getOverallPct();
@@ -238,18 +369,15 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
     // Collect stats of the current sync round and generate summary log
     const direction = plugin.syncState.direction;
     const syncType = plugin.syncState.currentSyncType;
-    const noteStats = {
-      upload: plugin.noteSyncTasks.needUpload,
-      modify: plugin.noteSyncTasks.needModify + plugin.noteSyncTasks.needSyncMtime,
-      delete: plugin.noteSyncTasks.needDelete
-    };
-    const fileStats = {
-      upload: plugin.fileSyncTasks.needUpload,
-      modify: plugin.fileSyncTasks.needModify + plugin.fileSyncTasks.needSyncMtime,
-      delete: plugin.fileSyncTasks.needDelete
-    };
+    // 仅统计本轮实际落盘/上传/删除的文件数（不包含协议侧已跳过、同哈希、仅改 mtime 或排除项）
+    const noteStats = plugin.syncState.appliedNote
+      ? { ...plugin.syncState.appliedNote }
+      : { upload: 0, modify: 0, delete: 0 };
+    const fileStats = plugin.syncState.appliedFile
+      ? { ...plugin.syncState.appliedFile }
+      : { upload: 0, modify: 0, delete: 0 };
     // Protocol totals include ignored paths, metadata-only replies and echoes.
-    const configStats = {...plugin.syncState.appliedConfig};
+    const configStats = { ...plugin.syncState.appliedConfig };
 
     let foldersDeleted = 0;
     if (direction) {
@@ -960,6 +1088,15 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     const configScan = (async () => {
       if (!syncConfigsActive) return;
       try {
+        // 若启动期刚捕获到其他插件写入 .obsidian 配置目录的事件，先短暂等待写盘平稳再扫描
+        if (!direction) {
+          await plugin.configManager?.waitForStartupQuiescence?.(
+            () => plugin.syncState.activeSyncContext === context && !isPluginUnloading,
+            1800,
+            8000
+          );
+          if (plugin.syncState.activeSyncContext !== context || isPluginUnloading) return;
+        }
         const changed = !direction ? plugin.smartSync?.configCandidates(context,
           isLoadLastTime && !deepScan && !recovery.hasConfigPending && configTime > 0) : null;
         if (changed) {
@@ -1449,7 +1586,15 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
         if ("error" in result) throw result.error;
         if ("skip" in result) continue;
         const { fullPath, stat } = result;
-        if (!stat) throw new Error("配置文件在检索期间消失或无法读取");
+        if (!stat) {
+          // 启动期其他插件可能创建并立即删除临时/原子替换文件；未纳入历史追踪且非单向镜像时直接跳过，避免整轮误报失败
+          const isTracked = !!plugin.configHashManager?.isReady?.() && plugin.configHashManager.getPathHash(path) !== null;
+          if (!direction && !isTracked) {
+            dump(`[ConfigScan] Transient untracked config disappeared during scan, skipping: ${path}`);
+            continue;
+          }
+          throw new Error("配置文件在检索期间消失或无法读取");
+        }
         plugin.configManager?.updateFileState?.(path, stat.mtime);
         // Enforce known sizes before reading. A zero from Android still
         // needs the actual byte count checked after the snapshot.
@@ -1470,9 +1615,24 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
           && stat.mtime < configTime
           && !plugin.pendingConfigModifies.has(path)) continue;
 
-        const snapshot = await configRead(path, () => readFileSnapshot(plugin.app, fullPath, { cached: cachedEntry, stat }), 30000);
+        const readResult = await readStableConfigSnapshot(plugin.app, fullPath, { cached: cachedEntry, stat, ms: 30000 });
         if (!current()) return;
-        if (!snapshot) throw new Error("配置文件在检索期间消失或无法读取");
+        if (readResult.status === "busy") {
+          // 其他插件正在持续写入该配置文件：不把本轮标为失败，交由防抖队列和下一轮静默补齐
+          dump(`[ConfigScan] Config file is actively being written by another plugin, deferring: ${path}`);
+          plugin.configManager?.scheduleDeferredPath?.(path, 1200, false);
+          plugin.smartSync?.configChanged?.(path);
+          continue;
+        }
+        if (readResult.status === "missing") {
+          const isTracked = !!plugin.configHashManager?.isReady?.() && plugin.configHashManager.getPathHash(path) !== null;
+          if (!direction && !isTracked) {
+            dump(`[ConfigScan] Transient untracked config vanished before read, skipping: ${path}`);
+            continue;
+          }
+          throw new Error("配置文件在检索期间消失或无法读取");
+        }
+        const snapshot = readResult.snapshot;
         if (isLargeBinarySyncRisk(snapshot.size, plugin)) {
           recovery.excluded("config", path, describeBinarySyncLimit(plugin));
           continue;
@@ -1747,6 +1907,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     // Keep the round locked after sending, until downloads and ACKs finish.
     if (plugin.syncState.activeSyncContext === null) {
       plugin.isSyncing = false;
+      plugin.isSyncRequesting = false;
     }
   }
 };

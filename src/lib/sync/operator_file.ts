@@ -1274,6 +1274,9 @@ export const receiveFileSyncDelete = async function (data: ReceivePathMessage, p
       plugin.lastSyncPathDeleted.add(normalizedPath);
       try {
         await vaultDelete(plugin.app.vault, file);
+        if (data.context && data.context === plugin.syncState.activeSyncContext && plugin.syncState.appliedFile) {
+          plugin.syncState.appliedFile.delete++;
+        }
         plugin.fileHashManager.removeFileHash(normalizedPath);
         plugin.lastSyncMtime.delete(normalizedPath);
         plugin.smartSync?.ackStructural?.(normalizedPath);
@@ -2032,6 +2035,9 @@ const assembleDownload = async function (session: FileDownloadSession, plugin: F
     });
     if (!commitAborted) {
       plugin.downloadedFilesCount++;
+      if (session.context && session.context === plugin.syncState.activeSyncContext && plugin.syncState.appliedFile) {
+        plugin.syncState.appliedFile.modify++;
+      }
     } else if (session.context && session.context === plugin.syncState.activeSyncContext) {
       plugin.smartSync?.retryTransfer(session.path);
       plugin.fileSyncTasks.failed++;
@@ -2142,6 +2148,7 @@ export const receiveFileUploadAck = function (data: { lastTime?: number; path?: 
   const pushPageIndex = normalizedPath ? plugin.syncState.pendingFilePushPageIndex.get(normalizedPath) : undefined;
   if (normalizedPath) plugin.syncState.pendingFilePushPageIndex.delete(normalizedPath);
   if (wasSyncPush) {
+    if (plugin.syncState.appliedFile) plugin.syncState.appliedFile.upload++;
     plugin.recordSyncCompleted('file', pushPageIndex);
   }
 };

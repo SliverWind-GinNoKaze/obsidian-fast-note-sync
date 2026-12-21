@@ -433,6 +433,9 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
 
 
         // 服务端推送笔记更新，更新哈希表(使用内容哈希)
+        if (data.context && data.context === plugin.syncState.activeSyncContext && plugin.syncState.appliedNote) {
+          plugin.syncState.appliedNote.modify++;
+        }
         const updatedFile = plugin.app.vault.getFileByPath(normalizedPath);
         plugin.fileHashManager.setFileHash(normalizedPath, data.contentHash, data.mtime, updatedFile?.stat.size || 0);
         // 记录同步后的 mtime 用于拦截
@@ -712,6 +715,9 @@ export const receiveNoteSyncDelete = async function (data: ReceiveMessage, plugi
         plugin.lastSyncPathDeleted.add(normalizedPath);
         try {
           await vaultDelete(plugin.app.vault, file);
+          if (data.context && data.context === plugin.syncState.activeSyncContext && plugin.syncState.appliedNote) {
+            plugin.syncState.appliedNote.delete++;
+          }
           // 服务端推送删除，从哈希表中移除
           plugin.fileHashManager.removeFileHash(normalizedPath);
           plugin.lastSyncMtime.delete(normalizedPath);
@@ -958,6 +964,7 @@ export const receiveNoteModifyAck = function (data: { lastTime?: number; path?: 
   }
 
   if (wasSyncPush) {
+    if (plugin.syncState.appliedNote) plugin.syncState.appliedNote.upload++;
     plugin.recordSyncCompleted('note', pushPageIndex);
   }
 

@@ -5,13 +5,21 @@ import type FastSync from "../../main";
 
 export class ConfigManager {
   private static readonly AUDIT_SNAPSHOT_TTL_MS = 10 * 60_000;
+  private static readonly STEADY_DEBOUNCE_MS = 250;
+  private static readonly HOT_PATH_WINDOW_MS = 1500;
+  private static readonly HOT_PATH_DEBOUNCE_MS = 1200;
+  private static readonly STARTUP_QUIESCENCE_WINDOW_MS = 25_000;
   private plugin: FastSync;
   private lastWarning = new Map<string, number>();
   private fileStates: Map<string, number> = new Map();
   private pendingChanges: Map<string, boolean> = new Map();
+  private lastProcessedAt: Map<string, number> = new Map();
   private initialization: Promise<void> | null = null;
   private initialized = false;
   private flushing = false;
+  private flushTimer: number | null = null;
+  private readonly createdAt = Date.now();
+  private lastRawEventAt = 0;
   private auditSnapshotPaths: string[] | null = null;
   private auditSnapshotAt = 0;
   private auditSnapshotKey = "";
@@ -144,6 +152,7 @@ export class ConfigManager {
   public async handleRawEvent(path: string, eventEnter = false): Promise<void> {
     const normalized = normalizePath(path);
     if (!this.plugin.settings.configSyncEnabled || !isPathInConfigSyncDirs(normalized, this.plugin)) return;
+    this.lastRawEventAt = Date.now();
     if (normalized.split("/").some(part => part === ".git" || part === ".DS_Store")) return;
     if (eventEnter && this.plugin.ignoredConfigFiles.has(normalized)) return;
     if (this.plugin.lastSyncPathDeleted.has(normalized)) return;
@@ -185,13 +194,58 @@ export class ConfigManager {
       if (!mayContainSyncable) return;
     }
 
+    // 同一配置文件若短时间内被其他插件连续高频写盘（如启动期写缓存/状态），合并防抖后再读盘，避免读到半成品
+    const now = Date.now();
+    const lastProcessed = this.lastProcessedAt.get(normalized) ?? 0;
+    if (now - lastProcessed < ConfigManager.HOT_PATH_WINDOW_MS) {
+      this.scheduleDeferredPath(normalized, ConfigManager.HOT_PATH_DEBOUNCE_MS, eventEnter);
+      return;
+    }
+
     // 同步期间保留最后一次事件，完成后统一重查磁盘，不丢弃本地改动。
     // Retain events during a sync and re-read disk after the shared cycle finishes.
     this.pendingChanges.set(normalized, eventEnter);
     await this.flushPendingChanges();
   }
 
+  /**
+   * 启动期内若刚捕获到其他插件写入 .obsidian 配置目录的事件，短暂等待写盘平稳后再扫描，
+   * 避免与启动期抢占主线程、频繁改写自身配置/缓存的插件正面相撞。无近期写入时 0ms 直接返回。
+   */
+  public async waitForStartupQuiescence(
+    isStillValid: () => boolean,
+    quietMs = 1800,
+    maxWaitMs = 8000
+  ): Promise<void> {
+    const now = Date.now();
+    if (now - this.createdAt > ConfigManager.STARTUP_QUIESCENCE_WINDOW_MS) return;
+    if (!this.lastRawEventAt || now - this.lastRawEventAt >= quietMs) return;
+    const deadline = now + maxWaitMs;
+    while (isStillValid() && Date.now() < deadline) {
+      const remaining = quietMs - (Date.now() - this.lastRawEventAt);
+      if (remaining <= 0) return;
+      await new Promise<void>(resolve => window.setTimeout(resolve, Math.min(250, remaining)));
+    }
+  }
+
+  public scheduleDeferredPath(path: string, delayMs = ConfigManager.STEADY_DEBOUNCE_MS, eventEnter = false): void {
+    const normalized = normalizePath(path);
+    this.pendingChanges.set(normalized, eventEnter);
+    if (this.plugin.isSyncing) return;
+    if (this.flushTimer !== null) {
+      window.clearTimeout(this.flushTimer);
+    }
+    this.flushTimer = window.setTimeout(() => {
+      this.flushTimer = null;
+      void this.flushPendingChanges().catch(error => dumpError("ConfigManager: Deferred flush failed", error));
+    }, Math.max(0, delayMs));
+  }
+
   public clearPendingChanges(): void {
+    if (this.flushTimer !== null) {
+      window.clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
     this.pendingChanges.clear();
     this.fileStates.clear();
     this.clearAuditSnapshot();
@@ -217,6 +271,7 @@ export class ConfigManager {
           if (!canFlush()) break;
           this.pendingChanges.delete(path);
           try {
+            this.lastProcessedAt.set(path, Date.now());
             await this.checkFileChange(path, eventEnter);
           } catch (error) {
             dumpError("ConfigManager: Failed to process configuration change", path, error);

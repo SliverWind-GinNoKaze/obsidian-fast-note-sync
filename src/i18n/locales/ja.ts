@@ -496,7 +496,7 @@ export default {
   "ui.log.failed_count": "同期失敗 · ${count} 件",
   "ui.log.expand_all": "すべて展開",
   "ui.log.collapse_all": "すべて折りたたむ",
-  "ui.log.automatic": "自動同期 · ${count} 件",
+  "ui.log.automatic": "自動同期 · ${count} ファイル",
   "ui.log.action.ConfigScanStats": "設定スキャンの統計",
   "ui.log.action.IndexRecovery": "同期インデックスの復旧",
   "ui.log.action.ScanRetry": "ファイルの再スキャン",

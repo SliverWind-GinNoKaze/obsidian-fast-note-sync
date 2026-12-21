@@ -433,6 +433,19 @@ export class SmartSync {
     return paths;
   }
 
+  /** 清除单个文件的重试退避/暂停/隔离计数，供单文件手动重试立即执行。 */
+  resetPathRetry(path: string) {
+    if (!path) return;
+    this.ensureScope();
+    const touched = this.budgets.delete(path)
+      || this.delayed.delete(path)
+      || this.announced.delete(path)
+      || this.retries.delete(path)
+      || this.configRetries.delete(path)
+      || this.held.delete(path);
+    if (touched) this.save();
+  }
+
   watchCursor() {
     this.ensureScope();
     return { replay: true, epoch: this.applied?.epoch ?? "", after: this.applied?.seq ?? 0 };

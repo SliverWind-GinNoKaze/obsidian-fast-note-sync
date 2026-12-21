@@ -496,7 +496,7 @@ export default {
   "ui.log.failed_count": "동기화 실패 · ${count}개",
   "ui.log.expand_all": "모두 펼치기",
   "ui.log.collapse_all": "모두 접기",
-  "ui.log.automatic": "자동 동기화 · ${count}개",
+  "ui.log.automatic": "자동 동기화 · 파일 ${count}개",
   "ui.log.action.ConfigScanStats": "설정 검사 통계",
   "ui.log.action.IndexRecovery": "동기화 색인 복구",
   "ui.log.action.ScanRetry": "파일 검사 재시도",

@@ -18,6 +18,14 @@ export const CONFIG_THEME_EXTS_TO_WATCH = [".css", ".json"];
 // 避免 TextDecoder("utf-8", { fatal: true }) 陷入死循环报错（Issue #278 / P1-2）
 const CONFIG_BINARY_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|ico|pdf|zip|gz|tar|7z|rar|sqlite|sqlite3|db|wasm|ttf|otf|woff2?|mp3|mp4|mov|avi|wav|ogg|m4a|flac|exe|dll|so|dylib|node|bin|dat)$/i;
 
+// 第三方插件原子写入/锁/缓存临时产物：不应纳入 SettingSync，避免启动期瞬时消失导致整轮报错
+const CONFIG_TEMP_ARTIFACT_RE = /(?:^|\/)(?:~\$|\.#)|(?:\.(?:tmp|temp|lock|swp|swo|part|crdownload|bak|orig|wal|shm)|-wal|-shm|~)$/i;
+
+// 每路径静默自动重试计数（遇到插件并发写/瞬时文件锁时先自动退避重试，实在不行再报红提示）
+const transientConfigReadAttempts = new Map<string, number>();
+const MAX_SILENT_CONFIG_RETRIES = 3;
+const SILENT_CONFIG_RETRY_DELAYS = [1500, 4000, 8000];
+
 // .obsidian 目录内允许通过 SettingSync 同步的 UTF-8 文本配置/字典/样式扩展名（Issue #278）
 const CONFIG_TEXT_EXT_RE = /\.(json|jsonc|jsonl|js|mjs|cjs|css|md|canvas|base|yaml|yml|txt|csv|ts|svg|html|htm|xml|toml|ini|conf|cfg|properties|env|dict|aff|dic|plist|sh|bat|ps1|lua|py|rb|sql|graphql|gql|scss|less|styl)$/i;
 
@@ -98,16 +106,42 @@ export const configModify = async function (path: string, plugin: FastSync, even
             mtime = Date.now();
             ctime = Date.now();
         } else {
-            // 从文件系统读取；统一快照以真实读取字节处理 Android stat.size=0
+            // 从文件系统读取；统一快照以真实读取字节处理 Android stat.size=0，
+            // 并校验读前后 stat 一致性，避免启动期其他插件正在写入配置时读到半成品或误报失败
             try {
-                const snapshot = await configRead(normalizedPath, () => readFileSnapshot(plugin.app, normalizedPath, { includeContent: true }));
-                if (snapshot) {
-                    contentHash = snapshot.hash;
-                    contentStr = snapshot.text ?? "";
-                    mtime = snapshot.mtime;
-                    ctime = snapshot.ctime;
+                const res = await readStableConfigSnapshot(plugin.app, normalizedPath, { includeContent: true, verifyConsistency: true, ms: 12000 });
+                if (res.status === "ok") {
+                    transientConfigReadAttempts.delete(normalizedPath);
+                    contentHash = res.snapshot.hash;
+                    contentStr = res.snapshot.text ?? "";
+                    mtime = res.snapshot.mtime;
+                    ctime = res.snapshot.ctime;
+                } else if (res.status === "busy") {
+                    const attempt = (transientConfigReadAttempts.get(normalizedPath) ?? 0) + 1;
+                    if (attempt <= MAX_SILENT_CONFIG_RETRIES) {
+                        transientConfigReadAttempts.set(normalizedPath, attempt);
+                        const delay = SILENT_CONFIG_RETRY_DELAYS[attempt - 1] ?? 4000;
+                        dump(`[ConfigModify] Config busy (${attempt}/${MAX_SILENT_CONFIG_RETRIES}), auto-retrying in ${delay}ms: ${normalizedPath}`);
+                        plugin.configManager?.scheduleDeferredPath?.(normalizedPath, delay, eventEnter);
+                        plugin.smartSync?.configChanged?.(normalizedPath);
+                        return;
+                    }
+                    transientConfigReadAttempts.delete(normalizedPath);
+                    plugin.smartSync?.retryTransfer(normalizedPath, true);
+                    SyncLogManager.getInstance().addLog('send', 'ConfigModify', `读取配置失败（文件持续被占用，自动重试未成功）· ${normalizedPath}`, 'error', normalizedPath);
+                    return;
                 }
             } catch (error) {
+                const attempt = (transientConfigReadAttempts.get(normalizedPath) ?? 0) + 1;
+                if (attempt <= MAX_SILENT_CONFIG_RETRIES) {
+                    transientConfigReadAttempts.set(normalizedPath, attempt);
+                    const delay = SILENT_CONFIG_RETRY_DELAYS[attempt - 1] ?? 4000;
+                    dump(`[ConfigModify] Transient read error (${attempt}/${MAX_SILENT_CONFIG_RETRIES}), auto-retrying in ${delay}ms: ${normalizedPath}`, error);
+                    plugin.configManager?.scheduleDeferredPath?.(normalizedPath, delay, eventEnter);
+                    plugin.smartSync?.configChanged?.(normalizedPath);
+                    return;
+                }
+                transientConfigReadAttempts.delete(normalizedPath);
                 plugin.smartSync?.retryTransfer(normalizedPath, true);
                 dumpError("读取配置文件出错:", error);
                 SyncLogManager.getInstance().addLog('send', 'ConfigModify', `读取配置失败 · ${normalizedPath} · ${String(error)}`, 'error', normalizedPath);
@@ -478,13 +512,20 @@ export const receiveConfigUpload = orderedConfigChange(async function (data: Rec
     let found = false;
 
     try {
-        const snapshot = await configRead(normalizedPath, () => readFileSnapshot(plugin.app, normalizedPath, { includeContent: true }));
-        if (snapshot) {
-            contentStr = snapshot.text ?? "";
-            contentHash = snapshot.hash;
-            mtime = snapshot.mtime;
-            ctime = snapshot.ctime;
+        const res = await readStableConfigSnapshot(plugin.app, normalizedPath, { includeContent: true, ms: 12000 });
+        if (res.status === "ok") {
+            contentStr = res.snapshot.text ?? "";
+            contentHash = res.snapshot.hash;
+            mtime = res.snapshot.mtime;
+            ctime = res.snapshot.ctime;
             found = true;
+        } else if (res.status === "busy") {
+            if (!current()) return;
+            dump(`[ConfigUpload] Config file is actively being written, deferring upload: ${normalizedPath}`);
+            plugin.configManager?.scheduleDeferredPath?.(normalizedPath, 1000, false);
+            plugin.smartSync?.configChanged?.(normalizedPath);
+            plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
+            return;
         }
     } catch (error) {
         if (!current()) return;
@@ -798,8 +839,8 @@ export const configShouldSyncFile = function (path: string, plugin: FastSync): b
     const normalized = isVirtual ? path : normalizePath(path);
     if (!isPathInConfigSyncDirs(normalized, plugin) || configIsPathExcluded(normalized, plugin)) return false;
     if (normalized.split('/').some(part => part === '.git' || part === '.DS_Store')) return false;
-    // Setting 协议仅支持 UTF-8 文本，拒绝已知二进制文件扩展名（含自定义目录），避免陷入 UTF-8 报错循环
-    if (!isVirtual && CONFIG_BINARY_EXT_RE.test(normalized)) return false;
+    // Setting 协议仅支持 UTF-8 文本，拒绝已知二进制文件扩展名与临时/锁文件（含自定义目录），避免陷入报错循环
+    if (!isVirtual && (CONFIG_BINARY_EXT_RE.test(normalized) || CONFIG_TEMP_ARTIFACT_RE.test(normalized))) return false;
     if (isVirtual) {
         const key = plugin.localStorageManager.pathToKey(normalized);
         return key !== null && plugin.localStorageManager.getKeys().includes(key);
@@ -816,10 +857,14 @@ export const configShouldSyncFile = function (path: string, plugin: FastSync): b
 // result can never trigger a delete or update a newer sync session.
 export async function configRead<T>(path: string, read: () => Promise<T>, ms = 12000): Promise<T> {
     // A busy adapter can finish the original read while a retry is running.
-    // Accept the first successful result, never fan out more than two reads.
+    // Accept the first successful result, never fan out more than two concurrent reads,
+    // and tolerate short transient FS errors (e.g. third-party plugin atomic rename during startup).
+    const retryDelays = [120, 260, 520];
     return new Promise<T>((resolve, reject) => {
         let settled = false;
         let failures = 0;
+        let stallRetried = false;
+        let inFlight = 0;
         const finish = (done: () => void) => {
             if (settled) return;
             settled = true;
@@ -827,23 +872,117 @@ export async function configRead<T>(path: string, read: () => Promise<T>, ms = 1
             window.clearTimeout(deadline);
             done();
         };
-        let retried = false;
         const attempt = () => {
             if (settled) return;
-            void Promise.resolve().then(read).then(value => finish(() => resolve(value)), (error: unknown) => {
-                if (++failures === 2) finish(() => reject(error instanceof Error ? error : new Error(String(error))));
-                else if (!retried) {
+            inFlight++;
+            void Promise.resolve().then(read).then(value => {
+                inFlight--;
+                finish(() => resolve(value));
+            }, (error: unknown) => {
+                inFlight--;
+                failures++;
+                if (failures > retryDelays.length) {
+                    finish(() => reject(error instanceof Error ? error : new Error(String(error))));
+                    return;
+                }
+                if (inFlight === 0 && !settled) {
+                    const delay = retryDelays[failures - 1] ?? 260;
                     window.clearTimeout(retry);
-                    retry = window.setTimeout(again, 120);
+                    retry = window.setTimeout(attempt, delay);
                 }
             });
         };
-        const again = () => { retried = true; attempt(); };
-        let retry = window.setTimeout(again, Math.floor(ms / 3));
+        const onStall = () => {
+            if (settled || stallRetried || inFlight >= 2) return;
+            stallRetried = true;
+            attempt();
+        };
+        let retry = window.setTimeout(onStall, Math.floor(ms / 3));
         const deadline = window.setTimeout(() => finish(() =>
             reject(new Error(`读取配置超时，已保留远端文件：${path}`))), ms);
         attempt();
     });
+}
+
+export type StableConfigSnapshotResult =
+    | { status: "ok"; snapshot: NonNullable<Awaited<ReturnType<typeof readFileSnapshot>>> }
+    | { status: "busy" }
+    | { status: "missing" };
+
+/**
+ * 读取配置文件快照并验证读前后 stat 一致性，防止启动期其他插件并发写入（如原子替换或连续写盘）
+ * 导致读到半成品、ENOENT 或错误地触发失败日志。
+ */
+export async function readStableConfigSnapshot(
+    app: App,
+    path: string,
+    options: {
+        cached?: { hash: string; mtime: number; size: number } | null;
+        stat?: { type?: string; mtime: number; ctime?: number; size: number } | null;
+        includeContent?: boolean;
+        verifyConsistency?: boolean;
+        maxRetries?: number;
+        ms?: number;
+    } = {}
+): Promise<StableConfigSnapshotResult> {
+    const maxRetries = options.maxRetries ?? 3;
+    const ms = options.ms ?? 30000;
+    const statMs = Math.min(ms, 12000);
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        const before = attempt === 0 && options.stat
+            ? options.stat
+            : await configRead(path, () => app.vault.adapter.stat(path), statMs);
+        if (!before || (before.type !== undefined && before.type !== "file")) {
+            if (attempt < maxRetries) {
+                await new Promise<void>(resolve => window.setTimeout(resolve, 150 * (attempt + 1)));
+                continue;
+            }
+            return { status: "missing" };
+        }
+        const cached = attempt === 0 ? options.cached : null;
+        let snapshot: Awaited<ReturnType<typeof readFileSnapshot>> = null;
+        try {
+            snapshot = await configRead(
+                path,
+                () => readFileSnapshot(app, path, { cached, stat: before as { type: "file"; mtime: number; ctime: number; size: number }, includeContent: options.includeContent }),
+                ms
+            );
+        } catch (error) {
+            if (attempt < maxRetries) {
+                await new Promise<void>(resolve => window.setTimeout(resolve, 180 * (attempt + 1)));
+                continue;
+            }
+            throw error;
+        }
+        if (!snapshot) {
+            if (attempt < maxRetries) {
+                await new Promise<void>(resolve => window.setTimeout(resolve, 150 * (attempt + 1)));
+                continue;
+            }
+            return { status: "missing" };
+        }
+        // 扫描场景下避免为每个未变更/大小一致的文件额外增加一倍 stat()（移动端 SAF I/O 预算），
+        // 仅在显式开启 verifyConsistency（实时写/上传单文件）或读到的实际字节数与 stat.size 出现偏差时复检 stat。
+        const sizeDrifted = before.size > 0 && snapshot.size !== before.size;
+        if (!options.verifyConsistency && !sizeDrifted) {
+            return { status: "ok", snapshot };
+        }
+        // 缓存命中快速路径，无需额外一次 stat
+        if (cached && snapshot.hash === cached.hash && snapshot.mtime === cached.mtime && !options.includeContent && !sizeDrifted) {
+            return { status: "ok", snapshot };
+        }
+        const after = await configRead(path, () => app.vault.adapter.stat(path), statMs).catch(() => null);
+        if (after && (after.type === undefined || after.type === "file") &&
+            after.mtime === before.mtime && (after.size === 0 || after.size === snapshot.size)) {
+            return { status: "ok", snapshot };
+        }
+        if (attempt < maxRetries) {
+            await new Promise<void>(resolve => window.setTimeout(resolve, 180 * (attempt + 1)));
+            continue;
+        }
+        return after ? { status: "busy" } : { status: "missing" };
+    }
+    return { status: "busy" };
 }
 
 export async function verifyConfigRoot(plugin: FastSync, root: string) {

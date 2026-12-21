@@ -48,3 +48,25 @@ assert.equal(pinnedWhenEmpty.length, 1);
 assert.equal(pinnedWhenEmpty[0].id, REALTIME_ONLINE_GROUP_ID);
 assert.equal(pinnedWhenEmpty[0].realtimeOnline, true);
 assert.deepEqual(pinnedWhenEmpty[0].entries, []);
+
+// File-count helpers: count distinct synced files rather than protocol/chunk/summary blocks
+const { countSyncedFiles, computeCumulativeFileStats } = await import("data:text/javascript;base64," + Buffer.from(outputFiles[0].contents).toString("base64"));
+const mixedLogs = [
+  { id: "p1", timestamp: 10, vault: "A", type: "info", action: "VaultScanning_incremental", category: "other", status: "success" },
+  { id: "p2", timestamp: 11, vault: "A", type: "send", action: "FolderSync_incremental", category: "folder", status: "success" },
+  { id: "p3", timestamp: 12, vault: "A", type: "receive", action: "NoteSyncEnd_incremental", category: "note", status: "success" },
+  { id: "p4", timestamp: 13, vault: "A", type: "info", action: "SyncSummary", category: "summary", status: "success", message: "{\"note\":{\"upload\":5,\"modify\":2}}" },
+  { id: "f1a", timestamp: 14, vault: "A", path: "notes/a.md", type: "send", action: "NoteModify", category: "note", status: "success" },
+  { id: "f1b", timestamp: 15, vault: "A", path: "notes/a.md", type: "receive", action: "NoteModifyAck", category: "note", status: "success" },
+  { id: "f2", timestamp: 16, vault: "A", path: "assets/pic.png", type: "receive", action: "FileDownload", category: "attachment", status: "success" },
+  { id: "f2dup", timestamp: 17, vault: "A", path: "assets/pic.png", type: "receive", action: "FileDownload", category: "attachment", status: "success" },
+  { id: "f3", timestamp: 18, vault: "A", path: ".obsidian/app.json", type: "receive", action: "ConfigAppliedLive", category: "config", status: "success" },
+  { id: "f4", timestamp: 19, vault: "B", path: "other/b.md", type: "send", action: "NoteModify", category: "note", status: "success" },
+];
+assert.equal(countSyncedFiles(mixedLogs), 4);
+const cumA = computeCumulativeFileStats(mixedLogs, "A");
+assert.deepEqual(cumA, {
+  total: { all: 3, note: 1, attachment: 1, config: 1 },
+  upload: { all: 1, note: 1, attachment: 0, config: 0 },
+  download: { all: 2, note: 0, attachment: 1, config: 1 },
+});

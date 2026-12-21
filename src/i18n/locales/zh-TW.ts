@@ -528,7 +528,7 @@ export default {
   "ui.log.failed_count": "${count} 項同步失敗",
   "ui.log.expand_all": "全部展開",
   "ui.log.collapse_all": "全部收合",
-  "ui.log.automatic": "自動同步 · ${count} 筆",
+  "ui.log.automatic": "自動同步 · ${count} 個檔案",
   "ui.log.action.ConfigScanStats": "設定檢索統計",
   "ui.log.action.IndexRecovery": "同步索引復原",
   "ui.log.action.ScanRetry": "檔案檢索待重試",

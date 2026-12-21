@@ -9,6 +9,7 @@ import { formatFileSize, isPathExcluded, showSyncNotice } from "../lib/utils/hel
 import { formatConnectionTestMessage } from "../lib/ui/connection_test";
 import { floatingActionLabel, runFloatingAction } from "../lib/ui/floating_actions";
 import { FLOATING_BUTTON_ITEMS, isFloatingButtonEnabled, type FloatingButtonId } from "../lib/ui/floating_buttons";
+import { computeCumulativeFileStats, type CumulativeFileStats } from "../lib/ui/log_rows";
 import { WSClientsModal } from "./ws-clients-modal";
 import { ConflictListModal } from "./conflict-list-modal";
 import { NoteHistoryModal } from "./note-history/history-modal";
@@ -191,58 +192,17 @@ const CUMULATIVE_LABEL_KEYS: Record<CumulativeType, "ui.log.category_note" | "ui
   config: "ui.log.category_config",
 };
 
-interface CumulativeDirection {
-  all: number;
-  note: number;
-  attachment: number;
-  config: number;
-}
+const cumulativeCache = new WeakMap<FastSync, { key: string; stats: CumulativeFileStats }>();
 
-interface CumulativeStats {
-  total: CumulativeDirection;
-  upload: CumulativeDirection;
-  download: CumulativeDirection;
-}
-
-const cumulativeCache = new WeakMap<FastSync, { key: string; stats: CumulativeStats }>();
-
-function emptyDirection(): CumulativeDirection {
-  return { all: 0, note: 0, attachment: 0, config: 0 };
-}
-
-function cumulativeStats(plugin: FastSync): CumulativeStats {
+function cumulativeStats(plugin: FastSync): CumulativeFileStats {
   const logs = SyncLogManager.getInstance().getLogs();
   const newest = logs[0];
   const oldest = logs[logs.length - 1];
-  const key = [logs.length, newest?.id ?? "", newest?.timestamp ?? 0, oldest?.id ?? ""].join("|");
+  const vault = plugin.settings.vault;
+  const key = [vault, logs.length, newest?.id ?? "", newest?.timestamp ?? 0, oldest?.id ?? ""].join("|");
   const cached = cumulativeCache.get(plugin);
   if (cached && cached.key === key) return cached.stats;
-  const stats: CumulativeStats = { total: emptyDirection(), upload: emptyDirection(), download: emptyDirection() };
-  const add = (type: CumulativeType, counts?: { upload?: number; modify?: number }) => {
-    const upload = Math.max(0, Math.trunc(Number(counts?.upload) || 0));
-    const download = Math.max(0, Math.trunc(Number(counts?.modify) || 0));
-    stats.upload[type] += upload;
-    stats.upload.all += upload;
-    stats.download[type] += download;
-    stats.download.all += download;
-    stats.total[type] += upload + download;
-    stats.total.all += upload + download;
-  };
-  for (const log of logs) {
-    if (log.action !== "SyncSummary" || log.status !== "success" || !log.message) continue;
-    try {
-      const payload = JSON.parse(log.message) as {
-        note?: { upload?: number; modify?: number };
-        file?: { upload?: number; modify?: number };
-        config?: { upload?: number; modify?: number };
-      };
-      add("note", payload.note);
-      add("attachment", payload.file);
-      add("config", payload.config);
-    } catch {
-      // Ignore malformed summary rows
-    }
-  }
+  const stats = computeCumulativeFileStats(logs, vault);
   cumulativeCache.set(plugin, { key, stats });
   return stats;
 }
