@@ -1,5 +1,5 @@
 import { oneWayLabel } from "./sync_labels";
-import { Menu, MenuItem, setIcon, Platform, WorkspaceLeaf, normalizePath } from 'obsidian';
+import { Menu, MenuItem, setIcon, Platform, WorkspaceLeaf } from 'obsidian';
 
 import { ConfirmModal } from "../../views/confirm-modal";
 import { startupSync, startupFullSync, startupInventorySync, resetSettingSyncTime, rebuildAllHashes, clearAllHashes, cancelSync } from '../sync/operator';
@@ -11,6 +11,7 @@ import { showSyncNotice, dumpError } from '../utils/helpers';
 import { ShareModal } from '../../views/share-modal';
 import { AboutModal } from '../../views/about-modal';
 import { ConflictResolveModal } from '../../views/conflict-resolve-modal';
+import { normalizeConfigConflictPath } from '../sync/config_conflict_manager';
 import { $ } from "../../i18n/lang";
 import FastSync from "../../main";
 import { StatusBarManager } from './status_bar_manager';
@@ -513,7 +514,9 @@ export class MenuManager {
    */
   public updateConflictStatusBar(): void {
     if (!this.conflictStatusBarItem) return;
-    const count = this.plugin.syncState.conflictedPaths?.size || 0;
+    const noteCount = this.plugin.syncState.conflictedPaths?.size || 0;
+    const configCount = this.plugin.configConflictManager?.getCount() || 0;
+    const count = noteCount + configCount;
     const enabled = isStatusBarIconEnabled(this.plugin.settings, "conflict");
     const badge = this.conflictStatusBarBadge;
 
@@ -522,13 +525,13 @@ export class MenuManager {
     if (badge) {
       badge.toggleClass("fns-hidden", count <= 0);
       badge.setText(count > 0 ? (count > 99 ? "99+" : String(count)) : "");
-      if (count > 0) badge.setAttribute("title", $("ui.conflict.tooltip", { count }));
+      if (count > 0) badge.setAttribute("title", $("ui.conflict.tooltip", { count, notes: String(noteCount), configs: String(configCount) }));
       else badge.removeAttribute("title");
     }
     const label = count > 0
       ? `${$("ui.menu.conflicts")} (${count})`
       : $("ui.conflict.menu_resolve");
-    this.conflictStatusBarItem.setAttribute("title", label);
+    this.conflictStatusBarItem.setAttribute("title", count > 0 ? $("ui.conflict.tooltip", { count, notes: String(noteCount), configs: String(configCount) }) : label);
     this.conflictStatusBarItem.setAttribute("aria-label", label);
   }
 
@@ -785,8 +788,8 @@ export class MenuManager {
       }
     });
 
-    // 冲突笔记选项
-    const conflictedCount = this.plugin.syncState.conflictedPaths.size;
+    // 冲突处理选项（区分笔记冲突与配置冲突计数）
+    const conflictedCount = this.plugin.syncState.conflictedPaths.size + (this.plugin.configConflictManager?.getCount() || 0);
     if (this.plugin.websocket.isAuth && conflictedCount > 0) {
       menu.addSeparator();
       menu.addItem((item: MenuItem) => {
@@ -920,8 +923,32 @@ export class MenuManager {
   }
 
   async openConflictResolverForPath(path: string) {
-    const normalizedPath = normalizePath(path);
+    const normalizedPath = normalizeConfigConflictPath(this.plugin, path);
     if (ConflictResolveModal.activePaths.has(normalizedPath)) {
+      return;
+    }
+    if (this.plugin.configConflictManager?.has(normalizedPath)) {
+      try {
+        const record = await this.plugin.configConflictManager.refreshLocalSnapshot(normalizedPath);
+        if (!record) {
+          showSyncNotice($("ui.conflict.file_missing"), 2500, { tone: "warning" });
+          return;
+        }
+        new ConflictResolveModal(
+          this.plugin.app,
+          this.plugin,
+          null,
+          record.localContent,
+          record.remoteContent,
+          "",
+          record.remoteHash,
+          record.scope,
+          record
+        ).open();
+      } catch (e) {
+        showSyncNotice($("ui.conflict.action_failed"), 2500, { tone: "error" });
+        console.error("Failed to open config conflict resolver for path:", e);
+      }
       return;
     }
     if (!this.plugin.syncState.conflictedPaths.has(normalizedPath)) {

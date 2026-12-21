@@ -178,6 +178,7 @@ export class LocalStorageManager {
         // 同步清除持久化的冲突路径，避免重启后旧冲突记录在全新同步后误触发冲突列表弹窗
         // Also clear persisted conflicted paths so stale conflicts don't re-surface after a fresh sync
         this.setConflictedPaths(new Set());
+        this.setConflictedConfigPaths(new Set());
     }
 
     constructor(plugin: FastSync) {
@@ -471,6 +472,33 @@ export class LocalStorageManager {
             this.write("fns-conflicted-paths", JSON.stringify(Array.from(paths)));
         } catch (e) {
             dump("[LocalStorageManager] Failed to save conflicted paths:", e);
+        }
+    }
+
+    /**
+     * 获取持久化挂起的配置冲突路径集合
+     */
+    getConflictedConfigPaths(): Set<string> {
+        try {
+            const raw = this.read("fns-conflicted-config-paths");
+            if (!raw) return new Set();
+            const arr = JSON.parse(raw) as unknown;
+            if (!Array.isArray(arr)) return new Set();
+            return new Set(arr.filter((item): item is string => typeof item === "string"));
+        } catch (e) {
+            dump("[LocalStorageManager] Failed to load conflicted config paths:", e);
+            return new Set();
+        }
+    }
+
+    /**
+     * 保存持久化挂起的配置冲突路径集合
+     */
+    setConflictedConfigPaths(paths: Set<string>): void {
+        try {
+            this.write("fns-conflicted-config-paths", JSON.stringify(Array.from(paths)));
+        } catch (e) {
+            dump("[LocalStorageManager] Failed to save conflicted config paths:", e);
         }
     }
 }

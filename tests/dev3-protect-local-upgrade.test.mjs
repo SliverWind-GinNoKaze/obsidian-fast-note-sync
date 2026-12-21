@@ -828,3 +828,104 @@ test("receiveFileSyncUpdate downloads normally when local matches base hash (unc
     env.operatorFile.resetFileDownloadSessions(ctx.plugin, false);
   }
 });
+
+test("config conflicts are routed to ConfigConflictManager instead of retry loops", async () => {
+  const env = createLoader();
+  const { hashContent } = env.helpers;
+  const baseApp = '{"a":1}';
+  const localApp = '{"a":2}';
+  const remoteApp = '{"a":9}';
+  const baseDel = '{"x":1}';
+  const localDel = '{"x":2}';
+
+  const legacyPayload = JSON.stringify({
+    schema: 2,
+    entries: {
+      ".obsidian/app.json": { hash: hashContent(baseApp), mtime: 100, size: Buffer.byteLength(baseApp) },
+      ".obsidian/del.json": { hash: hashContent(baseDel), mtime: 100, size: Buffer.byteLength(baseDel) },
+      "_localStorage/theme": { hash: hashContent("light"), mtime: 0, size: 0 },
+    },
+  });
+  const ctx = createConfigEnv(env, {
+    lastConfigSyncTime: 1700000000000,
+    localStorage: { "fns-configHashMap": legacyPayload },
+    diskFiles: {
+      ".obsidian/app.json": { content: localApp, mtime: 100 },
+      ".obsidian/del.json": { content: localDel, mtime: 100 },
+    },
+    virtualItems: { theme: "sepia" },
+  });
+  await ctx.plugin.configHashManager.initialize();
+
+  const records = new Map();
+  const dropped = [];
+  ctx.plugin.configConflictManager = {
+    has: path => records.has(path),
+    getLoaded: path => records.get(path) ?? null,
+    recordConflict: async input => {
+      const isNew = !records.has(input.path);
+      records.set(input.path, input);
+      return isNew;
+    },
+    drop: async path => { dropped.push(path); records.delete(path); },
+  };
+
+  await env.operatorConfig.receiveConfigSyncModify({
+    path: ".obsidian/app.json",
+    content: remoteApp,
+    contentHash: hashContent(remoteApp),
+    mtime: 200,
+    ctime: 100,
+    receipt: "r-app",
+    context: "ctx-1",
+  }, ctx.plugin);
+  assert.equal(ctx.disk.get(".obsidian/app.json")?.content, localApp);
+  assert.equal(records.get(".obsidian/app.json")?.localContent, localApp);
+  assert.equal(records.get(".obsidian/app.json")?.remoteContent, remoteApp);
+  assert.equal(ctx.plugin.configSyncTasks.failed, 0);
+  assert.deepEqual(ctx.retries, []);
+
+  await env.operatorConfig.receiveConfigSyncModify({
+    path: "_localStorage/theme",
+    content: "dark",
+    contentHash: hashContent("dark"),
+    mtime: 200,
+    ctime: 100,
+    context: "ctx-1",
+  }, ctx.plugin);
+  assert.equal(ctx.virtualStore.get("theme"), "sepia");
+  assert.equal(records.get("_localStorage/theme")?.localContent, "sepia");
+  assert.equal(ctx.plugin.configSyncTasks.failed, 0);
+  assert.deepEqual(ctx.retries, []);
+
+  await env.operatorConfig.receiveConfigSyncDelete({
+    path: ".obsidian/del.json",
+    context: "ctx-1",
+  }, ctx.plugin);
+  assert.equal(ctx.disk.get(".obsidian/del.json")?.content, localDel);
+  assert.equal(records.get(".obsidian/del.json")?.remoteDeleted, true);
+  assert.equal(ctx.plugin.configSyncTasks.failed, 0);
+  assert.deepEqual(ctx.retries, []);
+
+  // A later remote update that matches local converges and drops the conflict.
+  await env.operatorConfig.receiveConfigSyncModify({
+    path: ".obsidian/app.json",
+    content: localApp,
+    contentHash: hashContent(localApp),
+    mtime: 300,
+    ctime: 100,
+    receipt: "r-converge",
+    context: "ctx-1",
+  }, ctx.plugin);
+  assert.deepEqual(dropped, [".obsidian/app.json"]);
+  assert.equal(ctx.plugin.configHashManager.getPathHash(".obsidian/app.json"), hashContent(localApp));
+  assert.deepEqual(ctx.receipts.includes("r-converge"), true);
+
+  // Upload requests are skipped while a config conflict is unresolved.
+  const beforeUploads = records.size;
+  await env.operatorConfig.receiveConfigUpload({ path: "_localStorage/theme", pageIndex: 0 }, ctx.plugin);
+  assert.equal(records.size, beforeUploads);
+  assert.equal(ctx.virtualStore.get("theme"), "sepia");
+
+  env.operatorConfig.cleanupConfigReloadTimer();
+});

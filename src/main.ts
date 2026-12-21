@@ -47,6 +47,7 @@ import { normalizeStatusBarIcons } from "./lib/ui/status_bar_icons"
 import { normalizeFloatingButtons } from "./lib/ui/floating_buttons";
 import { SyncProgressTracker } from "./lib/sync/sync_progress_tracker";
 import { HealthManager } from "./lib/sync/health_manager";
+import { ConfigConflictManager } from "./lib/sync/config_conflict_manager";
 
 
 
@@ -83,6 +84,7 @@ export default class FastSync extends Plugin {
   folderSnapshotManager: FolderSnapshotManager    // 文件夹快照管理器
   statusBarManager: StatusBarManager              // 状态栏管理器
   healthManager: HealthManager                    // 服务健康与完整性管理器 / Server health & integrity manager
+  configConflictManager: ConfigConflictManager    // 配置冲突管理器 / Config conflict manager
   readonly progressTracker = new SyncProgressTracker() // 进度追踪器
   private menuManagerInitialized = false          // 防止 onLayoutReady 重复初始化 / Guard against duplicate onLayoutReady init
   get unloaded() { return this.isUnloaded }
@@ -473,6 +475,7 @@ export default class FastSync extends Plugin {
     this.api = new HttpApiService(this)
     this.websocket = new WebSocketManager(this)
     this.healthManager = new HealthManager(this)
+    this.configConflictManager = new ConfigConflictManager(this)
     this.register(() => this.healthManager?.dispose())
     if (window.sessionStorage.getItem("fast-note-sync:paused:" + this.app.vault.getName())) this.websocket.isRegister = false
 
@@ -710,6 +713,8 @@ export default class FastSync extends Plugin {
       this.configHashManager = new ConfigHashManager(this)
       this.folderSnapshotManager = new FolderSnapshotManager(this)
       this.configManager = new ConfigManager(this)
+      await this.configConflictManager.initialize()
+      if (this.isUnloaded) return;
 
       // 5. 并行初始化哈希和快照 (耗时任务)
       const initPromises: Promise<void>[] = [

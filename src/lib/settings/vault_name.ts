@@ -10,6 +10,7 @@ interface VaultNameSettingsOwner {
   configManager?: { clearPendingChanges(): void }
   syncState?: { conflictedPaths: ClearableCollection; newConflictedPathsThisRound: ClearableCollection }
   statusBarManager?: { updateConflictBadge(): void }
+  configConflictManager?: { clearAll(): void }
   localStorageManager: {
     clearSyncTime(): void
     getMetadata?(field: "conflictScopeTime"): unknown
@@ -64,6 +65,7 @@ export function resetRemoteSyncState(plugin: VaultNameSettingsOwner): void {
   plugin.localStorageManager.setMetadata?.("lastSyncSuccessTime", 0)
   plugin.syncState?.conflictedPaths.clear()
   plugin.syncState?.newConflictedPathsThisRound.clear()
+  plugin.configConflictManager?.clearAll()
   plugin.statusBarManager?.updateConflictBadge()
   plugin.localStorageManager.clearSyncTime()
   plugin.localStorageManager.clearPending?.("pendingNoteModifies")

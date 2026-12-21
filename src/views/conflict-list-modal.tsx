@@ -66,9 +66,14 @@ const BATCH_SCHEMES: Array<{ id: ConflictBatchMode; icon: string; labelKey: Para
     { id: "smaller", icon: "file-down", labelKey: "ui.conflict.batch_mode_smaller" },
 ];
 
+type ConflictTab = "notes" | "configs";
+
 const ConflictListView = ({ plugin, titleEl }: { plugin: FastSync; titleEl: HTMLElement }) => {
-    // 动态同步 conflictedPaths 列表，检测到发生解决或新增时刷新
+    // 动态同步笔记冲突与配置冲突列表，检测到发生解决或新增时刷新
     const [conflicts, setConflicts] = React.useState<string[]>(() => Array.from(plugin.syncState.conflictedPaths));
+    const [configConflicts, setConfigConflicts] = React.useState<string[]>(() => plugin.configConflictManager?.getPaths() ?? []);
+    const [activeTab, setActiveTab] = React.useState<ConflictTab>(() =>
+        plugin.syncState.conflictedPaths.size > 0 || (plugin.configConflictManager?.getCount() || 0) === 0 ? "notes" : "configs");
     const [batchMode, setBatchMode] = React.useState<ConflictBatchMode>("local");
     const [processing, setProcessing] = React.useState(false);
     const [progress, setProgress] = React.useState<{ done: number; total: number } | null>(null);
@@ -154,6 +159,13 @@ const ConflictListView = ({ plugin, titleEl }: { plugin: FastSync; titleEl: HTML
                 }
                 return prev;
             });
+            const currentConfigs = plugin.configConflictManager?.getPaths() ?? [];
+            setConfigConflicts((prev) => {
+                if (currentConfigs.length !== prev.length || currentConfigs.some((val, idx) => val !== prev[idx])) {
+                    return currentConfigs;
+                }
+                return prev;
+            });
         }, 300);
         return () => window.clearInterval(timer);
     }, [plugin]);
@@ -163,6 +175,12 @@ const ConflictListView = ({ plugin, titleEl }: { plugin: FastSync; titleEl: HTML
         await plugin.menuManager.openConflictResolverForPath(path);
     };
 
+    const handleConfigResolve = async (path: string) => {
+        await plugin.menuManager.openConflictResolverForPath(path);
+    };
+
+    const totalCount = conflicts.length + configConflicts.length;
+
     return (
         <div className="fns-ws-clients-view">
             {createPortal(<div className="fns-ws-clients-header">
@@ -171,15 +189,40 @@ const ConflictListView = ({ plugin, titleEl }: { plugin: FastSync; titleEl: HTML
                     {$("ui.menu.conflicts")}
                 </div>
                 <div className="fns-ws-clients-stats-group">
-                    {conflicts.length > 0 && (
+                    {totalCount > 0 && (
                         <span className="fns-ws-clients-count-badge">
-                            {conflicts.length}{$("ui.conflict.count_suffix")}
+                            {totalCount}{$("ui.conflict.count_suffix")}
                         </span>
                     )}
                 </div>
             </div>, titleEl)}
 
-            {conflicts.length > 0 && (
+            <div className="fns-conflict-tabs" role="tablist" aria-label={$("ui.conflict.tabs_label")}>
+                <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTab === "notes"}
+                    className={`fns-conflict-tab${activeTab === "notes" ? " is-active" : ""}`}
+                    onClick={() => setActiveTab("notes")}
+                >
+                    <LucideIcon icon="file-warning" size={15} />
+                    <span>{$("ui.conflict.tab_notes")}</span>
+                    <span className="fns-conflict-tab-count">{conflicts.length}</span>
+                </button>
+                <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTab === "configs"}
+                    className={`fns-conflict-tab${activeTab === "configs" ? " is-active" : ""}`}
+                    onClick={() => setActiveTab("configs")}
+                >
+                    <LucideIcon icon="settings-2" size={15} />
+                    <span>{$("ui.conflict.tab_configs")}</span>
+                    <span className="fns-conflict-tab-count">{configConflicts.length}</span>
+                </button>
+            </div>
+
+            {activeTab === "notes" && conflicts.length > 0 && (
                 <div className="fns-conflict-batch-bar" role="group" aria-label={$("ui.conflict.batch_group")}>
                     <div className="fns-conflict-batch-scheme">
                         <button
@@ -213,62 +256,130 @@ const ConflictListView = ({ plugin, titleEl }: { plugin: FastSync; titleEl: HTML
             )}
 
             <div className="fns-ws-clients-list">
-                {conflicts.length === 0 ? (
-                    <div className="fns-ws-clients-empty-state">
-                        <div className="fns-empty-state fns-padding-60 fns-text-center fns-muted-text">
-                            <div className="fns-margin-b-15 fns-opacity-6" style={{ color: 'var(--text-success)' }}>
-                                <LucideIcon icon="check-circle" size={48} />
-                            </div>
-                            <div className="fns-font-lg">
-                                {$("ui.conflict.empty")}
-                            </div>
-                        </div>
-                    </div>
-                ) : (
-                    conflicts.map((path) => {
-                        const fileName = path.split(/[\\/]/).pop() || "";
-                        return (
-                            <div 
-                                key={path} 
-                                className="fns-ws-clients-item mod-clickable"
-                                onClick={() => { void handleResolve(path); }}
-                                style={{ cursor: 'pointer' }}
-                            >
-                                <div className="fns-ws-clients-item-top">
-                                    <div className="fns-ws-clients-item-main">
-                                        <div className="fns-ws-clients-item-icon-wrapper">
-                                            <LucideIcon icon="file-warning" size={16} style={{ color: 'var(--text-warning)' }} />
-                                        </div>
-                                        <div className="fns-ws-clients-item-identity">
-                                            <div className="fns-ws-clients-item-name-row" style={{ fontWeight: 'bold' }}>
-                                                {fileName}
-                                            </div>
-                                            <div className="fns-ws-clients-item-address-line">
-                                                {path}
-                                            </div>
-                                        </div>
-                                    </div>
-                                    <button 
-                                        className="fns-ws-clients-item-type-tag"
-                                        onClick={(e) => {
-                                            e.stopPropagation();
-                                            void handleResolve(path);
-                                        }}
-                                        style={{ 
-                                            background: 'var(--interactive-accent)', 
-                                            color: 'var(--text-on-accent)',
-                                            border: 'none',
-                                            borderRadius: '4px',
-                                            padding: '4px 8px',
-                                            cursor: 'pointer'
-                                        }}
-                                    >
-                                        {$("ui.conflict.resolve_btn")}
-                                    </button>
+                {activeTab === "notes" ? (
+                    conflicts.length === 0 ? (
+                        <div className="fns-ws-clients-empty-state">
+                            <div className="fns-empty-state fns-padding-60 fns-text-center fns-muted-text">
+                                <div className="fns-margin-b-15 fns-opacity-6" style={{ color: 'var(--text-success)' }}>
+                                    <LucideIcon icon="check-circle" size={48} />
+                                </div>
+                                <div className="fns-font-lg">
+                                    {$("ui.conflict.empty")}
                                 </div>
                             </div>
-                        );
-                    })
+                        </div>
+                    ) : (
+                        conflicts.map((path) => {
+                            const fileName = path.split(/[\\/]/).pop() || "";
+                            return (
+                                <div 
+                                    key={path} 
+                                    className="fns-ws-clients-item mod-clickable"
+                                    onClick={() => { void handleResolve(path); }}
+                                    style={{ cursor: 'pointer' }}
+                                >
+                                    <div className="fns-ws-clients-item-top">
+                                        <div className="fns-ws-clients-item-main">
+                                            <div className="fns-ws-clients-item-icon-wrapper">
+                                                <LucideIcon icon="file-warning" size={16} style={{ color: 'var(--text-warning)' }} />
+                                            </div>
+                                            <div className="fns-ws-clients-item-identity">
+                                                <div className="fns-ws-clients-item-name-row" style={{ fontWeight: 'bold' }}>
+                                                    <span className="fns-conflict-kind-tag is-note">{$("ui.conflict.tab_notes")}</span>
+                                                    {fileName}
+                                                </div>
+                                                <div className="fns-ws-clients-item-address-line">
+                                                    {path}
+                                                </div>
+                                            </div>
+                                        </div>
+                                        <button 
+                                            className="fns-ws-clients-item-type-tag"
+                                            onClick={(e) => {
+                                                e.stopPropagation();
+                                                void handleResolve(path);
+                                            }}
+                                            style={{ 
+                                                background: 'var(--interactive-accent)', 
+                                                color: 'var(--text-on-accent)',
+                                                border: 'none',
+                                                borderRadius: '4px',
+                                                padding: '4px 8px',
+                                                cursor: 'pointer'
+                                            }}
+                                        >
+                                            {$("ui.conflict.resolve_btn")}
+                                        </button>
+                                    </div>
+                                </div>
+                            );
+                        })
+                    )
+                ) : (
+                    configConflicts.length === 0 ? (
+                        <div className="fns-ws-clients-empty-state">
+                            <div className="fns-empty-state fns-padding-60 fns-text-center fns-muted-text">
+                                <div className="fns-margin-b-15 fns-opacity-6" style={{ color: 'var(--text-success)' }}>
+                                    <LucideIcon icon="check-circle" size={48} />
+                                </div>
+                                <div className="fns-font-lg">
+                                    {$("ui.conflict.empty_config")}
+                                </div>
+                            </div>
+                        </div>
+                    ) : (
+                        configConflicts.map((path) => {
+                            const fileName = path.split(/[\\/]/).pop() || "";
+                            const record = plugin.configConflictManager?.getLoaded(path);
+                            return (
+                                <div
+                                    key={path}
+                                    className="fns-ws-clients-item mod-clickable"
+                                    onClick={() => { void handleConfigResolve(path); }}
+                                    style={{ cursor: 'pointer' }}
+                                >
+                                    <div className="fns-ws-clients-item-top">
+                                        <div className="fns-ws-clients-item-main">
+                                            <div className="fns-ws-clients-item-icon-wrapper">
+                                                <LucideIcon icon="file-cog" size={16} style={{ color: 'var(--color-orange)' }} />
+                                            </div>
+                                            <div className="fns-ws-clients-item-identity">
+                                                <div className="fns-ws-clients-item-name-row" style={{ fontWeight: 'bold' }}>
+                                                    <span className="fns-conflict-kind-tag is-config">{$("ui.conflict.tab_configs")}</span>
+                                                    {fileName}
+                                                </div>
+                                                <div className="fns-ws-clients-item-address-line">
+                                                    {path}
+                                                </div>
+                                                <div className="fns-conflict-row-desc">
+                                                    {record?.remoteDeleted
+                                                        ? $("ui.conflict.config_row_deleted_desc")
+                                                        : $("ui.conflict.config_row_desc")}
+                                                </div>
+                                            </div>
+                                        </div>
+                                        <button
+                                            className="fns-ws-clients-item-type-tag"
+                                            onClick={(e) => {
+                                                e.stopPropagation();
+                                                void handleConfigResolve(path);
+                                            }}
+                                            style={{
+                                                background: 'var(--interactive-accent)',
+                                                color: 'var(--text-on-accent)',
+                                                border: 'none',
+                                                borderRadius: '4px',
+                                                padding: '4px 8px',
+                                                cursor: 'pointer'
+                                            }}
+                                        >
+                                            {$("ui.conflict.resolve_btn")}
+                                        </button>
+                                    </div>
+                                </div>
+                            );
+                        })
+                    )
                 )}
             </div>
         </div>

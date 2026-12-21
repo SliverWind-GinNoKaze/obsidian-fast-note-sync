@@ -5,6 +5,7 @@ import type FastSync from "../main";
 import { $ } from "../i18n/lang";
 import { showSyncNotice } from "../lib/utils/helpers";
 import { resolveConflictWithContent } from "../lib/ui/conflict_resolution";
+import { resolveConfigConflict, type ConfigConflictRecord } from "../lib/sync/config_conflict_manager";
 
 const tr = (zh: string, en: string) => (moment.locale().startsWith("zh") ? zh : en);
 
@@ -133,7 +134,9 @@ function createCodeMirrorTheme(readOnly: boolean) {
  */
 export class ConflictResolveModal extends Modal {
   private plugin: FastSync;
-  private file: TFile;
+  private file: TFile | null;
+  private readonly path: string;
+  private readonly configConflict: ConfigConflictRecord | null;
   private localContent: string;
   private serverContent: string;
   private baseContent: string;
@@ -171,26 +174,29 @@ export class ConflictResolveModal extends Modal {
   constructor(
     app: App,
     plugin: FastSync,
-    file: TFile,
+    file: TFile | null,
     localContent: string,
     serverContent: string,
     baseContent: string,
     serverHash: string,
-    private readonly conflictScope: number
+    private readonly conflictScope: number,
+    configConflict: ConfigConflictRecord | null = null
   ) {
     super(app);
     this.plugin = plugin;
     this.file = file;
+    this.path = configConflict?.path ?? file?.path ?? "";
+    this.configConflict = configConflict;
     this.localContent = localContent;
     this.serverContent = serverContent;
     this.baseContent = baseContent;
     this.serverHash = serverHash;
     this.mergedContent = localContent;
-    this.isMarkdown = isMarkdownPath(file.path);
+    this.isMarkdown = isMarkdownPath(this.path);
   }
 
   onOpen() {
-    ConflictResolveModal.activePaths.add(this.file.path);
+    ConflictResolveModal.activePaths.add(this.path);
     this.renderComponent = new Component();
     this.renderComponent.load();
 
@@ -199,19 +205,36 @@ export class ConflictResolveModal extends Modal {
 
     const { contentEl, titleEl } = this;
     titleEl.empty();
-    titleEl.createSpan({ cls: "conflict-title-main", text: $("ui.conflict.modal_title") || tr("冲突解决", "Resolve Conflicts") });
+    titleEl.createSpan({
+      cls: "conflict-title-main",
+      text: this.configConflict
+        ? ($("ui.conflict.config_modal_title") || tr("解决配置冲突", "Resolve Config Conflict"))
+        : ($("ui.conflict.modal_title") || tr("冲突解决", "Resolve Conflicts")),
+    });
+    if (this.configConflict) {
+      titleEl.createSpan({
+        cls: "fns-conflict-kind-tag is-config",
+        text: $("ui.conflict.tab_configs") || tr("配置冲突", "Config Conflict"),
+      });
+    }
     titleEl.createSpan({
       cls: "title-path",
-      text: this.file.path,
-      attr: { title: this.file.path },
+      text: this.path,
+      attr: { title: this.path },
     });
 
     const container = contentEl.createDiv({ cls: "conflict-resolve-container" });
 
     // Compute diffs and problem hunk line numbers
-    this.localDiffLines = computeDiffLines(this.baseContent || "", this.localContent);
-    this.remoteDiffLines = computeDiffLines(this.baseContent || "", this.serverContent);
-    this.hunks = computeConflictHunks(this.localContent, this.serverContent, this.localDiffLines, this.remoteDiffLines);
+    if (this.configConflict) {
+      this.localDiffLines = computeDiffLines(this.serverContent, this.localContent);
+      this.remoteDiffLines = computeDiffLines(this.localContent, this.serverContent);
+      this.hunks = computeConfigConflictHunks(this.localContent, this.serverContent, this.localDiffLines, this.remoteDiffLines);
+    } else {
+      this.localDiffLines = computeDiffLines(this.baseContent || "", this.localContent);
+      this.remoteDiffLines = computeDiffLines(this.baseContent || "", this.serverContent);
+      this.hunks = computeConflictHunks(this.localContent, this.serverContent, this.localDiffLines, this.remoteDiffLines);
+    }
     this.localChangedLineSet = collectChangedLines(this.localDiffLines, this.hunks.map(h => h.localLine));
     this.remoteChangedLineSet = collectChangedLines(this.remoteDiffLines, this.hunks.map(h => h.remoteLine));
 
@@ -293,13 +316,17 @@ export class ConflictResolveModal extends Modal {
     this.localPreviewEl = localCol.previewEl;
 
     // Column 2: Remote Version (Diff + Rendered Preview)
+    const remoteDeleted = this.configConflict?.remoteDeleted === true;
     const remoteCol = this.createCompareColumn(
       diffWrap,
       "remote",
-      $("ui.conflict.server_title") || "远端版本",
+      remoteDeleted
+        ? ($("ui.conflict.config_remote_deleted_title") || tr("远端版本（已删除）", "Remote Version (Deleted)"))
+        : ($("ui.conflict.server_title") || "远端版本"),
       this.remoteDiffLines,
       $("ui.conflict.use_remote") || "使用远端→",
-      () => this.setMergedContent(this.serverContent, true)
+      () => this.setMergedContent(this.serverContent, true),
+      !remoteDeleted
     );
     this.remoteDiffScrollEl = remoteCol.diffScrollEl;
     this.remotePreviewEl = remoteCol.previewEl;
@@ -355,12 +382,29 @@ export class ConflictResolveModal extends Modal {
     }).btn;
     cancelBtn.addEventListener("click", () => this.close());
 
+    let acceptDeleteBtn: HTMLButtonElement | null = null;
+    if (this.configConflict?.remoteDeleted) {
+      acceptDeleteBtn = createIconButton(actionEl, {
+        text: $("ui.conflict.accept_remote_delete") || tr("接受远端删除", "Accept Remote Delete"),
+        icon: "trash-2",
+        attr: { type: "button" },
+      }).btn;
+    }
+
     const resolveBtn = createIconButton(actionEl, {
       text: $("ui.conflict.menu_item") || tr("解决冲突", "Resolve Conflict"),
       icon: "check",
       cls: "mod-cta",
       attr: { type: "button" },
     }).btn;
+
+    const resetBusy = (loaderSpan: HTMLElement) => {
+      this.resolved = false;
+      loaderSpan.remove();
+      resolveBtn.disabled = false;
+      cancelBtn.disabled = false;
+      if (acceptDeleteBtn) acceptDeleteBtn.disabled = false;
+    };
 
     const handleResolve = async () => {
       if (this.resolved) return;
@@ -372,6 +416,7 @@ export class ConflictResolveModal extends Modal {
       this.resolved = true;
       resolveBtn.disabled = true;
       cancelBtn.disabled = true;
+      if (acceptDeleteBtn) acceptDeleteBtn.disabled = true;
 
       const loaderSpan = resolveBtn.createSpan({ cls: "fns-btn-loader" });
       setIcon(loaderSpan, "loader-2");
@@ -379,38 +424,67 @@ export class ConflictResolveModal extends Modal {
 
       try {
         const finalContent = this.getMergedContent();
-        const filePath = this.file.path;
+        let outcome: string;
+        if (this.configConflict) {
+          outcome = await resolveConfigConflict(this.plugin, this.path, finalContent, "content");
+        } else {
+          if (!this.file) throw new Error("Conflict file is unavailable");
+          outcome = await resolveConflictWithContent(this.plugin, {
+            path: this.path,
+            scope: this.conflictScope,
+            file: this.file,
+            localContent: this.localContent,
+            serverContent: this.serverContent,
+            baseContent: this.baseContent,
+            serverHash: this.serverHash,
+          }, finalContent);
+        }
 
-        const lockResult = await resolveConflictWithContent(this.plugin, {
-          path: filePath,
-          scope: this.conflictScope,
-          file: this.file,
-          localContent: this.localContent,
-          serverContent: this.serverContent,
-          baseContent: this.baseContent,
-          serverHash: this.serverHash,
-        }, finalContent);
-
-        if (lockResult !== "sent") {
-          showSyncNotice(lockResult === "offline" ? $("ui.conflict.offline_error") : $("ui.conflict.action_failed"), 4000, { tone: "error" });
-          this.resolved = false;
-          loaderSpan.remove();
-          resolveBtn.disabled = false;
-          cancelBtn.disabled = false;
+        if (outcome !== "sent") {
+          showSyncNotice(outcome === "offline" ? $("ui.conflict.offline_error") : $("ui.conflict.action_failed"), 4000, { tone: "error" });
+          resetBusy(loaderSpan);
           return;
         }
         this.close();
       } catch (err) {
         console.error("Failed to resolve conflict:", err);
         showSyncNotice($("ui.conflict.action_failed"), 4000, { tone: "error" });
-        this.resolved = false;
-        loaderSpan.remove();
-        resolveBtn.disabled = false;
-        cancelBtn.disabled = false;
+        resetBusy(loaderSpan);
       }
     };
     resolveBtn.addEventListener("click", () => {
       void handleResolve();
+    });
+
+    const handleAcceptRemoteDelete = async () => {
+      if (this.resolved || !this.configConflict?.remoteDeleted) return;
+      if (!this.plugin.websocket?.isAuth || !this.plugin.websocket?.isConnected()) {
+        showSyncNotice($("ui.conflict.offline_error"), 4000, { tone: "error" });
+        return;
+      }
+      this.resolved = true;
+      resolveBtn.disabled = true;
+      cancelBtn.disabled = true;
+      if (acceptDeleteBtn) acceptDeleteBtn.disabled = true;
+      const loaderSpan = (acceptDeleteBtn || resolveBtn).createSpan({ cls: "fns-btn-loader" });
+      setIcon(loaderSpan, "loader-2");
+      (acceptDeleteBtn || resolveBtn).prepend(loaderSpan);
+      try {
+        const outcome = await resolveConfigConflict(this.plugin, this.path, "", "acceptRemoteDelete");
+        if (outcome !== "sent") {
+          showSyncNotice(outcome === "offline" ? $("ui.conflict.offline_error") : $("ui.conflict.action_failed"), 4000, { tone: "error" });
+          resetBusy(loaderSpan);
+          return;
+        }
+        this.close();
+      } catch (err) {
+        console.error("Failed to accept remote config delete:", err);
+        showSyncNotice($("ui.conflict.action_failed"), 4000, { tone: "error" });
+        resetBusy(loaderSpan);
+      }
+    };
+    acceptDeleteBtn?.addEventListener("click", () => {
+      void handleAcceptRemoteDelete();
     });
 
     this.updateHunkLabel();
@@ -477,14 +551,14 @@ export class ConflictResolveModal extends Modal {
         this.localPreviewEl.empty();
         this.localPreviewEl.addClass("markdown-preview-view", "markdown-rendered", "conflict-md-preview");
         const annotatedLocal = injectMarkdownAnchors(this.localContent, this.hunks.map((h, i) => ({ idx: i, line: h.localLine })));
-        tasks.push(MarkdownRenderer.render(this.app, annotatedLocal, this.localPreviewEl, this.file.path, this.renderComponent));
+        tasks.push(MarkdownRenderer.render(this.app, annotatedLocal, this.localPreviewEl, this.path, this.renderComponent));
       }
       if (!this.remoteRenderedReady && this.remotePreviewEl && this.renderComponent) {
         this.remoteRenderedReady = true;
         this.remotePreviewEl.empty();
         this.remotePreviewEl.addClass("markdown-preview-view", "markdown-rendered", "conflict-md-preview");
         const annotatedRemote = injectMarkdownAnchors(this.serverContent, this.hunks.map((h, i) => ({ idx: i, line: h.remoteLine })));
-        tasks.push(MarkdownRenderer.render(this.app, annotatedRemote, this.remotePreviewEl, this.file.path, this.renderComponent));
+        tasks.push(MarkdownRenderer.render(this.app, annotatedRemote, this.remotePreviewEl, this.path, this.renderComponent));
       }
       await Promise.all(tasks);
     } else {
@@ -666,7 +740,8 @@ export class ConflictResolveModal extends Modal {
     title: string,
     diffLines: DiffLine[],
     actionText: string,
-    actionCallback: () => void
+    actionCallback: () => void,
+    showAction = true
   ): { diffScrollEl: HTMLDivElement; previewEl: HTMLDivElement } {
     const col = parent.createDiv({ cls: `conflict-diff-col conflict-col-${side}` });
 
@@ -690,14 +765,16 @@ export class ConflictResolveModal extends Modal {
       }).catch((err) => console.error("Failed to copy diff content:", err));
     });
 
-    const actionLabel = actionText.replace(/\s*(?:->|→)\s*$/, "");
-    const actionBtn = createIconButton(btnGroup, {
-      cls: "conflict-use-btn",
-      text: actionLabel,
-      icon: side === "local" ? "arrow-left" : "arrow-right",
-      attr: { type: "button" },
-    }).btn;
-    actionBtn.addEventListener("click", () => actionCallback());
+    if (showAction) {
+      const actionLabel = actionText.replace(/\s*(?:->|→)\s*$/, "");
+      const actionBtn = createIconButton(btnGroup, {
+        cls: "conflict-use-btn",
+        text: actionLabel,
+        icon: side === "local" ? "arrow-left" : "arrow-right",
+        attr: { type: "button" },
+      }).btn;
+      actionBtn.addEventListener("click", () => actionCallback());
+    }
 
     // Diff content pane
     const diffScrollEl = col.createDiv({ cls: "conflict-diff-content" });
@@ -800,7 +877,7 @@ export class ConflictResolveModal extends Modal {
       this.renderComponent.unload();
       this.renderComponent = null;
     }
-    ConflictResolveModal.activePaths.delete(this.file.path);
+    ConflictResolveModal.activePaths.delete(this.path);
     this.contentEl.empty();
   }
 }
@@ -895,6 +972,49 @@ function computeConflictHunks(
     }
   }
 
+  return hunks;
+}
+
+function findDiffIndexForLine(diff: DiffLine[], line: number): number {
+  if (diff.length === 0) return 0;
+  const exact = diff.findIndex((item) => item.type !== "delete" && item.lineNumber === line);
+  if (exact >= 0) return exact;
+  const nearby = diff.findIndex((item) => item.type !== "delete" && (item.lineNumber ?? 0) >= line);
+  if (nearby >= 0) return nearby;
+  return Math.max(0, diff.length - 1);
+}
+
+/**
+ * Line-aligned hunks for config conflicts where local/remote are compared directly
+ * without a stored common base snapshot.
+ */
+function computeConfigConflictHunks(
+  localText: string,
+  remoteText: string,
+  localDiff: DiffLine[],
+  remoteDiff: DiffLine[]
+): ConflictHunk[] {
+  const a = localText.split(/\r?\n/);
+  const b = remoteText.split(/\r?\n/);
+  const maxLen = Math.max(a.length, b.length);
+  const hunks: ConflictHunk[] = [];
+  let inHunk = false;
+  for (let i = 0; i < maxLen; i++) {
+    if ((a[i] ?? "") !== (b[i] ?? "")) {
+      if (!inHunk) {
+        inHunk = true;
+        const line = i + 1;
+        hunks.push({
+          localLine: line,
+          remoteLine: line,
+          localDiffIdx: findDiffIndexForLine(localDiff, line),
+          remoteDiffIdx: findDiffIndexForLine(remoteDiff, line),
+        });
+      }
+    } else {
+      inHunk = false;
+    }
+  }
   return hunks;
 }
 
