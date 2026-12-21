@@ -54,7 +54,10 @@ function forgetDownload(plugin: FastSync, id: string) {
   let ids = revokedDownloads.get(plugin);
   if (!ids) revokedDownloads.set(plugin, ids = new Set<string>());
   ids.add(id);
-  if (ids.size > 256) ids.delete(ids.values().next().value!);
+  if (ids.size > 256) {
+    const first = ids.values().next();
+    if (!first.done && typeof first.value === "string") ids.delete(first.value);
+  }
 }
 
 const sessionRuntimeMap = new WeakMap<FileDownloadSession, DownloadSessionRuntime>();

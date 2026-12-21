@@ -1129,7 +1129,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
           if (plugin.syncState.activeSyncContext !== context) return;
           configPaths = await configAllPaths(configDirs, plugin, true);
         }
-      } catch (e) {
+      } catch (e: unknown) {
         return { error: e };
       } finally {
         configScanEndedAt = Date.now();
@@ -1579,7 +1579,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
         const fullPath = normalizePath(path);
         const stat = await configRead(path, () => plugin.app.vault.adapter.stat(fullPath));
         return { fullPath, stat };
-      } catch (error) { return { error }; }
+      } catch (error: unknown) { return { error }; }
     };
     const configStage = indexedConfigs ? "配置变更" : "配置文件清单";
     if (totalConfigs) stage(configStage, 0, totalConfigs);

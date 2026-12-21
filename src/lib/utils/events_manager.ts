@@ -383,8 +383,10 @@ export class EventManager {
     this.clearTimer(path)
     dump(`EventManager: sync in progress, deferring modify for ${path}`)
     this.deferredVaultEvents.set(path, () => {
-      const getByPath = this.plugin.app?.vault?.getAbstractFileByPath
-      const currentFile = typeof getByPath === "function" ? getByPath.call(this.plugin.app.vault, path) : file
+      const vault = this.plugin.app?.vault
+      const currentFile: TAbstractFile | null = vault && typeof vault.getAbstractFileByPath === "function"
+        ? vault.getAbstractFileByPath(path)
+        : file
       if (!currentFile) {
         dump(`EventManager: deferred modify skipped (file no longer exists): ${path}`)
         return
@@ -413,8 +415,10 @@ export class EventManager {
       const origin = this.pendingRenameOrigin.get(newPath) ?? effectiveOldPath
       this.pendingRenameOrigin.delete(newPath)
       this.pendingRenamePaths.delete(newPath)
-      const getByPath = this.plugin.app?.vault?.getAbstractFileByPath
-      const currentFile = typeof getByPath === "function" ? getByPath.call(this.plugin.app.vault, newPath) : file
+      const vault = this.plugin.app?.vault
+      const currentFile: TAbstractFile | null = vault && typeof vault.getAbstractFileByPath === "function"
+        ? vault.getAbstractFileByPath(newPath)
+        : file
       if (!currentFile) {
         dump(`EventManager: deferred rename skipped (target no longer exists): ${origin} -> ${newPath}`)
         return
