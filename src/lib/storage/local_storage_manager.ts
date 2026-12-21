@@ -254,9 +254,12 @@ export class LocalStorageManager {
      * 检查变更并触发同步
      */
     private async checkChanges() {
-        // 如果未连接或未初始化，跳过检查
-        if (!this.plugin.websocket || !this.plugin.websocket.isConnected()) {
-            // dump("[LocalStorageManager] Skip check: WebSocket not ready or not connected.");
+        // 如果未连接、未鉴权或处于手动/只读模式，跳过检查且不提前覆盖 lastHashes
+        if (!this.plugin.websocket || !this.plugin.websocket.isConnected() || !this.plugin.websocket.isAuth) {
+            // dump("[LocalStorageManager] Skip check: WebSocket not ready or not authenticated.");
+            return;
+        }
+        if (this.plugin.settings.manualSyncEnabled || this.plugin.settings.readonlySyncEnabled) {
             return;
         }
         if (this.plugin.isSyncing) {

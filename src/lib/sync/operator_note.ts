@@ -74,7 +74,7 @@ export function clearAllNoteAckWatchdogs(plugin: FastSync): void {
   noteAckDecay.get(plugin)?.clear();
 }
 
-function scheduleNoteAckWatchdog(
+export function scheduleNoteAckWatchdog(
   plugin: FastSync,
   normalizedPath: string,
   snapshot: { hash: string; mtime: number; size: number; dirty?: boolean }

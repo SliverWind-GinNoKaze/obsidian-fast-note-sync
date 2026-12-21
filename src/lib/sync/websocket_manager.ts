@@ -3,6 +3,7 @@ import { moment, Platform, normalizePath } from "obsidian";
 import { confirmUploadPrefix, failWindowDownload, handleFileChunkDownload, BINARY_PREFIX_FILE_SYNC, clearUploadQueue, clearAllFileAckWatchdogs, receiveFileUploadSessionNotFound, resetFileDownloadSessions } from "./operator_file";
 import { clearAllNoteAckWatchdogs } from "./operator_note";
 import { clearAllConfigAckWatchdogs } from "./operator_config";
+import { clearPendingFolderRenames, clearPendingFolderRenamePath } from "./operator_folder";
 import { dump, dumpError, addRandomParam, showSyncNotice, safeStringify, conflictDirectory, conflictScope, ensureConflictDirectory, conflictBackupStem, isPathExcluded, isFolderSyncPathExcluded, configIsPathExcluded } from "../utils/helpers";
 import { enSendDTOToProtobuf, deReceivePacket } from "../../pb/protobuf_mapper";
 import { cancelSync, handleSync, receiveOperators, startupSync, startupFullSync, startupInventorySync, settleAllBatchSendSessionsOnClose } from "./operator";
@@ -320,6 +321,7 @@ export class WebSocketManager {
     clearAllNoteAckWatchdogs(this.plugin);
     clearAllFileAckWatchdogs(this.plugin);
     clearAllConfigAckWatchdogs(this.plugin);
+    clearPendingFolderRenames(this.plugin);
     clearUploadQueue();
     this.plugin.concurrencyLimiter.clear();
     settleAllBatchSendSessionsOnClose();
@@ -844,6 +846,7 @@ export class WebSocketManager {
     }
 
     if (msgAction.startsWith("Folder")) {
+      clearPendingFolderRenamePath(this.plugin, normalizedPath);
       this.plugin.concurrencyLimiter.releaseSlot(normalizedPath);
       if (this.plugin.syncState.activeSyncContext) {
         this.plugin.folderSyncTasks.failed++;

@@ -78,6 +78,11 @@ function loadWebSocketEnv() {
         return {
           clearAllConfigAckWatchdogs: () => undefined,
         };
+      case "./operator_folder":
+        return {
+          clearPendingFolderRenames: () => undefined,
+          clearPendingFolderRenamePath: () => undefined,
+        };
       case "../../pb/protobuf_mapper":
         return {
           enSendDTOToProtobuf: () => null,

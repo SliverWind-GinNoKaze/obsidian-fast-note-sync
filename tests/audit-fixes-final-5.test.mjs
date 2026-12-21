@@ -217,6 +217,7 @@ test("#2 WebSocketManager defaults to 6s auth timeout, forceReconnects on hung a
       }
       if (id === "./operator_note") return { clearAllNoteAckWatchdogs: noop };
       if (id === "./operator_config") return { clearAllConfigAckWatchdogs: noop };
+      if (id === "./operator_folder") return { clearPendingFolderRenames: noop, clearPendingFolderRenamePath: noop };
       if (id === "../utils/helpers") {
         return {
           dump: noop,

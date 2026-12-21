@@ -28,6 +28,7 @@ import { LockManager } from "./lib/sync/lock_manager";
 import { SmartSync } from "./lib/sync/smart_sync";
 import { handleSync, cancelSync } from "./lib/sync/operator";
 import { cleanupConfigReloadTimer, clearAllConfigAckWatchdogs } from "./lib/sync/operator_config";
+import { clearPendingFolderRenames } from "./lib/sync/operator_folder";
 import { HttpApiService } from "./lib/api/http_api_service";
 import { SyncState } from "./lib/sync/sync_state";
 import { resetRemoteSyncState } from "./lib/settings/vault_name";
@@ -832,6 +833,7 @@ export default class FastSync extends Plugin {
     clearAllNoteAckWatchdogs(this)
     clearAllFileAckWatchdogs(this)
     clearAllConfigAckWatchdogs(this)
+    clearPendingFolderRenames(this)
     this.progressTracker.dispose()
     this.eventManager?.stop()
     this.localStorageManager?.stopWatch()
@@ -1286,6 +1288,7 @@ export default class FastSync extends Plugin {
         clearAllNoteAckWatchdogs(this);
         clearAllFileAckWatchdogs(this);
         clearAllConfigAckWatchdogs(this);
+        clearPendingFolderRenames(this);
         this.clearIgnoredTracking();
         this.lastSyncMtime.clear();
         this.lastSyncPathDeleted.clear();
@@ -1358,6 +1361,7 @@ export default class FastSync extends Plugin {
       clearAllNoteAckWatchdogs(this);
       clearAllFileAckWatchdogs(this);
       clearAllConfigAckWatchdogs(this);
+      clearPendingFolderRenames(this);
       this.clearIgnoredTracking();
       this.lastSyncMtime.clear();
       this.lastSyncPathDeleted.clear();

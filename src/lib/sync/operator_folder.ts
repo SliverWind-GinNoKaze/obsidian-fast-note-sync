@@ -22,6 +22,15 @@ function getPendingFolderRenames(plugin: FastSync): Map<string, string> {
     return map;
 }
 
+export function clearPendingFolderRenames(plugin: FastSync): void {
+    pendingFolderRenames.get(plugin)?.clear();
+}
+
+export function clearPendingFolderRenamePath(plugin: FastSync, path: string): void {
+    if (!path) return;
+    pendingFolderRenames.get(plugin)?.delete(normalizePath(path));
+}
+
 function isNotFoundError(error: unknown): boolean {
     if (!error) return false;
     if (typeof error === "object" && "code" in error) {

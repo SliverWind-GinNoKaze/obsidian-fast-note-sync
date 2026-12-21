@@ -2,6 +2,7 @@ import { normalizePath, type TFile } from "obsidian";
 import type FastSync from "../../main";
 import { conflictDirectory, conflictScope, conflictBackupStem, hashContent, hashContentAsync } from "../utils/helpers";
 import { SyncLogManager } from "../sync/sync_log_manager";
+import { scheduleNoteAckWatchdog } from "../sync/operator_note";
 
 export interface ConflictData {
   scope: number;
@@ -172,11 +173,14 @@ export async function resolveConflictWithContent(
       let sent = false;
       let ignored = false;
       try {
-        if (await plugin.app.vault.read(data.file) !== data.localContent || !canResolve()) return "locked";
+        const currentDisk = await plugin.app.vault.read(data.file);
+        if ((currentDisk !== data.localContent && currentDisk !== finalContent) || !canResolve()) return "locked";
         if (!plugin.websocket.isAuth) return "offline";
         plugin.addIgnoredFile(filePath);
         ignored = true;
-        await plugin.app.vault.modify(data.file, finalContent);
+        if (currentDisk !== finalContent) {
+          await plugin.app.vault.modify(data.file, finalContent);
+        }
 
         if (!canResolve()) return "locked";
         const payload = {
@@ -195,7 +199,7 @@ export async function resolveConflictWithContent(
         plugin.localStorageManager.savePending("pendingNoteModifies", plugin.pendingNoteModifies);
 
         // Keep all conflict data until this version is acknowledged.
-        plugin.syncState.pendingNoteSendSnapshots.set(filePath, {
+        const sentSnapshot = {
           hash: contentHash, mtime: data.file.stat.mtime, size: data.file.stat.size,
           onAccepted: () => {
             if (data.scope !== conflictScope(plugin)) return;
@@ -205,8 +209,12 @@ export async function resolveConflictWithContent(
             SyncLogManager.getInstance().resolveFailures?.(["NoteManualMergeConflict","NoteModifyConflict"],filePath);
             void cleanupConflictBackups(plugin, filePath);
           },
-        });
+        };
+        plugin.syncState.pendingNoteSendSnapshots.set(filePath, sentSnapshot);
         sent = await plugin.websocket.SendMessage("NoteModify", payload);
+        if (sent) {
+          scheduleNoteAckWatchdog(plugin, filePath, sentSnapshot);
+        }
         return sent ? "sent" : "offline";
       } finally {
         if (!sent && data.scope === conflictScope(plugin)) {

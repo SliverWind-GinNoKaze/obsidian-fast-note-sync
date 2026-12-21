@@ -111,11 +111,21 @@ export const retrySingleFile = async (
     showSyncNotice($("ui.menu.reconnecting") || "正在重连同步服务…", 2500, { tone: "warning" });
     return false;
   }
+  if (plugin.isSyncing) {
+    showSyncNotice("当前正在同步，请等待本轮同步完成后再重试", 2500, { tone: "info" });
+    return false;
+  }
 
-  plugin.smartSync?.resetPathRetry?.(normalizedPath);
   const shortName = normalizedPath.split("/").pop() || normalizedPath;
   const isConfig = category === "config" || isPathInConfigSyncDirs(normalizedPath, plugin);
   const isNote = !isConfig && (category === "note" || normalizedPath.toLowerCase().endsWith(".md"));
+
+  if (!isConfig && isNote && plugin.syncState?.conflictedPaths?.has(normalizedPath)) {
+    showSyncNotice(`该笔记存在未解决冲突，请先在冲突列表中处理 · ${shortName}`, 3000, { tone: "warning" });
+    return false;
+  }
+
+  plugin.smartSync?.resetPathRetry?.(normalizedPath);
 
   try {
     if (isConfig) {
@@ -125,6 +135,10 @@ export const retrySingleFile = async (
       }
       const exists = await configRead(normalizedPath, () => plugin.app.vault.adapter.exists(normalizedPath)).catch(() => false);
       if (exists) {
+        if (plugin.settings.readonlySyncEnabled) {
+          showSyncNotice(`当前处于只读模式，无法上传本地更改 · ${shortName}`, 2500, { tone: "warning" });
+          return false;
+        }
         await configModify(normalizedPath, plugin, false);
       } else {
         await plugin.websocket.SendMessage("SettingSync", {
@@ -150,6 +164,10 @@ export const retrySingleFile = async (
       }
       const abstractFile = plugin.app.vault.getAbstractFileByPath(normalizedPath);
       if (abstractFile instanceof TFile) {
+        if (plugin.settings.readonlySyncEnabled) {
+          showSyncNotice(`当前处于只读模式，无法上传本地更改 · ${shortName}`, 2500, { tone: "warning" });
+          return false;
+        }
         if (isNote) {
           await noteModify(abstractFile, plugin, false);
         } else {

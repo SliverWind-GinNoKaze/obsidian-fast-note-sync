@@ -15,6 +15,7 @@ const stubs = {
 };
 const log = { getLogs: () => [], addLog: noop, addOrUpdateLog: noop, logReceivedMessage: noop };
 stubs["./sync_log_manager"] = stubs["../sync/sync_log_manager"] = {SyncLogManager: { getInstance: () => log }};
+stubs["../sync/operator_note"] = { scheduleNoteAckWatchdog: noop };
 function load(name) {
   const exports = {};
   const source = fs.readFileSync(new URL("../src/lib/" + name + ".ts", import.meta.url), "utf8");

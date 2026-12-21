@@ -199,6 +199,11 @@ function createHarness() {
         return {
           clearAllConfigAckWatchdogs: noop,
         };
+      case "./operator_folder":
+        return {
+          clearPendingFolderRenames: noop,
+          clearPendingFolderRenamePath: noop,
+        };
       case "../utils/helpers":
         return {
           dump: noop,
