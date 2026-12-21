@@ -478,6 +478,11 @@ test("live (non-batch) file download stall watchdog fails idle session, cleans t
   h.fireAllIntervals();
   assert.equal(h.plugin.fileDownloadSessions.size, 1, "session idle for 100s must still survive");
 
+  // 重复分片不会延长超时。 / A duplicate frame cannot keep this download alive.
+  const count = h.plugin.downloadedChunksCount;
+  await h.api.handleFileChunkDownload(frame0.buffer, h.plugin);
+  assert.equal(h.plugin.downloadedChunksCount, count);
+
   // Advance another 30s (total 130s idle > 120s) -> watchdog sweeps and cleans up
   h.advanceMs(30_000);
   h.fireAllIntervals();

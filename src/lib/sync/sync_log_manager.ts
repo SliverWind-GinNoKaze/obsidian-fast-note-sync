@@ -116,6 +116,7 @@ export class SyncLogManager {
     private readonly MAX_FAILED_LOGS = 1000;
     private failedCount = 0;
     private readonly unreadFailures = new Set<string>();
+    private addingPathFailures = false;
     // Path -> unresolved row IDs and their server. Never store credentials in a log.
     private readonly openFailures = new Map<string, Map<string,string>>();
     private failedCountListeners: Set<(count: number) => void> = new Set();
@@ -326,6 +327,8 @@ export class SyncLogManager {
             const action = event.action;
             if (/^(NoteModify|FileUpload|SettingModify|NoteDelete|FileDelete|SettingDelete|NoteRename|FileRename)Ack$/.test(action)) {
                 const matches = [action];
+                // 只在上传确认时结算重试记录。 / Resolve retry failures on upload ACK only.
+                if (/^(NoteModify|FileUpload|SettingModify)Ack$/.test(action)) matches.push("TransferRetry", "ScanRetry", "IndexRecovery");
                 const sent = [action.slice(0,-3)];
                 if (action === "FileUploadAck") matches.push("FileUploadCheck","FileUpload");
                 if (action === "SettingModifyAck") sent.push("ConfigUpload","ConfigModify");
@@ -469,6 +472,7 @@ export class SyncLogManager {
     }
 
     private notifyFailedCountListeners(): void {
+        if (this.addingPathFailures) return;
         this.failedCountListeners.forEach(listener => listener(this.getUnreadFailedCount()));
     }
 
@@ -485,6 +489,29 @@ export class SyncLogManager {
         const value = this.pendingLogFilterRequest;
         this.pendingLogFilterRequest = null;
         return value;
+    }
+
+    // 每条路径独立重试和结算，仅合并磁盘写入与界面通知。
+    // Keep one actionable row per path. Batch only disk writes and UI updates.
+    public addPathFailures(action: "TransferRetry" | "IndexRecovery", prefix: string, paths: readonly string[]) {
+        if (!paths.length) return;
+        this.addingPathFailures = true;
+        try {
+            for (let i = 0; i < paths.length; i += 50) {
+                const batch = paths.slice(i, i + 50);
+                const rows: SyncLog[] = [];
+                for (const path of batch) {
+                    const id = this.addLog("info", action, prefix + path, "error", path, undefined, { skipPersist: true });
+                    const row = this.logs.get(id);
+                    if (row) rows.push(row);
+                }
+                if (rows.length) void this.persistToFile(rows);
+            }
+        } finally {
+            this.addingPathFailures = false;
+            this.notifyFailedCountListeners();
+            this.notify();
+        }
     }
 
     public addLog(type: LogType, action: string, message?: string, status: LogStatus = 'success', path?: string, vault?: string, opts?: { skipPersist?: boolean; clientName?: string }) {
@@ -707,6 +734,7 @@ export class SyncLogManager {
      * 但保证节流窗口结束后一定会用最新状态再触发一次（trailing）
      */
     private notify() {
+        if (this.addingPathFailures) return;
         const now = Date.now();
         const elapsed = now - this.lastNotifyTime;
 
@@ -730,41 +758,43 @@ export class SyncLogManager {
         }
     }
 
-    private async persistToFile(log: SyncLog) {
+    private async persistToFile(logs: SyncLog | SyncLog[]) {
         if (!this.plugin || !this.logFilePath) return;
 
         try {
-            const timeStr = safeMoment(log.timestamp).format("YYYY-MM-DD HH:mm:ss");
-            const typeStr = log.type.toUpperCase().padEnd(7);
-            const categoryStr = log.category.toUpperCase().padEnd(12);
-            const statusStr = log.status.toUpperCase().padEnd(8);
-            const actionStr = log.action.padEnd(25);
-            const pathStr = log.path ? ` [Path: ${log.path}]` : "";
-            
-            let msgStr = log.message ? ` [Msg: ${log.message.replace(/\n/g, ' ')}]` : "";
-            // 如果是同步小结，将 JSON 格式化为易读的文本字符串写入文件
-            // If it is a sync summary, format the JSON into an easy-to-read text string for the log file
-            if (log.category === 'summary' && log.message) {
-                try {
-                    const stats = JSON.parse(log.message) as SyncSummaryStats;
-                    const parts: string[] = [];
-                    if (stats.note) parts.push(`Note(up:${stats.note.upload},recv:${stats.note.modify},del:${stats.note.delete})`);
-                    if (stats.file) parts.push(`Attachment(up:${stats.file.upload},recv:${stats.file.modify},del:${stats.file.delete})`);
-                    if (stats.config) parts.push(`Config(up:${stats.config.upload},recv:${stats.config.modify},del:${stats.config.delete})`);
-                    msgStr = ` [Msg: Sync completed (${stats.syncType === 'full' ? 'Full' : 'Incremental'}): ${parts.join(', ')}]`;
-                } catch {
-                    // 解析失败时使用默认逻辑
-                    // Fall back to default logic if parsing fails
-                }
-            }
-
-            const device = log.clientName ? ` [Device: ${log.clientName.replace(/[\r\n]/g, " ")}]` : "";
-            const line = `[${timeStr}] [${typeStr}] [${categoryStr}] [${statusStr}] ${actionStr}${pathStr}${msgStr}${device}\n`;
-
-            // 使用 Obsidian API 追加文件
-            await this.plugin.app.vault.adapter.append(this.logFilePath, line);
+            const lines = Array.isArray(logs) ? logs.map(log => this.formatLine(log)).join("") : this.formatLine(logs);
+            await this.plugin.app.vault.adapter.append(this.logFilePath, lines);
         } catch (e) {
             dumpError("Failed to write sync log to file:", e);
         }
+    }
+
+    private formatLine(log: SyncLog) {
+        const timeStr = safeMoment(log.timestamp).format("YYYY-MM-DD HH:mm:ss");
+        const typeStr = log.type.toUpperCase().padEnd(7);
+        const categoryStr = log.category.toUpperCase().padEnd(12);
+        const statusStr = log.status.toUpperCase().padEnd(8);
+        const actionStr = log.action.padEnd(25);
+        const pathStr = log.path ? ` [Path: ${log.path}]` : "";
+
+        let msgStr = log.message ? ` [Msg: ${log.message.replace(/\n/g, ' ')}]` : "";
+        // 如果是同步小结，将 JSON 格式化为易读的文本字符串写入文件
+        // If it is a sync summary, format the JSON into an easy-to-read text string for the log file
+        if (log.category === 'summary' && log.message) {
+            try {
+                const stats = JSON.parse(log.message) as SyncSummaryStats;
+                const parts: string[] = [];
+                if (stats.note) parts.push(`Note(up:${stats.note.upload},recv:${stats.note.modify},del:${stats.note.delete})`);
+                if (stats.file) parts.push(`Attachment(up:${stats.file.upload},recv:${stats.file.modify},del:${stats.file.delete})`);
+                if (stats.config) parts.push(`Config(up:${stats.config.upload},recv:${stats.config.modify},del:${stats.config.delete})`);
+                msgStr = ` [Msg: Sync completed (${stats.syncType === 'full' ? 'Full' : 'Incremental'}): ${parts.join(', ')}]`;
+            } catch {
+                // 解析失败时使用默认逻辑
+                // Fall back to default logic if parsing fails
+            }
+        }
+
+        const device = log.clientName ? ` [Device: ${log.clientName.replace(/[\r\n]/g, " ")}]` : "";
+        return `[${timeStr}] [${typeStr}] [${categoryStr}] [${statusStr}] ${actionStr}${pathStr}${msgStr}${device}\n`;
     }
 }

@@ -447,12 +447,11 @@ export class SmartSync {
   resetPathRetry(path: string) {
     if (!path) return;
     this.ensureScope();
-    const touched = this.budgets.delete(path)
-      || this.delayed.delete(path)
-      || this.announced.delete(path)
-      || this.retries.delete(path)
-      || this.configRetries.delete(path)
-      || this.held.delete(path);
+    // 同一路径可同时存在于多个集合。 / A path may belong to several retry sets.
+    let touched = false;
+    for (const entries of [this.budgets, this.delayed, this.announced, this.retries, this.configRetries, this.held]) {
+      if (entries.delete(path)) touched = true;
+    }
     if (touched) this.save();
   }
 

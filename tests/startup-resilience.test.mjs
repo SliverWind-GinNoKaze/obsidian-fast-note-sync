@@ -133,7 +133,7 @@ test("readStableConfigSnapshot retries when a third-party plugin mutates the fil
   assert.equal(busyRes.status, "busy");
 });
 
-test("checkSyncCompletion detects 50% upload-phase stall after 45s and triggers forceReconnectStalledSync", async () => {
+test("checkSyncCompletion reconnects a silent incremental inventory at 8s", async () => {
   const logs = [];
   const op = loadTsModule("src/lib/sync/operator.ts", {
     "./mirror": { prepareMirror: async () => ({}) },
@@ -178,7 +178,8 @@ test("checkSyncCompletion detects 50% upload-phase stall after 45s and triggers 
     },
     fileDownloadSessions: new Map(),
     progressTracker: {
-      getLastActivityTime: () => Date.now() - 46000,
+      getLastActivityTime: () => Date.now() - 8000,
+      getSyncEndWait: () => ({elapsedMs: 8000, partial: false}),
       getPhase: () => "upload",
       isTypeFullyDone: () => false,
       getOverallPct: () => 50,
@@ -187,7 +188,7 @@ test("checkSyncCompletion detects 50% upload-phase stall after 45s and triggers 
     updateStatusBar: (t) => { statusText = t; },
   };
 
-  await op.checkSyncCompletion(plugin, undefined, Date.now() - 46000, "ctx-stalled-50");
+  await op.checkSyncCompletion(plugin, undefined, Date.now() - 8000, "ctx-stalled-50");
   assert.equal(forcedReconnects, 1);
   assert.equal(plugin.isSyncing, false);
   assert.equal(plugin.syncState.activeSyncContext, null);
@@ -219,7 +220,7 @@ test("retrySingleFile resets retry pause, releases repair hold, and syncs only t
     "./mirror": { prepareMirror: async () => ({}) },
     obsidian: { TFolder: class {}, TFile: FakeTFile, normalizePath: (p) => p },
     "./operator_file": {
-      fileModify: async (f) => { retriedFiles.push(f.path); },
+      fileModify: async (f) => { retriedFiles.push(f.path); return true; },
       isPluginUnloading: false,
       resetFileDownloadSessions: () => {},
       failStalledFileDownloadSessions: () => {},
@@ -271,6 +272,5 @@ test("retrySingleFile resets retry pause, releases repair hold, and syncs only t
   assert.equal(repairCalled, 1);
   assert.equal(releasedPath, target);
   assert.deepEqual(retriedFiles, [target]);
-  assert.equal(resolved.length, 1);
-  assert.equal(resolved[0].path, target);
+  assert.equal(resolved.length, 0, "a sent request still needs its ACK");
 });

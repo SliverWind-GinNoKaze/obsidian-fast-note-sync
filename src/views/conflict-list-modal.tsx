@@ -272,8 +272,8 @@ const ConflictListView = ({ plugin, titleEl }: { plugin: FastSync; titleEl: HTML
                         conflicts.map((path) => {
                             const fileName = path.split(/[\\/]/).pop() || "";
                             return (
-                                <div 
-                                    key={path} 
+                                <div
+                                    key={path}
                                     className="fns-ws-clients-item mod-clickable"
                                     onClick={() => { void handleResolve(path); }}
                                     style={{ cursor: 'pointer' }}
@@ -293,14 +293,14 @@ const ConflictListView = ({ plugin, titleEl }: { plugin: FastSync; titleEl: HTML
                                                 </div>
                                             </div>
                                         </div>
-                                        <button 
+                                        <button
                                             className="fns-ws-clients-item-type-tag"
                                             onClick={(e) => {
                                                 e.stopPropagation();
                                                 void handleResolve(path);
                                             }}
-                                            style={{ 
-                                                background: 'var(--interactive-accent)', 
+                                            style={{
+                                                background: 'var(--interactive-accent)',
                                                 color: 'var(--text-on-accent)',
                                                 border: 'none',
                                                 borderRadius: '4px',

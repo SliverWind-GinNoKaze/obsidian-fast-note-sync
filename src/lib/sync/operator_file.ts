@@ -519,7 +519,7 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
     return;
   }
 
-  await plugin.lockManager.withLock(normalizedPath, async () => {
+  const sentToSocket = await plugin.lockManager.withLock(normalizedPath, async () => {
     const latestFile = plugin.app.vault.getFileByPath(normalizedPath);
     if (!(latestFile instanceof TFile)) return;
 
@@ -611,7 +611,9 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
     if (!sent) return;
     scheduleFileAckWatchdog(plugin, normalizedPath, checkSnapshot);
     dump(`File modify check sent`, data.path, data.contentHash);
+    return true;
   }, { maxRetries: 5, retryInterval: 50 });
+  return sentToSocket === true;
 };
 
 /**
@@ -887,6 +889,13 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
     return;
   }
 
+  // 上传时绑定原始目标，延时清理不能跨库或跨文件版本。
+  // Bind deferred cleanup to the original destination and file version.
+  const { vault, api, apiToken } = plugin.settings;
+  const mayClean = !directionalUpload && plugin.settings.cloudPreviewAutoDeleteLocal &&
+    shouldSkipForCloudPreview(normalizedPath, plugin);
+  const scope = mayClean ? plugin.localStorageManager.getMetadata("conflictScopeTime") : undefined;
+
   // 在所有早期返回守卫之后再登记 sessionId 映射，避免泄漏无效条目
   sessionIdToPathMap.set(data.sessionId, normalizedPath);
 
@@ -1128,17 +1137,14 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
       }
 
       // 上传完成后，如果开启了附件云预览 - 上传后删除，则安全删除本地附件（P0-1）
-      if (!directionalUpload && plugin.settings.cloudPreviewEnabled && plugin.settings.cloudPreviewAutoDeleteLocal) {
-        const ext = getFileExtension(normalizedPath);
-        const isRestricted = FileCloudPreview.isRestrictedType(ext);
-
-        if (plugin.settings.cloudPreviewTypeRestricted && !isRestricted) {
-          return;
-        }
-
-        const scope = plugin.localStorageManager.getMetadata("conflictScopeTime");
-        const canRemove = () => !isPluginUnloading && plugin.settings.cloudPreviewAutoDeleteLocal &&
-          plugin.settings.cloudPreviewEnabled && !plugin.settings.readonlySyncEnabled &&
+      if (mayClean) {
+        const canRemove = () => !isPluginUnloading && !plugin.unloaded && !plugin.syncState.direction &&
+          plugin.settings.syncEnabled && plugin.settings.cloudPreviewAutoDeleteLocal &&
+          !plugin.settings.readonlySyncEnabled && shouldSkipForCloudPreview(normalizedPath, plugin) &&
+          !isPathExcluded(normalizedPath, plugin) && !isLargeBinarySyncRisk(file.stat.size, plugin) &&
+          plugin.settings.vault === vault && plugin.settings.api === api && plugin.settings.apiToken === apiToken &&
+          file.path === normalizedPath && plugin.app.vault.getFileByPath(normalizedPath) === file &&
+          file.stat.mtime === readMtime && !pendingSnapshot?.dirty &&
           scope === plugin.localStorageManager.getMetadata("conflictScopeTime");
         void (async () => {
           await sleep(2000);
@@ -1150,19 +1156,22 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
             if (serverInfo) {
               await plugin.lockManager.withLock(normalizedPath, async () => {
                 if (!canRemove()) return;
-                const currentFile = plugin.app.vault.getFileByPath(normalizedPath);
-                if (!(currentFile instanceof TFile)) return;
                 if (!serverInfo.isRecycle && serverInfo.path === normalizedPath &&
                   serverInfo.contentHash === contentHash &&
-                  serverInfo.size === currentFile.stat.size &&
-                  serverInfo.mtime === currentFile.stat.mtime &&
-                  await hashFileAsync(plugin.app, normalizedPath) === contentHash && canRemove()) {
+                  serverInfo.size === file.stat.size &&
+                  serverInfo.mtime === readMtime &&
+                  await hashFileAsync(plugin.app, normalizedPath) === contentHash) {
+                  // 哈希读取可能让出执行权，删除前同时复核磁盘与 Vault 对象。
+                  // Hashing yields. Recheck disk metadata and vault identity before deletion.
+                  const stat = await plugin.app.vault.adapter.stat(normalizedPath);
+                  if (stat?.type !== "file" || stat.mtime !== readMtime || stat.size !== serverInfo.size ||
+                      file.stat.size !== serverInfo.size || !canRemove()) return;
                   dump(`Cloud Preview: Auto delete verified file: ${normalizedPath}`);
                   plugin.lastSyncPathDeleted.add(normalizedPath);
                   plugin.addIgnoredFile(normalizedPath);
                   const releaseDelay = Math.max(500, (plugin.settings.syncUpdateDelay || 0) + 300);
                   try {
-                    await vaultDelete(plugin.app.vault, currentFile);
+                    await vaultDelete(plugin.app.vault, file);
                     plugin.fileHashManager.removeFileHash(normalizedPath);
                   } finally {
                     window.setTimeout(() => {
@@ -1171,7 +1180,7 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
                     }, releaseDelay);
                   }
                 } else {
-                  dump(`Cloud Preview: Auto delete skip, info mismatch for ${normalizedPath}`, { server: serverInfo, local: currentFile.stat });
+                  dump(`Cloud Preview: Auto delete skip, info mismatch for ${normalizedPath}`, { server: serverInfo, local: file.stat });
                 }
               });
             }
@@ -1531,7 +1540,13 @@ export const receiveFileSyncMtime = async function (data: ReceiveMtimeMessage, p
         void fileModify(file, plugin, false);
         return;
       }
+      const readMtime = file.stat.mtime;
+      const readSize = file.stat.size;
       const content = await plugin.app.vault.readBinary(file);
+      if (plugin.app.vault.getFileByPath(normalizedPath) !== file || file.stat.mtime !== readMtime || file.stat.size !== readSize) {
+        plugin.smartSync?.retryTransfer(normalizedPath);
+        return;
+      }
       plugin.addIgnoredFile(normalizedPath);
       try {
         await plugin.app.vault.modifyBinary(file, content, { ...(data.ctime > 0 && { ctime: data.ctime }), ...(data.mtime > 0 && { mtime: data.mtime }) });
@@ -1856,10 +1871,9 @@ async function processDownloadedChunk(sessionId: string, chunkIndex: number, chu
     dump(`File chunk ${chunkIndex} ignored for completing session ${sessionId}`);
     return;
   }
-  if (rt) {
-    rt.lastActivityAt = Date.now();
-  }
-  plugin.progressTracker.touchActivity();
+  // 重发分片不得覆盖已提交的数据或延长停滞时间。
+  // A replay must neither overwrite a committed chunk nor renew the stall deadline.
+  if (session.downloadedChunks?.has(chunkIndex) || session.chunks?.has(chunkIndex)) return;
 
   try {
     if (chunkIndex >= session.totalChunks) {
@@ -1913,6 +1927,8 @@ async function processDownloadedChunk(sessionId: string, chunkIndex: number, chu
     if (plugin.fileDownloadSessions.get(sessionId) !== session) return;
     rt?.window?.committed(chunkIndex,performance.now()-start,reused);
     if (isNewChunk) {
+      if (rt) rt.lastActivityAt = Date.now();
+      plugin.progressTracker.touchActivity();
       plugin.downloadedChunksCount++;
     }
 
@@ -1988,9 +2004,48 @@ export const receiveFileSyncRename = async function (data: { oldPath: string; pa
     return;
   }
 
-  await plugin.lockManager.withLock(normalizedNewPath, async () => {
+  const runRename = async () => {
     const file = plugin.app.vault.getFileByPath(normalizedOldPath);
     if (file instanceof TFile) {
+      if (plugin.syncState.conflictedPaths.has(normalizedOldPath) ||
+          plugin.syncState.conflictedPaths.has(normalizedNewPath)) {
+        throw new Error(`附件存在未解决冲突，已保留原路径并跳过重命名：${normalizedOldPath} -> ${normalizedNewPath}`);
+      }
+      if (plugin.syncState.pendingFileSendSnapshots.has(normalizedOldPath) ||
+          plugin.syncState.pendingFileSendSnapshots.has(normalizedNewPath) ||
+          activeUploadsMap.has(normalizedOldPath) ||
+          activeUploadsMap.has(normalizedNewPath)) {
+        throw new Error(`附件正在上传中，已保留原路径并跳过重命名：${normalizedOldPath} -> ${normalizedNewPath}`);
+      }
+
+      const oldHasPending = plugin.pendingUploadHashes.has(normalizedOldPath) ||
+        Boolean(plugin.fileHashManager?.requiresVerification?.(normalizedOldPath));
+      const oldPendingHash = plugin.pendingUploadHashes.get(normalizedOldPath);
+      const oldLastSyncMtime = plugin.lastSyncMtime.get(normalizedOldPath);
+      const isLargeSource = isLargeBinarySyncRisk(file.stat.size, plugin);
+      const sourceMtime = file.stat.mtime;
+      const sourceSize = file.stat.size;
+      let sourceLocalHash: string | null = null;
+      if (!isLargeSource) {
+        sourceLocalHash = (!oldHasPending && !plugin.smartSync?.protectLocal?.())
+          ? plugin.fileHashManager.getValidHash(normalizedOldPath, sourceMtime, sourceSize)
+          : null;
+        if (sourceLocalHash === null) {
+          sourceLocalHash = await hashFileAsync(plugin.app, normalizedOldPath);
+        }
+        if (plugin.app.vault.getFileByPath(normalizedOldPath) !== file ||
+            file.stat.mtime !== sourceMtime ||
+            file.stat.size !== sourceSize) {
+          throw new Error(`重命名核对期间附件发生变化，已保留原路径：${normalizedOldPath}`);
+        }
+      }
+      const sourceMatchesRemote = Boolean(
+        !isLargeSource &&
+        data.contentHash &&
+        sourceLocalHash === data.contentHash &&
+        !oldHasPending
+      );
+
       plugin.addIgnoredFile(normalizedNewPath);
       plugin.addIgnoredFile(normalizedOldPath);
       plugin.lastSyncPathRenamed.add(normalizedNewPath);
@@ -2006,24 +2061,42 @@ export const receiveFileSyncRename = async function (data: { oldPath: string; pa
         }
 
         await ensureParentFolder(plugin, normalizedNewPath);
+        if (plugin.app.vault.getFileByPath(normalizedOldPath) !== file ||
+            file.stat.mtime !== sourceMtime ||
+            file.stat.size !== sourceSize) {
+          throw new Error(`重命名核对期间附件发生变化，已保留原路径：${normalizedOldPath}`);
+        }
         await plugin.app.vault.rename(file, normalizedNewPath);
 
-        if (data.mtime) {
-          const renamedFile = plugin.app.vault.getFileByPath(normalizedNewPath);
-          if (renamedFile instanceof TFile) {
-            if (isLargeBinarySyncRisk(renamedFile.stat.size, plugin)) {
-              dump(`Skip renamed binary mtime rewrite for large attachment (${describeBinarySyncLimit(plugin)} limit): ${normalizedNewPath}`, renamedFile.stat.size);
-            } else {
-              const content = await plugin.app.vault.readBinary(renamedFile);
-              await plugin.app.vault.modifyBinary(renamedFile, content, { ...((data.ctime ?? 0) > 0 && { ctime: data.ctime }), ...((data.mtime ?? 0) > 0 && { mtime: data.mtime }) });
-            }
-          }
-        }
-
-        plugin.fileHashManager.removeFileHash(normalizedOldPath);
+        // 禁止为了修改时间戳而读取并重写二进制附件内容，防止覆盖并发写入。
         const renamedFile = plugin.app.vault.getFileByPath(normalizedNewPath);
-        plugin.fileHashManager.setFileHash(normalizedNewPath, data.contentHash || "", renamedFile instanceof TFile ? renamedFile.stat.mtime : 0, renamedFile instanceof TFile ? renamedFile.stat.size : 0);
-        plugin.smartSync?.ackStructural?.(normalizedOldPath, normalizedNewPath);
+        plugin.fileHashManager.removeFileHash(normalizedOldPath);
+        plugin.pendingFileDeleteAcks.delete(normalizedOldPath);
+        plugin.lastSyncMtime.delete(normalizedOldPath);
+
+        if (sourceMatchesRemote && data.contentHash) {
+          plugin.pendingUploadHashes.delete(normalizedOldPath);
+          plugin.pendingUploadHashes.delete(normalizedNewPath);
+          plugin.localStorageManager.savePending('pendingUploadHashes', plugin.pendingUploadHashes);
+          const nextMtime = renamedFile instanceof TFile ? renamedFile.stat.mtime : 0;
+          const nextSize = renamedFile instanceof TFile ? renamedFile.stat.size : 0;
+          plugin.fileHashManager.setFileHash(normalizedNewPath, data.contentHash, nextMtime, nextSize);
+          if (nextMtime > 0) plugin.lastSyncMtime.set(normalizedNewPath, nextMtime);
+          plugin.smartSync?.ackStructural?.(normalizedOldPath, normalizedNewPath);
+        } else {
+          // 未经核实（如大文件或本地有未上传改动）绝不将远端哈希写入本地哈希缓存，并迁移待同步记录
+          plugin.fileHashManager.removeFileHash(normalizedNewPath);
+          plugin.pendingUploadHashes.delete(normalizedOldPath);
+          const pendingToMigrate = oldPendingHash ?? sourceLocalHash;
+          if (pendingToMigrate) {
+            plugin.pendingUploadHashes.set(normalizedNewPath, pendingToMigrate);
+          }
+          plugin.localStorageManager.savePending('pendingUploadHashes', plugin.pendingUploadHashes);
+          if (oldLastSyncMtime !== undefined) {
+            plugin.lastSyncMtime.set(normalizedNewPath, oldLastSyncMtime);
+          }
+          plugin.smartSync?.retryTransfer(normalizedNewPath);
+        }
 
       } finally {
         window.setTimeout(() => {
@@ -2042,8 +2115,15 @@ export const receiveFileSyncRename = async function (data: { oldPath: string; pa
             dump(`Skip rename target hash for large attachment (${describeBinarySyncLimit(plugin)} limit): ${normalizedNewPath}`, targetFile.stat.size);
             return;
           }
+          const tMtime = targetFile.stat.mtime;
+          const tSize = targetFile.stat.size;
           const localContentHash = await hashFileAsync(plugin.app, targetFile.path);
-          if (localContentHash === data.contentHash) {
+          if (plugin.app.vault.getFileByPath(normalizedNewPath) !== targetFile ||
+              targetFile.stat.mtime !== tMtime ||
+              targetFile.stat.size !== tSize) {
+            throw new Error(`重命名目标附件核对期间发生变化：${normalizedNewPath}`);
+          }
+          if (data.contentHash && localContentHash === data.contentHash) {
             dump(`Target attachment already exists and matches hash, skipping rename: ${normalizedNewPath}`);
             plugin.fileHashManager.removeFileHash(normalizedOldPath);
             plugin.fileHashManager.setFileHash(normalizedNewPath, data.contentHash, targetFile.stat.mtime, targetFile.stat.size);
@@ -2063,11 +2143,19 @@ export const receiveFileSyncRename = async function (data: { oldPath: string; pa
       };
       void plugin.websocket.SendMessage("FileRePush", rePushData);
     }
-  }, { maxRetries: 10, retryInterval: 100 }).catch(e => {
+  };
+  const lockPromise = typeof plugin.lockManager.withRenameLocks === "function"
+    ? plugin.lockManager.withRenameLocks(normalizedOldPath, normalizedNewPath, runRename)
+    : (() => {
+        const [first, second] = [normalizedOldPath, normalizedNewPath].sort();
+        return plugin.lockManager.withLock(first, () => first === second ? runRename() : plugin.lockManager.withLock(second, runRename), { maxRetries: 10, retryInterval: 100 });
+      })();
+  await lockPromise.catch(e => {
     dumpError(`[FastSync] Failed to receiveFileSyncRename: ${normalizedOldPath} -> ${normalizedNewPath}`, e);
     if (!checkAndNotifyCaseConflict(e, normalizedNewPath, plugin, 'FileRename')) {
       SyncLogManager.getInstance().addLog('receive', 'FileRename', e instanceof Error ? e.message : String(e), 'error', normalizedNewPath);
     }
+    plugin.smartSync?.retryTransfer(normalizedOldPath);
     plugin.smartSync?.retryTransfer(normalizedNewPath);
     plugin.fileSyncTasks.failed++;
   });

@@ -14,7 +14,7 @@ interface VaultNameSettingsOwner {
   localStorageManager: {
     clearSyncTime(): void
     getMetadata?(field: "conflictScopeTime"): unknown
-    setMetadata?(field: "conflictScopeTime" | "lastSyncSuccessTime", value: number): void
+    setMetadata?(field: "conflictScopeTime" | "lastSyncSuccessTime" | "lastNoteSyncSuccessTime" | "lastFileSyncSuccessTime", value: number): void
     clearPending?(field: "pendingNoteModifies" | "pendingUploadHashes" | "pendingConfigModifies"): void
   }
   fileHashManager?: { clearAll(): void }
@@ -63,6 +63,8 @@ export function resetRemoteSyncState(plugin: VaultNameSettingsOwner): void {
   const scope = Number.isSafeInteger(previous) ? Math.max(Date.now(), previous + 1) : Date.now()
   plugin.localStorageManager.setMetadata?.("conflictScopeTime", scope)
   plugin.localStorageManager.setMetadata?.("lastSyncSuccessTime", 0)
+  plugin.localStorageManager.setMetadata?.("lastNoteSyncSuccessTime", 0)
+  plugin.localStorageManager.setMetadata?.("lastFileSyncSuccessTime", 0)
   plugin.syncState?.conflictedPaths.clear()
   plugin.syncState?.newConflictedPathsThisRound.clear()
   plugin.configConflictManager?.clearAll()

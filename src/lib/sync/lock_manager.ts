@@ -12,6 +12,13 @@ export class LockManager {
         dump("LockManager: Using per-key FIFO Promise mutex chain");
     }
 
+    // 固定顺序锁住两端，避免 A→B 与 B→A 互相等待。
+    // Lock both names in a stable order so opposite renames cannot deadlock.
+    async withRenameLocks(source: string, target: string, task: () => Promise<void>): Promise<void> {
+        const [first, second] = [source, target].sort();
+        await this.withLock(first, () => first === second ? task() : this.withLock(second, task));
+    }
+
     /**
      * 带锁执行任务：同一 key 的并发任务按到达顺序串行化执行，不忙轮询、不静默丢弃
      * Execute task under per-key FIFO Promise mutex chain without busy-polling or silent drops.

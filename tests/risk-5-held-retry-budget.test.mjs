@@ -126,6 +126,20 @@ function harness(store = new Map(), verified = true, overrides = {}) {
   };
 }
 
+test("manual retry clears every marker for just the requested path", () => {
+  const h = harness();
+  h.warm();
+  const path = ".obsidian/app.json";
+  h.s.retryTransfer(path, true);
+  h.s.announced.add(path);
+  h.s.retryTransfer("other.md");
+  h.s.resetPathRetry(path);
+  for (const entries of [h.s.budgets, h.s.announced, h.s.retries, h.s.configRetries]) {
+    assert.equal(entries.has(path), false);
+  }
+  assert.equal(h.s.recovering("other.md"), true);
+});
+
 test("Risk #5: held/awaitingRepair path does not burn retry budget, wake idle loops, or emit TransferRetry", async () => {
   const h = harness();
   h.warm();

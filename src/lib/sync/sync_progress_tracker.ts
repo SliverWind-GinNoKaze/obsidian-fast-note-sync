@@ -20,6 +20,7 @@ interface DownloadPage {
  * 追踪单个同步类型的进度状态。
  */
 interface TypeProgress {
+  syncEndWaitStartedAt?: number;
   // Upload status / 上传状态
   uploadComplete: boolean;     // Has the SyncEnd message been received from the server / 是否已收到服务端的 SyncEnd 消息
   
@@ -152,6 +153,29 @@ export class SyncProgressTracker {
 
   public getLastActivityTime(): number {
     return this.lastActivityTime;
+  }
+
+  // 清单首次排空后独立计时，其他类型的下载、重传或再次写入不续期。
+  // Start on the first drain. Other types' downloads, replays and later writes do not renew this clock.
+  getSyncEndWait(now: number, bufferCleared: boolean): { elapsedMs: number; partial: boolean } {
+    let elapsedMs = 0;
+    let partial = false;
+    for (const prog of this.progressMap.values()) {
+      if (prog.uploadComplete) {
+        partial = true;
+        continue;
+      }
+      if (bufferCleared) prog.syncEndWaitStartedAt ??= now;
+      if (prog.syncEndWaitStartedAt !== undefined) {
+        elapsedMs = Math.max(elapsedMs, now - prog.syncEndWaitStartedAt);
+      }
+    }
+    return { elapsedMs, partial };
+  }
+
+  // 等待本地确认期间不计入响应超时。 / Exclude local confirmation from response deadlines.
+  resetSyncEndWait(): void {
+    for (const prog of this.progressMap.values()) prog.syncEndWaitStartedAt = undefined;
   }
 
   private clearNotifyTimer(): void {
@@ -304,9 +328,10 @@ export class SyncProgressTracker {
    */
   recordUploadComplete(type: SyncType, completedUploadsBase = 0): void {
     const prog = this.progressMap.get(type);
-    if (!prog) return;
+    if (!prog || prog.uploadComplete) return;
 
     prog.uploadComplete = true;
+    prog.syncEndWaitStartedAt = undefined;
     prog.uploadTasksBase = completedUploadsBase;
     prog.pageTaskCompleted = Math.max(prog.pageTaskCompleted, completedUploadsBase);
     // If no pages were received, then we have all pages (0 total tasks)
@@ -357,12 +382,11 @@ export class SyncProgressTracker {
     const prog = this.progressMap.get(type);
     if (!prog) return;
 
-    this.lastActivityTime = Date.now();
-
     if (pageIndex === undefined) {
       // Legacy details are unindexed, but still require an open page. Once
       // indexed details arrive, live messages cannot fill their page slots.
       if (prog.indexedDetails || prog.downloadPageIndex < 0) return;
+      this.lastActivityTime = Date.now();
       prog.pageTaskCompleted++;
       prog.downloadPageDone++;
 
@@ -408,6 +432,7 @@ export class SyncProgressTracker {
       return;
     }
 
+    this.lastActivityTime = Date.now();
     bucket.completedCount++;
     prog.pageTaskCompleted++;
 
@@ -509,7 +534,7 @@ export class SyncProgressTracker {
    */
   setDownloadTotal(type: SyncType, total: number, syncDownChunkNum = 200): void {
     const prog = this.progressMap.get(type);
-    if (!prog) return;
+    if (!prog || prog.uploadComplete) return;
     prog.declaredTaskTotal = total;
     prog.pageTaskTotal = total;
     prog.expectedPages = total === 0 ? 0 : Math.ceil(total / syncDownChunkNum);
@@ -548,8 +573,6 @@ export class SyncProgressTracker {
     const prog = this.progressMap.get(type);
     if (!prog) return;
 
-    this.lastActivityTime = Date.now();
-
     // 分页幂等：同一 pageIndex 重复到达（重传/乱序）时直接忽略，防止 receivedTaskTotal
     // 盲累加、allPagesReceived 被旧包覆盖，导致完成判定永远达不到，卡在 300s 超时分支
     if (!Number.isSafeInteger(pageIndex) || pageIndex < 0 ||
@@ -560,6 +583,7 @@ export class SyncProgressTracker {
       dump(`[SyncProgressTracker] [recordPageProgress] duplicate pageIndex ${pageIndex} for type: ${type}, ignoring`);
       return;
     }
+    this.lastActivityTime = Date.now();
     prog.receivedPageIndexes.add(pageIndex);
 
     // 多页在途归属登记（设计稿 §4.3，C3 新增）：与协议版本无关地无条件登记——Page 元数据字段一直都有

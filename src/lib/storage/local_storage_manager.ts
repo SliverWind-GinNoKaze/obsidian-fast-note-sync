@@ -4,6 +4,16 @@ import { hashContent, dump, dumpError, SyncRule } from "../utils/helpers";
 import { configModify } from "../sync/operator_config";
 import type FastSync from "../../main";
 
+type MetadataField =
+    | 'lastNoteSyncTime' | 'lastFileSyncTime' | 'lastConfigSyncTime' | 'lastFolderSyncTime'
+    | 'lastSyncSuccessTime' | 'lastNoteSyncSuccessTime' | 'lastFileSyncSuccessTime' | 'conflictScopeTime'
+    | 'clientName' | 'isInitSync' | 'serverVersion' | 'serverChangelog'
+    | 'serverVersionIsNew' | 'serverVersionNewName' | 'serverVersionNewLink' | 'serverVersionNewChangelogContent'
+    | 'serverVersionChangelogContent' | 'pluginVersionIsNew' | 'pluginVersionNewName' | 'pluginVersionNewLink'
+    | 'pluginVersionNewChangelogContent' | 'pluginVersionChangelogContent' | 'internalExcludes' | 'apiToken'
+    | 'apiUrl' | 'vault' | 'autoRedirectEnabled' | 'wsPreProbeEnabled'
+    | 'serverVersionHistory' | 'pluginVersionHistory';
+
 
 /**
  * LocalStorage 管理器
@@ -73,8 +83,10 @@ export class LocalStorageManager {
         return null;
     }
 
-    getMetadata(field: 'lastNoteSyncTime' | 'lastFileSyncTime' | 'lastConfigSyncTime' | 'lastFolderSyncTime' | 'lastSyncSuccessTime' | 'conflictScopeTime' | 'clientName' | 'isInitSync' | 'serverVersion' | 'serverChangelog' | 'serverVersionIsNew' | 'serverVersionNewName' | 'serverVersionNewLink' | 'serverVersionNewChangelogContent' | 'serverVersionChangelogContent' | 'pluginVersionIsNew' | 'pluginVersionNewName' | 'pluginVersionNewLink' | 'pluginVersionNewChangelogContent' | 'pluginVersionChangelogContent' | 'internalExcludes' | 'apiToken' | 'apiUrl' | 'vault' | 'autoRedirectEnabled' | 'wsPreProbeEnabled' | 'serverVersionHistory' | 'pluginVersionHistory'): unknown {
+    getMetadata(field: MetadataField): unknown {
         const value = this.readWithLegacyFallback(field);
+        // 缺键需继承旧版时间，显式 0 表示该类型从未同步。 / Missing means pre-upgrade, zero means never synced.
+        if ((field === 'lastNoteSyncSuccessTime' || field === 'lastFileSyncSuccessTime') && value == null) return null;
         if (field.endsWith('Time')) {
             return value ? Number(value) : 0;
         }
@@ -87,7 +99,7 @@ export class LocalStorageManager {
     /**
      * 设置元数据项
      */
-    setMetadata(field: 'lastNoteSyncTime' | 'lastFileSyncTime' | 'lastConfigSyncTime' | 'lastFolderSyncTime' | 'lastSyncSuccessTime' | 'conflictScopeTime' | 'clientName' | 'isInitSync' | 'serverVersion' | 'serverChangelog' | 'serverVersionIsNew' | 'serverVersionNewName' | 'serverVersionNewLink' | 'serverVersionNewChangelogContent' | 'serverVersionChangelogContent' | 'pluginVersionIsNew' | 'pluginVersionNewName' | 'pluginVersionNewLink' | 'pluginVersionNewChangelogContent' | 'pluginVersionChangelogContent' | 'internalExcludes' | 'apiToken' | 'apiUrl' | 'vault' | 'autoRedirectEnabled' | 'wsPreProbeEnabled' | 'serverVersionHistory' | 'pluginVersionHistory', value: unknown): void {
+    setMetadata(field: MetadataField, value: unknown): void {
         if (this.plugin.syncState?.direction && /^last(Note|File|Folder|Config)SyncTime$/.test(field)) return;
         this.write(this.getInternalKey(field), String(value));
     }
@@ -447,6 +459,20 @@ export class LocalStorageManager {
             return true;
         }
         return false;
+    }
+
+    /**
+     * 处理接收到的同步项删除（例如远端删除 _localStorage/pdfjs.history）
+     */
+    handleReceivedDelete(path: string): boolean {
+        const key = this.pathToKey(path);
+        if (!key) return false;
+        dump(`[LocalStorageManager] Received remote delete for key: ${key}`);
+        this.write(key, null);
+        this.lastHashes.delete(key);
+        this.lastMtimes.delete(key);
+        this.saveState();
+        return true;
     }
 
     /**

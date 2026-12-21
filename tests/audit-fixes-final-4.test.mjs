@@ -165,6 +165,8 @@ test("Fix B: retrySingleFile blocks during active sync, on conflicted notes, and
     isSyncing: true,
     settings: { syncEnabled: true, configSyncEnabled: true, readonlySyncEnabled: false, vault: "v1" },
     syncState: { conflictedPaths: new Set() },
+    resetSyncTasks: noop, syncPageStateMap: new Map(),
+    progressTracker: { reset: noop, finishSearch: noop, touchActivity: noop },
     websocket: {
       isAuth: true,
       isConnected: () => true,

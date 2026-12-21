@@ -15,6 +15,7 @@ import { ConflictListModal } from "./conflict-list-modal";
 import { NoteHistoryModal } from "./note-history/history-modal";
 import { RecycleBinModal } from "./recycle-bin-modal";
 import { mountSyncLog } from "./sync-log-view";
+import { RemoteCleanupModal, cleanupLabel } from "./remote-cleanup-modal";
 import { IntegrityRiskModal } from "./integrity-risk-modal";
 
 export const DASHBOARD = "fns-dashboard";
@@ -208,7 +209,7 @@ function cumulativeStats(plugin: FastSync): CumulativeFileStats {
 }
 
 type RemoteVaultStats = Awaited<ReturnType<FastSync["api"]["getVaultList"]>>[number];
-const vaultStatsSnapshots = new WeakMap<FastSync, () => RemoteVaultStats | null>();
+const vaultStatsSnapshots = new WeakMap<FastSync, (invalidate?: boolean) => RemoteVaultStats | null>();
 
 function remoteVaultStats(plugin: FastSync) {
   const cached = vaultStatsSnapshots.get(plugin);
@@ -218,9 +219,9 @@ function remoteVaultStats(plugin: FastSync) {
   let next = 0;
   let wasSyncing = false;
   let pending: AbortController | undefined;
-  const read = () => {
+  const read = (invalidate = false) => {
     const key = plugin.websocket.isAuth ? JSON.stringify([plugin.runApi, plugin.settings.vault, plugin.settings.apiToken]) : "";
-    if (scope !== key) {
+    if (invalidate || scope !== key) {
       pending?.abort();
       pending = undefined;
       current = null;
@@ -508,7 +509,7 @@ function renderPanel(el: HTMLElement, plugin: FastSync, close?: () => void, prev
   const localNotePair = makePairValue(localStats.notes);
   const localFilePair = makePairValue(localStats.attachments);
   const localSpacePair = makePairValue(localStats.space);
-  const statsHint = statsBoard.createDiv({ cls: "fns-vault-stats-hint", attr: { role: "note" } });
+  const statsHint = statsBoard.createEl("button", { cls: "fns-vault-stats-hint", attr: { type: "button" } });
   setIcon(statsHint.createSpan({ cls: "fns-vault-stats-hint-icon" }), "info");
   const statsHintText = statsHint.createSpan({ cls: "fns-vault-stats-hint-text" });
 
@@ -540,6 +541,9 @@ function renderPanel(el: HTMLElement, plugin: FastSync, close?: () => void, prev
   const integrityIcon = integrityLine.createSpan();
   integrityLine.createSpan({ text: $("ui.tools.integrity") });
   const integrityValue = integrityLine.createSpan();
+  statsHint.createSpan({cls: "fns-cleanup-link", text: cleanupLabel()});
+  statsHint.onclick = () => new RemoteCleanupModal(plugin, () => statsSnapshot(true)).open();
+
   let refreshPanel: () => void = () => {};
   const openIntegrity = () => {
     plugin.healthManager?.markAllRead();

@@ -726,7 +726,8 @@ const helpers = loadModule("src/lib/utils/helpers.ts", helpersRequireStub, {
       api: {mirrorInventory: async kind => kind === "note" ? [...remote.values()].map(row => ({...row})) : [],
         removeMirrorItem: async item => remote.delete(item.path)}, fileHashManager:{removeFileHash() {}},
     };
-    const plan = () => prepareMirror(p,"c",direction,[...local.keys()].map(path => ({path,contentHash:"good"})));
+    const plan = () => prepareMirror(p,"c",direction,[...local.values()].filter(f => !f.path.startsWith("private/"))
+      .map(f => ({path:f.path,contentHash:"good",...f.stat})));
     const existing = p.api.mirrorInventory;
     p.api.mirrorInventory = async () => null;
     if (push) {

@@ -26,7 +26,7 @@ import { WebSocketManager } from "./lib/sync/websocket_manager";
 import { MenuManager } from "./lib/ui/menu_manager";
 import { LockManager } from "./lib/sync/lock_manager";
 import { SmartSync } from "./lib/sync/smart_sync";
-import { handleSync, cancelSync } from "./lib/sync/operator";
+import { handleSync, cancelSync, cancelDisabledRound } from "./lib/sync/operator";
 import { cleanupConfigReloadTimer, clearAllConfigAckWatchdogs } from "./lib/sync/operator_config";
 import { clearPendingFolderRenames } from "./lib/sync/operator_folder";
 import { HttpApiService } from "./lib/api/http_api_service";
@@ -99,10 +99,8 @@ export default class FastSync extends Plugin {
   manualLogRound = false
   readonly syncState = new SyncState()
   reportRepairFailure(paths: string[]) {
-    for (let i = 0; i < paths.length; i += 50) {
-      SyncLogManager.getInstance().addLog("info", "IndexRecovery",
-        "未能确认同步基准，请先备份并核对两端版本。\n" + paths.slice(i, i + 50).join("\n"), "error", paths[i])
-    }
+    SyncLogManager.getInstance().addPathFailures(
+      "IndexRecovery", "未能确认同步基准，请先备份并核对两端版本。\n", paths)
   }
 
   readonly smartSync = new SmartSync(this, full => {
@@ -1259,12 +1257,17 @@ export default class FastSync extends Plugin {
   }
 
   async saveAndReloadServices(setItem: string = "") {
+    // 先取消，避免保存期间又开启开关而掩盖已跳过的明细。
+    // Cancel before saving so a quick re-enable cannot hide skipped details.
+    if (setItem === "syncEnabled" || setItem === "configSyncEnabled") cancelDisabledRound(this);
     await this.saveSettings()
     this.reloadServices(true, setItem)
   }
 
   reloadServices(forceRegister: boolean = true, setItem: string = "") {
     if (this.isUnloaded || this.waitingForDevice) return;
+    // 规则文件的变更直接走这里。 / Rule-file changes enter here directly.
+    if (this.syncState.activeSyncContext) cancelDisabledRound(this);
 
     if (setItem === "api" || !this.runApi) {
       this.runtimeConfig.update(this.settings.api || "");

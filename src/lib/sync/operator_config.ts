@@ -960,7 +960,33 @@ export const receiveConfigSyncDelete = orderedConfigChange(async function (data:
             }
             return;
         }
-        if (!isVirtual && await configRead(normalizedPath, () => plugin.app.vault.adapter.exists(normalizedPath))) {
+        if (isVirtual) {
+            const key = plugin.localStorageManager.pathToKey(normalizedPath);
+            const value = key === null ? null : plugin.localStorageManager.getItemValue(key);
+            if (value !== null) {
+                if (plugin.smartSync?.protectLocal?.()) {
+                    const localHash = hashContent(value);
+                    if (!isConfigBaselineConfirmed(plugin, normalizedPath, localHash) || plugin.pendingConfigModifies.has(normalizedPath)) {
+                        if (plugin.configConflictManager) {
+                            await plugin.configConflictManager.recordConflict({
+                                path: normalizedPath,
+                                localContent: value,
+                                remoteContent: "",
+                                remoteHash: "",
+                                remoteDeleted: true,
+                                reason: "delete",
+                            });
+                            return;
+                        }
+                        throw Error("此设备的设置有未同步的变化，已保留：" + normalizedPath);
+                    }
+                }
+                const deleted = plugin.localStorageManager.handleReceivedDelete?.(normalizedPath);
+                if (deleted && data.context && current() && plugin.syncState.appliedConfig) {
+                    plugin.syncState.appliedConfig.delete++;
+                }
+            }
+        } else if (await configRead(normalizedPath, () => plugin.app.vault.adapter.exists(normalizedPath))) {
             if (!current() || !configShouldSyncFile(normalizedPath, plugin)) return;
             if (plugin.smartSync?.protectLocal?.()) {
                 const base = plugin.configHashManager.getPathHash(normalizedPath);
@@ -1031,8 +1057,12 @@ export const receiveConfigSyncEnd = async function (data: unknown, plugin: FastS
 
 export const receiveConfigSyncClear = async function (_data: unknown, plugin: FastSync) {
     plugin.localStorageManager.setMetadata("lastConfigSyncTime", 0);
+    // 清空广播不占下载页名额。零值只在当前轮次阻止旧游标提交，下一轮重置。
+    // Clear is a control message, not page work. Fence this round's checkpoint until resetSession.
+    if (plugin.syncState.activeSyncContext && plugin.progressTracker.getActiveTypes().includes("setting")) {
+        plugin.syncState.pendingSyncEndTimestamps.setting = 0;
+    }
     showSyncNotice($("ui.status.clear_success"), 2500, { tone: "success" });
-    plugin.configSyncTasks.completed++;
 
     if (plugin.isWaitClearSync) {
         plugin.isWaitClearSync = false;

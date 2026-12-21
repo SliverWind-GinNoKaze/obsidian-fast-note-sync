@@ -213,6 +213,9 @@ export const receiveFolderSyncModify = async function (data: { path: string, mti
             plugin.addIgnoredFile(normalizedPath);
             try {
                 const existingFolder = plugin.app.vault.getAbstractFileByPath(normalizedPath);
+                if (existingFolder && !(existingFolder instanceof TFolder)) {
+                    throw new Error(`本地已存在同名文件，无法创建文件夹：${normalizedPath}`);
+                }
                 if (!existingFolder) {
                     try {
                         await plugin.app.vault.createFolder(normalizedPath);
@@ -333,7 +336,7 @@ export const receiveFolderSyncRename = async function (data: FolderSyncRenameMes
     dump(`Receive folder rename:`, normalizedOldPath, "->", normalizedNewPath);
 
     try {
-        await plugin.lockManager.withLock(normalizedNewPath, async () => {
+        const runRename = async () => {
             const folder = plugin.app.vault.getAbstractFileByPath(normalizedOldPath);
             if (folder instanceof TFolder) {
                 plugin.addIgnoredFile(normalizedNewPath);
@@ -351,12 +354,15 @@ export const receiveFolderSyncRename = async function (data: FolderSyncRenameMes
                             if (!isEmpty) {
                                 dump(`[FastSync] Target folder not empty, skip rename: ${normalizedOldPath} -> ${normalizedNewPath}`);
                                 SyncLogManager.getInstance().addLog('receive', 'FolderRenameSkipped', `目标目录非空，跳过重命名: ${normalizedOldPath} -> ${normalizedNewPath}`, 'cancelled', normalizedNewPath);
+                                plugin.smartSync?.retryTransfer(normalizedOldPath);
+                                plugin.smartSync?.retryTransfer(normalizedNewPath);
+                                plugin.folderSyncTasks.failed++;
                                 return;
                             }
                             await vaultDelete(plugin.app.vault, target, true);
                         } else {
-                            if (plugin.smartSync?.protectLocal?.()) throw Error("重命名目标已有本地文件，已保留：" + normalizedNewPath);
-                            await vaultDelete(plugin.app.vault, target, true);
+                            // 远端文件夹重命名绝不允许删除占位的本地同名文件（无论 protectLocal 是否开启）
+                            throw new Error(`重命名目标已有同名本地文件，已保留：${normalizedNewPath}`);
                         }
                     }
 
@@ -376,6 +382,9 @@ export const receiveFolderSyncRename = async function (data: FolderSyncRenameMes
                 plugin.addIgnoredFile(normalizedNewPath);
                 try {
                     const target = plugin.app.vault.getAbstractFileByPath(normalizedNewPath);
+                    if (target && !(target instanceof TFolder)) {
+                        throw new Error(`重命名目标已有同名本地文件，已保留：${normalizedNewPath}`);
+                    }
                     if (!target) {
                         try {
                             await plugin.app.vault.createFolder(normalizedNewPath);
@@ -398,12 +407,20 @@ export const receiveFolderSyncRename = async function (data: FolderSyncRenameMes
                     }, 500);
                 }
             }
-        }, { maxRetries: 10, retryInterval: 100 });
+        };
+        if (typeof plugin.lockManager.withRenameLocks === "function") {
+            await plugin.lockManager.withRenameLocks(normalizedOldPath, normalizedNewPath, runRename);
+        } else {
+            const [first, second] = [normalizedOldPath, normalizedNewPath].sort();
+            await plugin.lockManager.withLock(first, () => first === second ? runRename() : plugin.lockManager.withLock(second, runRename), { maxRetries: 10, retryInterval: 100 });
+        }
     } catch (e) {
         dumpError(`[FastSync] Failed to receiveFolderSyncRename: ${normalizedOldPath} -> ${normalizedNewPath}`, e);
         if (!checkAndNotifyCaseConflict(e, normalizedNewPath, plugin, 'FolderRename')) {
             SyncLogManager.getInstance().addLog('receive', 'FolderRename', e instanceof Error ? e.message : String(e), 'error', normalizedNewPath);
         }
+        plugin.smartSync?.retryTransfer(normalizedOldPath);
+        plugin.smartSync?.retryTransfer(normalizedNewPath);
         plugin.folderSyncTasks.failed++;
     } finally {
         plugin.recordSyncCompleted('folder', data.pageIndex, data.context ?? "");

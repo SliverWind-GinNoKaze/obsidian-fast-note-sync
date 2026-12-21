@@ -8841,3 +8841,60 @@ button.fns-tool-row-action:hover {
 .modal.fns-history-compare .fns-compare-cell.add {
   background: color-mix(in srgb, var(--color-green) 16%, var(--background-primary));
 }
+
+button.fns-vault-stats-hint {
+  height: auto;
+  width: 100%;
+  white-space: normal;
+  text-align: start;
+  cursor: pointer;
+  box-shadow: none;
+  flex-wrap: wrap;
+  justify-content: flex-start;
+}
+button.fns-vault-stats-hint .fns-vault-stats-hint-text {
+  flex: 1 1 12em;
+}
+button.fns-vault-stats-hint .fns-cleanup-link {
+  color: var(--text-accent);
+  align-self: center;
+  text-decoration: underline;
+}
+button.fns-vault-stats-hint:focus-visible {
+  outline: 2px solid var(--interactive-accent);
+}
+
+.fns-cleanup-list {
+  max-height: 45vh;
+  overflow: auto;
+}
+.fns-cleanup-list label {
+  display: flex;
+  align-items: center;
+  gap: var(--size-4-2);
+  padding-block: var(--size-4-2);
+  cursor: pointer;
+}
+.fns-cleanup-list span {
+  overflow-wrap: anywhere;
+}
+.fns-cleanup-list small {
+  display: block;
+  color: var(--text-muted);
+}
+
+.fns-cleanup-list {
+  overflow-wrap: anywhere;
+}
+
+.fns-cleanup-list label[hidden] {
+  display: none;
+}
+
+input.fns-cleanup-search {
+  display: block;
+  width: 100%;
+  margin-block: var(--size-4-2);
+}
+
+/*# sourceMappingURL=styles.css.map */

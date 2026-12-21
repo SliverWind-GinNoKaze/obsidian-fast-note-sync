@@ -1,5 +1,5 @@
 import { normalizePath } from "obsidian";
-import type { FileDownloadSession } from "../utils/types";
+import type { FileDownloadSession, SyncMode } from "../utils/types";
 
 /**
  * Stats for a single sync type (notes / files / configs / folders).
@@ -12,6 +12,13 @@ export interface SyncTaskStats {
   needDelete: number;   // 需要删除 / Need to delete
   completed: number;    // 已处理数量（含成功与失败，驱动完成判定/翻页 ACK，语义不变） / Processed count (success + failure; drives completion detection / page ACK, semantics unchanged)
   failed: number;       // 其中处理失败的数量，仅用于统计展示，不参与完成判定 / Subset that failed; stats-only, does not affect completion detection
+}
+
+export interface ManualSyncRequest {
+  inScope: () => boolean;
+  isLoadLastTime: boolean;
+  deepScan: boolean;
+  syncMode: SyncMode;
 }
 
 interface UploadSnapshot {
@@ -119,10 +126,27 @@ export class SyncState {
   private context: string | null = null;
   direction: "pull" | "push" | undefined;
   mirror?: Awaited<ReturnType<typeof import("./mirror").prepareMirror>>;
+  singlePull?: { path: string; type: "note" | "file" | "setting" };
+  // 手动模式超时后只恢复一次原请求，不持久化。 / One-shot timeout recovery, scoped to this connection.
+  currentManualSync?: ManualSyncRequest;
+  pendingManualReplay?: ManualSyncRequest;
+  queuedManualSync?: ManualSyncRequest;
+  // 收到时即占位，避免重复确认或重复结算。 / Claim each end before awaiting local decisions.
+  readonly receivedSyncEnds = new Set<"note" | "file" | "folder" | "setting">();
+  // 仅当前轮次持有确认队列。 / Only this round owns the offline confirmation queue.
+  offlineGuard?: { tail: Promise<void>; dismiss?: () => void };
   onRoundEnd?: () => void;
   get activeSyncContext(): string | null { return this.context; }
   set activeSyncContext(value: string | null) {
-    if (value !== this.context || !value) this.direction = undefined;
+    if (value !== this.context || !value) {
+      this.direction = undefined;
+      this.singlePull = undefined;
+      this.receivedSyncEnds.clear();
+      this.currentManualSync = undefined;
+      const guard = this.offlineGuard;
+      this.offlineGuard = undefined;
+      guard?.dismiss?.();
+    }
     this.context = value;
     if (!value) {
       this.mirror = undefined;

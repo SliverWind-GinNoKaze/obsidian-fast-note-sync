@@ -6,7 +6,7 @@ import { clearAllConfigAckWatchdogs } from "./operator_config";
 import { clearPendingFolderRenames, clearPendingFolderRenamePath } from "./operator_folder";
 import { dump, dumpError, addRandomParam, showSyncNotice, safeStringify, conflictDirectory, conflictScope, ensureConflictDirectory, conflictBackupStem, isPathExcluded, isFolderSyncPathExcluded, configIsPathExcluded } from "../utils/helpers";
 import { enSendDTOToProtobuf, deReceivePacket } from "../../pb/protobuf_mapper";
-import { cancelSync, handleSync, receiveOperators, startupSync, startupFullSync, startupInventorySync, settleAllBatchSendSessionsOnClose } from "./operator";
+import { cancelSync, consumeQueuedManualSync, handleSync, receiveOperators, startupSync, startupFullSync, startupInventorySync, settleAllBatchSendSessionsOnClose } from "./operator";
 import { SyncLogManager } from "./sync_log_manager";
 import * as WSAction from "./websocket_action";
 import { WebSocketClient } from "./websocket_client";
@@ -382,6 +382,12 @@ export class WebSocketManager {
     return this.client.register();
   }
   public unRegister(setUnregistered = false) {
+    // 停用或切换连接时作废旧恢复请求。 / Do not carry a replay through pause or account changes.
+    this.plugin.syncState.pendingManualReplay = undefined;
+    if (setUnregistered || this.plugin.wsSettingChange) {
+      this.plugin.syncState.queuedManualSync = undefined;
+      this.plugin.syncState.pendingSyncType = null;
+    }
     this.clearAuthTimeout();
     if (setUnregistered) this.hasNotifiedAuthTimeout = false;
     if (this.temporary) this.endTemporary();
@@ -658,7 +664,7 @@ export class WebSocketManager {
       // A failed inventory or page has no successful SyncEnd to wait for.
       // Stop only this round. Keep the local changes and previous checkpoints.
       if (incomingContext && /^(Note|File|Folder|Setting)Sync(Page|PageAck)?$/.test(msgAction)) {
-        cancelSync(this.plugin, true, true);
+        cancelSync(this.plugin, true, true, "failure");
         this.plugin.updateStatusBar($("ui.status.failed"));
         SyncLogManager.getInstance().addLog("receive", msgAction, normalizeNoticeValue(data.message), "error");
         showSyncNotice($("ui.status.failed") + " · " + normalizeNoticeValue(data.message), 10000, { tone: "error" });
@@ -682,6 +688,17 @@ export class WebSocketManager {
         msgAction.startsWith("Folder") ? "folder" : "setting";
       if (incomingContext && pageIndex !== undefined && path &&
           !this.plugin.progressTracker.claimPageItem(kind, pageIndex, msgAction, path)) return;
+      // An incremental response can include unrelated deltas. Acknowledge them without applying.
+      // 单文件拉取只接收目标内容，其他增量仅计入分页完成数。
+      const pull = this.plugin.syncState.singlePull;
+      if (pull && incomingContext) {
+        if (kind !== pull.type) return;
+        if (!/Sync(End|Page|BatchAck)$/.test(msgAction) &&
+            (path !== pull.path || !/^(NoteSyncModify|FileSyncUpdate|FileSyncChunkDownload|SettingSyncModify)$/.test(msgAction))) {
+          this.plugin.recordSyncCompleted(kind, pageIndex, incomingContext);
+          return;
+        }
+      }
       const outsideMirror = direction && path && (!this.plugin.syncState.mirror?.allowed.has(path)) &&
         /^(NoteSyncModify|NoteSyncMtime|FileSyncUpdate|FileSyncMtime|FolderSyncModify|NoteSyncNeedPush|FileUpload)$/.test(msgAction) &&
         this.plugin.syncState.activeSyncContext?.startsWith("mirror-v1-");
@@ -1049,10 +1066,20 @@ export class WebSocketManager {
     const pendingType = this.plugin.syncState.pendingSyncType;
     this.plugin.syncState.pendingSyncType = null;
 
+    const replay = this.plugin.syncState.pendingManualReplay;
+    this.plugin.syncState.pendingManualReplay = undefined;
+    if (this.plugin.unloaded) return;
+    if (!pendingType && replay && this.plugin.settings.manualSyncEnabled &&
+        replay.inScope() &&
+        !this.plugin.isSyncing && !this.plugin.syncState.activeSyncContext) {
+      void handleSync(this.plugin, replay.isLoadLastTime, replay.syncMode, undefined, replay.deepScan, true, true);
+      return;
+    }
     if (pendingType === "inventory") void startupInventorySync(this.plugin);
     else if (pendingType === "full") void startupFullSync(this.plugin);
-    else if (pendingType === "quick" || !this.plugin.settings.manualSyncEnabled)
-      void startupSync(this.plugin, pendingType === "quick");
+    else if (pendingType === "quick") void startupSync(this.plugin, true);
+    else if (!consumeQueuedManualSync?.(this.plugin) && !this.plugin.settings.manualSyncEnabled)
+      void startupSync(this.plugin, false);
   }
 
   private async handleConflictError(data: StructuredMessageData) {
