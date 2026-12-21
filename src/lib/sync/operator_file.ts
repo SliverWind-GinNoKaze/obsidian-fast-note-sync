@@ -62,6 +62,50 @@ const sessionRuntimeMap = new WeakMap<FileDownloadSession, DownloadSessionRuntim
 // 每个下载 sessionId 的串行处理链，避免并发分片乱序写盘或重复触发组装
 const chunkProcessingChains = new Map<string, Promise<void>>();
 
+// 活跃文件下载停滞清理定时器：仅在存在活跃下载会话期间每 15s 扫描一次，
+// 会话清空或插件卸载时自动停止，避免实时（非批量）下载停滞后长期泄漏会话、临时分片与并发槽位
+const LIVE_DOWNLOAD_STALL_SWEEP_INTERVAL_MS = 15000;
+const LIVE_DOWNLOAD_STALL_IDLE_TIMEOUT_MS = 120000;
+let liveDownloadStallTimer: number | null = null;
+let liveDownloadStallPlugin: FastSync | null = null;
+
+function stopLiveDownloadStallWatchdog(): void {
+  if (liveDownloadStallTimer !== null) {
+    if (typeof window.clearInterval === "function") {
+      window.clearInterval(liveDownloadStallTimer);
+    }
+    liveDownloadStallTimer = null;
+  }
+  liveDownloadStallPlugin = null;
+}
+
+function stopLiveDownloadStallWatchdogIfEmpty(plugin: FastSync): void {
+  if (plugin.fileDownloadSessions.size === 0) {
+    stopLiveDownloadStallWatchdog();
+  }
+}
+
+function ensureLiveDownloadStallWatchdog(plugin: FastSync): void {
+  if (isPluginUnloading || plugin.fileDownloadSessions.size === 0) {
+    stopLiveDownloadStallWatchdog();
+    return;
+  }
+  liveDownloadStallPlugin = plugin;
+  if (liveDownloadStallTimer !== null) return;
+  if (typeof window.setInterval !== "function") return;
+  liveDownloadStallTimer = window.setInterval(() => {
+    const activePlugin = liveDownloadStallPlugin;
+    if (isPluginUnloading || !activePlugin || activePlugin.fileDownloadSessions.size === 0) {
+      stopLiveDownloadStallWatchdog();
+      return;
+    }
+    failStalledFileDownloadSessions(activePlugin, LIVE_DOWNLOAD_STALL_IDLE_TIMEOUT_MS);
+    if (activePlugin.fileDownloadSessions.size === 0) {
+      stopLiveDownloadStallWatchdog();
+    }
+  }, LIVE_DOWNLOAD_STALL_SWEEP_INTERVAL_MS);
+}
+
 // 大文件跳过同步通知去重：本会话内已提示过的 "path|size"，避免同一文件每轮同步重复弹 toast
 const sessionLargeFileNotified = new Set<string>();
 
@@ -188,6 +232,7 @@ const cleanupFileDownloadSession = async (plugin: FastSync, session: FileDownloa
   for (const key of [`temp_${session.path}`, `temp_${normalizePath(session.path)}`]) {
     if (plugin.fileDownloadSessions.get(key) === session) plugin.fileDownloadSessions.delete(key);
   }
+  stopLiveDownloadStallWatchdogIfEmpty(plugin);
   if (session.tempDir && session.sessionId && !(failed && sessionRuntimeMap.get(session)?.resume)) {
     try {
       await removeChunks(plugin, session);
@@ -239,6 +284,7 @@ export const resetFileDownloadSessions = (plugin: FastSync, recover = true): voi
   }
   const hadDownloads = plugin.fileDownloadSessions.size > 0;
   plugin.fileDownloadSessions.clear();
+  stopLiveDownloadStallWatchdog();
   if (hadDownloads) plugin.smartSync?.checkpointDownloads();
   currentDownloadBufferBytes = 0;
   chunkProcessingChains.clear();
@@ -262,6 +308,7 @@ export const failStalledFileDownloadSessions = (plugin: FastSync, idleTimeoutMs 
       void failFileDownloadSession(plugin, session, `File download stalled for ${idleSec}s without activity`, true);
     }
   }
+  stopLiveDownloadStallWatchdogIfEmpty(plugin);
   return stalledCount;
 };
 
@@ -329,6 +376,7 @@ export const clearUploadQueue = () => {
  */
 export const abortAllFileOperations = () => {
   isPluginUnloading = true;
+  stopLiveDownloadStallWatchdog();
   for (const upload of activeUploadsMap.values()) {
     cancelUpload(upload);
   }
@@ -1200,6 +1248,7 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
       localSnapshot,
     });
     plugin.fileDownloadSessions.set(tempKey, tempSession);
+    ensureLiveDownloadStallWatchdog(plugin);
     plugin.smartSync?.checkpointDownloads();
     plugin.progressTracker.touchActivity();
 
@@ -1213,6 +1262,7 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
     if (sessionRuntimeMap.get(tempSession)?.revoked) return;
     if (!sent) {
       plugin.fileDownloadSessions.delete(tempKey);
+      stopLiveDownloadStallWatchdogIfEmpty(plugin);
       plugin.totalFilesToDownload = Math.max(0, plugin.totalFilesToDownload - 1);
       plugin.concurrencyLimiter.releaseSlot(slotKey);
       plugin.smartSync?.retryTransfer(normalizedPath);
@@ -1224,6 +1274,7 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
     if (request.deleted) return;
     plugin.smartSync?.retryTransfer(normalizedPath);
     plugin.fileDownloadSessions.delete(`temp_${normalizedPath}`);
+    stopLiveDownloadStallWatchdogIfEmpty(plugin);
     plugin.concurrencyLimiter.releaseSlot(slotKey);
     throw e;
   } finally {
@@ -1261,6 +1312,7 @@ export const receiveFileSyncDelete = async function (data: ReceivePathMessage, p
       plugin.concurrencyLimiter.releaseSlot(session.initialSlotKey || `download_${normalizedPath}`)));
   }
   if (cancelled.length) plugin.smartSync?.checkpointDownloads();
+  stopLiveDownloadStallWatchdogIfEmpty(plugin);
 
   await plugin.lockManager.withLock(normalizedPath, async () => {
     const file = plugin.app.vault.getFileByPath(normalizedPath);
@@ -1458,6 +1510,7 @@ export const receiveFileSyncChunkDownload = async function (data: FileSyncChunkD
   plugin.fileDownloadSessions.set(data.sessionId, session);
   plugin.fileDownloadSessions.delete(tempKey);
   plugin.fileDownloadSessions.delete(`temp_${data.path}`);
+  ensureLiveDownloadStallWatchdog(plugin);
 
   sessionRuntimeMap.set(session, {
     lastActivityAt: Date.now(),
@@ -2026,6 +2079,7 @@ const assembleDownload = async function (session: FileDownloadSession, plugin: F
     if (rt?.revoked) return;
     releaseSessionMemory(session);
     plugin.fileDownloadSessions.delete(session.sessionId);
+    stopLiveDownloadStallWatchdogIfEmpty(plugin);
     plugin.smartSync?.checkpointDownloads();
     rt?.window?.stop();
     if (session.tempDir) await removeChunks(plugin,session).catch(e => dumpError("Download cache cleanup",e));
