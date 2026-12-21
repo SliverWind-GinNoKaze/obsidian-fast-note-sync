@@ -94,13 +94,23 @@ export class SmartSync {
     return false;
   }
 
-  private resumeRepaired() {
-    for (const path of this.held) {
-      if (this.plugin.fileHashManager.awaitingRepair(path)) continue;
+  private isPathHeldForRepair(path: string): boolean {
+    if (!path) return false;
+    return this.held.has(path) || (!this.configRetries.has(path) && !!this.plugin.fileHashManager?.awaitingRepair?.(path));
+  }
+
+  private resumeRepaired(): boolean {
+    let resumed = false;
+    for (const path of Array.from(this.held)) {
+      if (this.plugin.fileHashManager?.awaitingRepair?.(path)) continue;
       this.held.delete(path);
+      this.budgets.delete(path);
+      this.announced.delete(path);
       this.replayAfterRepair = true;
       if (this.plugin.app.vault.getFileByPath(path)) this.paths.set(path, ++this.version);
+      resumed = true;
     }
+    return resumed;
   }
 
   private lastChecked = 0;
@@ -400,7 +410,7 @@ export class SmartSync {
     const now = Date.now();
     let promoted = false;
     for (const [path, item] of Array.from(this.delayed)) {
-      if (item.at > now) continue;
+      if (item.at > now || (!item.config && this.isPathHeldForRepair(path))) continue;
       this.delayed.delete(path);
       const key = this.retries.size >= MAX_DIRTY && !this.retries.has(path) ? "" : path;
       this.retries.set(key, ++this.version);
@@ -428,7 +438,7 @@ export class SmartSync {
 
   pausedTransfers() {
     const paths = [...this.enabledRetries().keys()].filter(path =>
-      this.budgets.get(path)?.attempts === 6 && !this.announced.has(path));
+      !this.isPathHeldForRepair(path) && this.budgets.get(path)?.attempts === 6 && !this.announced.has(path));
     for (const path of paths) this.announced.add(path);
     return paths;
   }
@@ -764,7 +774,8 @@ export class SmartSync {
   // 兼容语义：仍需核对时要求 inventory（含失败重试），供审计/跳过索引使用。
   needsInventory() {
     this.ensureScope();
-    return [...this.enabledRetries().keys()].some(path => (this.budgets.get(path)?.attempts ?? 0) < 6) ||
+    return [...this.enabledRetries().keys()].some(path =>
+      !this.isPathHeldForRepair(path) && (this.budgets.get(path)?.attempts ?? 0) < 6) ||
       this.requiresFullScan();
   }
 
@@ -784,6 +795,10 @@ export class SmartSync {
     const configRetries = new Map<string, number>();
     if (completeScope) {
       for (const [path, version] of this.enabledRetries()) {
+        if (this.isPathHeldForRepair(path)) {
+          if (p.settings.syncEnabled) this.holdRepair(path);
+          continue;
+        }
         if (this.configRetries.has(path)) configRetries.set(path, version);
         else vaultRetries.set(path, version);
       }
@@ -811,6 +826,10 @@ export class SmartSync {
     if (indexed) {
       for (const path of paths.keys()) {
         if (p.syncState.conflictedPaths.has(path)) continue;
+        if (this.isPathHeldForRepair(path)) {
+          this.holdRepair(path);
+          continue;
+        }
         const file = p.app.vault.getFileByPath(path);
         if (file instanceof TFile) {
           candidates.push(file);
@@ -828,13 +847,16 @@ export class SmartSync {
     }
     this.trusted = false;
     if (vaultRetries.size || configRetries.size) {
+      let budgetUpdated = false;
       for (const path of [...vaultRetries.keys(), ...configRetries.keys()]) {
+        if (this.isPathHeldForRepair(path)) continue;
         const budget = this.budgets.get(path);
         if (budget && (budget.attempts >= 6 || budget.next > Date.now())) continue;
         const attempts = (budget?.attempts ?? 0) + 1;
         this.budgets.set(path, { attempts, next: Date.now() + Math.min(900000, 30000 * 2 ** attempts) });
+        budgetUpdated = true;
       }
-      this.save();
+      if (budgetUpdated) this.save();
     }
     this.round = {
       vaultRetries,
@@ -893,7 +915,7 @@ export class SmartSync {
         }
       }
       for (const [path, version] of round.configRetries) {
-        if (!this.held.has(path) && this.retries.get(path) === version && !this.plugin.syncState.conflictedPaths.has(path)) {
+        if (!this.isPathHeldForRepair(path) && this.retries.get(path) === version && !this.plugin.syncState.conflictedPaths.has(path)) {
           this.budgets.delete(path);
           this.announced.delete(path);
           this.retries.delete(path);
@@ -907,7 +929,7 @@ export class SmartSync {
 
     if (vaultSettled) {
       for (const [path, version] of round.paths) {
-        if (!this.held.has(path) && round.completeScope && this.paths.get(path) === version &&
+        if (!this.isPathHeldForRepair(path) && round.completeScope && this.paths.get(path) === version &&
             !this.plugin.syncState.conflictedPaths.has(path)) {
           this.paths.delete(path);
           if (!this.retries.has(path) && !this.delayed.has(path)) this.interrupted.delete(path);
@@ -916,7 +938,7 @@ export class SmartSync {
       let clearedStructural = false;
       if (round.completeScope && !round.indexed && this.plugin.settings.syncEnabled) {
         for (const [path, version] of round.structuralPaths) {
-          if (!this.held.has(path) && this.structuralPaths.get(path) === version) {
+          if (!this.isPathHeldForRepair(path) && this.structuralPaths.get(path) === version) {
             this.structuralPaths.delete(path);
             clearedStructural = true;
           }
@@ -927,7 +949,7 @@ export class SmartSync {
         }
       }
       for (const [path, version] of round.vaultRetries) {
-        if (!this.held.has(path) && this.retries.get(path) === version && !this.plugin.syncState.conflictedPaths.has(path)) {
+        if (!this.isPathHeldForRepair(path) && this.retries.get(path) === version && !this.plugin.syncState.conflictedPaths.has(path)) {
           this.budgets.delete(path);
           this.announced.delete(path);
           this.retries.delete(path);
@@ -1015,8 +1037,8 @@ export class SmartSync {
       const file = p.app.vault.getFileByPath(path);
       const base = p.fileHashManager.getPathHash(path);
       const note = path.toLowerCase().endsWith(".md");
-      if (!file || !base || this.paths.has(path) || this.recovering(path) || p.syncState.conflictedPaths.has(path) ||
-          isPathExcluded(path, p) || (note ? file.stat.size > s.noteSyncLimit * 1048576 :
+      if (!file || !base || this.paths.has(path) || this.recovering(path) || this.isPathHeldForRepair(path) ||
+          p.syncState.conflictedPaths.has(path) || isPathExcluded(path, p) || (note ? file.stat.size > s.noteSyncLimit * 1048576 :
           s.cloudPreviewEnabled || isLargeBinarySyncRisk(file.stat.size, p))) {
         this.contentOffset++;
         continue;
@@ -1066,7 +1088,7 @@ export class SmartSync {
       const pending = this.enabledRetries();
       if (s.changeSequence && this.checkRemote) { this.idleProbe = true; this.checkRemote(); }
       for (const path of pending.keys()) {
-        if (this.held.has(path)) continue;
+        if (this.isPathHeldForRepair(path)) continue;
         const budget = this.budgets.get(path);
         if (!budget || (budget.attempts < 6 && Date.now() >= budget.next)) {
           this.lastProbeRepair = this.observed;
@@ -1097,20 +1119,32 @@ export class SmartSync {
       };
       // Recovery of known damage is still necessary if optional routine
       // verification is disabled. It never runs in manual mode.
+      let resumed = false;
       if (s.syncEnabled && p.fileHashManager.repairCount?.() && Date.now() >= this.nextRepair) {
         const pull = await p.fileHashManager.repairPartitions(owner, pause);
         const paused = !!p.fileHashManager.wasRepairPaused?.();
         if (paused || !owner()) {
           this.nextRepair = Date.now() + REPAIR_RESUME_MS;
-          this.resumeRepaired();
+          if (this.resumeRepaired()) this.save();
           return;
         }
         this.nextRepair = Date.now() + p.fileHashManager.repairDelay();
-        this.resumeRepaired();
-        if (pull) { this.reconcile(false); return; }
+        resumed = this.resumeRepaired();
+        if (pull) {
+          if (resumed) this.save();
+          this.reconcile(false);
+          return;
+        }
       }
-      if (s.syncEnabled && this.held.size && !p.fileHashManager.repairCount?.()) this.resumeRepaired();
-      if (s.syncEnabled && this.replayAfterRepair && !this.round && !pending.size) {
+      if (s.syncEnabled && this.held.size && !p.fileHashManager.repairCount?.()) {
+        resumed = this.resumeRepaired() || resumed;
+      }
+      const hasBackingOffRetry = [...pending.keys()].some(path => {
+        if (this.isPathHeldForRepair(path)) return false;
+        const budget = this.budgets.get(path);
+        return !!budget && budget.attempts < 6 && Date.now() < budget.next;
+      });
+      if (s.syncEnabled && (resumed || (this.replayAfterRepair && !hasBackingOffRetry)) && !this.round) {
         this.save();
         this.reconcile(false);
         return;
