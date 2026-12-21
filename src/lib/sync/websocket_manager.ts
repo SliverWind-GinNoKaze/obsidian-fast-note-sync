@@ -321,6 +321,9 @@ export class WebSocketManager {
   public get count(): number {
     return this.client.count;
   }
+  public get lastReceiveAt(): number {
+    return this.client.lastReceiveAt;
+  }
 
   public addStatusListener(listener: (status: boolean) => void) {
     this.client.addStatusListener(listener);
@@ -358,15 +361,43 @@ export class WebSocketManager {
     if (this.isRegister && !this.temporary) this.client.triggerReconnect();
   }
   /**
+   * 强制断开可能处于半开/僵尸状态的连接并立即重连（用于网络切换、系统休眠唤醒、长时间后台恢复等场景）。
+   * 仅在已注册且非临时单向同步会话时执行。
+   */
+  public forceReconnect(reason = "force"): void {
+    if (this.temporary || !this.isRegister) return;
+    dump(`[WebSocket] Force reconnecting (${reason})`);
+    this.client.unRegister(false);
+    this.resetConnectionRuntimeState();
+    this.client.triggerReconnect();
+  }
+  /**
+   * 若连接已断开，或已超过 staleMs 未收到任何消息，则重连；否则保留当前健康连接。
+   */
+  public reconnectIfStale(staleMs = 45000, reason = "stale"): boolean {
+    if (this.temporary || !this.isRegister) return false;
+    if (!this.isConnected()) {
+      if (this.client.ws) {
+        this.forceReconnect(reason);
+      } else {
+        this.client.triggerReconnect();
+      }
+      return true;
+    }
+    const lastReceiveAt = this.client.lastReceiveAt;
+    const isStale = lastReceiveAt === 0 || Date.now() - lastReceiveAt > staleMs;
+    if (isStale) {
+      this.forceReconnect(reason);
+      return true;
+    }
+    return false;
+  }
+  /**
    * 同步在等待服务端响应阶段长时间无回报（典型为半开/僵尸连接卡在 50%）时，
    * 主动断开旧 socket 并立即触发重连，由重连后的新会话自动恢复同步。
    */
   public forceReconnectStalledSync() {
-    if (this.temporary || !this.isRegister) return;
-    dump("[WebSocket] Force reconnecting stalled sync connection");
-    this.client.unRegister(false);
-    this.resetConnectionRuntimeState();
-    this.client.triggerReconnect();
+    this.forceReconnect("stalled-sync");
   }
   /**
    * 等待 Obsidian 启动期其他插件加载造成的主线程高峰回落，最多等待 maxWaitMs，
