@@ -3,7 +3,8 @@ import { Menu, MenuItem, setIcon, Platform, WorkspaceLeaf, normalizePath } from 
 
 import { ConfirmModal } from "../../views/confirm-modal";
 import { startupSync, startupFullSync, startupInventorySync, resetSettingSyncTime, rebuildAllHashes, clearAllHashes, cancelSync } from '../sync/operator';
-import { AppWithInternal, MenuItemWithDom, MenuWithHide, MenuItemWithInternal } from "../utils/types";
+import { AppWithInternal, MenuItemWithDom, MenuItemWithInternal } from "../utils/types";
+import { MenuToggleController } from "./menu_toggle";
 import { NoteHistoryModal } from '../../views/note-history/history-modal';
 import { RecycleBinModal } from '../../views/recycle-bin-modal';
 import { showSyncNotice, dumpError } from '../utils/helpers';
@@ -20,10 +21,8 @@ import { loadConflictData } from './conflict_resolution';
 
 export class MenuManager {
   private plugin: FastSync;
-  private activeMenu: Menu | null = null;
-  private syncModeMenu: Menu | null = null;
-  private syncModeMenuAnchor: HTMLElement | null = null;
-  private syncModeMenuHideAt = 0;
+  private ribbonMenuToggle = new MenuToggleController();
+  private syncModeMenuToggle = new MenuToggleController();
 
   public ribbonIcon: HTMLElement;
   public ribbonIconStatus: boolean = false;
@@ -55,7 +54,7 @@ export class MenuManager {
   initRibbon() {
     const initialIcon = Platform.isMobile ? "wifi" : "wifi-off";
     this.ribbonIcon = this.plugin.addRibbonIcon(initialIcon, $("ui.menu.ribbon_title"), (event: MouseEvent) => {
-      this.showRibbonMenu(event);
+      this.showRibbonMenu(event, this.ribbonIcon);
     });
     this.ribbonIcon.addClass("fns-ribbon-container");
 
@@ -390,7 +389,7 @@ export class MenuManager {
       btn.empty();
       setIcon(btn as HTMLElement, status ? 'wifi' : 'wifi-off');
       btn.createDiv("fns-ribbon-badge");
-      (btn as HTMLElement).onclick = (e: MouseEvent) => this.showRibbonMenu(e);
+      (btn as HTMLElement).onclick = (e: MouseEvent) => this.showRibbonMenu(e, btn as HTMLElement);
     });
     this.refreshUpgradeBadge();
   }
@@ -408,6 +407,8 @@ export class MenuManager {
    * Cleanup UI elements
    */
   unload() {
+    this.ribbonMenuToggle.dispose();
+    this.syncModeMenuToggle.dispose();
     if (this.ribbonObserver) {
       this.ribbonObserver.disconnect();
       this.ribbonObserver = null;
@@ -568,15 +569,19 @@ export class MenuManager {
   }
 
   showOneWayModes(direction: "pull" | "push", anchor: HTMLElement) {
+    if (this.syncModeMenuToggle.consumeToggleClose(anchor)) return;
     const menu = new Menu();
+    this.syncModeMenuToggle.track(menu, anchor);
     this.addOneWayModes(menu, direction);
     const rect = anchor.getBoundingClientRect();
-    menu.showAtPosition({x: rect.left, y: rect.bottom});
+    menu.showAtPosition({x: rect.left, y: rect.bottom + 4});
   }
 
   /** Combined one-way recovery menu for both directions. // 面向恢复入口的合并单向同步菜单 */
   showOneWayMenu(anchor: HTMLElement) {
+    if (this.syncModeMenuToggle.consumeToggleClose(anchor)) return;
     const menu = new Menu();
+    this.syncModeMenuToggle.track(menu, anchor);
     this.addOneWayModes(menu, "pull");
     menu.addSeparator();
     this.addOneWayModes(menu, "push");
@@ -585,30 +590,10 @@ export class MenuManager {
   }
 
   /** Combined menu for full/deep-full and one-way sync modes (floating ball mode button). */
-  showSyncModeMenu(anchor: HTMLElement, event?: MouseEvent) {
-    if (this.syncModeMenu) {
-      const openMenu = this.syncModeMenu;
-      this.syncModeMenu = null;
-      this.syncModeMenuAnchor = anchor;
-      this.syncModeMenuHideAt = Date.now();
-      openMenu.hide();
-      return;
-    }
-    if (this.syncModeMenuAnchor === anchor && Date.now() - this.syncModeMenuHideAt < 250) {
-      this.syncModeMenuAnchor = null;
-      this.syncModeMenuHideAt = 0;
-      return;
-    }
+  showSyncModeMenu(anchor: HTMLElement, _event?: MouseEvent) {
+    if (this.syncModeMenuToggle.consumeToggleClose(anchor)) return;
     const menu = new Menu();
-    this.syncModeMenu = menu;
-    this.syncModeMenuAnchor = anchor;
-    this.syncModeMenuHideAt = 0;
-    menu.onHide(() => {
-      if (this.syncModeMenu === menu) {
-        this.syncModeMenu = null;
-        this.syncModeMenuHideAt = Date.now();
-      }
-    });
+    this.syncModeMenuToggle.track(menu, anchor);
     const busy = this.plugin.isSyncing || !!this.plugin.syncState.activeSyncContext || this.plugin.websocket.oneWayPending;
     menu.addItem(item => item.setTitle($("ui.menu.inventory_sync"))
       .setIcon("list-checks")
@@ -626,10 +611,6 @@ export class MenuManager {
           .setDisabled(busy || (direction === "push" && this.plugin.settings.readonlySyncEnabled))
           .onClick(() => this.oneWay(direction, incremental)));
       }
-    }
-    if (event && (event.clientX || event.clientY)) {
-      menu.showAtMouseEvent(event);
-      return;
     }
     const rect = anchor.getBoundingClientRect();
     menu.showAtPosition({ x: rect.left, y: rect.bottom + 4 });
@@ -650,24 +631,14 @@ export class MenuManager {
     }, label, undefined, true).open();
   }
 
-  showRibbonMenu(event?: MouseEvent) {
-    if (this.activeMenu) {
-      this.activeMenu.hide();
-      this.activeMenu = null;
+  showRibbonMenu(event?: MouseEvent, anchor?: HTMLElement) {
+    const trigger = anchor ?? (event?.currentTarget instanceof HTMLElement ? event.currentTarget : this.ribbonIcon ?? null);
+    if (this.ribbonMenuToggle.consumeToggleClose(trigger)) {
       return;
     }
 
     const menu = new Menu();
-    this.activeMenu = menu;
-
-    const menuWithHide = menu as unknown as MenuWithHide;
-    const originalHide = () => {
-      (Object.getPrototypeOf(menuWithHide) as { hide: () => void }).hide.call(menuWithHide);
-    };
-    menuWithHide.hide = () => {
-      this.activeMenu = null;
-      originalHide();
-    };
+    this.ribbonMenuToggle.track(menu, trigger);
 
     if (this.plugin.websocket.isRegister) {
       menu.addItem((item: MenuItem) => {
@@ -781,7 +752,7 @@ export class MenuManager {
       if (this.plugin.websocket.isAuth) {
         void this.plugin.shareIndicatorManager?.syncWithServer().then(() => {
           const newCount = this.plugin.shareIndicatorManager?.getSharedCount() ?? 0;
-          if (this.activeMenu === menu) {
+          if (this.ribbonMenuToggle.isActive(menu)) {
             item.setTitle($("ui.menu.sharing", { count: newCount }));
           }
         }).catch((err) => {
@@ -805,7 +776,7 @@ export class MenuManager {
       if (this.plugin.websocket.isAuth) {
         void this.plugin.api.getPluginTokens().then(async tokenData => {
           const count = tokenData ? tokenData.list.length : (await this.plugin.api.getStoredClients()).length;
-          if (count > 0 && this.activeMenu === menu) {
+          if (count > 0 && this.ribbonMenuToggle.isActive(menu)) {
             item.setTitle($("ui.system.websocketClients") + ` (${count})`);
           }
         }).catch((err) => {
@@ -919,11 +890,14 @@ export class MenuManager {
       });
     }
 
-    if (event) {
+    if (anchor) {
+      const rect = anchor.getBoundingClientRect();
+      menu.showAtPosition({ x: rect.left, y: rect.bottom + 4 });
+    } else if (event) {
       menu.showAtMouseEvent(event);
     } else if (this.ribbonIcon) {
       const rect = this.ribbonIcon.getBoundingClientRect();
-      menu.showAtPosition({ x: rect.left, y: rect.bottom });
+      menu.showAtPosition({ x: rect.left, y: rect.bottom + 4 });
     } else {
       menu.showAtPosition({ x: 0, y: 0 });
     }

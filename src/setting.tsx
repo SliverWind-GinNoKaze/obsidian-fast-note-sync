@@ -21,6 +21,7 @@ import { DEFAULT_STATUS_BAR_ICONS, type StatusBarIconVisibility, renderStatusBar
 import { DEFAULT_FLOATING_BUTTONS, type FloatingButtonVisibility, renderFloatingButtonToggles } from "./lib/ui/floating_buttons";
 import { renderFloatingPanelSectionToggles } from "./lib/ui/floating_panel_sections";
 import { bindShortcutSetting } from "./lib/ui/shortcut_controls";
+import { MenuToggleController } from "./lib/ui/menu_toggle";
 
 
 export interface PluginSettings {
@@ -266,7 +267,7 @@ export class SettingTab extends PluginSettingTab {
   private isOpen: boolean = false
   private remoteSaveTimer: number | null = null
   private pendingRemoteSaveType: string | null = null
-  private tabMenu: Menu | null = null
+  private tabMenuToggle = new MenuToggleController()
 
   constructor(app: App, plugin: FastSync) {
     super(app, plugin)
@@ -500,10 +501,7 @@ export class SettingTab extends PluginSettingTab {
   }
 
   private closeTabMenu() {
-    if (this.tabMenu) {
-      this.tabMenu.hide()
-      this.tabMenu = null
-    }
+    this.tabMenuToggle.dispose()
   }
 
   private updateMobilePicker(picker: HTMLElement) {
@@ -518,11 +516,12 @@ export class SettingTab extends PluginSettingTab {
   }
 
   private openTabMenu(picker: HTMLElement) {
-    this.closeTabMenu()
+    if (this.tabMenuToggle.consumeToggleClose(picker)) {
+      picker.setAttribute("aria-expanded", "false")
+      return
+    }
     const menu = new Menu()
-    this.tabMenu = menu
-    menu.onHide(() => {
-      if (this.tabMenu === menu) this.tabMenu = null
+    this.tabMenuToggle.track(menu, picker, () => {
       picker.setAttribute("aria-expanded", "false")
     })
     for (const tab of this.getTabs()) {

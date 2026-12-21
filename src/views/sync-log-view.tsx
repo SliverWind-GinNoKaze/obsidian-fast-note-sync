@@ -8,6 +8,7 @@ const safeMoment = moment as unknown as (inp?: unknown) => { format(format: stri
 import { SyncLogManager, SyncLog, type LogFilterRequest } from "../lib/sync/sync_log_manager";
 import { retrySingleFile } from "../lib/sync/operator";
 import { MenuItemWithDom, MenuItemWithInternal } from "../lib/utils/types";
+import { MenuToggleController } from "../lib/ui/menu_toggle";
 import { countSyncedFiles, groupAutomatic, LogGroup, logRows, pinRealtimeGroup } from "../lib/ui/log_rows";
 import { $, logActionLabel, logMessageLabel } from "../i18n/lang";
 import { LucideIcon } from "./note-history/lucide-icon";
@@ -572,6 +573,18 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
     const [typeFilter, setTypeFilter] = React.useState<string>(initialFilter?.type ?? 'all');
     const [onlyFailed, setOnlyFailed] = React.useState(!!initialFilter?.onlyFailed);
     const [showMobileFilters, setShowMobileFilters] = React.useState<boolean>(false);
+    const [filterMenuOpen, setFilterMenuOpen] = React.useState<boolean>(false);
+    const filterMenuToggleRef = React.useRef<MenuToggleController | null>(null);
+    React.useEffect(() => {
+        const controller = new MenuToggleController();
+        filterMenuToggleRef.current = controller;
+        return () => {
+            controller.dispose();
+            if (filterMenuToggleRef.current === controller) {
+                filterMenuToggleRef.current = null;
+            }
+        };
+    }, []);
     const [currentPage, setCurrentPage] = React.useState<number>(1);
     const pageSize = 20;
 
@@ -929,13 +942,22 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
         ? $("ui.log.filter_active", { count: activeFilterCount })
         : $("ui.log.filter");
 
-    const showFilterMenu = (e: React.MouseEvent) => {
+    const showFilterMenu = (e: React.MouseEvent<HTMLButtonElement>) => {
         if (Platform.isMobile) {
-            setShowMobileFilters(!showMobileFilters);
+            setShowMobileFilters(prev => !prev);
+            return;
+        }
+
+        const trigger = e.currentTarget;
+        const toggle = filterMenuToggleRef.current;
+        if (toggle?.consumeToggleClose(trigger)) {
+            setFilterMenuOpen(false);
             return;
         }
 
         const menu = new Menu();
+        toggle?.track(menu, trigger, () => setFilterMenuOpen(false));
+        setFilterMenuOpen(true);
 
         // 类别筛选子菜单
         menu.addItem((item: MenuItem) => {
@@ -1026,7 +1048,8 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
                 });
         });
 
-        (menu as unknown as { showAtMouseEvent(e: MouseEvent): void }).showAtMouseEvent(e.nativeEvent);
+        const rect = trigger.getBoundingClientRect();
+        menu.showAtPosition({ x: rect.left, y: rect.bottom + 4 });
     };
 
     return (
@@ -1041,11 +1064,11 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
                         role="button"
                         tabIndex={0}
                         aria-label={$("ui.menu.ribbon_title")}
-                        onClick={(e) => plugin.menuManager.showRibbonMenu(e.nativeEvent)}
+                        onClick={(e) => plugin.menuManager.showRibbonMenu(e.nativeEvent, e.currentTarget)}
                         onKeyDown={(e) => {
                             if (e.key !== "Enter" && e.key !== " ") return;
                             e.preventDefault();
-                            plugin.menuManager.showRibbonMenu();
+                            plugin.menuManager.showRibbonMenu(undefined, e.currentTarget);
                         }}
                         style={{ display: 'flex', alignItems: 'center', gap: '4px', cursor: 'pointer' }}
                     >
@@ -1074,10 +1097,10 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
                     <button
                         type="button"
                         onClick={showFilterMenu}
-                        className={`fns-sync-log-clear-btn clickable-icon ${(showMobileFilters || activeFilterCount > 0) ? 'is-active' : ''}`}
+                        className={`fns-sync-log-clear-btn clickable-icon ${(showMobileFilters || filterMenuOpen || activeFilterCount > 0) ? 'is-active' : ''}`}
                         title={filterLabel}
                         aria-label={filterLabel}
-                        aria-expanded={Platform.isMobile ? showMobileFilters : undefined}
+                        aria-expanded={Platform.isMobile ? showMobileFilters : filterMenuOpen}
                     >
                         <LucideIcon icon="filter" />
                         {activeFilterCount > 0 && <span className="fns-sync-log-filter-count" aria-hidden="true">{activeFilterCount}</span>}

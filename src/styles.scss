@@ -379,12 +379,32 @@
     justify-content: flex-start;
     padding: 0;
 
-    button,
+    button:not(.fns-status-bar-icon-toggle, .fns-floating-section-toggle, .fns-floating-section-preview),
     input[type="text"],
     input[type="number"],
     textarea,
     select {
       width: 100%;
+    }
+  }
+}
+
+@media (max-width: 720px) {
+  .fns-setting-tab-content .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox) {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+
+    .setting-item-info {
+      width: 100%;
+      margin-bottom: 8px;
+    }
+
+    .setting-item-control {
+      width: 100%;
+      max-width: 100%;
+      justify-content: flex-start;
+      padding: 0;
     }
   }
 }
@@ -652,23 +672,26 @@
 .fns-status-bar-icons-control,
 .fns-floating-sections-control {
   width: auto;
-  flex: 0 0 auto;
-  max-width: none;
+  flex: 0 1 auto;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .fns-status-bar-icons-grid {
   display: flex;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: var(--size-2-2);
+  max-width: 100%;
 }
 
 .fns-floating-sections-grid {
   display: grid;
-  grid-template-columns: repeat(2, auto);
+  grid-template-columns: repeat(2, minmax(0, auto));
   gap: var(--size-2-2) var(--size-4-3);
   justify-content: end;
   align-items: center;
+  max-width: 100%;
 }
 
 .fns-floating-section-cell {
@@ -676,6 +699,7 @@
   align-items: center;
   gap: 4px;
   min-width: 0;
+  max-width: 100%;
 }
 
 // 组件标签：仅用于切换显示/隐藏 / Section label chip: toggles visibility only
@@ -883,23 +907,34 @@ button.fns-status-bar-icon-toggle {
   }
 }
 
-.is-mobile .fns-status-bar-icons-control,
-.is-mobile .fns-floating-sections-control {
-  flex: 1 1 auto;
+.is-mobile .setting-item .setting-item-control.fns-status-bar-icons-control,
+.is-mobile .setting-item .setting-item-control.fns-floating-sections-control {
+  flex: 1 1 100%;
   width: 100%;
-}
-
-.is-mobile .fns-status-bar-icons-grid {
+  max-width: 100%;
   justify-content: flex-start;
 }
 
-.is-mobile .fns-floating-sections-grid {
-  grid-template-columns: repeat(2, auto);
+.is-mobile .setting-item .fns-status-bar-icons-grid {
   justify-content: flex-start;
-  gap: 6px 10px;
+  flex-wrap: wrap;
+  width: 100%;
+  max-width: 100%;
 }
 
-.is-mobile button.fns-floating-section-toggle {
+.is-mobile .setting-item .fns-floating-sections-grid {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  gap: 8px 12px;
+  width: 100%;
+  max-width: 100%;
+}
+
+.is-mobile .setting-item .setting-item-control button.fns-floating-section-toggle {
+  width: auto;
+  flex: 0 1 auto;
+  max-width: 100%;
   height: 34px;
   min-height: 34px;
   padding: 0 10px;
@@ -916,8 +951,9 @@ button.fns-status-bar-icon-toggle {
   }
 }
 
-.is-mobile button.fns-floating-section-preview {
+.is-mobile .setting-item .setting-item-control button.fns-floating-section-preview {
   width: 34px;
+  flex: 0 0 34px;
   height: 34px;
   min-width: 34px;
   min-height: 34px;
@@ -933,8 +969,9 @@ button.fns-status-bar-icon-toggle {
   }
 }
 
-.is-mobile button.fns-status-bar-icon-toggle {
+.is-mobile .setting-item .setting-item-control button.fns-status-bar-icon-toggle {
   width: 40px;
+  flex: 0 0 40px;
   height: 40px;
   min-width: 40px;
   min-height: 40px;
@@ -947,6 +984,32 @@ button.fns-status-bar-icon-toggle {
   svg {
     width: 22px;
     height: 22px;
+  }
+}
+
+@media (max-width: 720px) {
+  .setting-item .setting-item-control.fns-status-bar-icons-control,
+  .setting-item .setting-item-control.fns-floating-sections-control {
+    flex: 1 1 100%;
+    width: 100%;
+    max-width: 100%;
+    justify-content: flex-start;
+  }
+
+  .setting-item .fns-status-bar-icons-grid {
+    justify-content: flex-start;
+    flex-wrap: wrap;
+    width: 100%;
+    max-width: 100%;
+  }
+
+  .setting-item .fns-floating-sections-grid {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    gap: 8px 12px;
+    width: 100%;
+    max-width: 100%;
   }
 }
 
@@ -5548,15 +5611,10 @@ body .suggestion-container {
 
 .fns-support-cards-container {
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
+  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
   gap: 16px;
   width: 100%;
-}
-
-@media (width <= 480px) {
-  .fns-support-cards-container {
-    grid-template-columns: 1fr;
-  }
+  min-width: 0;
 }
 
 .fns-support-card {
@@ -5570,18 +5628,30 @@ body .suggestion-container {
   gap: 8px;
   position: relative;
   min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
 .fns-support-card-header {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
+  min-width: 0;
+
+  svg {
+    flex-shrink: 0;
+    margin-top: 2px;
+  }
 }
 
 .fns-support-card-title {
   font-weight: 600;
   font-size: 0.95em;
   color: var(--text-normal);
+  min-width: 0;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .fns-support-card-body {
@@ -5589,6 +5659,8 @@ body .suggestion-container {
   justify-content: center;
   align-items: center;
   min-height: 100px;
+  min-width: 0;
+  max-width: 100%;
   padding: 10px 0;
 }
 
@@ -5622,6 +5694,8 @@ body .suggestion-container {
   display: flex;
   align-items: center;
   justify-content: center;
+  max-width: 100%;
+  box-sizing: border-box;
   box-shadow: 0 4px 12px rgb(0 0 0 / 5%);
   transition: transform 0.3s ease, box-shadow 0.3s ease;
   cursor: zoom-in;
@@ -5638,7 +5712,9 @@ body .suggestion-container {
 
 .fns-support-img-wechat {
   width: 80px;
-  height: 80px;
+  max-width: 100%;
+  height: auto;
+  aspect-ratio: 1 / 1;
   display: block;
   object-fit: contain;
 }

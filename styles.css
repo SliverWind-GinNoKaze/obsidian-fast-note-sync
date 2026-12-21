@@ -332,7 +332,7 @@
   justify-content: flex-start;
   padding: 0;
 }
-.is-mobile .fns-setting-tab-content .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox) .setting-item-control button,
+.is-mobile .fns-setting-tab-content .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox) .setting-item-control button:not(.fns-status-bar-icon-toggle, .fns-floating-section-toggle, .fns-floating-section-preview),
 .is-mobile .fns-setting-tab-content .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox) .setting-item-control input[type=text],
 .is-mobile .fns-setting-tab-content .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox) .setting-item-control input[type=number],
 .is-mobile .fns-setting-tab-content .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox) .setting-item-control textarea,
@@ -340,6 +340,23 @@
   width: 100%;
 }
 
+@media (max-width: 720px) {
+  .fns-setting-tab-content .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox) {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .fns-setting-tab-content .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox) .setting-item-info {
+    width: 100%;
+    margin-bottom: 8px;
+  }
+  .fns-setting-tab-content .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox) .setting-item-control {
+    width: 100%;
+    max-width: 100%;
+    justify-content: flex-start;
+    padding: 0;
+  }
+}
 .fast-note-sync-support-info {
   margin: 1em 0;
 }
@@ -566,23 +583,26 @@
 .fns-status-bar-icons-control,
 .fns-floating-sections-control {
   width: auto;
-  flex: 0 0 auto;
-  max-width: none;
+  flex: 0 1 auto;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .fns-status-bar-icons-grid {
   display: flex;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: var(--size-2-2);
+  max-width: 100%;
 }
 
 .fns-floating-sections-grid {
   display: grid;
-  grid-template-columns: repeat(2, auto);
+  grid-template-columns: repeat(2, minmax(0, auto));
   gap: var(--size-2-2) var(--size-4-3);
   justify-content: end;
   align-items: center;
+  max-width: 100%;
 }
 
 .fns-floating-section-cell {
@@ -590,10 +610,10 @@
   align-items: center;
   gap: 4px;
   min-width: 0;
+  max-width: 100%;
 }
 
-body .modal button.fns-floating-section-toggle,
-body .workspace-leaf-content button.fns-floating-section-toggle {
+button.fns-floating-section-toggle {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -632,14 +652,12 @@ button.fns-floating-section-toggle .fns-floating-section-toggle-icon svg {
 button.fns-floating-section-toggle .fns-floating-section-toggle-label {
   line-height: 1;
 }
-body .modal button.fns-floating-section-toggle:hover,
-body .workspace-leaf-content button.fns-floating-section-toggle:hover {
+button.fns-floating-section-toggle:hover {
   opacity: 1;
   color: var(--text-normal);
   background: var(--background-modifier-hover);
 }
-body .modal button.fns-floating-section-toggle.is-active,
-body .workspace-leaf-content button.fns-floating-section-toggle.is-active {
+button.fns-floating-section-toggle.is-active {
   opacity: 1;
   color: var(--interactive-accent);
   background: color-mix(in srgb, var(--interactive-accent) 12%, transparent);
@@ -650,8 +668,7 @@ button.fns-floating-section-toggle:focus-visible {
   outline-offset: 2px;
 }
 
-body .modal button.fns-floating-section-preview,
-body .workspace-leaf-content button.fns-floating-section-preview {
+button.fns-floating-section-preview {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -684,8 +701,7 @@ button.fns-floating-section-preview svg {
   display: block;
   flex-shrink: 0;
 }
-body .modal button.fns-floating-section-preview:hover,
-body .workspace-leaf-content button.fns-floating-section-preview:hover {
+button.fns-floating-section-preview:hover {
   opacity: 1;
   color: var(--text-normal);
   background: var(--background-modifier-hover);
@@ -695,8 +711,7 @@ button.fns-floating-section-preview:focus-visible {
   outline-offset: 2px;
 }
 
-body .modal button.fns-status-bar-icon-toggle,
-body .workspace-leaf-content button.fns-status-bar-icon-toggle {
+button.fns-status-bar-icon-toggle {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -729,14 +744,12 @@ button.fns-status-bar-icon-toggle svg {
   flex-shrink: 0;
   stroke-width: 1.75;
 }
-body .modal button.fns-status-bar-icon-toggle:hover,
-body .workspace-leaf-content button.fns-status-bar-icon-toggle:hover {
+button.fns-status-bar-icon-toggle:hover {
   opacity: 1;
   color: var(--text-normal);
   background: var(--background-modifier-hover);
 }
-body .modal button.fns-status-bar-icon-toggle.is-active,
-body .workspace-leaf-content button.fns-status-bar-icon-toggle.is-active {
+button.fns-status-bar-icon-toggle.is-active {
   opacity: 1;
   color: var(--interactive-accent);
   background: var(--background-modifier-hover);
@@ -781,70 +794,103 @@ button.fns-status-bar-icon-toggle:focus-visible {
   display: none;
 }
 
-.is-mobile .fns-status-bar-icons-control,
-.is-mobile .fns-floating-sections-control {
-  flex: 1 1 auto;
+.is-mobile .setting-item .setting-item-control.fns-status-bar-icons-control,
+.is-mobile .setting-item .setting-item-control.fns-floating-sections-control {
+  flex: 1 1 100%;
   width: 100%;
-}
-
-.is-mobile .fns-status-bar-icons-grid {
+  max-width: 100%;
   justify-content: flex-start;
 }
 
-.is-mobile .fns-floating-sections-grid {
-  grid-template-columns: repeat(2, auto);
+.is-mobile .setting-item .fns-status-bar-icons-grid {
   justify-content: flex-start;
-  gap: 6px 10px;
+  flex-wrap: wrap;
+  width: 100%;
+  max-width: 100%;
 }
 
-body.is-mobile .modal button.fns-floating-section-toggle,
-body.is-mobile .workspace-leaf-content button.fns-floating-section-toggle {
+.is-mobile .setting-item .fns-floating-sections-grid {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  gap: 8px 12px;
+  width: 100%;
+  max-width: 100%;
+}
+
+.is-mobile .setting-item .setting-item-control button.fns-floating-section-toggle {
+  width: auto;
+  flex: 0 1 auto;
+  max-width: 100%;
   height: 34px;
   min-height: 34px;
   padding: 0 10px;
   font-size: 12.5px;
 }
-.is-mobile button.fns-floating-section-toggle .fns-floating-section-toggle-icon {
+.is-mobile .setting-item .setting-item-control button.fns-floating-section-toggle .fns-floating-section-toggle-icon {
   width: 15px;
   height: 15px;
 }
-.is-mobile button.fns-floating-section-toggle .fns-floating-section-toggle-icon svg {
+.is-mobile .setting-item .setting-item-control button.fns-floating-section-toggle .fns-floating-section-toggle-icon svg {
   width: 15px;
   height: 15px;
 }
 
-body.is-mobile .modal button.fns-floating-section-preview,
-body.is-mobile .workspace-leaf-content button.fns-floating-section-preview {
+.is-mobile .setting-item .setting-item-control button.fns-floating-section-preview {
   width: 34px;
+  flex: 0 0 34px;
   height: 34px;
   min-width: 34px;
   min-height: 34px;
 }
-.is-mobile button.fns-floating-section-preview .fns-floating-section-preview-icon {
+.is-mobile .setting-item .setting-item-control button.fns-floating-section-preview .fns-floating-section-preview-icon {
   width: 18px;
   height: 18px;
 }
-.is-mobile button.fns-floating-section-preview svg {
+.is-mobile .setting-item .setting-item-control button.fns-floating-section-preview svg {
   width: 18px;
   height: 18px;
 }
 
-body.is-mobile .modal button.fns-status-bar-icon-toggle,
-body.is-mobile .workspace-leaf-content button.fns-status-bar-icon-toggle {
+.is-mobile .setting-item .setting-item-control button.fns-status-bar-icon-toggle {
   width: 40px;
+  flex: 0 0 40px;
   height: 40px;
   min-width: 40px;
   min-height: 40px;
 }
-.is-mobile button.fns-status-bar-icon-toggle .fns-status-bar-icon-toggle-icon {
+.is-mobile .setting-item .setting-item-control button.fns-status-bar-icon-toggle .fns-status-bar-icon-toggle-icon {
   width: 22px;
   height: 22px;
 }
-.is-mobile button.fns-status-bar-icon-toggle svg {
+.is-mobile .setting-item .setting-item-control button.fns-status-bar-icon-toggle svg {
   width: 22px;
   height: 22px;
 }
 
+@media (max-width: 720px) {
+  .setting-item .setting-item-control.fns-status-bar-icons-control,
+  .setting-item .setting-item-control.fns-floating-sections-control {
+    flex: 1 1 100%;
+    width: 100%;
+    max-width: 100%;
+    justify-content: flex-start;
+  }
+  .setting-item .fns-status-bar-icons-grid {
+    justify-content: flex-start;
+    flex-wrap: wrap;
+    width: 100%;
+    max-width: 100%;
+  }
+  .setting-item .fns-floating-sections-grid {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    gap: 8px 12px;
+    width: 100%;
+    max-width: 100%;
+  }
+}
 @property --fns-ring-value {
   syntax: "<number>";
   inherits: true;
@@ -1164,7 +1210,7 @@ body.is-mobile .workspace-leaf-content button.fns-status-bar-icon-toggle {
   min-width: 0;
 }
 
-body .modal.conflict-resolve-modal button.conflict-nav-btn {
+button.conflict-nav-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1187,10 +1233,10 @@ button.conflict-nav-btn svg {
   color: var(--text-normal);
   stroke: currentColor;
 }
-body .modal.conflict-resolve-modal button.conflict-nav-btn:hover:not(:disabled) {
+button.conflict-nav-btn:hover:not(:disabled) {
   background: var(--background-modifier-hover);
 }
-body .modal.conflict-resolve-modal button.conflict-nav-btn:disabled {
+button.conflict-nav-btn:disabled {
   opacity: 0.4;
   cursor: not-allowed;
 }
@@ -1214,7 +1260,7 @@ body .modal.conflict-resolve-modal button.conflict-nav-btn:disabled {
   border: 1px solid var(--background-modifier-border);
 }
 
-body .modal.conflict-resolve-modal button.conflict-mode-btn {
+button.conflict-mode-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1231,17 +1277,16 @@ body .modal.conflict-resolve-modal button.conflict-mode-btn {
   box-shadow: none;
   white-space: nowrap;
 }
-body .modal.conflict-resolve-modal button.conflict-mode-btn:hover {
+button.conflict-mode-btn:hover {
   color: var(--text-normal);
 }
-body .modal.conflict-resolve-modal button.conflict-mode-btn.is-active {
+button.conflict-mode-btn.is-active {
   background: var(--background-primary);
   color: var(--text-normal);
   box-shadow: inset 0 0 0 1px var(--background-modifier-border);
 }
 
-body .modal .fns-is-hidden,
-body .fns-is-hidden.fns-is-hidden {
+.fns-is-hidden {
   display: none;
 }
 
@@ -1274,8 +1319,7 @@ body .fns-is-hidden.fns-is-hidden {
   min-height: 0;
 }
 
-body .modal.conflict-resolve-modal .fns-diff-jump-active,
-body .cm-editor .cm-line.fns-diff-jump-active {
+.fns-diff-jump-active {
   background-color: rgb(var(--interactive-accent-rgb)/22%);
   box-shadow: inset 3px 0 0 var(--interactive-accent);
 }
@@ -1355,7 +1399,7 @@ body .cm-editor .cm-line.fns-diff-jump-active {
   flex-wrap: nowrap;
   flex-shrink: 0;
 }
-body .modal.conflict-resolve-modal .conflict-resolve-diff-wrap .conflict-diff-col .conflict-col-header .col-btn-group button {
+.conflict-resolve-diff-wrap .conflict-diff-col .conflict-col-header .col-btn-group button {
   padding: 2px 8px;
   font-size: 11px;
   cursor: pointer;
@@ -1566,7 +1610,7 @@ body .modal.conflict-resolve-modal .conflict-resolve-diff-wrap .conflict-diff-co
   gap: 8px;
   flex-wrap: wrap;
 }
-body .modal.conflict-resolve-modal .conflict-resolve-actions button {
+.conflict-resolve-actions button {
   cursor: pointer;
 }
 .conflict-resolve-actions button:disabled {
@@ -1583,7 +1627,7 @@ body .modal.conflict-resolve-modal .conflict-resolve-actions button {
   border-radius: var(--radius-m);
   flex-shrink: 0;
 }
-body .modal.conflict-resolve-modal .conflict-resolve-tab-bar button.conflict-tab-btn {
+.conflict-resolve-tab-bar button.conflict-tab-btn {
   flex: 1;
   height: 30px;
   padding: 0 8px;
@@ -1600,10 +1644,10 @@ body .modal.conflict-resolve-modal .conflict-resolve-tab-bar button.conflict-tab
   text-overflow: ellipsis;
   box-shadow: none;
 }
-body .modal.conflict-resolve-modal .conflict-resolve-tab-bar button.conflict-tab-btn:hover {
+.conflict-resolve-tab-bar button.conflict-tab-btn:hover {
   color: var(--text-normal);
 }
-body .modal.conflict-resolve-modal .conflict-resolve-tab-bar button.conflict-tab-btn.is-active {
+.conflict-resolve-tab-bar button.conflict-tab-btn.is-active {
   background: var(--background-primary);
   color: var(--text-normal);
   box-shadow: inset 0 0 0 1px var(--background-modifier-border);
@@ -2061,6 +2105,9 @@ body .modal.conflict-resolve-modal .conflict-resolve-tab-bar button.conflict-tab
   --fns-log-field: color-mix(in srgb, var(--fns-log-ink) 8%, transparent);
   color: var(--fns-log-ink);
 }
+:is(.workspace-drawer, .workspace-split.mod-sidedock) .fns-sync-log-container {
+  --fns-log-surface: var(--background-secondary);
+}
 @supports (color: contrast-color(white)) {
   .fns-sync-log-container {
     --fns-log-ink: color-mix(in srgb, var(--text-normal) 80%, contrast-color(var(--fns-log-surface)));
@@ -2427,14 +2474,13 @@ body .modal.conflict-resolve-modal .conflict-resolve-tab-bar button.conflict-tab
 .fns-sync-log-container .fns-sync-log-list > [data-log-id] .fns-timeline-marker,
 .fns-sync-log-container .fns-sync-log-list > .fns-log-auto .fns-timeline-marker {
   position: absolute;
-  inset-inline-start: -32.5px;
+  inset-inline-start: -32px;
   top: 50%;
   transform: translateY(-50%);
   display: grid;
   place-items: center;
-  width: 20px;
-  height: 20px;
-  border-radius: 50%;
+  width: 19px;
+  height: 21px;
   background: var(--fns-log-surface);
   color: var(--event-color);
   pointer-events: none;
@@ -2454,10 +2500,8 @@ body .modal.conflict-resolve-modal .conflict-resolve-tab-bar button.conflict-tab
   --log-type-color: var(--color-blue);
   padding: 8px;
   margin-bottom: 4px;
-  border-radius: 6px;
-  background-color: transparent;
-  border: none;
-  box-shadow: inset 0 0 0 1px var(--background-modifier-border);
+  border-radius: 4px;
+  background-color: var(--background-secondary);
 }
 .fns-sync-log-container .fns-sync-log-item .fns-sync-log-item-header {
   display: flex;
@@ -2537,33 +2581,6 @@ body .modal.conflict-resolve-modal .conflict-resolve-tab-bar button.conflict-tab
 .fns-sync-log-container .fns-sync-log-item .fns-sync-log-item-header .fns-sync-log-header-right .fns-sync-log-status-tag.status-pending {
   color: var(--text-warning);
   animation: fns-loading-pulsate 1s infinite ease-in-out;
-}
-.fns-sync-log-container .fns-sync-log-item .fns-sync-log-header-right .fns-log-retry-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 22px;
-  padding: 0 7px;
-  border-radius: 4px;
-  font-size: 11px;
-  line-height: 1;
-  background: transparent;
-  color: var(--text-normal);
-  border: 1px solid var(--background-modifier-border);
-  box-shadow: none;
-  cursor: pointer;
-}
-.fns-sync-log-container .fns-sync-log-item .fns-sync-log-header-right .fns-log-retry-btn:hover:not(:disabled) {
-  background: var(--background-modifier-hover);
-  border-color: var(--interactive-accent);
-  color: var(--interactive-accent);
-}
-.fns-sync-log-container .fns-sync-log-item .fns-sync-log-header-right .fns-log-retry-btn:disabled {
-  opacity: 0.6;
-  cursor: wait;
-}
-.fns-sync-log-container .fns-sync-log-item .fns-sync-log-header-right .fns-log-retry-btn.is-retrying svg {
-  animation: fns-ball-spin 0.9s linear infinite;
 }
 .fns-sync-log-container .fns-sync-log-item .fns-sync-log-path {
   font-size: 11px;
@@ -2693,7 +2710,7 @@ body .modal.conflict-resolve-modal .conflict-resolve-tab-bar button.conflict-tab
   padding: 5px 8px;
   margin-bottom: 6px;
   border-radius: 6px;
-  background-color: transparent;
+  background-color: var(--background-secondary-alt);
   box-shadow: inset 0 0 0 1px var(--background-modifier-border);
   --rail-gap: 6px;
 }
@@ -5317,16 +5334,12 @@ body .suggestion-container {
 
 .fns-support-cards-container {
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
+  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
   gap: 16px;
   width: 100%;
+  min-width: 0;
 }
 
-@media (width <= 480px) {
-  .fns-support-cards-container {
-    grid-template-columns: 1fr;
-  }
-}
 .fns-support-card {
   flex: 1;
   background-color: var(--background-primary-alt);
@@ -5338,18 +5351,29 @@ body .suggestion-container {
   gap: 8px;
   position: relative;
   min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
 .fns-support-card-header {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
+  min-width: 0;
+}
+.fns-support-card-header svg {
+  flex-shrink: 0;
+  margin-top: 2px;
 }
 
 .fns-support-card-title {
   font-weight: 600;
   font-size: 0.95em;
   color: var(--text-normal);
+  min-width: 0;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .fns-support-card-body {
@@ -5357,6 +5381,8 @@ body .suggestion-container {
   justify-content: center;
   align-items: center;
   min-height: 100px;
+  min-width: 0;
+  max-width: 100%;
   padding: 10px 0;
 }
 
@@ -5390,6 +5416,8 @@ body .suggestion-container {
   display: flex;
   align-items: center;
   justify-content: center;
+  max-width: 100%;
+  box-sizing: border-box;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.05);
   transition: transform 0.3s ease, box-shadow 0.3s ease;
   cursor: zoom-in;
@@ -5406,7 +5434,9 @@ body .suggestion-container {
 
 .fns-support-img-wechat {
   width: 80px;
-  height: 80px;
+  max-width: 100%;
+  height: auto;
+  aspect-ratio: 1/1;
   display: block;
   object-fit: contain;
 }
@@ -6635,8 +6665,7 @@ button.fns-floating-status[data-tone=error] {
   height: auto;
   min-height: var(--input-height);
 }
-.fns-ball-action[hidden],
-.fns-ball-action.fns-hidden {
+.fns-ball-action[hidden] {
   display: none;
 }
 .fns-ball-action span:first-child {
@@ -7908,7 +7937,7 @@ button.fns-tool-row-action:hover {
   flex-wrap: nowrap;
   flex-direction: row;
 }
-body .modal.fns-setup .fns-setup-footer .setting-item button {
+.modal.fns-setup .fns-setup-footer .setting-item button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -7936,7 +7965,7 @@ body .modal.fns-setup .fns-setup-footer .setting-item button {
   display: block;
   flex-shrink: 0;
 }
-body .modal.fns-setup .fns-setup-footer .setting-item button.mod-cta {
+.modal.fns-setup .fns-setup-footer .setting-item button.mod-cta {
   flex: 1 1 auto;
 }
 .modal.fns-setup .fns-setup-hidden {
@@ -7972,7 +8001,7 @@ body .modal.fns-setup .fns-setup-footer .setting-item button.mod-cta {
 .modal.fns-setup .fns-setup-track .is-filled {
   background: var(--interactive-accent);
 }
-body .modal.fns-setup button.fns-setup-step-nav {
+.modal.fns-setup button.fns-setup-step-nav {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -8011,11 +8040,11 @@ body .modal.fns-setup button.fns-setup-step-nav {
 .modal.fns-setup button.fns-setup-step-nav .fns-setup-step-nav-label {
   line-height: 1;
 }
-body .modal.fns-setup button.fns-setup-step-nav:hover:not(:disabled) {
+.modal.fns-setup button.fns-setup-step-nav:hover:not(:disabled) {
   color: var(--text-normal);
   background: var(--background-modifier-hover);
 }
-body .modal.fns-setup button.fns-setup-step-nav:disabled {
+.modal.fns-setup button.fns-setup-step-nav:disabled {
   opacity: 0.35;
   cursor: not-allowed;
 }
@@ -8339,7 +8368,7 @@ body .modal.fns-setup button.fns-setup-step-nav:disabled {
   min-width: 0;
 }
 .fns-sync-log-list > .fns-log-auto .fns-log-auto-head .fns-timeline-marker-auto {
-  inset-inline-start: -24.5px;
+  inset-inline-start: -24px;
   z-index: 2;
 }
 .fns-sync-log-list > .fns-log-auto .fns-log-auto-toggle {
@@ -8356,7 +8385,7 @@ body .modal.fns-setup button.fns-setup-step-nav:disabled {
   min-height: 38px;
   height: auto;
   border-radius: 6px;
-  background: transparent;
+  background: var(--background-secondary);
   color: var(--text-normal);
   border: 1px solid var(--background-modifier-border);
   box-shadow: none;
@@ -8396,8 +8425,7 @@ body .modal.fns-setup button.fns-setup-step-nav:disabled {
   flex-shrink: 0;
   padding: 1px 6px;
   border-radius: 10px;
-  background: transparent;
-  border: 1px solid var(--background-modifier-border);
+  background: var(--background-modifier-border);
   color: var(--text-muted);
   font-size: var(--font-ui-smaller);
   font-variant-numeric: tabular-nums;
@@ -8557,7 +8585,7 @@ body .modal.fns-setup button.fns-setup-step-nav:disabled {
   gap: 6px;
   margin-left: auto;
 }
-body .modal.note-history-modal .fns-compare-tools .fns-compare-tools-actions button {
+.note-history-modal .fns-compare-tools .fns-compare-tools-actions button {
   width: auto;
   height: 28px;
   min-height: 28px;
@@ -8566,20 +8594,20 @@ body .modal.note-history-modal .fns-compare-tools .fns-compare-tools-actions but
   border-radius: var(--radius-s);
   box-shadow: none;
 }
-body .modal.note-history-modal .fns-compare-tools .fns-compare-tools-actions button.fns-compare-current-btn {
+.note-history-modal .fns-compare-tools .fns-compare-tools-actions button.fns-compare-current-btn {
   background: var(--background-primary);
   border: 1px solid var(--background-modifier-border);
   color: var(--text-normal);
 }
-body .modal.note-history-modal .fns-compare-tools .fns-compare-tools-actions button.fns-compare-current-btn:hover:not(:disabled) {
+.note-history-modal .fns-compare-tools .fns-compare-tools-actions button.fns-compare-current-btn:hover:not(:disabled) {
   background: var(--background-modifier-hover);
 }
-body .modal.note-history-modal .fns-compare-tools .fns-compare-tools-actions button.fns-compare-cancel-btn {
+.note-history-modal .fns-compare-tools .fns-compare-tools-actions button.fns-compare-cancel-btn {
   background: transparent;
   border: 1px solid transparent;
   color: var(--text-muted);
 }
-body .modal.note-history-modal .fns-compare-tools .fns-compare-tools-actions button.fns-compare-cancel-btn:hover:not(:disabled) {
+.note-history-modal .fns-compare-tools .fns-compare-tools-actions button.fns-compare-cancel-btn:hover:not(:disabled) {
   background: var(--background-modifier-hover);
   color: var(--text-normal);
 }
