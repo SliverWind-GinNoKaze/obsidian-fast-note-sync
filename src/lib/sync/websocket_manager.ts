@@ -853,6 +853,32 @@ export class WebSocketManager {
     });
   }
 
+  private getPendingStorageManagers(): string[] {
+    const pending: string[] = [];
+    if (!this.plugin.fileHashManager?.isReady()) {
+      pending.push("fileHashManager");
+    }
+    if (
+      this.plugin.settings.syncEnabled &&
+      this.plugin.folderSnapshotManager &&
+      !this.plugin.folderSnapshotManager.isReady()
+    ) {
+      pending.push("folderSnapshotManager");
+    }
+    if (
+      this.plugin.settings.configSyncEnabled &&
+      this.plugin.configHashManager &&
+      !this.plugin.configHashManager.isReady()
+    ) {
+      pending.push("configHashManager");
+    }
+    return pending;
+  }
+
+  private areStorageManagersReady(): boolean {
+    return this.getPendingStorageManagers().length === 0;
+  }
+
   public async StartHandle() {
     const handleId = ++this.currentStartHandleId;
     const isStillValid = () =>
@@ -886,34 +912,34 @@ export class WebSocketManager {
       return;
     }
 
-    // 等待 fileHashManager 初始化完成
-    if (!this.plugin.fileHashManager || !this.plugin.fileHashManager.isReady()) {
-      dump(`Waiting for fileHashManager to be ready...`);
+    // 等待本地存储管理器初始化完成 (fileHashManager / folderSnapshotManager / configHashManager)
+    if (!this.areStorageManagersReady()) {
+      dump(`Waiting for storage managers to be ready: ${this.getPendingStorageManagers().join(", ")}...`);
 
       // 最多等待 30 秒
       const maxWaitTime = 30000;
       const startTime = Date.now();
 
-      while (!this.plugin.fileHashManager || !this.plugin.fileHashManager.isReady()) {
+      while (!this.areStorageManagersReady()) {
         if (!isStillValid()) {
-          dump(`Service start handle cancelled while waiting for fileHashManager, id: ${handleId}`);
+          dump(`Service start handle cancelled while waiting for storage managers (${this.getPendingStorageManagers().join(", ")}), id: ${handleId}`);
           return;
         }
         if (Date.now() - startTime > maxWaitTime) {
-          dump(`FileHashManager initialization timeout after ${maxWaitTime}ms`);
-          showSyncNotice("文件哈希管理器初始化超时,同步可能不稳定", 2500, { tone: "warning" });
+          dump(`Storage managers initialization timeout after ${maxWaitTime}ms: ${this.getPendingStorageManagers().join(", ")}`);
+          showSyncNotice("同步索引管理器初始化超时,同步可能不稳定", 2500, { tone: "warning" });
           break;
         }
         await new Promise((resolve) => window.setTimeout(resolve, 100));
       }
 
       if (!isStillValid()) {
-        dump(`Service start handle cancelled after fileHashManager wait, id: ${handleId}`);
+        dump(`Service start handle cancelled after storage managers wait, id: ${handleId}`);
         return;
       }
 
-      if (this.plugin.fileHashManager && this.plugin.fileHashManager.isReady()) {
-        dump("FileHashManager is ready, proceeding with sync");
+      if (this.areStorageManagersReady()) {
+        dump("Storage managers are ready, proceeding with sync");
       }
     }
 
