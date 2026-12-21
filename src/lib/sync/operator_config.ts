@@ -57,11 +57,79 @@ function couldWhitelistMatchDescendant(dir: string, whitelist: SyncRule[]): bool
 
 let reloadTimer: number | null = null;
 const pendingConfigUpdates = new Map<string, { data: string; current: () => boolean }>();
+const ignoredConfigReleaseTimers = new Map<FastSync, Map<string, { timer: number; count: number; deadline: number }>>();
 
 /**
- * 清理模块级 reloadTimer（插件卸载时调用，避免定时器在插件卸载后仍触发回调）
- * Clean up the module-level reloadTimer (called on plugin unload to prevent the
- * timer callback from firing after the plugin instance has been unloaded)
+ * 取消某路径上待执行的延迟解除忽略定时器，并结算其持有的忽略计数
+ * Cancel any pending delayed-release timer for a config path and settle its held ignore count
+ */
+function cancelPendingIgnoredConfigRelease(plugin: FastSync, normalizedPath: string): void {
+    const pluginTimers = ignoredConfigReleaseTimers.get(plugin);
+    const pending = pluginTimers?.get(normalizedPath);
+    if (!pending) return;
+    window.clearTimeout(pending.timer);
+    pluginTimers?.delete(normalizedPath);
+    if (pluginTimers && pluginTimers.size === 0) {
+        ignoredConfigReleaseTimers.delete(plugin);
+    }
+    for (let i = 0; i < pending.count; i++) {
+        plugin.removeIgnoredConfigFile(normalizedPath);
+    }
+}
+
+/**
+ * 写入或重载配置文件前登记忽略状态；若同一路径存在待执行的延迟解除定时器则先取消，防止过早移除
+ * Mark a config path as ignored before write/reload, canceling any pending release timer to avoid premature removal
+ */
+function acquireIgnoredConfigFile(plugin: FastSync, normalizedPath: string): void {
+    cancelPendingIgnoredConfigRelease(plugin, normalizedPath);
+    plugin.addIgnoredConfigFile(normalizedPath);
+}
+
+/**
+ * 延迟解除配置文件的忽略状态，避免写盘或重载后 Obsidian / 第三方插件触发的 raw 回声事件回传服务端
+ * Release a config path from ignoredConfigFiles after a delay to suppress post-write / post-reload raw event echoes
+ */
+export function releaseIgnoredConfigFileDelayed(plugin: FastSync, normalizedPath: string, delayMs = 800): void {
+    if (plugin.unloaded) {
+        cancelPendingIgnoredConfigRelease(plugin, normalizedPath);
+        plugin.removeIgnoredConfigFile(normalizedPath);
+        return;
+    }
+    let pluginTimers = ignoredConfigReleaseTimers.get(plugin);
+    if (!pluginTimers) {
+        pluginTimers = new Map();
+        ignoredConfigReleaseTimers.set(plugin, pluginTimers);
+    }
+    const existing = pluginTimers.get(normalizedPath);
+    const now = Date.now();
+    let releaseCount = 1;
+    let effectiveDelay = delayMs;
+    if (existing) {
+        window.clearTimeout(existing.timer);
+        releaseCount += existing.count;
+        effectiveDelay = Math.max(delayMs, existing.deadline - now);
+    }
+    const deadline = now + effectiveDelay;
+    const timer = window.setTimeout(() => {
+        const currentTimers = ignoredConfigReleaseTimers.get(plugin);
+        const entry = currentTimers?.get(normalizedPath);
+        if (!entry || entry.timer !== timer) return;
+        currentTimers?.delete(normalizedPath);
+        if (currentTimers && currentTimers.size === 0) {
+            ignoredConfigReleaseTimers.delete(plugin);
+        }
+        for (let i = 0; i < entry.count; i++) {
+            plugin.removeIgnoredConfigFile(normalizedPath);
+        }
+    }, effectiveDelay);
+    pluginTimers.set(normalizedPath, { timer, count: releaseCount, deadline });
+}
+
+/**
+ * 清理模块级 reloadTimer 及延迟解除忽略定时器（插件卸载时调用，避免定时器在插件卸载后仍触发回调）
+ * Clean up module-level reloadTimer and delayed ignored-config release timers (called on plugin unload
+ * to prevent timer callbacks from firing after the plugin instance has been unloaded)
  */
 export const cleanupConfigReloadTimer = function (): void {
     if (reloadTimer) {
@@ -69,6 +137,16 @@ export const cleanupConfigReloadTimer = function (): void {
         reloadTimer = null;
     }
     pendingConfigUpdates.clear();
+    for (const [plugin, pluginTimers] of ignoredConfigReleaseTimers.entries()) {
+        for (const [normalizedPath, entry] of pluginTimers.entries()) {
+            window.clearTimeout(entry.timer);
+            for (let i = 0; i < entry.count; i++) {
+                plugin.removeIgnoredConfigFile(normalizedPath);
+            }
+        }
+        pluginTimers.clear();
+    }
+    ignoredConfigReleaseTimers.clear();
 };
 
 // Recheck scope and rules after asynchronous reads and slot contention.
@@ -315,7 +393,7 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
         return;
     }
 
-    plugin.addIgnoredConfigFile(normalizedPath);
+    acquireIgnoredConfigFile(plugin, normalizedPath);
     try {
         // 拦截 LocalStorage 更新
         if (isVirtual) {
@@ -473,7 +551,7 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
         plugin.smartSync?.retryTransfer(normalizedPath, true);
         plugin.configSyncTasks.failed++;
     } finally {
-        plugin.removeIgnoredConfigFile(normalizedPath);
+        releaseIgnoredConfigFileDelayed(plugin, normalizedPath, 800);
         if (current()) plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
     }
 });
@@ -605,7 +683,7 @@ export const receiveConfigSyncMtime = orderedConfigChange(async function (data: 
         return;
     }
 
-    plugin.addIgnoredConfigFile(normalizedPath);
+    acquireIgnoredConfigFile(plugin, normalizedPath);
     try {
         if (!isVirtual && await configRead(normalizedPath, () => plugin.app.vault.adapter.exists(normalizedPath))) {
             const content = await configRead(normalizedPath, () => plugin.app.vault.adapter.readBinary(normalizedPath));
@@ -642,7 +720,7 @@ export const receiveConfigSyncMtime = orderedConfigChange(async function (data: 
         plugin.smartSync?.retryTransfer(normalizedPath, true);
         plugin.configSyncTasks.failed++;
     } finally {
-        plugin.removeIgnoredConfigFile(normalizedPath);
+        releaseIgnoredConfigFileDelayed(plugin, normalizedPath, 800);
         if (current()) {
             plugin.concurrencyLimiter.releaseSlot(normalizedPath);
             const wasSyncPush =
@@ -679,7 +757,7 @@ export const receiveConfigSyncDelete = orderedConfigChange(async function (data:
     }
 
     pendingConfigUpdates.delete(normalizedPath);
-    plugin.addIgnoredConfigFile(normalizedPath);
+    acquireIgnoredConfigFile(plugin, normalizedPath);
     try {
         if (!isVirtual && await configRead(normalizedPath, () => plugin.app.vault.adapter.exists(normalizedPath))) {
             if (!current() || !configShouldSyncFile(normalizedPath, plugin)) return;
@@ -717,7 +795,7 @@ export const receiveConfigSyncDelete = orderedConfigChange(async function (data:
         plugin.smartSync?.retryTransfer(normalizedPath, true);
         plugin.configSyncTasks.failed++;
     } finally {
-        plugin.removeIgnoredConfigFile(normalizedPath);
+        releaseIgnoredConfigFileDelayed(plugin, normalizedPath, 800);
         if (current()) {
             plugin.concurrencyLimiter.releaseSlot(normalizedPath);
             plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
@@ -1129,140 +1207,153 @@ export const configReload = async function (path: string, plugin: FastSync, _eve
         reloadTimer = null;
         if (!updates.length) return;
 
+        // 重载前重新忽略所有本次更新的配置路径，防止 Obsidian 或第三方插件重载时回写/格式化配置引发多端回声
+        const reloadedPaths: string[] = [];
+        for (const [p] of updates) {
+            acquireIgnoredConfigFile(plugin, p);
+            reloadedPaths.push(p);
+        }
+
         try {
-            if (app.vault.reloadConfig) await app.vault.reloadConfig();
-        } catch (e) {
-            dumpError("[Sync] reloadConfig 失败:", e);
-        }
-
-        if (!current()) return;
-        let communityPluginsUpdated = false;
-        const pluginsToReload = new Set<string>();
-        for (const [p, update] of updates) {
-            if (pendingConfigUpdates.get(p) !== update) continue;
-            pendingConfigUpdates.delete(p);
-            if (!update.current()) continue;
-            const d = update.data;
-            if (p === `${configDir}/app.json` || p === `${configDir}/appearance.json`) {
-                try {
-                    const config = JSON.parse(d) as Record<string, unknown>;
-                    for (const key in config) {
-                        if (Object.prototype.hasOwnProperty.call(config, key)) {
-                            if (app.vault.getConfig(key) !== config[key]) {
-                                app.vault.setConfig(key, config[key]);
-                            }
-                        }
-                    }
-
-                    if (p === `${configDir}/appearance.json` && app.customCss) {
-                        const targetTheme = config.cssTheme as string | undefined;
-                        if (targetTheme !== undefined) {
-                            const themes = (app.customCss as unknown as { themes?: Record<string, unknown> }).themes || {};
-                            if (targetTheme === "" || Object.prototype.hasOwnProperty.call(themes, targetTheme)) {
-                                if (app.customCss.theme !== targetTheme) {
-                                    app.customCss.setTheme(targetTheme);
-                                    app.customCss.onConfigChange();
-                                }
-                            } else {
-                                console.warn(`[Sync] 主题 "${targetTheme}" 本地尚未就绪，暂不切换以防重置为默认`);
-                            }
-                        }
-                    }
-                } catch (e) {
-                    dumpError(`[Sync] 处理 ${p} 失败:`, e);
-                }
-            } else if (p === `${configDir}/community-plugins.json`) {
-                communityPluginsUpdated = true;
-                try {
-                    const newP = JSON.parse(d) as string[];
-                    const oldP = plugin.configManager ? Array.from(plugin.configManager.enabledPlugins) : [];
-                    const toE = newP.filter((id: string) => !oldP.includes(id));
-                    const toD = oldP.filter((id: string) => !newP.includes(id));
-                    if (plugin.configManager) {
-                        plugin.configManager.enabledPlugins = new Set(newP);
-                    }
-                    for (const id of toE) {
-                        if (id !== "hot-reload" && id !== "fast-note-sync") {
-                            pluginsToReload.add(id);
-                        }
-                    }
-                    for (const id of toD) {
-                        if (id !== "hot-reload" && id !== "fast-note-sync") {
-                            try {
-                                await app.plugins.disablePlugin(id);
-                            } catch (e) {
-                                dumpError(`[Sync] 停用插件 ${id} 失败:`, e);
-                            }
-                        }
-                    }
-                } catch (e) {
-                    dumpError("[Sync] 处理 community-plugins.json 失败:", e);
-                }
-            } else if (p === `${configDir}/hotkeys.json`) {
-                try {
-                    if (app.hotkeys) await app.hotkeys.load();
-                } catch (e) {
-                    dumpError("[Sync] 重载 hotkeys.json 失败:", e);
-                }
-            } else if (p.startsWith(`${configDir}/snippets/`) && p.endsWith(".css")) {
-                try {
-                    if (app.customCss) await app.customCss.readSnippets();
-                } catch (e) {
-                    dumpError("[Sync] 重载 snippets 失败:", e);
-                }
-            } else if (p.startsWith(`${configDir}/plugins/`)) {
-                // Issue #249 / #269: 仅当插件核心代码（main.js / manifest.json）更新时才触发完整重载；
-                // data.json 变更绝不盲目执行 disablePlugin + enablePlugin，避免跨设备无限重载/弹窗循环
-                const parts = p.split("/");
-                // .obsidian/plugins/id/file -> parts=[".obsidian", "plugins", "id", "file"]
-                if (parts.length === 4 && (parts[3] === "main.js" || parts[3] === "manifest.json")) {
-                    const id = parts[2];
-                    pluginsToReload.add(id);
-                }
-            }
-        }
-
-        // 将 fast-note-sync 移到最后处理，确保其他插件先重载
-        const sortedPlugins = Array.from(pluginsToReload);
-        const selfId = "fast-note-sync";
-        if (sortedPlugins.includes(selfId)) {
-            const index = sortedPlugins.indexOf(selfId);
-            sortedPlugins.splice(index, 1);
-            sortedPlugins.push(selfId);
-        }
-
-        for (const id of sortedPlugins) {
-            if (id === "hot-reload") continue;
-
-            const hasMainJsUpdate = updates.some(([p]) => p === `${configDir}/plugins/${id}/main.js`);
-            const hasManifestUpdate = updates.some(([p]) => p === `${configDir}/plugins/${id}/manifest.json`);
-
-            if (id === selfId) {
-                if (hasMainJsUpdate || hasManifestUpdate) {
-                    dump(`[FastNoteSync] Detected critical update for self, triggering reload.`);
-                    plugin.websocket.unRegister();
-                } else {
-                    continue;
-                }
-            }
-
-            const isCurrentlyEnabled = app.plugins.enabledPlugins.has(id);
-            const shouldBeEnabled = plugin.configManager && plugin.configManager.enabledPlugins.has(id);
-
             try {
-                if (isCurrentlyEnabled) {
+                if (app.vault.reloadConfig) await app.vault.reloadConfig();
+            } catch (e) {
+                dumpError("[Sync] reloadConfig 失败:", e);
+            }
+
+            if (!current()) return;
+            let communityPluginsUpdated = false;
+            const pluginsToReload = new Set<string>();
+            for (const [p, update] of updates) {
+                if (pendingConfigUpdates.get(p) !== update) continue;
+                pendingConfigUpdates.delete(p);
+                if (!update.current()) continue;
+                const d = update.data;
+                if (p === `${configDir}/app.json` || p === `${configDir}/appearance.json`) {
+                    try {
+                        const config = JSON.parse(d) as Record<string, unknown>;
+                        for (const key in config) {
+                            if (Object.prototype.hasOwnProperty.call(config, key)) {
+                                if (app.vault.getConfig(key) !== config[key]) {
+                                    app.vault.setConfig(key, config[key]);
+                                }
+                            }
+                        }
+
+                        if (p === `${configDir}/appearance.json` && app.customCss) {
+                            const targetTheme = config.cssTheme as string | undefined;
+                            if (targetTheme !== undefined) {
+                                const themes = (app.customCss as unknown as { themes?: Record<string, unknown> }).themes || {};
+                                if (targetTheme === "" || Object.prototype.hasOwnProperty.call(themes, targetTheme)) {
+                                    if (app.customCss.theme !== targetTheme) {
+                                        app.customCss.setTheme(targetTheme);
+                                        app.customCss.onConfigChange();
+                                    }
+                                } else {
+                                    console.warn(`[Sync] 主题 "${targetTheme}" 本地尚未就绪，暂不切换以防重置为默认`);
+                                }
+                            }
+                        }
+                    } catch (e) {
+                        dumpError(`[Sync] 处理 ${p} 失败:`, e);
+                    }
+                } else if (p === `${configDir}/community-plugins.json`) {
+                    communityPluginsUpdated = true;
+                    try {
+                        const newP = JSON.parse(d) as string[];
+                        const oldP = plugin.configManager ? Array.from(plugin.configManager.enabledPlugins) : [];
+                        const toE = newP.filter((id: string) => !oldP.includes(id));
+                        const toD = oldP.filter((id: string) => !newP.includes(id));
+                        if (plugin.configManager) {
+                            plugin.configManager.enabledPlugins = new Set(newP);
+                        }
+                        for (const id of toE) {
+                            if (id !== "hot-reload" && id !== "fast-note-sync") {
+                                pluginsToReload.add(id);
+                            }
+                        }
+                        for (const id of toD) {
+                            if (id !== "hot-reload" && id !== "fast-note-sync") {
+                                try {
+                                    await app.plugins.disablePlugin(id);
+                                } catch (e) {
+                                    dumpError(`[Sync] 停用插件 ${id} 失败:`, e);
+                                }
+                            }
+                        }
+                    } catch (e) {
+                        dumpError("[Sync] 处理 community-plugins.json 失败:", e);
+                    }
+                } else if (p === `${configDir}/hotkeys.json`) {
+                    try {
+                        if (app.hotkeys) await app.hotkeys.load();
+                    } catch (e) {
+                        dumpError("[Sync] 重载 hotkeys.json 失败:", e);
+                    }
+                } else if (p.startsWith(`${configDir}/snippets/`) && p.endsWith(".css")) {
+                    try {
+                        if (app.customCss) await app.customCss.readSnippets();
+                    } catch (e) {
+                        dumpError("[Sync] 重载 snippets 失败:", e);
+                    }
+                } else if (p.startsWith(`${configDir}/plugins/`)) {
+                    // Issue #249 / #269: 仅当插件核心代码（main.js / manifest.json）更新时才触发完整重载；
+                    // data.json 变更绝不盲目执行 disablePlugin + enablePlugin，避免跨设备无限重载/弹窗循环
+                    const parts = p.split("/");
+                    // .obsidian/plugins/id/file -> parts=[".obsidian", "plugins", "id", "file"]
+                    if (parts.length === 4 && (parts[3] === "main.js" || parts[3] === "manifest.json")) {
+                        const id = parts[2];
+                        pluginsToReload.add(id);
+                    }
+                }
+            }
+
+            // 将 fast-note-sync 移到最后处理，确保其他插件先重载
+            const sortedPlugins = Array.from(pluginsToReload);
+            const selfId = "fast-note-sync";
+            if (sortedPlugins.includes(selfId)) {
+                const index = sortedPlugins.indexOf(selfId);
+                sortedPlugins.splice(index, 1);
+                sortedPlugins.push(selfId);
+            }
+
+            for (const id of sortedPlugins) {
+                if (id === "hot-reload") continue;
+
+                const hasMainJsUpdate = updates.some(([p]) => p === `${configDir}/plugins/${id}/main.js`);
+                const hasManifestUpdate = updates.some(([p]) => p === `${configDir}/plugins/${id}/manifest.json`);
+
+                if (id === selfId) {
                     if (hasMainJsUpdate || hasManifestUpdate) {
-                        await app.plugins.disablePlugin(id);
+                        dump(`[FastNoteSync] Detected critical update for self, triggering reload.`);
+                        plugin.websocket.unRegister();
+                    } else {
+                        continue;
+                    }
+                }
+
+                const isCurrentlyEnabled = app.plugins.enabledPlugins.has(id);
+                const shouldBeEnabled = plugin.configManager && plugin.configManager.enabledPlugins.has(id);
+
+                try {
+                    if (isCurrentlyEnabled) {
+                        if (hasMainJsUpdate || hasManifestUpdate) {
+                            await app.plugins.disablePlugin(id);
+                            await app.plugins.enablePlugin(id);
+                        }
+                    } else if (communityPluginsUpdated && shouldBeEnabled) {
                         await app.plugins.enablePlugin(id);
                     }
-                } else if (communityPluginsUpdated && shouldBeEnabled) {
-                    await app.plugins.enablePlugin(id);
+                } catch (e) {
+                    dumpError(`[Sync] 重载插件 ${id} 失败:`, e);
                 }
-            } catch (e) {
-                dumpError(`[Sync] 重载插件 ${id} 失败:`, e);
+            }
+            if (app.setting?.activeTab) app.setting.activeTab.display();
+        } finally {
+            for (const p of reloadedPaths) {
+                releaseIgnoredConfigFileDelayed(plugin, p, 1200);
             }
         }
-        if (app.setting?.activeTab) app.setting.activeTab.display();
     };
 
     reloadTimer = window.setTimeout(() => { void checkAndReload(); }, 1000);

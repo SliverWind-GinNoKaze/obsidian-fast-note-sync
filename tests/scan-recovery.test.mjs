@@ -106,6 +106,8 @@ for (const [name, hash, content, pending, expected] of [
       return { hash: "h", size: stat.size, mtime: stat.mtime, ctime: stat.mtime, ...(text !== undefined ? { text } : {}) };
     },
     configReload: () => reloads++, showSyncNotice: noop, $: String,
+    acquireIgnoredConfigFile: (plugin, p) => plugin.addIgnoredConfigFile(p),
+    releaseIgnoredConfigFileDelayed: (plugin, p) => plugin.removeIgnoredConfigFile(p),
     SyncLogManager: { getInstance: () => ({ addLog: noop }) }
   });
   const path = ".obsidian/app.json";
@@ -187,16 +189,25 @@ const stubs = {
 };
 const lib = {};
 let reload;
+let nextTimerId = 1;
+const delayedReleases = new Map();
 runInNewContext(js, {
   exports: lib,
   console,
   performance,
   window: {
     setTimeout: (fn, ms) => {
-      if (ms === 1000) reload = fn;
-      return 1;
+      const id = nextTimerId++;
+      if (ms === 1000) {
+        reload = fn;
+      } else if (ms === 800 || ms === 1200) {
+        delayedReleases.set(id, fn);
+      }
+      return id;
     },
-    clearTimeout: noop,
+    clearTimeout: (id) => {
+      delayedReleases.delete(id);
+    },
   },
   require: () => stubs,
 });
@@ -287,6 +298,8 @@ async function run(paths, n, action, lag = 1, invalidate) {
   await Promise.all(all);
 
   if (invalidate) {
+    lib.cleanupConfigReloadTimer();
+    delayedReleases.clear();
     assert.equal(disk.size, 0);
     assert.equal(done, 0);
     assert.equal(ack.length, 0);
@@ -296,6 +309,11 @@ async function run(paths, n, action, lag = 1, invalidate) {
   assert.equal(done, paths * n);
   assert.equal(plugin.configSyncTasks.failed, 0);
   assert.equal(ack.length, paths * (action === "Modify" ? n : n - 1));
+  assert.equal(plugin.ignoredConfigFiles.size, paths);
+  for (const [id, fn] of Array.from(delayedReleases.entries())) {
+    delayedReleases.delete(id);
+    fn();
+  }
   assert.equal(plugin.ignoredConfigFiles.size, 0);
   if (action === "Delete") {
     assert.equal(disk.size, 0);
