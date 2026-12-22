@@ -127,6 +127,6 @@ test("Compiled styles.css fixes narrow-layout wrapping for icons, floating secti
 
   assert.match(css, /\.fns-status-bar-icons-grid\s*\{[^}]*flex-wrap:\s*wrap/);
   assert.doesNotMatch(css, /\.fns-status-bar-icons-grid\s*\{[^}]*flex-wrap:\s*nowrap/);
-  assert.match(css, /\.fns-support-cards-container\s*\{[^}]*repeat\(auto-fit,\s*minmax\(min\(220px,\s*100%\),\s*1fr\)\)/);
+  assert.match(css, /\.fns-support-cards-container\s*\{[^}]*repeat\(auto-fit,\s*minmax\(min\(260px,\s*100%\),\s*1fr\)\)/);
   assert.match(css, /button:not\(\.fns-status-bar-icon-toggle,\s*\.fns-floating-section-toggle,\s*\.fns-floating-section-preview\)/);
 });

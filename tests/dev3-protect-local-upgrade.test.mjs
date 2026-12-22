@@ -63,6 +63,7 @@ function createLoader() {
       require: id => stubs[id] ?? {},
       window: { setTimeout, clearTimeout, clearInterval },
       console,
+      crypto: globalThis.crypto,
       TextEncoder,
       TextDecoder,
       Uint8Array,
@@ -123,12 +124,16 @@ function createLoader() {
 
   const configHashMod = loadTs("storage/config_hash_manager");
   const operatorConfigMod = loadTs("sync/operator_config");
+  stubs["./operator_config"] = operatorConfigMod;
   const operatorFileMod = loadTs("sync/operator_file");
 
   return {
     helpers,
     notices,
     logs,
+    readFileSnapshot: realHelpers.readFileSnapshot,
+    ConfigManager: loadTs("sync/config_manager").ConfigManager,
+    ConcurrencyLimiter: loadTs("sync/concurrency_limiter").ConcurrencyLimiter,
     ConfigHashManager: configHashMod.ConfigHashManager,
     operatorConfig: operatorConfigMod,
     operatorFile: operatorFileMod,
@@ -766,7 +771,7 @@ test("receiveFileSyncUpdate converges cleanly without downloading chunks when lo
   assert.equal(ctx.plugin.fileSyncTasks.failed, 0);
   assert.deepEqual(ctx.retries, []);
   assert.deepEqual(ctx.receipts, ["rcpt-same"]);
-  assert.deepEqual(ctx.releasedSlots, ["download_assets/same.bin"]);
+  assert.deepEqual(ctx.releasedSlots, ["assets/same.bin", "download_assets/same.bin"]);
   assert.equal(ctx.getCompleted(), 1);
   assert.equal(ctx.plugin.pendingUploadHashes.has("assets/same.bin"), false);
   assert.equal(ctx.plugin.syncState.pendingFileSendSnapshots.has("assets/same.bin"), false);
@@ -928,4 +933,420 @@ test("config conflicts are routed to ConfigConflictManager instead of retry loop
   assert.equal(ctx.virtualStore.get("theme"), "sepia");
 
   env.operatorConfig.cleanupConfigReloadTimer();
+});
+
+const configPath = ".obsidian/app.json";
+const baseConfig = '{"v":0}';
+const localConfig = '{"v":1}';
+const remoteConfig = '{"v":2}';
+const archiveRoot = ".obsidian/plugins/fast-note-sync/conflict-archive/";
+
+async function configDecision(env, options = {}) {
+  const { hashContent } = env.helpers;
+  const local = options.local ?? localConfig;
+  const localTime = options.localTime ?? 200;
+  const ctx = createConfigEnv(env, {
+    diskFiles: { [configPath]: { content: local, mtime: localTime } },
+  });
+  const { plugin } = ctx;
+  const records = new Map(), queued = [], deferred = [];
+  Object.assign(plugin.settings, { offlineSyncStrategy: "" }, options.settings);
+  plugin.smartSync.configChanged = path => queued.push(path);
+  plugin.configManager = {
+    scheduleDeferredPath: path => deferred.push(path),
+    updateFileState: noop,
+  };
+  plugin.configConflictManager = {
+    has: path => records.has(path),
+    getLoaded: path => records.get(path),
+    handleModifyAck: noop,
+    recordConflict: async record => { records.set(record.path, record); return true; },
+    drop: async path => records.delete(path),
+  };
+  const manager = plugin.configHashManager;
+  await manager.initialize();
+  manager.setFileHash(configPath, hashContent(baseConfig), 100, baseConfig.length);
+  if (!options.unconfirmed) manager.confirm(configPath, hashContent(baseConfig));
+  if (options.pending) {
+    plugin.pendingConfigModifies.set(configPath, hashContent(options.pending));
+    plugin.localStorageManager.savePending("pendingConfigModifies", plugin.pendingConfigModifies);
+  }
+  async function receive(content = remoteConfig, mtime = 40300) {
+    try {
+      await env.operatorConfig.receiveConfigSyncModify({
+        path: configPath, content, mtime, ctime: 100, contentHash: hashContent(content), context: "ctx-1",
+      }, plugin);
+      assert.equal(ctx.getCompleted(), 1);
+      assert.equal(plugin.configSyncTasks.failed, 0);
+      assert.deepEqual(ctx.retries, []);
+    } finally {
+      env.operatorConfig.cleanupConfigReloadTimer();
+      manager.flush();
+    }
+  }
+  const backups = () => [...ctx.disk].filter(([path]) => path.startsWith(archiveRoot))
+    .map(([, saved]) => JSON.parse(saved.content));
+  return { ...ctx, records, queued, deferred, manager, backups, receive };
+}
+
+async function liveConfig(t, env = createLoader(), options) {
+  const ctx = await configDecision(env, options);
+  const { plugin, manager } = ctx;
+  const sent = [];
+  plugin.configConflictManager.isBlocked = key => ctx.records.has(key);
+  plugin.websocket.isAuth = true;
+  plugin.websocket.SendMessage = async (action, data, cancel, after) => {
+    if (cancel?.()) return false;
+    sent.push([action, data.content]);
+    after?.();
+    return true;
+  };
+  plugin.settings.concurrencyControlEnabled = true;
+  plugin.settings.maxConcurrentUploads = 1;
+  plugin.concurrencyLimiter = new env.ConcurrencyLimiter(plugin);
+  plugin.configManager = new env.ConfigManager(plugin);
+  plugin.configManager.markInventoryReady();
+  plugin.configManager.updateFileState(configPath, 200);
+  const write = (body, mtime) => plugin.app.vault.adapter.write(configPath, body, { mtime });
+  const ack = () => env.operatorConfig.receiveConfigModifyAck({ path: configPath }, plugin);
+  const flush = async () => {
+    await new Promise(resolve => setImmediate(resolve));
+    await plugin.configManager.flushPendingChanges();
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  t.after(() => {
+    env.operatorConfig.clearAllConfigAckWatchdogs(plugin);
+    plugin.configManager.clearPendingChanges();
+    manager.flush();
+  });
+  const deleteAck = () => env.operatorConfig.receiveConfigDeleteAck({ path: configPath }, plugin);
+  return { ...ctx, sent, ack, deleteAck, write, flush, hash: env.helpers.hashContent };
+}
+
+test("a second CSS save outside sampled bytes is uploaded once even with an unchanged timestamp", async t => {
+  const env = createLoader();
+  const { plugin, sent, manager } = await liveConfig(t, env);
+  const path = ".obsidian/snippets/local-font-loader.css";
+  const adapter = plugin.app.vault.adapter;
+  env.helpers.readFileSnapshot = env.readFileSnapshot;
+  adapter.readBinary = async name => new TextEncoder().encode(await adapter.read(name)).buffer;
+  const a = "/*" + "A".repeat(20 * 1024 * 1024) + "*/";
+  const b = a.slice(0, 6291456) + "B" + a.slice(6291457);
+  const send = () => plugin.configManager.checkFileChange(path, true);
+  const confirm = () => env.operatorConfig.receiveConfigModifyAck({ path }, plugin);
+  await adapter.write(path, a, { mtime: 200 });
+  await send();
+  await adapter.write(path, b, { mtime: 200 });
+  await send();
+  assert.equal(sent.length, 1);
+  const sampled = plugin.pendingConfigModifies.get(path);
+  await confirm();
+  const first = manager.getConfirmedDigest(path);
+  for (let i = 0; !plugin.pendingConfigModifies.has(path) && i < 150; i++) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(plugin.pendingConfigModifies.get(path), sampled);
+  assert.equal(sent.length, 2);
+  assert.ok(sent[1][1] === b);
+  await confirm();
+  assert.ok(first && manager.getConfirmedDigest(path) !== first);
+  await send();
+  assert.equal(sent.length, 2);
+});
+
+test("one path-only ACK cannot confirm the next edit or let an older echo overwrite it", async t => {
+  const ctx = await liveConfig(t);
+  const { plugin, manager, sent, ack, write, flush, hash } = ctx;
+  await write("B", 201);
+  await plugin.configManager.checkFileChange(configPath, true);
+  await write("C", 202);
+  await plugin.configManager.checkFileChange(configPath, true);
+  assert.deepEqual(sent, [["SettingModify", "B"]]);
+  await ack();
+  await flush();
+  assert.equal(manager.wasConfirmed(configPath, hash("C")), false);
+  assert.deepEqual(sent, [["SettingModify", "B"], ["SettingModify", "C"]]);
+  assert.equal(plugin.pendingConfigModifies.get(configPath), hash("C"));
+  ctx.deleteAck();
+  assert.equal(plugin.concurrencyLimiter.activeKeys.size, 1);
+  await ctx.receive("B", 201);
+  assert.equal(ctx.disk.get(configPath).content, "C");
+  assert.equal(ctx.records.size, 0);
+  assert.equal(ctx.backups().length, 0);
+  assert.equal(plugin.pendingConfigModifies.get(configPath), hash("C"));
+  await ack();
+  await flush();
+  assert.equal(manager.wasConfirmed(configPath, hash("C")), true);
+  assert.equal(plugin.pendingConfigModifies.size, 0);
+  assert.equal(plugin.concurrencyLimiter.activeKeys.size, 0);
+  assert.equal(sent.length, 2);
+});
+
+test("deferred delete behind an upload drains once and waits for its ACK", async t => {
+  const { plugin, disk, sent, write, ack, flush } = await liveConfig(t);
+  await write("B", 201);
+  await plugin.configManager.checkFileChange(configPath, true);
+  disk.delete(configPath);
+  let reads = 0;
+  const adapter = plugin.app.vault.adapter;
+  const stat = adapter.stat;
+  adapter.stat = async path => {
+    if (++reads > 8) throw Error("busy loop while waiting for ACK");
+    return stat(path);
+  };
+  plugin.configManager.scheduleDeferredPath(configPath, 900, false);
+  await flush();
+  assert.ok(reads <= 8);
+  assert.deepEqual(sent, [["SettingModify", "B"]]);
+  await ack();
+  await flush();
+  assert.deepEqual(sent, [["SettingModify", "B"], ["SettingDelete", undefined]]);
+  assert.equal(plugin.pendingConfigDeleteAcks.has(configPath), true);
+  assert.equal(plugin.pendingConfigModifies.size, 0);
+});
+
+test("a config recreated while its delete waits for a slot is uploaded without a stale delete", async t => {
+  const ctx = await liveConfig(t);
+  const { plugin, disk, sent, write, ack, flush, hash, manager } = ctx;
+  const limiter = plugin.concurrencyLimiter;
+  await limiter.waitForSlot("busy");
+  disk.delete(configPath);
+  const pending = plugin.configManager.checkFileChange(configPath, true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(limiter.queue.length, 1);
+  await write("recreated", 205);
+  limiter.releaseSlot("busy");
+  await pending;
+  await flush();
+  assert.deepEqual(sent, [["SettingModify", "recreated"]]);
+  assert.equal(plugin.pendingConfigDeleteAcks.size, 0);
+  await ack();
+  assert.equal(manager.wasConfirmed(configPath, hash("recreated")), true);
+  assert.equal(limiter.activeKeys.size, 0);
+});
+
+test("a remote refresh retains the conflict backup when the local file or virtual key disappeared", async () => {
+  const env = createLoader();
+  for (const path of [configPath, "_localStorage/theme"]) {
+    const ctx = await configDecision(env);
+    ctx.disk.delete(configPath);
+    ctx.records.set(path, { path, localContent: "only surviving local copy", remoteContent: "previous" });
+    await env.operatorConfig.receiveConfigSyncModify({
+      path, content: "latest", contentHash: env.helpers.hashContent("latest"), mtime: 203, context: "ctx-1",
+    }, ctx.plugin);
+    assert.equal(ctx.records.get(path).localContent, "only surviving local copy");
+    assert.equal(ctx.records.get(path).remoteContent, "latest");
+    assert.equal(ctx.disk.has(configPath), false);
+    assert.equal(ctx.virtualStore.has("theme"), false);
+    assert.equal(ctx.plugin.configSyncTasks.failed, 0);
+    assert.equal(ctx.getCompleted(), 1);
+    env.operatorConfig.cleanupConfigReloadTimer();
+    ctx.manager.flush();
+  }
+});
+
+test("keep latest archives and verifies the losing config before applying or scheduling the winner", async () => {
+  const env = createLoader();
+  for (const [localWins, unconfirmed] of [[true, false], [false, false], [true, true], [false, true]]) {
+    const ctx = await configDecision(env, { localTime: localWins ? 80400 : 200, unconfirmed });
+    const adapter = ctx.plugin.app.vault.adapter;
+    const read = adapter.read;
+    let verified = false;
+    adapter.read = async path => {
+      if (path.startsWith(archiveRoot)) {
+        assert.equal(ctx.disk.get(configPath).content, localConfig);
+        assert.deepEqual(ctx.queued, []);
+        verified = true;
+      }
+      return read(path);
+    };
+    await ctx.receive();
+    assert.equal(verified, true);
+    assert.equal(ctx.records.size, 0);
+    assert.deepEqual(ctx.backups(), [{
+      path: configPath, side: localWins ? "remote" : "local",
+      content: localWins ? remoteConfig : localConfig, mtime: localWins ? 40300 : 200,
+    }]);
+    assert.equal(ctx.disk.get(configPath).content, localWins ? localConfig : remoteConfig);
+    assert.deepEqual(ctx.queued, localWins ? [configPath] : []);
+    assert.deepEqual(ctx.deferred, localWins ? [configPath] : []);
+  }
+});
+
+test("uncertain or unsupported config resolutions preserve both sides for manual review", async () => {
+  const env = createLoader();
+  for (const options of [
+    { settings: { offlineSyncStrategy: "manualMerge" } },
+    { settings: { offlineSyncStrategy: "newTimeMerge" } },
+    { settings: { readonlySyncEnabled: true } },
+    { localTime: 40300 },
+    { localTime: 10300 },
+    { unconfirmed: true, settings: { offlineSyncStrategy: "manualMerge" } },
+    { pending: '{"v":3}' },
+    { failArchive: true },
+    { truncateArchive: true },
+  ]) {
+    const ctx = await configDecision(env, options);
+    const adapter = ctx.plugin.app.vault.adapter;
+    const write = adapter.write;
+    adapter.write = async (path, content, stat) => {
+      if (path.startsWith(archiveRoot)) {
+        if (options.failArchive) throw Error("storage full");
+        if (options.truncateArchive) content = content.slice(0, 10);
+      }
+      await write(path, content, stat);
+    };
+    await ctx.receive();
+    assert.equal(ctx.disk.get(configPath).content, localConfig, JSON.stringify(options));
+    assert.equal(ctx.records.get(configPath)?.localContent, localConfig, JSON.stringify(options));
+    assert.equal(ctx.records.get(configPath)?.remoteContent, remoteConfig);
+    assert.deepEqual(ctx.queued, []);
+  }
+});
+
+test("only a redundant pending hash of the unchanged confirmed config permits remote updates", async () => {
+  const env = createLoader();
+  for (const [pending, active, accept] of [[baseConfig, false, true], [baseConfig, true, false], [localConfig, false, false]]) {
+    const ctx = await configDecision(env, { local: baseConfig, pending });
+    if (active) ctx.plugin.syncState.pendingConfigPushPaths.add(configPath);
+    await ctx.receive();
+    assert.equal(ctx.disk.get(configPath).content, accept ? remoteConfig : baseConfig);
+    assert.equal(ctx.records.has(configPath), !accept);
+    assert.equal(ctx.plugin.pendingConfigModifies.has(configPath), !accept);
+    assert.equal(ctx.persistedPending.has(configPath), !accept);
+    assert.deepEqual(ctx.backups(), []);
+  }
+});
+
+test("a replay after redundant pending config was confirmed clears its old conflict", async t => {
+  const env = createLoader();
+  for (const acknowledgeFirst of [true, false]) {
+    const ctx = await liveConfig(t, env, { local: baseConfig, pending: baseConfig, unconfirmed: acknowledgeFirst });
+    if (acknowledgeFirst) {
+      // A crash-restored pending hash alone cannot establish which version the peer received.
+      await ctx.ack();
+      assert.equal(ctx.plugin.pendingConfigModifies.has(configPath), true);
+      assert.equal(ctx.manager.getConfirmedHash(configPath), null);
+      await ctx.plugin.configManager.checkFileChange(configPath, true);
+      assert.deepEqual(ctx.sent, [["SettingModify", baseConfig]]);
+    }
+    ctx.records.set(configPath, {
+      path: configPath, localContent: baseConfig, remoteContent: remoteConfig,
+      remoteHash: env.helpers.hashContent(remoteConfig), remoteMtime: 300, reason: "modify",
+    });
+    if (acknowledgeFirst) {
+      await env.operatorConfig.receiveConfigModifyAck({ path: configPath }, ctx.plugin);
+      assert.equal(ctx.plugin.pendingConfigModifies.has(configPath), false);
+    }
+    assert.equal(ctx.manager.getConfirmedHash(configPath), env.helpers.hashContent(baseConfig));
+    await ctx.receive();
+    assert.equal(ctx.disk.get(configPath).content, remoteConfig);
+    assert.equal(ctx.manager.getConfirmedHash(configPath), env.helpers.hashContent(remoteConfig));
+    assert.equal(ctx.records.size, 0);
+    assert.equal(ctx.plugin.pendingConfigModifies.has(configPath), false);
+    assert.deepEqual(ctx.queued, []);
+  }
+});
+
+test("local-only edit survives scan and replay of the confirmed base without creating a conflict", async () => {
+  const env = createLoader();
+  const { hashContent } = env.helpers;
+  for (const manualSyncEnabled of [true, false]) {
+    const ctx = await configDecision(env, { settings: { manualSyncEnabled } });
+    const { manager } = ctx;
+    manager.bulkSetFromScanned(new Map([[configPath, {
+      hash: hashContent(localConfig), mtime: 200, size: localConfig.length,
+    }]]));
+    assert.equal(manager.getPathHash(configPath), hashContent(localConfig));
+    assert.equal(manager.getConfirmedHash(configPath), hashContent(baseConfig));
+    ctx.plugin.settings.vault = "other";
+    assert.equal(manager.getConfirmedHash(configPath), null);
+    ctx.plugin.settings.vault = "main-vault";
+    await ctx.receive(baseConfig);
+    assert.equal(ctx.disk.get(configPath).content, localConfig);
+    assert.equal(ctx.records.size, 0);
+    assert.deepEqual(ctx.queued, [configPath]);
+    assert.deepEqual(ctx.deferred, manualSyncEnabled ? [] : [configPath]);
+    assert.deepEqual(ctx.backups(), []);
+    manager.confirm(configPath, hashContent(localConfig));
+    assert.equal(manager.getConfirmedHash(configPath), hashContent(localConfig));
+  }
+});
+
+test("live config deletion checks conflicts at entry, slot admission and WebSocket send", async () => {
+  const env = createLoader();
+  for (const when of ["entry", "slot", "send", "none"]) {
+    const ctx = await configDecision(env);
+    const { plugin, records } = ctx;
+    ctx.disk.delete(configPath);
+    plugin.syncState.activeSyncContext = null;
+    plugin.websocket.isAuth = true;
+    const sent = [];
+    if (when === "entry") records.set(configPath, {});
+    plugin.concurrencyLimiter.waitForSlot = async () => {
+      if (when === "slot") records.set(configPath, {});
+      return true;
+    };
+    plugin.websocket.SendMessage = async (action, data, abort, after) => {
+      if (when === "send") records.set(configPath, {});
+      if (abort?.()) return false;
+      sent.push([action, data.path]);
+      after?.();
+      return true;
+    };
+    try {
+      await env.operatorConfig.configDelete(configPath, plugin, true);
+      assert.deepEqual(sent, when === "none" ? [["SettingDelete", configPath]] : []);
+      assert.equal(plugin.pendingConfigDeleteAcks.has(configPath), when === "none");
+      assert.equal(plugin.ignoredConfigFiles.has(configPath), false);
+    } finally {
+      env.operatorConfig.clearAllConfigAckWatchdogs(plugin);
+      ctx.manager.flush();
+    }
+  }
+});
+
+test("config timestamp replay cannot rewrite bytes edited while reading", async () => {
+  const env = createLoader();
+  const ctx = await configDecision(env);
+  const adapter = ctx.plugin.app.vault.adapter;
+  let writes = 0;
+  adapter.readBinary = async path => {
+    const previous = await adapter.read(path);
+    await adapter.write(path, "newest", {mtime: 500});
+    return new TextEncoder().encode(previous).buffer;
+  };
+  adapter.writeBinary = async () => { writes++; };
+  await env.operatorConfig.receiveConfigSyncMtime({path: configPath, mtime: 185}, ctx.plugin);
+  assert.equal(writes, 0);
+  assert.equal(await adapter.read(configPath), "newest");
+  assert.deepEqual(ctx.queued, [configPath]);
+  env.operatorConfig.cleanupConfigReloadTimer();
+});
+
+test("sampled hash equality cannot authorize deleting or silently replacing a large config", async () => {
+  const env = createLoader();
+  const mib = 1024 * 1024;
+  const original = new Uint8Array(20 * mib).fill(65);
+  const hash = await env.helpers.hashArrayBuffer(original.buffer);
+  original[6 * mib] = 66;
+  assert.equal(await env.helpers.hashArrayBuffer(original.buffer), hash);
+  const local = new TextDecoder().decode(original);
+  env.helpers.readFileSnapshot = async () => ({hash, size: original.length, text: local, mtime: 200, ctime: 100});
+  for (const deletion of [true, false]) {
+    const ctx = await configDecision(env, {local});
+    ctx.plugin.smartSync.protectLocal = () => false;
+    ctx.manager.setFileHash(configPath, hash, 100, original.length);
+    ctx.manager.confirm(configPath, hash);
+    if (deletion) {
+      await env.operatorConfig.receiveConfigSyncDelete({path:configPath}, ctx.plugin);
+      assert.equal(ctx.records.get(configPath)?.remoteDeleted, true);
+      assert.ok(ctx.disk.get(configPath).content === local);
+    } else {
+      await ctx.receive();
+      assert.ok(ctx.backups()[0]?.content === local);
+      assert.equal(ctx.disk.get(configPath).content, remoteConfig);
+    }
+    env.operatorConfig.cleanupConfigReloadTimer();
+  }
 });

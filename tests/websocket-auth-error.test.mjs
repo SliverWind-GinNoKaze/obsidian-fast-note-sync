@@ -5,6 +5,8 @@ import vm from "node:vm";
 import ts from "typescript";
 
 const receivedLogs = [];
+const cancelledConfigWrites = [];
+const clearedFolderDeletes = [];
 const root = path.resolve(import.meta.dirname, "..");
 const sourcePath = path.join(root, "src", "lib", "sync", "websocket_manager.ts");
 const source = fs.readFileSync(sourcePath, "utf8");
@@ -32,6 +34,9 @@ const requireStub = (id) => {
     case "../utils/helpers":
       return {
         dump: () => undefined,
+        isPathExcluded: () => false,
+        isFolderSyncPathExcluded: () => false,
+        configIsPathExcluded: () => false,
         addRandomParam: (value) => value,
         showSyncNotice: () => undefined,
         safeStringify: (v) => String(v),
@@ -53,12 +58,14 @@ const requireStub = (id) => {
       };
     case "./operator_config":
       return {
+        cancelConfigWrite: (plugin, path) => cancelledConfigWrites.push(path),
         clearAllConfigAckWatchdogs: () => undefined,
       };
     case "./operator_folder":
       return {
         clearPendingFolderRenames: () => undefined,
         clearPendingFolderRenamePath: () => undefined,
+        clearPendingFolderDeletePath: (_plugin, path) => clearedFolderDeletes.push(path),
       };
     case "../../pb/protobuf_mapper":
       return {
@@ -192,6 +199,32 @@ assert.equal(receivedLogs.length,1);
 manager.handleStructuredMessage("Authorization", {code:308});
 assert.equal(receivedLogs.at(-1)[1].code,308);
 
+// Only an error for the current upload may retire its path-only ACK reservation.
+{
+  const syncState = new stateModule.exports.SyncState();
+  syncState.activeSyncContext = "current";
+  const released = [], settled = [];
+  const ws = new module.exports.WebSocketManager({
+    syncState, settings: { vault: "v" }, configSyncTasks: { failed: 0 },
+    concurrencyLimiter: { releaseSlot: key => released.push(key) },
+    recordSyncCompleted: (type, index) => settled.push([type, index]),
+  });
+  const key = ".obsidian/app.json";
+  const failure = { code: 500, context: "current", vault: "v", data: { path: key } };
+  ws.handleStructuredMessage("SettingModifyAck", { ...failure, context: "old" });
+  ws.handleStructuredMessage("SettingModify", { ...failure, vault: "other" });
+  assert.deepEqual(released, []);
+  ws.handleStructuredMessage("SettingDeleteAck", failure);
+  assert.deepEqual(cancelledConfigWrites, []);
+  syncState.pendingConfigPushPaths.add(key);
+  syncState.pendingConfigPushPageIndex.set(key, 3);
+  ws.handleStructuredMessage("SettingModifyAck", failure);
+  ws.handleStructuredMessage("SettingModify", { ...failure, code: 530 });
+  assert.deepEqual(cancelledConfigWrites, [key, key]);
+  assert.deepEqual(released, [key, key, key]);
+  assert.deepEqual(settled, [["setting", 3]]);
+}
+
 // Repeated success frames on one socket must not reconnect the watchers.
 {
   const ws = new module.exports.WebSocketManager({syncState: new stateModule.exports.SyncState(),
@@ -252,6 +285,64 @@ for (const direction of ["pull", "push"]) {
   assert.equal(ws.oneWayPending, false);
   assert.equal(ws.isRegister, false);
   ws.triggerReconnect();
+}
+
+// One-way push SyncMtime acknowledges our own upload, releasing its slot and page.
+{
+  const syncState = new stateModule.exports.SyncState();
+  syncState.activeSyncContext = "round";
+  syncState.direction = "push";
+  const released = [], settled = [];
+  const ws = new module.exports.WebSocketManager({
+    syncState, settings: { vault: "v" },
+    progressTracker: { claimPageItem: () => true },
+    concurrencyLimiter: { releaseSlot: key => released.push(key) },
+    recordSyncCompleted: (type, index) => settled.push([type, index]),
+  });
+  syncState.pendingNotePushPaths.add("a.md");
+  syncState.pendingNotePushPageIndex.set("a.md", 2);
+  syncState.pendingNoteSendSnapshots.set("a.md", { hash: "h" });
+  handlers.set("NoteSyncMtime", () => { throw new Error("push mtime ACK must not be applied as a download"); });
+  ws.handleStructuredMessage("NoteSyncMtime", { code: 200, context: "round", pageIndex: 3, data: { path: "a.md" } });
+  assert.equal(syncState.pendingNotePushPaths.has("a.md"), false);
+  assert.equal(syncState.pendingNotePushPageIndex.has("a.md"), false);
+  assert.equal(syncState.pendingNoteSendSnapshots.has("a.md"), false);
+  assert.deepEqual(released, ["a.md"]);
+  assert.deepEqual(settled, [["note", 2]]);
+  syncState.direction = undefined;
+  syncState.activeSyncContext = null;
+}
+
+// Folder delete errors clear the pending-delete marker so the next scan can retry.
+{
+  const syncState = new stateModule.exports.SyncState();
+  syncState.activeSyncContext = "round";
+  const ws = new module.exports.WebSocketManager({
+    syncState, settings: { vault: "v" }, configSyncTasks: { failed: 0 }, folderSyncTasks: { failed: 0 },
+    concurrencyLimiter: { releaseSlot: () => undefined },
+    recordSyncCompleted: () => undefined,
+  });
+  ws.handleStructuredMessage("FolderDelete", { code: 500, vault: "v", context: "round", data: { path: "old-dir" } });
+  assert.ok(clearedFolderDeletes.includes("old-dir"));
+}
+
+// A live SettingModify rejected with 530 drops the phantom pending config hash and requests retry.
+{
+  const syncState = new stateModule.exports.SyncState();
+  const pending = new Map([[".obsidian/app.json", "h"]]);
+  const saved = [], retried = [];
+  const ws = new module.exports.WebSocketManager({
+    syncState, settings: { vault: "v" }, configSyncTasks: { failed: 0 },
+    pendingConfigModifies: pending,
+    localStorageManager: { syncPathPrefix: "_localStorage/", savePending: (...args) => saved.push(args) },
+    smartSync: { retryTransfer: (...args) => retried.push(args) },
+    concurrencyLimiter: { releaseSlot: () => undefined },
+    recordSyncCompleted: () => undefined,
+  });
+  ws.handleStructuredMessage("SettingModify", { code: 530, vault: "v", data: { path: ".obsidian/app.json" } });
+  assert.equal(pending.has(".obsidian/app.json"), false);
+  assert.deepEqual(retried, [[".obsidian/app.json", true]]);
+  assert.ok(saved.some(([field]) => field === "pendingConfigModifies"));
 }
 
 console.log("WebSocket authorization and one-way sync assertions passed");

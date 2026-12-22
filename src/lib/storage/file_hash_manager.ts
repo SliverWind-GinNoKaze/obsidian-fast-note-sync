@@ -1,4 +1,4 @@
-import { getPluginDir, hashQueue, hashContentAsync, dump, isPathExcluded, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, logMemorySnapshot, readFileSnapshot, debounce, LocalStateFileMirror } from "../utils/helpers";
+import { isCloudPreviewOnly, getPluginDir, hashQueue, hashContentAsync, dump, isPathExcluded, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, logMemorySnapshot, readFileSnapshot, debounce, LocalStateFileMirror } from "../utils/helpers";
 import type FastSync from "../../main";
 
 /** Persisted hash partition schema version; incompatible versions are discarded. */
@@ -36,6 +36,8 @@ export function isQuotaExceededError(error: unknown): boolean {
  * 哈希缓存结构
  */
 interface HashCache {
+  // Local proof of acknowledged bytes, never sent as the protocol hash.
+  confirmedDigest?: string;
   hash: string;
   mtime: number;
   size: number;
@@ -92,6 +94,23 @@ export class FileHashManager {
   clearRepairCache() {
     this.repairCache = undefined;
     this.lastRepairPaused = false;
+  }
+
+  /**
+   * 清理全部隔离/修复运行期状态（不触碰哈希表本身）
+   * Reset all quarantine/repair runtime state without touching the hash maps.
+   */
+  private resetRepairState() {
+    this.quarantined.clear();
+    this.lostMembership.clear();
+    this.repairFailures.clear();
+    this.repairPulls.clear();
+    this.manualRepairBypass.clear();
+    this.storageFailures.clear();
+    this.storageChecks = 0;
+    this.lastStorageErrorWasQuota = false;
+    this.pendingMirrors.clear();
+    this.clearRepairCache();
   }
 
   wasRepairPaused() {
@@ -169,7 +188,7 @@ export class FileHashManager {
     const s = p.settings;
     const cacheScope = JSON.stringify([
       s.api ?? "", s.apiToken ?? "", s.vault ?? "",
-      s.cloudPreviewEnabled ?? false, s.noteSyncLimit ?? 20,
+      s.cloudPreviewEnabled ?? false, s.cloudPreviewTypeRestricted ?? false, s.noteSyncLimit ?? 20,
       s.binarySyncLimitEnabled ?? false, s.attachmentSyncLimit ?? 0,
       s.syncExcludeFolders ?? "", s.syncExcludeExtensions ?? "", s.syncExcludeWhitelist ?? "",
       s.syncListMode ?? "blacklist",
@@ -209,7 +228,7 @@ export class FileHashManager {
                 item.path.split("/").some(part => !part || part === "." || part === "..") ||
                 item.path.includes("\\") || (kind === "note") !== item.path.toLowerCase().endsWith(".md"))
               throw Error("远端清单不完整");
-            if (kind === "file" && (p.settings.cloudPreviewEnabled || isLargeBinarySyncRisk(item.size ?? 0, p))) continue;
+            if (kind === "file" && ((p.settings.cloudPreviewEnabled && isCloudPreviewOnly(item.path, p)) || isLargeBinarySyncRisk(item.size ?? 0, p))) continue;
             if (kind === "note" && (item.size ?? 0) > (p.settings.noteSyncLimit ?? 20) * 1048576) continue;
             remote.set(item.path, item);
           }
@@ -233,7 +252,7 @@ export class FileHashManager {
         if (this.syncHashMap.has(path)) continue;
         const note = file.extension.toLowerCase() === "md";
         if (note ? file.stat.size > (p.settings.noteSyncLimit ?? 20) * 1048576 :
-            p.settings.cloudPreviewEnabled || isLargeBinarySyncRisk(file.stat.size, p)) continue;
+            (p.settings.cloudPreviewEnabled && isCloudPreviewOnly(path, p)) || isLargeBinarySyncRisk(file.stat.size, p)) continue;
         if (!item || p.syncState.conflictedPaths.has(path)) { block(id, path); continue; }
         if (!current()) return false;
         const {mtime, size} = file.stat;
@@ -315,15 +334,7 @@ export class FileHashManager {
     this.buckets = undefined;
     this.changed.clear();
     this.revisions.fill(-1);
-    this.quarantined.clear();
-    this.lostMembership.clear();
-    this.repairPulls.clear();
-    this.repairFailures.clear();
-    this.clearRepairCache();
-    this.pendingMirrors.clear();
-    this.storageFailures.clear();
-    this.storageChecks = 0;
-    this.lastStorageErrorWasQuota = false;
+    this.resetRepairState();
     this.migratedLegacy = false;
     try {
       for (let i = 0; i < 64; i++) this.plugin.app.saveLocalStorage("fns-hash-part-v1-" + i, null);
@@ -854,13 +865,25 @@ export class FileHashManager {
   /**
    * 添加或更新单个文件的对齐基准哈希值 (在 Ack 确认或收到推送时调用)
    */
-  setFileHash(path: string, hash: string, mtime: number = 0, size: number = 0): void {
-    if (this.syncHashMap.get(path) === hash && this.getValidHash(path, mtime, size) === hash) return;
-    this.hashMap.set(path, { hash, mtime, size });
+  setFileHash(path: string, hash: string, mtime: number = 0, size: number = 0, digest?: string): void {
+    if (this.syncHashMap.get(path) === hash && this.getValidHash(path, mtime, size) === hash &&
+        (!digest || digest === this.getConfirmedDigest(path))) return;
+    this.cacheHash(path, hash, mtime, size, digest);
     this.syncHashMap.set(path, hash);
     this.touch(path);
     this.resolveQuarantine(this.bucket(path));
     this.scheduleSave();
+  }
+
+  getConfirmedDigest(path: string): string | undefined {
+    const cache = this.hashMap.get(path);
+    return cache && cache.hash === this.syncHashMap.get(path) ? cache.confirmedDigest : undefined;
+  }
+
+  private cacheHash(path: string, hash: string, mtime: number, size: number, digest?: string) {
+    const previous = this.hashMap.get(path);
+    const confirmedDigest = digest ?? (previous?.hash === hash && previous.size === size ? previous.confirmedDigest : undefined);
+    this.hashMap.set(path, confirmedDigest ? { hash, mtime, size, confirmedDigest } : { hash, mtime, size });
   }
 
   /**
@@ -869,7 +892,7 @@ export class FileHashManager {
    */
   setLocalHashCache(path: string, hash: string, mtime: number, size: number): void {
     if (this.getValidHash(path, mtime, size) === hash) return;
-    this.hashMap.set(path, { hash, mtime, size });
+    this.cacheHash(path, hash, mtime, size);
     this.touch(path);
     this.scheduleSave();
   }
@@ -882,7 +905,7 @@ export class FileHashManager {
     let changed = false;
     for (const [path, hash] of entries) {
       const stat = getStat?.(path);
-      this.hashMap.set(path, { hash, mtime: stat?.mtime || 0, size: stat?.size || 0 });
+      this.cacheHash(path, hash, stat?.mtime || 0, stat?.size || 0);
       this.touch(path);
       changed = true;
     }
@@ -992,7 +1015,8 @@ export class FileHashManager {
             dump("FileHashManager: 哈希表条目格式非法", path);
             return null;
           }
-          migratedMap.set(path, { hash: entry.hash, mtime: entry.mtime, size: entry.size });
+          migratedMap.set(path, { hash: entry.hash, mtime: entry.mtime, size: entry.size,
+            ...(typeof entry.confirmedDigest === "string" ? { confirmedDigest: entry.confirmedDigest } : {}) });
         } else {
           dump("FileHashManager: 哈希表条目值类型非法", path);
           return null;
@@ -1112,8 +1136,21 @@ export class FileHashManager {
   clearAll(): void {
     this.hashMap.clear();
     this.syncHashMap.clear();
-    this.clearRepairCache();
-    this.replaceSnapshot();
+    this.changed.clear();
+    // 完整重置（切库/清缓存）必须同时解除隔离、丢失成员与修复失败标记，
+    // 否则空 syncHashMap 会让旧分片路径一直处于 awaitingRepair 并永久跳过同步。
+    // A full reset must also drop quarantine/lost-membership/repair-failure state;
+    // otherwise an empty syncHashMap keeps old shard paths awaitingRepair forever.
+    this.resetRepairState();
+    // 写空旧版缓存与文件镜像，避免重启或镜像恢复时回落旧数据。
+    // Persist empty legacy caches and file mirrors so no stale snapshot can return.
+    this.saveToStorage();
+    if (this.buckets) {
+      // 重写全部 64 个分片，覆盖旧的 guarded/incomplete 分片头。
+      // Rewrite all 64 shards so stale guarded/incomplete headers are overwritten.
+      this.replaceSnapshot();
+    }
+    this.flush();
   }
 
   /**
@@ -1126,7 +1163,7 @@ export class FileHashManager {
       const existing = this.hashMap.get(path);
       if (existing && existing.mtime === cache.mtime && existing.size === cache.size && existing.hash === cache.hash) continue;
       if (!existing || existing.mtime <= cache.mtime) {
-        this.hashMap.set(path, { hash: cache.hash, mtime: cache.mtime, size: cache.size });
+        this.cacheHash(path, cache.hash, cache.mtime, cache.size);
         this.touch(path);
         changed = true;
       }

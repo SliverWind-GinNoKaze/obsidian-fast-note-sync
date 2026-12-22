@@ -1,7 +1,7 @@
 import { TFile, TAbstractFile, normalizePath } from "obsidian";
 
 import { ReceiveMessage, ReceiveMtimeMessage, ReceivePathMessage, SyncEndData } from "../utils/types";
-import { hashContent, hashContentAsync, dump, dumpError, isPathExcluded, getSafeCtime, vaultDelete, checkAndNotifyCaseConflict, conflictDirectory, ensureConflictDirectory, conflictBackupStem, ensureParentFolder, showSyncNotice } from "../utils/helpers";
+import { captureRename, conflictScope, getPluginDir, latestTimeIsDecisive, hashContent, hashContentAsync, dump, dumpError, isPathExcluded, getSafeCtime, vaultDelete, checkAndNotifyCaseConflict, conflictDirectory, ensureConflictDirectory, conflictBackupStem, ensureParentFolder, showSyncNotice, generateClientOpId } from "../utils/helpers";
 import { SyncLogManager } from "./sync_log_manager";
 import type FastSync from "../../main";
 import { $ } from "../../i18n/lang";
@@ -14,6 +14,200 @@ const LIVE_NOTE_ACK_TIMEOUT_MS = 30000;
 const noteAckTimers = new WeakMap<FastSync, Map<string, number>>();
 const noteAckDecay = new WeakMap<FastSync, Map<string, number>>();
 const noteOpAckTimers = new WeakMap<FastSync, Map<string, number>>();
+
+// 本地兜底（测试替身可能未提供 generateClientOpId）。 / Local fallback when a test stub omits generateClientOpId.
+let localNoteClientOpSeq = 0;
+function newNoteClientOpId(): string {
+  if (typeof generateClientOpId === "function") return generateClientOpId();
+  return `note-op-${Date.now().toString(36)}-${++localNoteClientOpSeq}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+type RetiredAckEntry = { at: number; clientOpId?: string };
+type PendingNoteRename = ReturnType<typeof captureRename> & { clientOpId?: string };
+const hasClientOpId = (value: unknown): value is string => typeof value === "string" && value.length > 0;
+
+// Ownership tokens for NoteDelete reservations and for note uploads currently
+// holding a slot. Late ACKs/watchdogs from retired deletes must not release a
+// newer operation's slot or clear a newer pending delete/hash marker.
+// 笔记删除操作所有权令牌：过期 ACK/看门狗不得释放新操作槽位或清理新预留。
+type NoteDeleteAckState = {
+  owners: Map<string, number>;
+  opIds: Map<string, string>;
+  retiredAcks: Map<string, RetiredAckEntry[]>;
+};
+const noteDeleteAckStates = new WeakMap<FastSync, NoteDeleteAckState>();
+const noteModifySlotBusy = new WeakMap<FastSync, Set<string>>();
+let noteDeleteAckOwnerSeq = 0;
+const RETIRED_NOTE_DELETE_ACK_TTL_MS = 30000;
+// Path-only NoteModifyAck cannot identify the upload generation. When an
+// in-flight snapshot is discarded before its ACK (delete/converge/remote
+// replace), remember that a late ACK is still owed so it cannot confirm a new
+// upload that later reuses the same path.
+// 协议 ACK 只有路径没有代次：丢弃未确认上传快照时记录迟到 ACK 墓碑，防止误确认同路径新上传。
+const noteUploadAckStates = new WeakMap<FastSync, Map<string, RetiredAckEntry[]>>();
+const RETIRED_NOTE_UPLOAD_ACK_TTL_MS = 30000;
+
+function noteDeleteAckState(plugin: FastSync): NoteDeleteAckState {
+  let state = noteDeleteAckStates.get(plugin);
+  if (!state) {
+    state = { owners: new Map<string, number>(), opIds: new Map<string, string>(), retiredAcks: new Map<string, RetiredAckEntry[]>() };
+    noteDeleteAckStates.set(plugin, state);
+  }
+  return state;
+}
+
+function pruneRetiredEntries(entries: RetiredAckEntry[] | undefined, ttl: number): RetiredAckEntry[] {
+  if (!entries) return [];
+  const cutoff = Date.now() - ttl;
+  return entries.filter(entry => entry.at >= cutoff);
+}
+
+function pruneRetiredNoteDeleteAcks(state: NoteDeleteAckState, path: string): RetiredAckEntry[] {
+  const active = pruneRetiredEntries(state.retiredAcks.get(path), RETIRED_NOTE_DELETE_ACK_TTL_MS);
+  if (active.length) state.retiredAcks.set(path, active);
+  else state.retiredAcks.delete(path);
+  return active;
+}
+
+function markNoteDeleteAckRetired(plugin: FastSync, path: string, clientOpId?: string): void {
+  const state = noteDeleteAckState(plugin);
+  const entries = pruneRetiredNoteDeleteAcks(state, path);
+  entries.push({ at: Date.now(), ...(clientOpId ? { clientOpId } : {}) });
+  state.retiredAcks.set(path, entries.slice(-8));
+}
+
+function consumeRetiredNoteDeleteAck(plugin: FastSync, path: string): boolean {
+  const state = noteDeleteAckStates.get(plugin);
+  if (!state) return false;
+  const entries = pruneRetiredNoteDeleteAcks(state, path);
+  if (!entries.length) return false;
+  entries.shift();
+  if (entries.length) state.retiredAcks.set(path, entries);
+  else state.retiredAcks.delete(path);
+  return true;
+}
+
+function consumeRetiredNoteDeleteAckByOpId(plugin: FastSync, path: string, clientOpId: string): boolean {
+  const state = noteDeleteAckStates.get(plugin);
+  if (!state) return false;
+  const entries = pruneRetiredNoteDeleteAcks(state, path);
+  const index = entries.findIndex(entry => entry.clientOpId === clientOpId);
+  if (index === -1) return false;
+  entries.splice(index, 1);
+  if (entries.length) state.retiredAcks.set(path, entries);
+  else state.retiredAcks.delete(path);
+  return true;
+}
+
+function pruneRetiredNoteUploadAcks(plugin: FastSync, path: string): RetiredAckEntry[] {
+  let state = noteUploadAckStates.get(plugin);
+  if (!state) {
+    state = new Map<string, RetiredAckEntry[]>();
+    noteUploadAckStates.set(plugin, state);
+  }
+  const active = pruneRetiredEntries(state.get(path), RETIRED_NOTE_UPLOAD_ACK_TTL_MS);
+  if (active.length) state.set(path, active);
+  else state.delete(path);
+  return active;
+}
+
+function markNoteModifyAckRetired(plugin: FastSync, path: string, clientOpId?: string): void {
+  const entries = pruneRetiredNoteUploadAcks(plugin, path);
+  entries.push({ at: Date.now(), ...(clientOpId ? { clientOpId } : {}) });
+  noteUploadAckStates.get(plugin)?.set(path, entries.slice(-8));
+}
+
+function consumeRetiredNoteModifyAck(plugin: FastSync, path: string): boolean {
+  const state = noteUploadAckStates.get(plugin);
+  if (!state) return false;
+  const entries = pruneRetiredNoteUploadAcks(plugin, path);
+  if (!entries.length) return false;
+  entries.shift();
+  if (entries.length) state.set(path, entries);
+  else state.delete(path);
+  return true;
+}
+
+function consumeRetiredNoteModifyAckByOpId(plugin: FastSync, path: string, clientOpId: string): boolean {
+  const state = noteUploadAckStates.get(plugin);
+  if (!state) return false;
+  const entries = pruneRetiredNoteUploadAcks(plugin, path);
+  const index = entries.findIndex(entry => entry.clientOpId === clientOpId);
+  if (index === -1) return false;
+  entries.splice(index, 1);
+  if (entries.length) state.set(path, entries);
+  else state.delete(path);
+  return true;
+}
+
+// Retire an in-flight note upload snapshot without waiting for its ACK.
+// Returns true only when a snapshot actually existed (ownership was dropped).
+function retireNoteUploadSnapshot(plugin: FastSync, path: string): boolean {
+  const snapshots = plugin.syncState?.pendingNoteSendSnapshots;
+  if (!snapshots?.has?.(path)) return false;
+  const clientOpId = snapshots.get(path)?.clientOpId;
+  snapshots.delete(path);
+  clearNoteAckWatchdog(plugin, path, false);
+  markNoteModifyAckRetired(plugin, path, clientOpId);
+  return true;
+}
+
+// Drop both an in-flight upload snapshot and any delete reservation for the
+// path, releasing the shared concurrency slot only when this cleanup owned it.
+function cleanupRetiredNoteOperations(plugin: FastSync, path: string): void {
+  const normalized = normalizePath(path);
+  const hadUpload = retireNoteUploadSnapshot(plugin, normalized);
+  const state = noteDeleteAckStates.get(plugin);
+  const hadDelete = plugin.pendingNoteDeleteAcks?.has?.(normalized) === true ||
+    state?.owners?.has?.(normalized) === true;
+  dropPendingNoteDeleteReservation(plugin, normalized, { markRetired: true, releaseSlot: false });
+  if ((hadUpload || hadDelete) && canReleaseNoteDeleteSlot(plugin, normalized)) {
+    plugin.concurrencyLimiter?.releaseSlot?.(normalized);
+  }
+}
+
+function canReleaseNoteDeleteSlot(plugin: FastSync, path: string): boolean {
+  return !plugin.syncState?.pendingNoteSendSnapshots?.has?.(path) &&
+    !plugin.pendingNoteModifies?.has?.(path) &&
+    !noteModifySlotBusy.get(plugin)?.has(path);
+}
+
+function setNoteDeleteOwner(plugin: FastSync, path: string, token: number, clientOpId?: string): void {
+  const state = noteDeleteAckState(plugin);
+  state.owners.set(path, token);
+  if (clientOpId) state.opIds.set(path, clientOpId);
+  else state.opIds.delete(path);
+}
+
+function dropPendingNoteDeleteReservation(
+  plugin: FastSync,
+  path: string,
+  options: { markRetired?: boolean; releaseSlot?: boolean } = {}
+): boolean {
+  const normalized = normalizePath(path);
+  const state = noteDeleteAckStates.get(plugin);
+  const pendingSet = plugin.pendingNoteDeleteAcks;
+  const hadPending = pendingSet?.has?.(normalized) === true;
+  const hadOwner = state?.owners.has(normalized) === true;
+  const clientOpId = state?.opIds.get(normalized);
+  if (state) {
+    state.owners.delete(normalized);
+    state.opIds.delete(normalized);
+  }
+  pendingSet?.delete?.(normalized);
+  if (hadPending || hadOwner) {
+    clearNoteOpAckWatchdog(plugin, `delete:${normalized}`);
+    if (options.markRetired !== false) markNoteDeleteAckRetired(plugin, normalized, clientOpId);
+    if (options.releaseSlot && canReleaseNoteDeleteSlot(plugin, normalized)) {
+      plugin.concurrencyLimiter?.releaseSlot?.(normalized);
+    }
+  }
+  return hadPending;
+}
+
+export function clearPendingNoteDeleteAck(plugin: FastSync, path: string): void {
+  dropPendingNoteDeleteReservation(plugin, path, { markRetired: true, releaseSlot: true });
+}
 
 function clearNoteOpAckWatchdog(plugin: FastSync, key: string): void {
   const timers = noteOpAckTimers.get(plugin);
@@ -74,6 +268,314 @@ export function clearAllNoteAckWatchdogs(plugin: FastSync): void {
   noteAckDecay.get(plugin)?.clear();
 }
 
+export function releasePendingNoteOpSlots(plugin: FastSync): void {
+  for (const pending of plugin.pendingNoteRenames.values()) {
+    const key = normalizePath(pending.newPath);
+    clearNoteOpAckWatchdog(plugin, `rename:${key}`);
+    plugin.concurrencyLimiter?.releaseSlot?.(pending.newPath, "note");
+  }
+  plugin.pendingNoteRenames = new Map();
+  for (const path of plugin.pendingNoteDeleteAcks) {
+    const key = normalizePath(path);
+    clearNoteOpAckWatchdog(plugin, `delete:${key}`);
+    if (canReleaseNoteDeleteSlot(plugin, key)) {
+      plugin.concurrencyLimiter?.releaseSlot?.(key);
+    }
+  }
+  noteDeleteAckStates.delete(plugin);
+  noteModifySlotBusy.delete(plugin);
+  plugin.pendingNoteDeleteAcks.clear();
+}
+
+async function persistNoteConflictSnapshot(
+  plugin: FastSync,
+  normalizedPath: string,
+  localContent: string | undefined,
+  remoteContent: string | null,
+  remoteHash: string,
+  extraMeta: Record<string, unknown>,
+  current: () => boolean
+): Promise<void> {
+  const adapter = plugin.app.vault.adapter;
+  const conflictDir = conflictDirectory(plugin);
+  const stem = conflictBackupStem(normalizedPath);
+  const baseBackupPath = `${conflictDir}/${stem}.base.md`;
+  const remoteBackupPath = `${conflictDir}/${stem}.remote.md`;
+  const metaBackupPath = `${conflictDir}/${stem}.meta.json`;
+
+  await ensureConflictDirectory(plugin, conflictDir);
+  if (!current()) return;
+
+  // null means the true remote version is unavailable; never fabricate it from
+  // a diverged local copy (metadata records that explicitly instead).
+  if (remoteContent !== null) {
+    await adapter.write(remoteBackupPath, remoteContent);
+    if (!current()) return;
+  }
+  await adapter.write(metaBackupPath, JSON.stringify({
+    path: normalizedPath,
+    serverHash: remoteHash,
+    ...extraMeta,
+    updatedAt: Date.now(),
+  }));
+
+  if (localContent !== undefined && current() && !(await adapter.exists(baseBackupPath))) {
+    if (!current()) return;
+    await adapter.write(baseBackupPath, localContent);
+  }
+
+  dump(remoteContent === null
+    ? `[FastSync] Persisted conflict metadata with unavailable remote content: ${normalizedPath}`
+    : `[FastSync] Updated remote backup file for conflict: ${remoteBackupPath}`);
+}
+
+// Pending rename-conflict sources remain suppressed until the new path is resolved.
+// The small registry is persisted (scoped by vault + conflictScope) so a restart
+// keeps quarantined or user-recreated sources suppressed, while stale entries are
+// self-healed whenever the target path is no longer conflicted.
+// 重命名冲突未解决期间抑制旧路径上传；注册表按库与冲突作用域持久化并在目标冲突消失后自愈清理。
+type RenameConflictSourceEntry = { newPath: string; scope: number; vault: string };
+type RenameConflictSourceRegistry = {
+  loaded: boolean;
+  entries: Map<string, RenameConflictSourceEntry>;
+  seenStateConflict: boolean;
+};
+const renameConflictSources = new WeakMap<FastSync, RenameConflictSourceRegistry>();
+const RENAME_CONFLICT_SOURCES_KEY = "fns-rename-conflict-sources-v1";
+
+function renameConflictScope(plugin: FastSync): number {
+  try {
+    return conflictScope(plugin);
+  } catch {
+    return 0;
+  }
+}
+
+function renameConflictVault(plugin: FastSync): string {
+  return typeof plugin.settings?.vault === "string" ? plugin.settings.vault : "";
+}
+
+function hasActiveRenameConflict(plugin: FastSync, path: string): boolean {
+  const state = plugin.syncState?.conflictedPaths;
+  if (state && typeof state.has === "function") {
+    if (state.has(path)) return true;
+    if (state.size > 0) return false;
+  }
+  // During startup conflictedPaths is hydrated after smartSync starts; fall back
+  // to the persisted list until the in-memory set has been observed non-empty.
+  const registry = renameConflictSources.get(plugin);
+  if (!registry?.seenStateConflict) {
+    try {
+      const persisted = plugin.localStorageManager?.getConflictedPaths?.();
+      if (persisted && typeof persisted.has === "function" && persisted.has(path)) return true;
+    } catch {
+      // Ignore unavailable storage stubs
+    }
+  }
+  return false;
+}
+
+function getRenameConflictRegistry(plugin: FastSync): RenameConflictSourceRegistry {
+  let registry = renameConflictSources.get(plugin);
+  if (!registry) {
+    registry = { loaded: false, entries: new Map<string, RenameConflictSourceEntry>(), seenStateConflict: false };
+    renameConflictSources.set(plugin, registry);
+  }
+  if (!registry.loaded) {
+    registry.loaded = true;
+    let raw: unknown;
+    try {
+      const app = plugin.app as { loadLocalStorage?: (key: string) => unknown } | undefined;
+      if (typeof app?.loadLocalStorage === "function") {
+        raw = app.loadLocalStorage(RENAME_CONFLICT_SOURCES_KEY);
+      } else {
+        const storage = plugin.localStorageManager as unknown as {
+          getMetadata?: (field: string) => unknown;
+        } | undefined;
+        if (typeof storage?.getMetadata === "function") {
+          raw = storage.getMetadata(RENAME_CONFLICT_SOURCES_KEY);
+        }
+      }
+    } catch {
+      raw = undefined;
+    }
+    let parsed: unknown = raw;
+    if (typeof raw === "string") {
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        parsed = undefined;
+      }
+    }
+    const list = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === "object" && Array.isArray((parsed as { entries?: unknown }).entries)
+        ? (parsed as { entries: unknown[] }).entries
+        : [];
+    for (const item of list) {
+      let oldPath = "";
+      let newPath = "";
+      let scope: number | undefined;
+      let vault: string | undefined;
+      if (Array.isArray(item)) {
+        const [rawOld, rawNew, rawScope, rawVault] = item as unknown[];
+        if (typeof rawOld === "string") oldPath = rawOld;
+        if (typeof rawNew === "string") newPath = rawNew;
+        if (typeof rawScope === "number") scope = rawScope;
+        if (typeof rawVault === "string") vault = rawVault;
+      } else if (item && typeof item === "object") {
+        const record = item as Record<string, unknown>;
+        oldPath = record.oldPath as string;
+        newPath = record.newPath as string;
+        scope = record.scope as number;
+        vault = record.vault as string;
+      }
+      if (typeof oldPath !== "string" || typeof newPath !== "string" || !oldPath || !newPath) continue;
+      if (typeof scope !== "number" || !Number.isSafeInteger(scope) || scope < 0) continue;
+      if (typeof vault !== "string") continue;
+      registry.entries.set(normalizePath(oldPath), {
+        newPath: normalizePath(newPath),
+        scope,
+        vault,
+      });
+    }
+  }
+  return registry;
+}
+
+function persistRenameConflictSources(plugin: FastSync, registry: RenameConflictSourceRegistry): void {
+  try {
+    const entries = Array.from(registry.entries, ([oldPath, entry]) => ({ oldPath, ...entry }));
+    const payload = entries.length ? JSON.stringify({ version: 1, entries }) : null;
+    const app = plugin.app as { saveLocalStorage?: (key: string, value: unknown) => void } | undefined;
+    if (typeof app?.saveLocalStorage === "function") {
+      app.saveLocalStorage(RENAME_CONFLICT_SOURCES_KEY, payload);
+      return;
+    }
+    const storage = plugin.localStorageManager as unknown as {
+      setMetadata?: (field: string, value: unknown) => void;
+    } | undefined;
+    if (typeof storage?.setMetadata === "function") {
+      storage.setMetadata(RENAME_CONFLICT_SOURCES_KEY, payload ?? "");
+    }
+  } catch {
+    // Storage failures must not break conflict handling; in-memory state remains authoritative.
+  }
+}
+
+function pruneRenameConflictRegistry(plugin: FastSync, registry: RenameConflictSourceRegistry): boolean {
+  const state = plugin.syncState?.conflictedPaths;
+  if (state && typeof state.size === "number" && state.size > 0) registry.seenStateConflict = true;
+  const scope = renameConflictScope(plugin);
+  const vault = renameConflictVault(plugin);
+  let changed = false;
+  for (const [oldPath, entry] of Array.from(registry.entries)) {
+    if (entry.vault !== vault || entry.scope !== scope ||
+        !hasActiveRenameConflict(plugin, entry.newPath)) {
+      registry.entries.delete(oldPath);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+export function pruneRenameConflictSources(plugin: FastSync): void {
+  const registry = getRenameConflictRegistry(plugin);
+  if (pruneRenameConflictRegistry(plugin, registry)) {
+    persistRenameConflictSources(plugin, registry);
+  }
+}
+
+export function registerRenameConflictSource(plugin: FastSync, oldPath: string, newPath: string): void {
+  const registry = getRenameConflictRegistry(plugin);
+  pruneRenameConflictRegistry(plugin, registry);
+  registry.entries.set(normalizePath(oldPath), {
+    newPath: normalizePath(newPath),
+    scope: renameConflictScope(plugin),
+    vault: renameConflictVault(plugin),
+  });
+  persistRenameConflictSources(plugin, registry);
+}
+
+export function clearRenameConflictSource(plugin: FastSync, oldPath: string): void {
+  const registry = getRenameConflictRegistry(plugin);
+  if (registry.entries.delete(normalizePath(oldPath))) {
+    persistRenameConflictSources(plugin, registry);
+  }
+}
+
+export function clearRenameConflictSourceByNewPath(plugin: FastSync, newPath: string): void {
+  const registry = getRenameConflictRegistry(plugin);
+  const target = normalizePath(newPath);
+  let changed = false;
+  for (const [oldPath, entry] of Array.from(registry.entries)) {
+    if (entry.newPath === target) {
+      registry.entries.delete(oldPath);
+      changed = true;
+    }
+  }
+  if (changed) persistRenameConflictSources(plugin, registry);
+}
+
+export function isPendingRenameConflictSource(plugin: FastSync, path: string): boolean {
+  const registry = getRenameConflictRegistry(plugin);
+  if (pruneRenameConflictRegistry(plugin, registry)) {
+    persistRenameConflictSources(plugin, registry);
+  }
+  return registry.entries.has(normalizePath(path));
+}
+
+/**
+ * Quarantine the stale source path after a durable conflict snapshot exists:
+ * remove the local duplicate without losing its content (kept in .remote.md)
+ * and without emitting a delete event that could race the pending resolution.
+ * 冲突快照落盘后隔离旧路径本地副本，保留快照内容并避免扫描/上传复活。
+ */
+async function quarantineRenameConflictSource(
+  plugin: FastSync,
+  oldPath: string,
+  expectedContent: string,
+  sourceFile: TFile,
+  current: () => boolean
+): Promise<boolean> {
+  const normalized = normalizePath(oldPath);
+  const latest = plugin.app.vault.getFileByPath(normalized);
+  if (!(latest instanceof TFile) || latest !== sourceFile) return false;
+  let content: string;
+  try {
+    content = await plugin.app.vault.read(latest);
+  } catch {
+    return false;
+  }
+  if (!current() || plugin.app.vault.getFileByPath(normalized) !== latest) return false;
+  // Source changed after snapshot creation: keep the user's copy intact instead of deleting it silently.
+  if (content !== expectedContent) {
+    dump(`[FastSync] Preserve modified rename-conflict source: ${normalized}`);
+    return false;
+  }
+  plugin.addIgnoredFile(normalized);
+  plugin.lastSyncPathDeleted.add(normalized);
+  try {
+    await vaultDelete(plugin.app.vault, latest);
+    if (plugin.app.vault.getFileByPath(normalized) === latest) return false;
+    plugin.pendingNoteModifies.delete(normalized);
+    plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
+    cleanupRetiredNoteOperations(plugin, normalized);
+    plugin.fileHashManager.removeFileHash(normalized);
+    plugin.lastSyncMtime.delete(normalized);
+    plugin.smartSync?.ackStructural?.(normalized);
+    return true;
+  } catch (e) {
+    console.error("Failed to quarantine renamed conflict source:", oldPath, e);
+    return false;
+  } finally {
+    window.setTimeout(() => {
+      plugin.removeIgnoredFile(normalized);
+      plugin.lastSyncPathDeleted.delete(normalized);
+    }, 500);
+  }
+}
+
 export function scheduleNoteAckWatchdog(
   plugin: FastSync,
   normalizedPath: string,
@@ -111,6 +613,7 @@ export function scheduleNoteAckWatchdog(
       }
     }
   }, getNoteAckTimeoutMs(plugin));
+  (timer as unknown as { unref?: () => void })?.unref?.();
   timers.set(normalizedPath, timer);
 }
 
@@ -144,7 +647,7 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
   if (isPathExcluded(normalizedPath, plugin)) return;
 
   // Issue #276: 处于未解决冲突状态的笔记禁止自动上传，避免静默覆盖其他设备
-  if (plugin.syncState.conflictedPaths.has(normalizedPath)) {
+  if (plugin.syncState.conflictedPaths.has(normalizedPath) || isPendingRenameConflictSource(plugin, normalizedPath)) {
     dump(`Note modify skipped (pending conflict resolution): ${normalizedPath}`);
     return;
   }
@@ -166,7 +669,14 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
     // Admit before reading so a directory import cannot start hundreds of
     // concurrent reads. Only an accepted send transfers ownership to its ACK.
     const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedPath, false, priority, "default", bulk);
-    if (!acquired) return;
+    if (!acquired) {
+      // Live edits have no round context: cancellation must re-queue them, not drop them.
+      plugin.smartSync?.retryTransfer(normalizedPath);
+      return;
+    }
+    let busy = noteModifySlotBusy.get(plugin);
+    if (!busy) noteModifySlotBusy.set(plugin, busy = new Set<string>());
+    busy.add(normalizedPath);
     let ownedByAck = false;
     try {
       if (plugin.app.vault.getFileByPath(normalizedPath) !== latestFile ||
@@ -214,9 +724,11 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
         ownedByAck = true;
         return;
       }
+      const clientOpId = newNoteClientOpId();
+      const sendData = { ...data, clientOpId };
       if (contentHash !== baseHash) {
         // 新建操作覆盖删除意图，清除 pending 防止晚到的 Ack 错误删除新文件 hash
-        plugin.pendingNoteDeleteAcks.delete(normalizedPath);
+        dropPendingNoteDeleteReservation(plugin, normalizedPath, { markRetired: true });
         plugin.pendingNoteModifies.set(normalizedPath, contentHash);
         plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
       }
@@ -224,12 +736,13 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
         hash: contentHash,
         mtime: finalMtime,
         size: finalSize,
+        clientOpId,
       };
       plugin.syncState.pendingNoteSendSnapshots.set(normalizedPath, sentSnapshot);
 
       let sent;
       try {
-        sent = await plugin.websocket.SendMessage("NoteModify", data);
+        sent = await plugin.websocket.SendMessage("NoteModify", sendData);
       } catch (error) {
         plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
         throw error;
@@ -239,11 +752,12 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
         dump(`Note modify send failed (not connected/cancelled): ${normalizedPath}`);
         return;
       }
-      dump(`Note modify send`, data.path, data.contentHash, data.mtime, data.pathHash);
+      dump(`Note modify send`, sendData.path, sendData.contentHash, sendData.mtime, sendData.pathHash);
       scheduleNoteAckWatchdog(plugin, normalizedPath, sentSnapshot);
       ownedByAck = true;
       return true;
     } finally {
+      noteModifySlotBusy.get(plugin)?.delete(normalizedPath);
       if (!ownedByAck) plugin.concurrencyLimiter.releaseSlot(normalizedPath);
     }
   }, { maxRetries: 5, retryInterval: 50 });
@@ -262,6 +776,12 @@ export const noteDelete = async function (file: TAbstractFile, plugin: FastSync,
   if (eventEnter && plugin.isIgnoredFile(normalizedPath)) return;
   if (isPathExcluded(normalizedPath, plugin)) return;
 
+  // 处于未解决冲突的笔记，其远端版本是冲突的另一方：本地删除不得直接删掉服务端副本
+  if (plugin.syncState.conflictedPaths.has(normalizedPath)) {
+    dump(`Note delete skipped (pending conflict resolution): ${normalizedPath}`);
+    return;
+  }
+
   // --- 新增：删除拦截 ---
   if (plugin.lastSyncPathDeleted.has(normalizedPath)) {
     dump(`Note delete intercepted: ${normalizedPath}`);
@@ -269,33 +789,62 @@ export const noteDelete = async function (file: TAbstractFile, plugin: FastSync,
   }
 
   await plugin.lockManager.withLock(normalizedPath, async () => {
+    const obsolete = () => !!plugin.app.vault.getFileByPath?.(normalizedPath) ||
+      plugin.syncState.conflictedPaths.has(normalizedPath) || plugin.settings.readonlySyncEnabled || !plugin.settings.syncEnabled;
+    if (obsolete()) return;
     // 清理可能存在的待确认上传记录，避免 pending map 内存泄漏
     plugin.pendingNoteModifies.delete(normalizedPath);
-    plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
+    retireNoteUploadSnapshot(plugin, normalizedPath);
     clearNoteAckWatchdog(plugin, normalizedPath, false);
     plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
 
     const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedPath, false, 20);
     if (!acquired) return;
+    // 排队期间若同名笔记已被重建，则删除指令已过期，不得删除服务端新版本
+    if (plugin.app.vault.getFileByPath?.(normalizedPath) || plugin.syncState.conflictedPaths.has(normalizedPath)) {
+      plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+      return;
+    }
 
+    const clientOpId = newNoteClientOpId();
     const data = {
       vault: plugin.settings.vault,
       path: normalizedPath,
       pathHash: hashContent(normalizedPath),
+      clientOpId,
     };
-    const sent = await plugin.websocket.SendMessage("NoteDelete", data, undefined, () => {
+    const deleteToken = ++noteDeleteAckOwnerSeq;
+    const sent = await plugin.websocket.SendMessage("NoteDelete", data, obsolete, () => {
       // 消息真正写入 TCP 缓冲区后加入 pending set，等待 NoteDeleteAck 再删 hash
       plugin.pendingNoteDeleteAcks.add(normalizedPath);
+      setNoteDeleteOwner(plugin, normalizedPath, deleteToken, clientOpId);
     });
     if (!sent) {
+      if (noteDeleteAckStates.get(plugin)?.owners.get(normalizedPath) === deleteToken) {
+        noteDeleteAckStates.get(plugin)?.owners.delete(normalizedPath);
+        noteDeleteAckStates.get(plugin)?.opIds.delete(normalizedPath);
+        plugin.pendingNoteDeleteAcks.delete(normalizedPath);
+      }
       plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+      plugin.smartSync?.retryTransfer(normalizedPath);
       return;
     }
     scheduleNoteOpAckWatchdog(plugin, `delete:${normalizedPath}`, () => {
-      if (!plugin.pendingNoteDeleteAcks.has(normalizedPath)) return;
+      const state = noteDeleteAckStates.get(plugin);
+      if (state?.owners.get(normalizedPath) !== deleteToken ||
+          !plugin.pendingNoteDeleteAcks.has(normalizedPath)) return;
       dump(`[LiveAckWatchdog] NoteDeleteAck timeout for ${normalizedPath}; releasing slot`);
+      state.owners.delete(normalizedPath);
+      state.opIds.delete(normalizedPath);
       plugin.pendingNoteDeleteAcks.delete(normalizedPath);
-      plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+      clearNoteOpAckWatchdog(plugin, `delete:${normalizedPath}`);
+      plugin.fileHashManager?.removeFileHash?.(normalizedPath);
+      if (!plugin.app.vault.getFileByPath?.(normalizedPath)) {
+        plugin.smartSync?.ackStructural?.(normalizedPath);
+      }
+      if (canReleaseNoteDeleteSlot(plugin, normalizedPath)) {
+        plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+      }
       plugin.smartSync?.retryTransfer(normalizedPath);
     });
     dump(`Note delete send`, normalizedPath);
@@ -313,33 +862,62 @@ export const noteDeleteByPath = async function (filePath: string, plugin: FastSy
   if (!normalizedPath.toLowerCase().endsWith(".md")) return;
   if (isPathExcluded(normalizedPath, plugin)) return;
   if (plugin.lastSyncPathDeleted.has(normalizedPath)) return;
+  if (plugin.syncState.conflictedPaths.has(normalizedPath)) return;
 
   await plugin.lockManager.withLock(normalizedPath, async () => {
+    const obsolete = () => !!plugin.app.vault.getFileByPath?.(normalizedPath) ||
+      plugin.syncState.conflictedPaths.has(normalizedPath) || plugin.settings.readonlySyncEnabled || !plugin.settings.syncEnabled;
+    if (obsolete()) return;
     // 清理可能存在的待确认上传记录，避免 pending map 内存泄漏
     plugin.pendingNoteModifies.delete(normalizedPath);
-    plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
+    retireNoteUploadSnapshot(plugin, normalizedPath);
     clearNoteAckWatchdog(plugin, normalizedPath, false);
     plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
 
     const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedPath, false, 20);
     if (!acquired) return;
+    if (plugin.app.vault.getFileByPath?.(normalizedPath) || plugin.syncState.conflictedPaths.has(normalizedPath)) {
+      plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+      return;
+    }
 
+    const deleteToken = ++noteDeleteAckOwnerSeq;
+    const clientOpId = newNoteClientOpId();
     const sent = await plugin.websocket.SendMessage("NoteDelete", {
       vault: plugin.settings.vault,
       path: normalizedPath,
       pathHash: hashContent(normalizedPath),
-    }, undefined, () => {
+      clientOpId,
+    }, obsolete, () => {
       plugin.pendingNoteDeleteAcks.add(normalizedPath);
+      setNoteDeleteOwner(plugin, normalizedPath, deleteToken, clientOpId);
     });
     if (!sent) {
+      if (noteDeleteAckStates.get(plugin)?.owners.get(normalizedPath) === deleteToken) {
+        noteDeleteAckStates.get(plugin)?.owners.delete(normalizedPath);
+        noteDeleteAckStates.get(plugin)?.opIds.delete(normalizedPath);
+        plugin.pendingNoteDeleteAcks.delete(normalizedPath);
+      }
       plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+      plugin.smartSync?.retryTransfer(normalizedPath);
       return;
     }
     scheduleNoteOpAckWatchdog(plugin, `delete:${normalizedPath}`, () => {
-      if (!plugin.pendingNoteDeleteAcks.has(normalizedPath)) return;
+      const state = noteDeleteAckStates.get(plugin);
+      if (state?.owners.get(normalizedPath) !== deleteToken ||
+          !plugin.pendingNoteDeleteAcks.has(normalizedPath)) return;
       dump(`[LiveAckWatchdog] NoteDeleteAck timeout for ${normalizedPath}; releasing slot`);
+      state.owners.delete(normalizedPath);
+      state.opIds.delete(normalizedPath);
       plugin.pendingNoteDeleteAcks.delete(normalizedPath);
-      plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+      clearNoteOpAckWatchdog(plugin, `delete:${normalizedPath}`);
+      plugin.fileHashManager?.removeFileHash?.(normalizedPath);
+      if (!plugin.app.vault.getFileByPath?.(normalizedPath)) {
+        plugin.smartSync?.ackStructural?.(normalizedPath);
+      }
+      if (canReleaseNoteDeleteSlot(plugin, normalizedPath)) {
+        plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+      }
       plugin.smartSync?.retryTransfer(normalizedPath);
     });
     dump(`Note delete by path send`, normalizedPath);
@@ -382,29 +960,45 @@ export const noteRename = async function (file: TAbstractFile, oldfile: string, 
     return;
   }
 
-  // 重命名涉及两个路径，我们锁定新路径，旧路径由调用方或原子性保证
-  await plugin.lockManager.withLock(normalizedNewPath, async () => {
-    let contentHash = plugin.fileHashManager.getPathHash(normalizedOldPath);
-    if (contentHash == null) {
-      const content: string = await plugin.app.vault.read(file);
-      contentHash = await hashContentAsync(content);
-    }
-
+  // 重命名涉及两个路径：同时按序锁定旧/新路径，避免与同旧路径的 noteModify 交错而在服务端复活旧笔记
+  const blocked = () => plugin.syncState.conflictedPaths.has(normalizedOldPath) || plugin.syncState.conflictedPaths.has(normalizedNewPath);
+  if (blocked()) {
+    dump(`Note rename skipped (old path has unresolved conflict): ${normalizedOldPath} -> ${normalizedNewPath}`);
+    plugin.smartSync?.retryTransfer(normalizedNewPath);
+    return;
+  }
+  const pendingRename = captureRename(plugin, file, normalizedOldPath, normalizedNewPath);
+  const runLocked = (fn: () => Promise<void>) => typeof plugin.lockManager.withRenameLocks === "function"
+    ? plugin.lockManager.withRenameLocks(normalizedOldPath, normalizedNewPath, fn)
+    : plugin.lockManager.withLock(normalizedNewPath, fn, { maxRetries: 5, retryInterval: 50 });
+  await runLocked(async () => {
+    if (!pendingRename.current() || plugin.pendingNoteRenames.has(normalizedNewPath)) return;
+    if (blocked()) return;
+    const clientOpId = newNoteClientOpId();
     const data = {
       vault: plugin.settings.vault,
       path: normalizedNewPath,
       pathHash: hashContent(normalizedNewPath),
       oldPath: normalizedOldPath,
       oldPathHash: hashContent(normalizedOldPath),
+      clientOpId,
     };
 
     const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedNewPath, true, 20, "note");
     if (!acquired) return;
 
+    const obsolete = () => blocked() || file.path !== normalizedNewPath ||
+      (plugin.app.vault.getFileByPath?.(normalizedOldPath) ?? file) !== file ||
+      plugin.app.vault.getFileByPath(normalizedNewPath) !== file || !pendingRename.current() || plugin.settings.readonlySyncEnabled || !plugin.settings.syncEnabled;
+    if (obsolete()) {
+      plugin.concurrencyLimiter.releaseSlot(normalizedNewPath, "note");
+      return;
+    }
+
+    (pendingRename as PendingNoteRename).clientOpId = clientOpId;
     // 将重命名信息存入 Map（key 为 newPath），等待服务端 NoteRenameAck 按 path 精确匹配后再更新 hashManager
-    const pendingRename = { oldPath: normalizedOldPath, newPath: normalizedNewPath, contentHash };
     plugin.pendingNoteRenames.set(normalizedNewPath, pendingRename);
-    const sent = await plugin.websocket.SendMessage("NoteRename", data);
+    const sent = await plugin.websocket.SendMessage("NoteRename", data, obsolete);
     if (!sent) {
       plugin.pendingNoteRenames.delete(normalizedNewPath);
       plugin.concurrencyLimiter.releaseSlot(normalizedNewPath, "note");
@@ -418,7 +1012,7 @@ export const noteRename = async function (file: TAbstractFile, oldfile: string, 
       plugin.smartSync?.retryTransfer(normalizedNewPath);
     });
     dump(`Note rename send`, data.path, data.pathHash);
-  }, { maxRetries: 5, retryInterval: 50 });
+  });
 };
 
 /**
@@ -436,13 +1030,87 @@ function guardNote(plugin: FastSync, file: TFile) {
 
 // 在等待路径锁前绑定消息归属，实时广播不依赖普通同步轮次。
 // Bind before queueing. Live broadcasts are socket-scoped and cannot enter a mirror.
-function noteDeliveryGuard(plugin: FastSync, data: ReceiveMessage) {
+function noteDeliveryGuard(plugin: FastSync, data: Pick<ReceiveMessage, 'context' | 'pageIndex'>) {
   const socket = plugin.websocket?.ws;
+  const { vault, api, apiToken } = plugin.settings;
+  const direction = plugin.syncState.direction;
   const paged = !!data.context || data.pageIndex !== undefined;
   const context = data.context || plugin.syncState.activeSyncContext;
   return () => !plugin.unloaded && plugin.settings.syncEnabled !== false &&
-    socket === plugin.websocket?.ws && (socket?.readyState === undefined || socket.readyState === 1) &&
+    plugin.settings.vault === vault && plugin.settings.api === api && plugin.settings.apiToken === apiToken &&
+    direction === plugin.syncState.direction && socket === plugin.websocket?.ws && (socket?.readyState === undefined || socket.readyState === 1) &&
     (paged ? !!context && context === plugin.syncState.activeSyncContext : !plugin.syncState.direction);
+}
+
+// Archive before either side is replaced. A failed readback leaves both sides
+// intact and falls through to the ordinary conflict resolver.
+async function archiveOlderNote(plugin: FastSync, path: string, side: "local" | "remote", mtime: number, content: string) {
+  const adapter = plugin.app.vault.adapter;
+  const dir = getPluginDir(plugin) + "/conflict-archive";
+  try {
+    if (!await adapter.exists(dir)) {
+      try { await adapter.mkdir(dir); }
+      catch (error) { if (!await adapter.exists(dir)) throw error; }
+    }
+    const target = dir + "/" + conflictScope(plugin) + "-" + hashContent(path) + "-" + Date.now() + "-" + side + ".json";
+    if (await adapter.exists(target)) return false;
+    const archive = JSON.stringify({ path, mtime, side, content });
+    await adapter.write(target, archive);
+    return await adapter.read(target) === archive;
+  } catch (error) {
+    dumpError("Failed to archive older note", error);
+    return false;
+  }
+}
+
+function clearResolvedNote(plugin: FastSync, path: string) {
+  plugin.syncState.dropConflict(path,
+    () => plugin.localStorageManager.setConflictedPaths(plugin.syncState.conflictedPaths),
+    () => plugin.statusBarManager.updateConflictBadge());
+  clearRenameConflictSourceByNewPath(plugin, path);
+  SyncLogManager.getInstance().resolveFailures?.(["NoteManualMergeConflict","NoteModifyConflict","NoteModify"], path);
+  autoMergeRequested.get(plugin)?.delete(path);
+}
+
+async function sendLatestNote(plugin: FastSync, file: TFile, content: string, hash: string, data: ReceiveMessage, valid: () => boolean) {
+  const path = file.path;
+  const scope = conflictScope(plugin);
+  const snapshots = plugin.syncState.pendingNoteSendSnapshots;
+  if (!await plugin.concurrencyLimiter.waitForSlot(path)) throw Error("Note upload cancelled");
+  if (snapshots.has(path)) throw Error("Note upload already in progress");
+  const context = data.context || (data.pageIndex !== undefined ? plugin.syncState.activeSyncContext ?? undefined : undefined);
+  const clientOpId = newNoteClientOpId();
+  const snapshot = { hash, context, mtime: file.stat.mtime, size: file.stat.size, clientOpId, onAccepted: () => {
+    if (scope === conflictScope(plugin)) clearResolvedNote(plugin, path);
+  }};
+  let sent = false;
+  try {
+    if (!valid()) throw Error("Note changed before upload");
+    dropPendingNoteDeleteReservation(plugin, path, { markRetired: true });
+    plugin.pendingNoteModifies.set(path, hash);
+    plugin.localStorageManager.savePending("pendingNoteModifies", plugin.pendingNoteModifies);
+    snapshots.set(path, snapshot);
+    if (context) {
+      plugin.syncState.pendingNotePushPaths.add(path);
+      if (data.pageIndex !== undefined) plugin.syncState.pendingNotePushPageIndex.set(path, data.pageIndex);
+    }
+    sent = await plugin.websocket.SendMessage("NoteModify", {
+      vault: plugin.settings.vault, path, pathHash: hashContent(path),
+      content, contentHash: hash, baseHash: data.contentHash, mtime: snapshot.mtime, ctime: getSafeCtime(file.stat), clientOpId,
+    }, () => !valid() || snapshots.get(path) !== snapshot, undefined, context);
+    if (!sent) throw Error("Latest note upload deferred");
+    if (!context && snapshots.get(path) === snapshot) scheduleNoteAckWatchdog(plugin, path, snapshot);
+    return !!context;
+  } finally {
+    if (!sent && (!snapshots.has(path) || snapshots.get(path) === snapshot)) {
+      snapshots.delete(path);
+      if (context) {
+        plugin.syncState.pendingNotePushPaths.delete(path);
+        plugin.syncState.pendingNotePushPageIndex.delete(path);
+      }
+      plugin.concurrencyLimiter.releaseSlot(path);
+    }
+  }
 }
 
 export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugin: FastSync) {
@@ -454,6 +1122,7 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
     plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
     return;
   }
+  let completionOwnedByAck = false;
   dump(`Receive note modify:`, normalizedPath, data.contentHash, data.mtime, data.pathHash);
 
   try {
@@ -464,125 +1133,107 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
       try {
         if (file) {
           if (plugin.smartSync?.holdRepair?.(normalizedPath)) return;
-          // Compare the actual target when the inventory is partial, even
-          // after restart when there is no in-memory mtime for this note.
-          // Fail-safe：写盘前检查本地是否有未推送的编辑，避免服务端推送盲覆盖用户刚做的改动
+          // A clean scan or unchanged metadata cannot rule out an edit between scans.
           const checkTarget = guardNote(plugin, file);
-          const verify = plugin.fileHashManager?.requiresVerification?.(normalizedPath);
-          const hasPendingLocalEdit = plugin.pendingNoteModifies.has(normalizedPath) || verify;
-          let hasDivergedSinceLastSync = false;
-          let computedLocalHash: string | null = null;
+          const twoWay = plugin.syncState.direction !== "pull";
+          const localContent = twoWay ? await plugin.app.vault.read(file) : undefined;
+          const localHash = localContent === undefined ? undefined : await hashContentAsync(localContent);
+          if (!current()) return;
+          checkTarget();
+          const hasPendingLocalEdit = plugin.pendingNoteModifies.has(normalizedPath) ||
+            plugin.syncState.pendingNoteSendSnapshots.has(normalizedPath) ||
+            plugin.fileHashManager?.requiresVerification?.(normalizedPath);
 
-          const getLocalHash = async (): Promise<string> => {
-            if (computedLocalHash !== null) return computedLocalHash;
-            const cached = verify || plugin.smartSync?.protectLocal?.() ? null : plugin.fileHashManager.getValidHash(normalizedPath, file.stat.mtime, file.stat.size);
-            if (cached !== null) {
-              computedLocalHash = cached;
-              return cached;
-            }
-            const localContent = await plugin.app.vault.read(file);
-            computedLocalHash = await hashContentAsync(localContent);
-            checkTarget();
-            return computedLocalHash;
-          };
-
-          if (!hasPendingLocalEdit) {
-            const knownSyncMtime = plugin.lastSyncMtime.get(normalizedPath);
-            const localMtimeIsNewer = knownSyncMtime !== undefined && file.stat.mtime > knownSyncMtime;
-            if (plugin.smartSync?.protectLocal?.() || localMtimeIsNewer || plugin.settings.offlineSyncStrategy === "manualMerge") {
-              const knownBaseHash = plugin.fileHashManager.getPathHash(normalizedPath);
-              const localContentHash = await getLocalHash();
-              if (!current()) return;
-              hasDivergedSinceLastSync = localContentHash !== knownBaseHash;
-            }
-          }
-
-          if (plugin.syncState.direction !== "pull" && (hasPendingLocalEdit || hasDivergedSinceLastSync || plugin.syncState.conflictedPaths.has(normalizedPath))) {
-            // Issue #306: 若本地内容哈希与服务端一致，说明双方已天然收敛，无需制造误报冲突
-            const localContentHash = await getLocalHash();
-            if (!current()) return;
-            if (data.contentHash && localContentHash === data.contentHash) {
+          if (twoWay && (hasPendingLocalEdit || plugin.syncState.conflictedPaths.has(normalizedPath) ||
+              localHash !== plugin.fileHashManager.getPathHash(normalizedPath))) {
+            if (localHash !== undefined && (!data.contentHash || localHash === data.contentHash) && localContent === data.content) {
               dump(`[FastSync] Local note already matches server hash, converging cleanly: ${normalizedPath}`);
-              plugin.fileHashManager.setFileHash(normalizedPath, data.contentHash, data.mtime || file.stat.mtime, file.stat.size);
+              plugin.fileHashManager.setFileHash(normalizedPath, localHash, file.stat.mtime, file.stat.size);
               plugin.lastSyncMtime.set(normalizedPath, data.mtime || file.stat.mtime);
               plugin.pendingNoteModifies.delete(normalizedPath);
-              plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
-              clearNoteAckWatchdog(plugin, normalizedPath, false);
               plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
-              plugin.pendingNoteDeleteAcks.delete(normalizedPath);
-              SyncLogManager.getInstance().resolveFailures?.(["NoteManualMergeConflict","NoteModifyConflict","NoteModify"],normalizedPath);
-              plugin.syncState.dropConflict(
-                normalizedPath,
-                () => plugin.localStorageManager.setConflictedPaths(plugin.syncState.conflictedPaths),
-                () => plugin.statusBarManager.updateConflictBadge()
-              );
-              autoMergeRequested.get(plugin)?.delete(normalizedPath);
+              cleanupRetiredNoteOperations(plugin, normalizedPath);
+              clearResolvedNote(plugin, normalizedPath);
+              plugin.websocket?.confirmApplied?.(data.receipt);
               return;
             }
 
             const strategy = plugin.settings.offlineSyncStrategy;
-            const autoMergeStrategy = strategy === "ignoreTimeMerge" || strategy === "newTimeMerge";
-            if (autoMergeStrategy && !plugin.syncState.conflictedPaths.has(normalizedPath) && !plugin.settings.readonlySyncEnabled && plugin.websocket?.isAuth && plugin.smartSync?.requestMerge) {
-              let reqMap = autoMergeRequested.get(plugin);
-              if (!reqMap) {
-                reqMap = new Map<string, number>();
-                autoMergeRequested.set(plugin, reqMap);
+            const localTime = file.stat.mtime;
+            const replayedBase = !!data.contentHash && data.contentHash === plugin.fileHashManager.getPathHash(normalizedPath) &&
+              !plugin.fileHashManager.requiresVerification?.(normalizedPath) && !plugin.syncState.conflictedPaths.has(normalizedPath);
+            const latest = () => plugin.settings.offlineSyncStrategy === "" && !plugin.syncState.direction &&
+              !plugin.settings.readonlySyncEnabled && !plugin.websocket?.oneWayPending && current();
+            let applyRemote = false;
+            if (latest() && localContent !== undefined && localHash !== undefined &&
+                typeof data.content === "string" && data.contentHash &&
+                (replayedBase || latestTimeIsDecisive(localTime, data.mtime, plugin.settings.conflictWindowSeconds)) &&
+                await hashContentAsync(data.content) === data.contentHash) {
+              const localWins = replayedBase || localTime > data.mtime;
+              const pending = plugin.syncState.pendingNoteSendSnapshots.get(normalizedPath);
+              if (pending) {
+                if (localWins && pending.hash === localHash) return;
+                pending.dirty = true;
+                throw Error("Waiting for pending note upload");
               }
-              const lastReq = reqMap.get(normalizedPath) || 0;
-              if (Date.now() - lastReq > 10_000) {
-                reqMap.set(normalizedPath, Date.now());
-                dump(`[FastSync] Local edit diverged under ${strategy}; deferring overwrite to server 3-way merge: ${normalizedPath}`);
-                plugin.smartSync.requestMerge(normalizedPath);
+              if ((!localWins || file.stat.size <= (plugin.settings.noteSyncLimit ?? 20) * 1048576) &&
+                  (replayedBase || await archiveOlderNote(plugin, normalizedPath, localWins ? "remote" : "local",
+                    localWins ? data.mtime : localTime, localWins ? data.content : localContent))) {
+                if (!latest() || await plugin.app.vault.read(file) !== localContent || !latest() ||
+                    plugin.syncState.pendingNoteSendSnapshots.has(normalizedPath)) throw Error("Note changed during archive");
+                checkTarget();
+                if (localWins) {
+                  completionOwnedByAck = await sendLatestNote(plugin, file, localContent, localHash, data, () =>
+                    latest() && file.path === normalizedPath && file.stat.mtime === localTime &&
+                    plugin.app.vault.getFileByPath(normalizedPath) === file);
+                  return;
+                }
+                applyRemote = true;
+              }
+            }
+            if (!applyRemote) {
+              const autoMergeStrategy = strategy === "ignoreTimeMerge" || strategy === "newTimeMerge";
+              if (autoMergeStrategy && plugin.settings.manualSyncEnabled && data.context &&
+                  !plugin.syncState.conflictedPaths.has(normalizedPath) && !plugin.settings.readonlySyncEnabled &&
+                  !plugin.syncState.direction && plugin.websocket?.isAuth && file.stat.size <= (plugin.settings.noteSyncLimit ?? 20) * 1048576) {
+                // Use this manual round's NeedPush channel, preserving the common base for server merge.
+                await uploadLockedNote(data, plugin);
+                completionOwnedByAck = true;
                 return;
               }
-            }
-
-            dump(`[FastSync] Skip overwrite, local unsynced edit detected: ${normalizedPath}`);
-
-            // 将服务端最新推送的内容写入/更新到远端备份文件 xxx.remote.md，并持久化 .meta.json 保存 serverHash
-            try {
-              const adapter = plugin.app.vault.adapter;
-              const conflictDir = conflictDirectory(plugin);
-              const stem = conflictBackupStem(normalizedPath);
-              const baseBackupPath = `${conflictDir}/${stem}.base.md`;
-              const remoteBackupPath = `${conflictDir}/${stem}.remote.md`;
-              const metaBackupPath = `${conflictDir}/${stem}.meta.json`;
-
-              await ensureConflictDirectory(plugin, conflictDir);
-              if (!current()) return;
-
-              await adapter.write(remoteBackupPath, data.content || "");
-              if (!current()) return;
-              await adapter.write(metaBackupPath, JSON.stringify({
-                path: normalizedPath,
-                serverHash: data.contentHash || "",
-                updatedAt: Date.now(),
-              }));
-
-              if (current() && !(await adapter.exists(baseBackupPath))) {
-                const localContent = await plugin.app.vault.read(file);
-                if (!current()) return;
-                await adapter.write(baseBackupPath, localContent);
+              if (autoMergeStrategy && !plugin.settings.manualSyncEnabled && !plugin.syncState.conflictedPaths.has(normalizedPath) && !plugin.settings.readonlySyncEnabled && plugin.websocket?.isAuth && plugin.smartSync?.requestMerge) {
+                let reqMap = autoMergeRequested.get(plugin);
+                if (!reqMap) {
+                  reqMap = new Map<string, number>();
+                  autoMergeRequested.set(plugin, reqMap);
+                }
+                const lastReq = reqMap.get(normalizedPath) || 0;
+                if (Date.now() - lastReq > 10_000) {
+                  reqMap.set(normalizedPath, Date.now());
+                  dump(`[FastSync] Local edit diverged under ${strategy}; deferring overwrite to server 3-way merge: ${normalizedPath}`);
+                  plugin.smartSync.requestMerge(normalizedPath);
+                  return;
+                }
               }
 
-              dump(`[FastSync] Updated remote backup file for conflict: ${remoteBackupPath}`);
-            } catch (err) {
-              dumpError(`[FastSync] Failed to update remote backup file: ${normalizedPath}`, err);
-            }
+              dump(`[FastSync] Skip overwrite, local unsynced edit detected: ${normalizedPath}`);
 
-            if (!current()) return;
-            // 保持在冲突列表中并刷新状态栏
-            const wasConflicted = plugin.syncState.conflictedPaths.has(normalizedPath);
-            plugin.syncState.conflictedPaths.add(normalizedPath);
-            plugin.syncState.newConflictedPathsThisRound.add(normalizedPath);
-            plugin.localStorageManager.setConflictedPaths(plugin.syncState.conflictedPaths);
-            plugin.statusBarManager.updateConflictBadge();
-            if (!wasConflicted) {
-              showSyncNotice($("ui.status.conflict_protected_modify", { path: normalizedPath }), 8000, { tone: "warning" });
-            }
+              await persistNoteConflictSnapshot(plugin, normalizedPath, localContent, data.content || "",
+                data.contentHash || await hashContentAsync(data.content || ""), { remoteMtime: data.mtime || 0 }, current);
+              if (!current()) return;
+              // 保持在冲突列表中并刷新状态栏
+              const wasConflicted = plugin.syncState.conflictedPaths.has(normalizedPath);
+              plugin.syncState.conflictedPaths.add(normalizedPath);
+              plugin.syncState.newConflictedPathsThisRound.add(normalizedPath);
+              plugin.localStorageManager.setConflictedPaths(plugin.syncState.conflictedPaths);
+              plugin.statusBarManager.updateConflictBadge();
+              if (!wasConflicted) {
+                showSyncNotice($("ui.status.conflict_protected_modify", { path: normalizedPath }), 8000, { tone: "warning" });
+              }
 
-            SyncLogManager.getInstance().addLog('receive', 'NoteModifyConflict', `本地存在未同步的改动，跳过服务端覆盖，等待下一轮同步处理冲突: ${normalizedPath}`, 'cancelled', normalizedPath);
-            return;
+              SyncLogManager.getInstance().addLog('receive', 'NoteModifyConflict', `本地存在未同步的改动，跳过服务端覆盖，等待下一轮同步处理冲突: ${normalizedPath}`, 'cancelled', normalizedPath);
+              return;
+            }
           }
 
           if (!current()) return;
@@ -605,11 +1256,11 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
         plugin.lastSyncMtime.set(normalizedPath, data.mtime);
         // 服务端版本已覆盖本地，清理 pending 避免增量过滤器旁路导致该笔记无限重传
         plugin.pendingNoteModifies.delete(normalizedPath);
-        plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
         plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
-        // 服务端推送新内容说明该路径已被创建/更新，清理可能残留的 deleteAck pending
-        plugin.pendingNoteDeleteAcks.delete(normalizedPath);
+        // 服务端推送新内容说明该路径已被创建/更新，清理残留的上传快照与 deleteAck pending 并释放其槽位
+        cleanupRetiredNoteOperations(plugin, normalizedPath);
         SyncLogManager.getInstance().resolveFailures?.(["NoteModify","NoteSyncModify"],normalizedPath,plugin.settings.vault,"receive");
+        if (plugin.syncState.conflictedPaths.has(normalizedPath)) clearResolvedNote(plugin, normalizedPath);
         plugin.websocket?.confirmApplied?.(data.receipt);
       } finally {
         window.setTimeout(() => {
@@ -626,7 +1277,7 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
     plugin.smartSync?.retryTransfer(normalizedPath);
     plugin.noteSyncTasks.failed++;
   } finally {
-    if (current()) plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
+    if (!completionOwnedByAck && current()) plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
   }
 };
 
@@ -634,9 +1285,15 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
  * 接收服务端请求上传笔记
  */
 export const receiveNoteUpload = async function (data: ReceivePathMessage, plugin: FastSync) {
+  const path = normalizePath(data.path);
+  await plugin.lockManager.withLock(path, () => uploadLockedNote(data, plugin));
+};
+
+async function uploadLockedNote(data: ReceivePathMessage, plugin: FastSync) {
   if (plugin.settings.syncEnabled == false) return;
   const normalizedPath = normalizePath(data.path);
-  if (plugin.settings.readonlySyncEnabled || plugin.smartSync?.holdRepair?.(normalizedPath)) {
+  if (plugin.settings.readonlySyncEnabled || plugin.syncState.conflictedPaths.has(normalizedPath) ||
+      isPendingRenameConflictSource(plugin, normalizedPath) || plugin.smartSync?.holdRepair?.(normalizedPath)) {
     dump(`Read-only mode: Intercepted note upload request for ${normalizedPath}`);
     plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
     return;
@@ -670,6 +1327,7 @@ export const receiveNoteUpload = async function (data: ReceivePathMessage, plugi
 
     const sendMtime = readMtime;
     const sendSize = readSize;
+    const clientOpId = newNoteClientOpId();
 
     const sendData = {
       vault: plugin.settings.vault,
@@ -679,6 +1337,7 @@ export const receiveNoteUpload = async function (data: ReceivePathMessage, plugi
       pathHash: hashContent(normalizedPath),
       content: content,
       contentHash: contentHash,
+      clientOpId,
       // 始终传递 baseHash 信息，如果不可用则标记 baseHashMissing
       ...(baseHash !== null ? { baseHash } : { baseHashMissing: true }),
     };
@@ -704,6 +1363,11 @@ export const receiveNoteUpload = async function (data: ReceivePathMessage, plugi
       return;
     }
     slotAcquired = true;
+    const stale = () => plugin.app.vault.getFileByPath(normalizedPath) !== file ||
+      file.stat.mtime !== sendMtime || file.stat.size !== sendSize || file.path !== normalizedPath ||
+      plugin.syncState.conflictedPaths.has(normalizedPath) || plugin.settings.readonlySyncEnabled ||
+      !plugin.settings.syncEnabled || !!(data.context && data.context !== plugin.syncState.activeSyncContext);
+    if (stale()) throw Error("Note changed while waiting to upload");
 
     // 登记 NeedPush 驱动的上传状态，便于 ACK 到达时区分同步轮次与用户 live-edit
     plugin.syncState.pendingNotePushPaths.add(normalizedPath);
@@ -717,10 +1381,11 @@ export const receiveNoteUpload = async function (data: ReceivePathMessage, plugi
       mtime: sendMtime,
       size: sendSize,
       context: data.context,
+      clientOpId,
     });
 
     const pushContext = (data as ReceivePathMessage & { context?: string }).context || plugin.syncState.activeSyncContext || undefined;
-    const sent = await plugin.websocket.SendMessage("NoteModify", sendData, undefined, undefined, pushContext);
+    const sent = await plugin.websocket.SendMessage("NoteModify", sendData, stale, undefined, pushContext);
     if (!sent) {
       plugin.concurrencyLimiter.releaseSlot(normalizedPath);
       slotAcquired = false;
@@ -738,10 +1403,10 @@ export const receiveNoteUpload = async function (data: ReceivePathMessage, plugi
     dumpError(`[FastSync] Failed to receiveNoteUpload: ${normalizedPath}`, e);
     if (slotAcquired) {
       plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+      plugin.syncState.pendingNotePushPaths.delete(normalizedPath);
+      plugin.syncState.pendingNotePushPageIndex.delete(normalizedPath);
+      plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
     }
-    plugin.syncState.pendingNotePushPaths.delete(normalizedPath);
-    plugin.syncState.pendingNotePushPageIndex.delete(normalizedPath);
-    plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
     SyncLogManager.getInstance().addLog('send', 'NoteModify', e instanceof Error ? e.message : String(e), 'error', normalizedPath);
     plugin.smartSync?.retryTransfer(normalizedPath);
     plugin.noteSyncTasks.failed++;
@@ -755,57 +1420,52 @@ export const receiveNoteUpload = async function (data: ReceivePathMessage, plugi
 export const receiveNoteSyncMtime = async function (data: ReceiveMtimeMessage & { context?: string }, plugin: FastSync) {
   if (plugin.settings.syncEnabled == false) return;
   const normalizedPath = normalizePath(data.path);
-  if (isPathExcluded(normalizedPath, plugin) || plugin.smartSync?.holdRepair?.(normalizedPath)) {
-    plugin.concurrencyLimiter.releaseSlot(normalizedPath);
-    plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
-    return;
-  }
-  dump(`Receive note sync mtime:`, normalizedPath, data.mtime);
-
+  const state = plugin.syncState;
+  const snapshot = state.pendingNoteSendSnapshots.get(normalizedPath);
+  const page = data.pageIndex !== undefined || !!data.context;
+  const push = state.pendingNotePushPaths.has(normalizedPath);
+  const pageIndex = state.pendingNotePushPageIndex.get(normalizedPath);
+  const owns = !!snapshot && (page
+    ? push && (!data.context || data.context === snapshot.context) &&
+      (data.pageIndex === undefined || pageIndex === data.pageIndex)
+    : !push && !snapshot.context);
+  const current = noteDeliveryGuard(plugin, data);
+  const stable = () => current() && snapshot === state.pendingNoteSendSnapshots.get(normalizedPath);
   try {
+    if (!current() || (snapshot && !owns) || isPathExcluded(normalizedPath, plugin) ||
+        plugin.smartSync?.holdRepair?.(normalizedPath)) return;
     await plugin.lockManager.withLock(normalizedPath, async () => {
+      if (!stable()) return;
       const file = plugin.app.vault.getFileByPath(normalizedPath);
-      if (file) {
-        const snapshot = plugin.syncState.pendingNoteSendSnapshots.get(normalizedPath);
-        if (!data.context && data.pageIndex === undefined) snapshot?.onAccepted?.();
-        if (snapshot && (snapshot.dirty || file.stat.mtime !== snapshot.mtime || file.stat.size !== snapshot.size)) {
-          plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
-          plugin.fileHashManager.setFileHash(normalizedPath, snapshot.hash, -1, snapshot.size);
-          void noteModify(file, plugin, false);
-          return;
+      if (!file || (state.conflictedPaths.has(normalizedPath) && !snapshot?.onAccepted)) return;
+      const { mtime, size } = file.stat;
+      const content = await plugin.app.vault.read(file);
+      const expected = snapshot?.hash ?? plugin.fileHashManager.getPathHash(normalizedPath);
+      const matches = expected != null && await hashContentAsync(content) === expected;
+      if (!stable()) return;
+      if (!matches || snapshot?.dirty || file !== plugin.app.vault.getFileByPath(normalizedPath) ||
+          file.stat.mtime !== mtime || file.stat.size !== size ||
+          (!owns && plugin.pendingNoteModifies.has(normalizedPath))) {
+        if (snapshot && owns) {
+          snapshot.dirty = true;
+          receiveNoteModifyAck({ path: normalizedPath, ...(snapshot.clientOpId ? { clientOpId: snapshot.clientOpId } : {}) }, plugin);
+        } else plugin.smartSync?.retryTransfer(normalizedPath);
+        return;
+      }
+      plugin.addIgnoredFile(normalizedPath);
+      try {
+        await plugin.app.vault.modify(file, content, { ...(data.ctime > 0 && { ctime: data.ctime }), ...(data.mtime > 0 && { mtime: data.mtime }) });
+        if (!stable()) return;
+        plugin.lastSyncMtime.set(normalizedPath, data.mtime);
+        plugin.fileHashManager.setFileHash(normalizedPath, expected, data.mtime, file.stat.size);
+        if (owns) {
+          snapshot.onAccepted?.();
+          plugin.pendingNoteModifies.delete(normalizedPath);
+          plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
         }
-        const readMtime = file.stat.mtime;
-        const readSize = file.stat.size;
-        const content: string = await plugin.app.vault.read(file);
-        const currentFile = plugin.app.vault.getFileByPath(normalizedPath);
-        if (currentFile !== file || file.stat.mtime !== readMtime || file.stat.size !== readSize) {
-          plugin.smartSync?.retryTransfer(normalizedPath);
-          return;
-        }
-        plugin.addIgnoredFile(normalizedPath);
-        try {
-          await plugin.app.vault.modify(file, content, { ...(data.ctime > 0 && { ctime: data.ctime }), ...(data.mtime > 0 && { mtime: data.mtime }) });
-          // 记录 mtime
-          plugin.lastSyncMtime.set(normalizedPath, data.mtime);
-          // 服务端走 UpdateMtime 说明内容 hash 与客户端一致，更新 hashManager 缓存的 mtime（含 pendingHash === undefined 场景）
-          const pendingHash = plugin.pendingNoteModifies.get(normalizedPath);
-          if (pendingHash !== undefined) {
-            plugin.fileHashManager.setFileHash(normalizedPath, pendingHash, data.mtime, file.stat.size);
-            plugin.pendingNoteModifies.delete(normalizedPath);
-            plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
-          } else {
-            const existingHash = plugin.fileHashManager.getPathHash(normalizedPath);
-            if (existingHash !== null) {
-              plugin.fileHashManager.setFileHash(normalizedPath, existingHash, data.mtime, file.stat.size);
-            }
-          }
-          plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
-          plugin.smartSync?.ackStructural?.(normalizedPath);
-        } finally {
-          window.setTimeout(() => {
-            plugin.removeIgnoredFile(normalizedPath);
-          }, 500);
-        }
+        plugin.smartSync?.ackStructural?.(normalizedPath);
+      } finally {
+        window.setTimeout(() => plugin.removeIgnoredFile(normalizedPath), 500);
       }
     }, { maxRetries: 5, retryInterval: 100 });
   } catch (e) {
@@ -816,20 +1476,16 @@ export const receiveNoteSyncMtime = async function (data: ReceiveMtimeMessage & 
     plugin.smartSync?.retryTransfer(normalizedPath);
     plugin.noteSyncTasks.failed++;
   } finally {
-    // Issue #279 / P1-7: 服务端对 NoteModify 回复 NoteSyncMtime 时必须释放并发槽位
-    plugin.concurrencyLimiter.releaseSlot(normalizedPath);
-    const wasSyncPush =
-      plugin.syncState.pendingNotePushPaths.delete(normalizedPath) ||
-      plugin.syncState.pendingNotePushPageIndex.has(normalizedPath);
-    const pushPageIndex = data.pageIndex ?? plugin.syncState.pendingNotePushPageIndex.get(normalizedPath);
-    plugin.syncState.pendingNotePushPageIndex.delete(normalizedPath);
-
-    const isSyncRoundMtime =
-      data.pageIndex !== undefined ||
-      wasSyncPush ||
-      (plugin.syncState.activeSyncContext !== null && typeof data.context === "string" && data.context === plugin.syncState.activeSyncContext);
-    if (isSyncRoundMtime) {
-      plugin.recordSyncCompleted('note', pushPageIndex);
+    // Only the owner may release its slot. An unrelated page only completes itself.
+    if (owns && stable()) {
+      clearNoteAckWatchdog(plugin, normalizedPath, false);
+      state.pendingNoteSendSnapshots.delete(normalizedPath);
+      state.pendingNotePushPaths.delete(normalizedPath);
+      state.pendingNotePushPageIndex.delete(normalizedPath);
+      plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+      if (push) plugin.recordSyncCompleted("note", data.pageIndex ?? pageIndex, data.context ?? "");
+    } else if (!owns && page && current()) {
+      plugin.recordSyncCompleted("note", data.pageIndex, data.context ?? "");
     }
   }
 };
@@ -854,28 +1510,37 @@ export const receiveNoteSyncDelete = async function (data: ReceiveMessage, plugi
       const file = plugin.app.vault.getFileByPath(normalizedPath);
       if (file instanceof TFile) {
         if (plugin.smartSync?.holdRepair?.(normalizedPath)) return;
-        // Issue #306 / P1-11: 若本地存在冲突、未同步编辑，或 manualMerge 策略下本地已偏离同步基准，则保护本地文件不静默删除
-        const isConflicted = plugin.syncState.conflictedPaths.has(normalizedPath);
-        const hasPendingLocal = plugin.pendingNoteModifies.has(normalizedPath) ||
+        const pending = () => plugin.syncState.conflictedPaths.has(normalizedPath) ||
+          plugin.pendingNoteModifies.has(normalizedPath) || plugin.syncState.pendingNoteSendSnapshots?.has(normalizedPath) ||
           plugin.fileHashManager?.requiresVerification?.(normalizedPath);
-        let hasDivergedManualMerge = false;
-        if (!isConflicted && !hasPendingLocal && (plugin.smartSync?.protectLocal?.() || plugin.settings.offlineSyncStrategy === "manualMerge")) {
-          const knownBaseHash = plugin.fileHashManager.getPathHash(normalizedPath);
-          let localHash = plugin.smartSync?.protectLocal?.() ? null : plugin.fileHashManager.getValidHash(normalizedPath, file.stat.mtime, file.stat.size);
-          if (localHash === null) {
-            const checkTarget = guardNote(plugin, file);
-            const localContent = await plugin.app.vault.read(file);
-            localHash = await hashContentAsync(localContent);
-            checkTarget();
-          }
-          if (knownBaseHash === null || localHash !== knownBaseHash) {
-            hasDivergedManualMerge = true;
-          }
+        let diverged = false;
+        let localContent: string | undefined;
+        if (!pending() && plugin.syncState.direction !== "pull") {
+          const checkTarget = guardNote(plugin, file);
+          localContent = await plugin.app.vault.read(file);
+          const hash = await hashContentAsync(localContent);
+          checkTarget();
+          diverged = hash !== plugin.fileHashManager.getPathHash(normalizedPath);
         }
 
         if (!current()) return;
-        if (isConflicted || hasPendingLocal || hasDivergedManualMerge) {
+        if (pending() || diverged) {
           dump(`[FastSync] Protect local note from remote delete (unsynced edits/conflict): ${normalizedPath}`);
+          if (localContent === undefined) {
+            try { localContent = await plugin.app.vault.read(file); } catch { /* ignore */ }
+          }
+          if (!current()) return;
+          const emptyHash = await hashContentAsync("");
+          await persistNoteConflictSnapshot(
+            plugin,
+            normalizedPath,
+            localContent,
+            "",
+            emptyHash,
+            { remoteMtime: data.mtime || 0, remoteDeleted: true, reason: "delete" },
+            current
+          );
+          if (!current()) return;
           plugin.syncState.conflictedPaths.add(normalizedPath);
           plugin.syncState.newConflictedPathsThisRound.add(normalizedPath);
           plugin.localStorageManager.setConflictedPaths(plugin.syncState.conflictedPaths);
@@ -898,8 +1563,8 @@ export const receiveNoteSyncDelete = async function (data: ReceiveMessage, plugi
           plugin.fileHashManager.removeFileHash(normalizedPath);
           plugin.lastSyncMtime.delete(normalizedPath);
           plugin.pendingNoteModifies.delete(normalizedPath);
-          plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
           plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
+          cleanupRetiredNoteOperations(plugin, normalizedPath);
           plugin.smartSync?.ackStructural?.(normalizedPath);
         } finally {
           // 延时 500ms 清理拦截集合，确保本地事件已被处理
@@ -912,8 +1577,8 @@ export const receiveNoteSyncDelete = async function (data: ReceiveMessage, plugi
         plugin.fileHashManager.removeFileHash(normalizedPath);
         plugin.lastSyncMtime.delete(normalizedPath);
         plugin.pendingNoteModifies.delete(normalizedPath);
-        plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
         plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
+        cleanupRetiredNoteOperations(plugin, normalizedPath);
         plugin.smartSync?.ackStructural?.(normalizedPath);
       }
     }, { maxRetries: 5, retryInterval: 100 });
@@ -950,6 +1615,8 @@ export const receiveNoteSyncEnd = async function (data: unknown, plugin: FastSyn
  */
 export const receiveNoteSyncRename = async function (data: { path: string, oldPath: string, contentHash: string, mtime?: number, ctime?: number, lastTime?: number, pathHash?: string, pageIndex?: number; context?: string }, plugin: FastSync) {
   if (plugin.settings.syncEnabled == false) return;
+  const current = noteDeliveryGuard(plugin, data);
+  if (!current()) return;
   const normalizedOldPath = normalizePath(data.oldPath);
   const normalizedNewPath = normalizePath(data.path);
   if (isPathExcluded(normalizedNewPath, plugin) || isPathExcluded(normalizedOldPath, plugin)) {
@@ -972,6 +1639,7 @@ export const receiveNoteSyncRename = async function (data: { path: string, oldPa
 
   try {
     const runRename = async () => {
+      if (!current()) return;
       const file = plugin.app.vault.getFileByPath(normalizedOldPath);
       if (file instanceof TFile) {
         if (plugin.syncState.conflictedPaths.has(normalizedOldPath) ||
@@ -989,14 +1657,10 @@ export const receiveNoteSyncRename = async function (data: { path: string, oldPa
         const oldLastSyncMtime = plugin.lastSyncMtime.get(normalizedOldPath);
         const checkSource = guardNote(plugin, file);
         const knownOldBaseHash = plugin.fileHashManager.getPathHash(normalizedOldPath);
-        let sourceLocalHash = (!oldHasPending && !plugin.smartSync?.protectLocal?.())
-          ? plugin.fileHashManager.getValidHash(normalizedOldPath, file.stat.mtime, file.stat.size)
-          : null;
-        if (sourceLocalHash === null) {
-          const sourceContent = await plugin.app.vault.read(file);
-          sourceLocalHash = await hashContentAsync(sourceContent);
-          checkSource();
-        }
+        const sourceLocalContent = await plugin.app.vault.read(file);
+        const sourceLocalHash = await hashContentAsync(sourceLocalContent);
+        checkSource();
+        if (!current()) return;
         const sourceMatchesRemote = Boolean(
           data.contentHash &&
           sourceLocalHash === data.contentHash &&
@@ -1004,6 +1668,8 @@ export const receiveNoteSyncRename = async function (data: { path: string, oldPa
         );
         const sourceDivergedFromBase = oldHasPending ||
           (data.contentHash ? sourceLocalHash !== data.contentHash : (knownOldBaseHash === null || sourceLocalHash !== knownOldBaseHash));
+        // Without contentHash (legacy servers) a clean source still matches its synced base.
+        const sourceUsableAsRemote = sourceMatchesRemote || (!data.contentHash && !sourceDivergedFromBase);
 
         plugin.addIgnoredFile(normalizedNewPath);
         plugin.addIgnoredFile(normalizedOldPath);
@@ -1014,28 +1680,76 @@ export const receiveNoteSyncRename = async function (data: { path: string, oldPa
         try {
           const targetFile = plugin.app.vault.getFileByPath(normalizedNewPath);
           if (targetFile && targetFile !== file) {
-            // manualMerge 模式下，若目标路径存在未同步的本地改动或冲突，则保护目标文件不静默覆盖
-            if (plugin.smartSync?.protectLocal?.() || plugin.settings.offlineSyncStrategy === "manualMerge") {
-              const targetHasPending = plugin.pendingNoteModifies.has(normalizedNewPath) || plugin.syncState.conflictedPaths.has(normalizedNewPath);
-              let targetDiverged = false;
-              if (!targetHasPending) {
-                const knownBaseHash = plugin.fileHashManager.getPathHash(normalizedNewPath);
-                let targetHash = plugin.smartSync?.protectLocal?.() ? null : plugin.fileHashManager.getValidHash(normalizedNewPath, targetFile.stat.mtime, targetFile.stat.size);
-                if (targetHash === null) {
-                  const checkTarget = guardNote(plugin, targetFile);
-                  targetHash = await hashContentAsync(await plugin.app.vault.read(targetFile));
-                  checkTarget();
-                }
-                if (knownBaseHash === null || targetHash !== knownBaseHash) {
-                  targetDiverged = true;
-                }
-              }
-              if (targetHasPending || targetDiverged) {
+            if (plugin.syncState.direction !== "pull") {
+              const checkTarget = guardNote(plugin, targetFile);
+              const targetContent = await plugin.app.vault.read(targetFile);
+              const targetHash = await hashContentAsync(targetContent);
+              checkTarget();
+              if (!current()) return;
+              if (plugin.pendingNoteModifies.has(normalizedNewPath) ||
+                  plugin.syncState.pendingNoteSendSnapshots.has(normalizedNewPath) ||
+                  plugin.syncState.conflictedPaths.has(normalizedNewPath) ||
+                  targetHash !== plugin.fileHashManager.getPathHash(normalizedNewPath)) {
                 dump(`[FastSync] Protect target note on rename (unsynced local edits): ${normalizedOldPath} -> ${normalizedNewPath}`);
+                // Only a source that matches the server's contentHash (or a clean
+                // legacy source with no evidence of divergence) can be stored as the
+                // remote side. A diverged source is the user's local edit: preserve
+                // it intact, mark remote content unavailable, and never fabricate a
+                // remote snapshot or serverHash from it.
+                const conflictDir = conflictDirectory(plugin);
+                const stem = conflictBackupStem(normalizedNewPath);
+                let incomingContent: string | null = null;
+                let incomingHash = data.contentHash || "";
+                const extraMeta: Record<string, unknown> = {
+                  remoteMtime: data.mtime || 0,
+                  reason: "rename",
+                  oldPath: normalizedOldPath,
+                };
+                if (sourceUsableAsRemote) {
+                  incomingContent = sourceLocalContent;
+                  incomingHash = data.contentHash || sourceLocalHash;
+                } else {
+                  const sourceBackupPath = `${conflictDir}/${stem}.source.md`;
+                  await ensureConflictDirectory(plugin, conflictDir);
+                  if (!current()) return;
+                  await plugin.app.vault.adapter.write(sourceBackupPath, sourceLocalContent);
+                  if (!current()) return;
+                  incomingHash = data.contentHash || knownOldBaseHash || "";
+                  extraMeta.sourceDiverged = true;
+                  extraMeta.remoteContentUnavailable = true;
+                  extraMeta.sourceLocalHash = sourceLocalHash;
+                  extraMeta.sourceLocalBackup = true;
+                  if (data.contentHash) extraMeta.remoteContentHash = data.contentHash;
+                }
+                await persistNoteConflictSnapshot(
+                  plugin,
+                  normalizedNewPath,
+                  targetContent,
+                  incomingContent,
+                  incomingHash,
+                  extraMeta,
+                  current
+                );
+                if (!current()) return;
                 plugin.syncState.conflictedPaths.add(normalizedNewPath);
                 plugin.syncState.newConflictedPathsThisRound.add(normalizedNewPath);
                 plugin.localStorageManager.setConflictedPaths(plugin.syncState.conflictedPaths);
                 plugin.statusBarManager.updateConflictBadge();
+                // Snapshot is durable: suppress the source path so pending scans/uploads
+                // cannot resurrect/duplicate it before resolution. Quarantine only when
+                // the true remote copy (equal to source content) is safely in the snapshot.
+                registerRenameConflictSource(plugin, normalizedOldPath, normalizedNewPath);
+                if (incomingContent !== null) {
+                  await quarantineRenameConflictSource(
+                    plugin, normalizedOldPath, sourceLocalContent, file, current
+                  );
+                } else {
+                  // Keep the diverged local source file and make sure its local edits
+                  // are not uploaded while the conflict is unresolved.
+                  plugin.pendingNoteModifies.set(normalizedOldPath, sourceLocalHash);
+                  plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
+                  plugin.smartSync?.retryTransfer(normalizedOldPath);
+                }
                 SyncLogManager.getInstance().addLog('receive', 'NoteRenameConflict', `目标路径存在未同步改动，跳过重命名覆盖: ${normalizedNewPath}`, 'cancelled', normalizedNewPath);
                 plugin.smartSync?.retryTransfer(normalizedNewPath);
                 plugin.noteSyncTasks.failed++;
@@ -1051,12 +1765,19 @@ export const receiveNoteSyncRename = async function (data: { path: string, oldPa
 
           await ensureParentFolder(plugin, normalizedNewPath);
           checkSource();
+          if (!current()) return;
           await plugin.app.vault.rename(file, normalizedNewPath);
 
           // 禁止为了修改时间戳而读取并重写笔记内容，防止覆盖用户并发输入。
           const renamedFile = plugin.app.vault.getFileByPath(normalizedNewPath);
           plugin.fileHashManager.removeFileHash(normalizedOldPath);
-          plugin.pendingNoteDeleteAcks.delete(normalizedOldPath);
+          const hadOldDeleteReservation = plugin.pendingNoteDeleteAcks?.has?.(normalizedOldPath) === true ||
+            noteDeleteAckStates.get(plugin)?.owners?.has(normalizedOldPath) === true;
+          dropPendingNoteDeleteReservation(plugin, normalizedOldPath, { markRetired: true, releaseSlot: false });
+          // Rename owns both paths under lock and rejects pending snapshots, so any
+          // old delete reservation's slot must be released even if a pending marker
+          // is migrated below.
+          if (hadOldDeleteReservation) plugin.concurrencyLimiter?.releaseSlot?.(normalizedOldPath);
           plugin.lastSyncMtime.delete(normalizedOldPath);
 
           if (sourceMatchesRemote && !sourceDivergedFromBase) {
@@ -1140,8 +1861,49 @@ export const receiveNoteSyncRename = async function (data: { path: string, oldPa
 };
 
 // 收到 NoteModifyAck，将 pending hash 转移到正式 hashManager
-export const receiveNoteModifyAck = function (data: { lastTime?: number; path?: string }, plugin: FastSync) {
-  const normalizedPath = data.path ? normalizePath(data.path) : "";
+export const receiveNoteModifyAck = function (data: { lastTime?: number; path?: string; clientOpId?: string }, plugin: FastSync) {
+  let normalizedPath = data.path ? normalizePath(data.path) : "";
+  const clientOpId = hasClientOpId(data.clientOpId) ? data.clientOpId : "";
+  if (clientOpId) {
+    // With an opId, accept only the current matching upload; never let a retired
+    // tombstone or path heuristic confirm a different snapshot.
+    // 带 opId 时只接受与当前上传快照匹配的 ACK，绝不让墓碑或路径启发式误确认其他快照。
+    let snapshot = normalizedPath ? plugin.syncState.pendingNoteSendSnapshots.get(normalizedPath) : undefined;
+    if (!snapshot || snapshot.clientOpId !== clientOpId) {
+      snapshot = undefined;
+      let matchedPath = "";
+      for (const [candidatePath, candidate] of plugin.syncState.pendingNoteSendSnapshots) {
+        if (candidate.clientOpId === clientOpId) {
+          matchedPath = candidatePath;
+          snapshot = candidate;
+          break;
+        }
+      }
+      if (!snapshot) {
+        let retired = normalizedPath ? consumeRetiredNoteModifyAckByOpId(plugin, normalizedPath, clientOpId) : false;
+        if (!retired) {
+          const retiredState = noteUploadAckStates.get(plugin);
+          if (retiredState) {
+            for (const candidatePath of Array.from(retiredState.keys())) {
+              if (candidatePath === normalizedPath) continue;
+              if (consumeRetiredNoteModifyAckByOpId(plugin, candidatePath, clientOpId)) {
+                retired = true;
+                break;
+              }
+            }
+          }
+        }
+        dump(`NoteModifyAck ignored (${retired ? "retired" : "unknown"} clientOpId): ${clientOpId}`);
+        return;
+      }
+      normalizedPath = matchedPath;
+    }
+  } else if (normalizedPath && consumeRetiredNoteModifyAck(plugin, normalizedPath)) {
+    // Legacy path-only ACK consumes one retired upload tombstone without touching
+    // a newer snapshot, watchdog, pending marker or slot.
+    dump(`NoteModifyAck ignored (retired upload): ${normalizedPath}`);
+    return;
+  }
   if (normalizedPath) {
     clearNoteAckWatchdog(plugin, normalizedPath, true);
   }
@@ -1221,10 +1983,34 @@ export const receiveNoteModifyAck = function (data: { lastTime?: number; path?: 
 };
 
 // 收到 NoteRenameAck，按 data.path 精确匹配待确认条目并更新 hashManager；老服务端不下发 path 时回退 FIFO
-export const receiveNoteRenameAck = function (data: { lastTime?: number; path?: string }, plugin: FastSync) {
+export const receiveNoteRenameAck = function (data: { lastTime?: number; path?: string; clientOpId?: string }, plugin: FastSync) {
   const normalizedPath = data.path ? normalizePath(data.path) : "";
-  let pending: { oldPath: string; newPath: string; contentHash: string } | undefined;
-  if (normalizedPath) {
+  const clientOpId = hasClientOpId(data.clientOpId) ? data.clientOpId : "";
+  let pending: ReturnType<typeof captureRename> | undefined;
+  if (clientOpId) {
+    let matchedKey = "";
+    if (normalizedPath) {
+      const candidate = plugin.pendingNoteRenames.get(normalizedPath);
+      if (candidate && (candidate as PendingNoteRename).clientOpId === clientOpId) {
+        matchedKey = normalizedPath;
+        pending = candidate;
+      }
+    }
+    if (!pending) {
+      for (const [key, candidate] of plugin.pendingNoteRenames) {
+        if ((candidate as PendingNoteRename).clientOpId === clientOpId) {
+          matchedKey = key;
+          pending = candidate;
+          break;
+        }
+      }
+    }
+    if (!pending) {
+      dump(`NoteRenameAck ignored (unknown/stale clientOpId): ${clientOpId}`);
+      return;
+    }
+    plugin.pendingNoteRenames.delete(matchedKey);
+  } else if (normalizedPath) {
     pending = plugin.pendingNoteRenames.get(normalizedPath);
     if (pending) plugin.pendingNoteRenames.delete(normalizedPath);
   } else {
@@ -1236,28 +2022,155 @@ export const receiveNoteRenameAck = function (data: { lastTime?: number; path?: 
   }
   if (pending) {
     clearNoteOpAckWatchdog(plugin, `rename:${normalizePath(pending.newPath)}`);
-    plugin.fileHashManager.removeFileHash(pending.oldPath);
-    const file = plugin.app.vault.getFileByPath(normalizePath(pending.newPath));
-    plugin.fileHashManager.setFileHash(pending.newPath, pending.contentHash, file?.stat.mtime || 0, file?.stat.size || 0);
-    plugin.smartSync?.ackStructural?.(pending.oldPath, file ? pending.newPath : undefined);
+    pending.acknowledge();
+    plugin.concurrencyLimiter.releaseSlot(pending.newPath, "note");
   }
-  plugin.concurrencyLimiter.releaseSlot(normalizedPath || undefined, "note");
 };
 
-// 收到 NoteDeleteAck，仅当路径仍在 pending set 中时才从 hashManager 移除
-export const receiveNoteDeleteAck = function (data: { lastTime?: number; path?: string }, plugin: FastSync) {
-  const normalizedPath = data.path ? normalizePath(data.path) : "";
-  if (normalizedPath) {
-    clearNoteOpAckWatchdog(plugin, `delete:${normalizedPath}`);
+// 收到 NoteDeleteAck，仅当路径仍由当前删除操作拥有时才清理其预留与槽位
+export const receiveNoteDeleteAck = function (data: { lastTime?: number; path?: string; clientOpId?: string }, plugin: FastSync) {
+  let normalizedPath = data.path ? normalizePath(data.path) : "";
+  const clientOpId = hasClientOpId(data.clientOpId) ? data.clientOpId : "";
+  const state = noteDeleteAckStates.get(plugin);
+  if (clientOpId) {
+    let matchedPath = "";
+    if (state && normalizedPath && state.opIds.get(normalizedPath) === clientOpId) matchedPath = normalizedPath;
+    if (!matchedPath && state) {
+      for (const [candidatePath, candidateOpId] of state.opIds) {
+        if (candidateOpId === clientOpId) {
+          matchedPath = candidatePath;
+          break;
+        }
+      }
+    }
+    if (!matchedPath) {
+      let retired = normalizedPath ? consumeRetiredNoteDeleteAckByOpId(plugin, normalizedPath, clientOpId) : false;
+      if (!retired && state) {
+        for (const candidatePath of Array.from(state.retiredAcks.keys())) {
+          if (candidatePath === normalizedPath) continue;
+          if (consumeRetiredNoteDeleteAckByOpId(plugin, candidatePath, clientOpId)) {
+            retired = true;
+            break;
+          }
+        }
+      }
+      dump(`NoteDeleteAck ignored (${retired ? "retired" : "unknown"} clientOpId): ${clientOpId}`);
+      return;
+    }
+    normalizedPath = matchedPath;
   }
-  if (normalizedPath && plugin.pendingNoteDeleteAcks.has(normalizedPath)) {
+  if (!normalizedPath) return;
+  const hasPending = plugin.pendingNoteDeleteAcks?.has?.(normalizedPath) === true;
+  const owner = state?.owners.get(normalizedPath);
+  if (!state || owner === undefined) {
+    // An ACK for a retired delete must be consumed without touching newer state.
+    if (!clientOpId && consumeRetiredNoteDeleteAck(plugin, normalizedPath)) return;
+    if (!hasPending) return;
+    // Legacy/manual reservation without a token: preserve existing cleanup behavior.
+    clearNoteOpAckWatchdog(plugin, `delete:${normalizedPath}`);
+    state?.opIds.delete(normalizedPath);
     plugin.fileHashManager.removeFileHash(normalizedPath);
     plugin.pendingNoteDeleteAcks.delete(normalizedPath);
     if (!plugin.app.vault.getFileByPath?.(normalizedPath)) {
       plugin.smartSync?.ackStructural?.(normalizedPath);
     }
+    if (canReleaseNoteDeleteSlot(plugin, normalizedPath)) {
+      plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+    }
+    return;
   }
-  if (normalizedPath) {
+  state.owners.delete(normalizedPath);
+  state.opIds.delete(normalizedPath);
+  clearNoteOpAckWatchdog(plugin, `delete:${normalizedPath}`);
+  if (!hasPending) return;
+  plugin.fileHashManager.removeFileHash(normalizedPath);
+  plugin.pendingNoteDeleteAcks.delete(normalizedPath);
+  if (!plugin.app.vault.getFileByPath?.(normalizedPath)) {
+    plugin.smartSync?.ackStructural?.(normalizedPath);
+  }
+  if (canReleaseNoteDeleteSlot(plugin, normalizedPath)) {
     plugin.concurrencyLimiter.releaseSlot(normalizedPath);
   }
 };
+
+/**
+ * Decide whether an error ACK carrying clientOpId belongs to a still-pending
+ * note operation. Legacy errors (no clientOpId) always pass through. When the
+ * opId matches, clear the matching watchdog/op ownership so nothing sticks;
+ * stale or unknown opIds return false and must not touch newer state.
+ * 判断带 clientOpId 的错误 ACK 是否属于当前待确认笔记操作；旧式无 opId 错误始终放行。
+ */
+export function acceptNoteClientOpError(plugin: FastSync, action: string, path: string, clientOpId?: string | null): boolean {
+  if (!clientOpId) return true;
+  const normalizedPath = path ? normalizePath(path) : "";
+  if (action.includes("Rename")) {
+    let matchedKey = "";
+    let matched: ReturnType<typeof captureRename> | undefined;
+    if (normalizedPath) {
+      const candidate = plugin.pendingNoteRenames?.get?.(normalizedPath);
+      if (candidate && (candidate as PendingNoteRename).clientOpId === clientOpId) {
+        matchedKey = normalizedPath;
+        matched = candidate;
+      }
+    }
+    if (!matched) {
+      for (const [key, candidate] of plugin.pendingNoteRenames ?? []) {
+        if ((candidate as PendingNoteRename).clientOpId === clientOpId) {
+          matchedKey = key;
+          matched = candidate;
+          break;
+        }
+      }
+    }
+    if (!matched) return false;
+    clearNoteOpAckWatchdog(plugin, `rename:${normalizePath(matched.newPath)}`);
+    plugin.pendingNoteRenames.delete(matchedKey);
+    if (normalizedPath && normalizePath(matched.newPath) !== normalizedPath) {
+      plugin.concurrencyLimiter?.releaseSlot?.(matched.newPath, "note");
+    }
+    return true;
+  }
+  if (action.includes("Delete")) {
+    const state = noteDeleteAckStates.get(plugin);
+    if (!state) return false;
+    let matchedPath = "";
+    if (normalizedPath && state.opIds.get(normalizedPath) === clientOpId) matchedPath = normalizedPath;
+    if (!matchedPath) {
+      for (const [candidatePath, candidateOpId] of state.opIds) {
+        if (candidateOpId === clientOpId) {
+          matchedPath = candidatePath;
+          break;
+        }
+      }
+    }
+    if (!matchedPath) return false;
+    state.owners.delete(matchedPath);
+    state.opIds.delete(matchedPath);
+    clearNoteOpAckWatchdog(plugin, `delete:${matchedPath}`);
+    if (matchedPath !== normalizedPath) {
+      plugin.pendingNoteDeleteAcks?.delete?.(matchedPath);
+      plugin.concurrencyLimiter?.releaseSlot?.(matchedPath);
+    }
+    return true;
+  }
+  const snapshots = plugin.syncState?.pendingNoteSendSnapshots;
+  if (!snapshots) return false;
+  let matchedPath = "";
+  if (normalizedPath && snapshots.get(normalizedPath)?.clientOpId === clientOpId) matchedPath = normalizedPath;
+  if (!matchedPath) {
+    for (const [candidatePath, candidate] of snapshots) {
+      if (candidate.clientOpId === clientOpId) {
+        matchedPath = candidatePath;
+        break;
+      }
+    }
+  }
+  if (!matchedPath) return false;
+  clearNoteAckWatchdog(plugin, matchedPath, true);
+  if (matchedPath !== normalizedPath) {
+    snapshots.delete(matchedPath);
+    plugin.pendingNoteModifies?.delete?.(matchedPath);
+    plugin.concurrencyLimiter?.releaseSlot?.(matchedPath);
+  }
+  return true;
+}

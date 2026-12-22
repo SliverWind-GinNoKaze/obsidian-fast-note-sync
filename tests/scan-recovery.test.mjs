@@ -95,21 +95,18 @@ for (const [name, hash, content, pending, expected] of [
   let writes = 0, reloads = 0, completed = 0;
   const receipts = [];
   const noop = () => {};
-  const receive = handler("operator_config", "type ConfigQueue =", "export const receiveConfigUpload =", "receiveConfigSyncModify", {
-    normalizePath: String, configRead: (_path, read) => read(), configShouldSyncFile: () => true, isPathInConfigSyncDirs: () => true, configIsPathExcluded: () => false, isInWhitelist: () => false,
-    hashFileAsync: async () => "h", dump: noop, dumpError: noop, isSyncRulesFilePath: () => false,
-    checkAndNotifyCaseConflict: () => false,
+  const api = {};
+  const helpers = {
+    ...stubs, showSyncNotice: noop, $: String,
     readFileSnapshot: async (app, _path, options = {}) => {
       const stat = await app.vault.adapter.stat(_path);
       if (!stat) return null;
       const text = options.includeContent ? await app.vault.adapter.read(_path) : undefined;
       return { hash: "h", size: stat.size, mtime: stat.mtime, ctime: stat.mtime, ...(text !== undefined ? { text } : {}) };
     },
-    configReload: () => reloads++, showSyncNotice: noop, $: String,
-    acquireIgnoredConfigFile: (plugin, p) => plugin.addIgnoredConfigFile(p),
-    releaseIgnoredConfigFileDelayed: (plugin, p) => plugin.removeIgnoredConfigFile(p),
-    SyncLogManager: { getInstance: () => ({ addLog: noop }) }
-  });
+  };
+  runInNewContext(js, { exports: api, require: () => helpers, window: { setTimeout: () => 1, clearTimeout: noop } });
+  api.configReload = () => reloads++;
   const path = ".obsidian/app.json";
   const plugin = {
     settings: { configSyncEnabled: true }, ignoredConfigFiles: new Set(),
@@ -117,12 +114,12 @@ for (const [name, hash, content, pending, expected] of [
     localStorageManager: { syncPathPrefix: "virtual/", savePending: noop },
     websocket: { confirmApplied: value => receipts.push(value) },
     pendingConfigModifies: new Map(pending ? [[path, "unsent"]] : []), pendingConfigDeleteAcks: new Set(),
-    configHashManager: { getPathHash: () => "h", isReady: () => true, setFileHash: noop },
+    configHashManager: { getPathHash: () => "h", getConfirmedHash: () => "h", isReady: () => true, setFileHash: noop },
     lastSyncMtime: new Map(), configSyncTasks: { failed: 0 },
     app: { vault: { configDir: ".obsidian", adapter: { exists: async () => true, stat: async () => ({ mtime: 5, size: 4 }),
       read: async () => "same", write: async () => writes++ } } }
   };
-  await receive({ path, contentHash: hash, content, mtime: 8, receipt: "ok" }, plugin);
+  await api.receiveConfigSyncModify({ path, contentHash: hash, content, mtime: 8, receipt: "ok" }, plugin);
   assert.deepEqual(receipts, pending ? [] : ["ok"]);
   assert.equal(writes, expected);
   assert.equal(reloads, expected);
@@ -228,9 +225,9 @@ async function run(paths, n, action, lag = 1, invalidate) {
     exists: async (p) => p === ".obsidian" || disk.has(p),
     stat: async (p) => disk.get(p),
     write,
-    writeBinary: write,
+    writeBinary: (p, bytes, stat) => write(p, new TextDecoder().decode(bytes), stat),
     read: async (p) => disk.get(p)?.content,
-    readBinary: async (p) => disk.get(p)?.content,
+    readBinary: async (p) => new TextEncoder().encode(disk.get(p)?.content).buffer,
     remove: async (p) => disk.delete(p),
   };
   const plugin = {
@@ -250,6 +247,7 @@ async function run(paths, n, action, lag = 1, invalidate) {
       isReady: () => true,
       setFileHash: (p, h) => hashes.set(p, h),
       getPathHash: (p) => hashes.get(p) ?? null,
+      getConfirmedHash: (p) => hashes.get(p) ?? null,
       removeFileHash: (p) => hashes.delete(p),
     },
     pendingConfigModifies: new Map(),

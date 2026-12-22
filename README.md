@@ -1,6 +1,6 @@
 [简体中文](docs/README.zh-CN.md) / [English](README.md) / [日本語](docs/README.ja.md) / [한국어](docs/README.ko.md) / [繁體中文](docs/README.zh-TW.md)
 
-<h1 align="center">Fast Note Sync Altered (v3.2.12)</h1>
+<h1 align="center">Fast Note Sync Altered (v3.2.15)</h1>
 
 <p align="center">
   <strong>Fast, quiet, and reliable multi-device sync for Obsidian — built for daily writing on desktop, tablet, and mobile.</strong>
@@ -43,6 +43,7 @@ Fast Note Sync Altered focuses on four everyday goals: **fast startup, smooth ty
 
 - 📐 **[Mechanism Design Report](docs/MECHANISM_DESIGN.md)** — Plain-language walkthrough of SmartSync, `changeSequence`, 64-bucket self-healing, and conflict protection.
 - 📊 **[Public Test Report](docs/PUBLIC_TEST_REPORT.md)** — Real-world 1.9 GB vault benchmarks, mobile memory/CPU throttling results, crash recovery, and 15-scenario combinatorial test matrix.
+- 🧭 **[Roadmap: Test Background & Next Direction](docs/ROADMAP.md)** — Why recent cross-module testing points toward protocol-level correlation and server-side simplification (Chinese).
 - 🗺️ **[Architecture Diagram (Excalidraw)](docs/architecture/fns-sync-architecture.excalidraw)** — Open directly in [excalidraw.com](https://excalidraw.com) or the Obsidian Excalidraw plugin.
 
 ---

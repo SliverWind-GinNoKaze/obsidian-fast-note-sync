@@ -1,4 +1,4 @@
-import { parseRules, stringifyRules, type SyncRule } from "../utils/helpers";
+import { DEFAULT_CONFLICT_WINDOW_SECONDS, parseRules, stringifyRules, type SyncRule } from "../utils/helpers";
 
 export const SYNC_RULES_FILE_VERSION = 2;
 
@@ -22,10 +22,12 @@ export const SYNC_CONTROL_NUMBER_KEYS = [
   "hashSyncLimit",
   "maxConcurrentUploads",
   "syncUpdateDelay",
+  "conflictWindowSeconds",
 ] as const;
 
 export const SYNC_CONTROL_STRING_KEYS = [
   "offlineSyncStrategy",
+  "configSyncStrategy",
   "syncListMode",
 ] as const;
 
@@ -63,6 +65,8 @@ export interface SyncControlSettingsShape {
   maxConcurrentUploads: number;
   syncUpdateDelay: number;
   offlineSyncStrategy: string;
+  configSyncStrategy?: string;
+  conflictWindowSeconds?: number;
   syncListMode?: string;
   syncExcludeFolders: string;
   configSyncOtherDirs: string;
@@ -100,6 +104,7 @@ export function parseSyncRulesFileContent(raw: string): {
   }
   for (const key of SYNC_CONTROL_NUMBER_KEYS) {
     const value = obj[key];
+    if (key === "conflictWindowSeconds" && !Number.isSafeInteger(value)) continue;
     if (typeof value === "number" && Number.isFinite(value) && value >= 0) fields[key] = value;
   }
   for (const key of SYNC_CONTROL_STRING_KEYS) {
@@ -146,6 +151,8 @@ export function buildSyncRulesFilePayload(
     autoPauseMinimized: !!settings.autoPauseMinimized,
     mobileBlurPauseEnabled: !!settings.mobileBlurPauseEnabled,
     offlineSyncStrategy: String(settings.offlineSyncStrategy || ""),
+    configSyncStrategy: String(settings.configSyncStrategy || ""),
+    conflictWindowSeconds: settings.conflictWindowSeconds ?? DEFAULT_CONFLICT_WINDOW_SECONDS,
     syncListMode: settings.syncListMode === "whitelist" ? "whitelist" : "blacklist",
     syncUpdateDelay: Number(settings.syncUpdateDelay) || 0,
     syncExcludeFolders: externalFolderRules,

@@ -611,16 +611,49 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
         const el = logContainer.current;
         if (!el) return;
         const win = el.win;
+        const parseRgba = (raw: string): [number, number, number, number] | null => {
+            const match = raw.match(/^rgba?\(\s*([\d.]+)\s*[,\s]\s*([\d.]+)\s*[,\s]\s*([\d.]+)(?:\s*[,/]\s*([\d.]+))?\s*\)$/i);
+            if (!match) return null;
+            const r = Number(match[1]);
+            const g = Number(match[2]);
+            const b = Number(match[3]);
+            const a = match[4] !== undefined ? Number(match[4]) : 1;
+            if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b) || !Number.isFinite(a)) return null;
+            return [r, g, b, Math.max(0, Math.min(1, a))];
+        };
         const syncSurface = () => {
+            const layers: Array<[number, number, number, number]> = [];
             let cursor: HTMLElement | null = el.parentElement;
-            let resolved = "";
-            while (cursor && cursor !== el.ownerDocument.documentElement) {
+            let fallbackOpaque = "";
+            while (cursor) {
                 const bg = win.getComputedStyle(cursor).backgroundColor;
                 if (bg && bg !== "rgba(0, 0, 0, 0)" && bg !== "transparent") {
-                    resolved = bg;
-                    break;
+                    const parsed = parseRgba(bg);
+                    if (parsed) {
+                        if (parsed[3] > 0) {
+                            layers.push(parsed);
+                            if (parsed[3] >= 0.999) break;
+                        }
+                    } else {
+                        fallbackOpaque = bg;
+                        break;
+                    }
                 }
+                if (cursor === el.ownerDocument.documentElement) break;
                 cursor = cursor.parentElement;
+            }
+            let resolved = "";
+            if (layers.length > 0) {
+                let [r, g, b] = layers[layers.length - 1];
+                for (let i = layers.length - 2; i >= 0; i--) {
+                    const [sr, sg, sb, sa] = layers[i];
+                    r = sr * sa + r * (1 - sa);
+                    g = sg * sa + g * (1 - sa);
+                    b = sb * sa + b * (1 - sa);
+                }
+                resolved = `rgb(${Math.round(r)}, ${Math.round(g)}, ${Math.round(b)})`;
+            } else if (fallbackOpaque) {
+                resolved = fallbackOpaque;
             }
             if (resolved) {
                 el.style.setProperty("--fns-log-surface", resolved);
@@ -1497,9 +1530,23 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
                                         )}
                                     </div>
                                 )}
-                                {log.message && !['成功', 'success'].includes(log.message.toLowerCase()) && <div className="fns-sync-log-message">
-                                    {log.action.startsWith("VaultScanning_") && log.status === "pending" && <LucideIcon icon="search" size={13} />}
-                                    {logMessageLabel(log.message)}</div>}
+                                {(() => {
+                                    if (!log.message || ['成功', 'success'].includes(log.message.toLowerCase())) return null;
+                                    let renderedMessage = logMessageLabel(log.message);
+                                    if (log.path && renderedMessage.endsWith(log.path)) {
+                                        const stripped = renderedMessage
+                                            .slice(0, renderedMessage.length - log.path.length)
+                                            .replace(/(?:\s*·\s*|\r?\n)+$/u, "")
+                                            .trim();
+                                        if (stripped) renderedMessage = stripped;
+                                    }
+                                    return (
+                                        <div className="fns-sync-log-message">
+                                            {log.action.startsWith("VaultScanning_") && log.status === "pending" && <LucideIcon icon="search" size={13} />}
+                                            {renderedMessage}
+                                        </div>
+                                    );
+                                })()}
                                 <LogFileFooter log={log} plugin={plugin} />
                             </div>
                         );

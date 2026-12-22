@@ -7,9 +7,10 @@ import type FastSync from "../main";
 import { $ } from "../i18n/lang";
 import { showSyncNotice } from "../lib/utils/helpers";
 import { LucideIcon } from "./note-history/lucide-icon";
+import { clearRenameConflictSourceByNewPath } from "../lib/sync/operator_note";
 import {
     loadConflictData,
-    pickConflictContent,
+    pickConflictChoice,
     resolveConflictWithContent,
     type ConflictBatchMode,
 } from "../lib/ui/conflict_resolution";
@@ -119,11 +120,12 @@ const ConflictListView = ({ plugin, titleEl }: { plugin: FastSync; titleEl: HTML
                             () => plugin.localStorageManager.setConflictedPaths(plugin.syncState.conflictedPaths),
                             () => plugin.statusBarManager?.updateConflictBadge()
                         );
+                        clearRenameConflictSourceByNewPath?.(plugin, path);
                         failed++;
                         continue;
                     }
-                    const finalContent = pickConflictContent(batchMode, data);
-                    const result = await resolveConflictWithContent(plugin, data, finalContent);
+                    const choice = pickConflictChoice(batchMode, data);
+                    const result = await resolveConflictWithContent(plugin, data, choice.content, { intent: choice.intent });
                     if (result === "sent") {
                         success++;
                         setConflicts(Array.from(plugin.syncState.conflictedPaths));

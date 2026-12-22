@@ -22,7 +22,7 @@ const modules = {
   "./sync_log_manager": { SyncLogManager: { getInstance: () => ({ addOrUpdateLog: noop, addLog: noop }) } },
   "../utils/helpers": {
     dump: noop, dumpError: noop, logMemorySnapshot: noop, showSyncNotice: noop,
-    getPluginDir: () => ".plugin", conflictDirectory: () => ".plugin/conflict-notes", getConfigSyncCustomDirs: () => [], generateUUID: () => "round",
+    getPluginDir: () => ".plugin", conflictDirectory: () => ".plugin/conflict-notes", conflictBackupStem: path => path.replace(/[\/]/g, "_"), ensureConflictDirectory: noop, getConfigSyncCustomDirs: () => [], generateUUID: () => "round",
     isPathExcluded: () => false, isFolderSyncPathExcluded: () => false, getSafeCtime: s => s.ctime,
     isLargeBinarySyncRisk: (size, p) => p.settings.binarySyncLimitEnabled !== false && size > (p.settings.attachmentSyncLimit ?? 50) * 1048576,
     hashContent: hashes, hashContentAsync: async text => hashes(text),
@@ -51,7 +51,8 @@ const { default: FastSync } = load("main");
 const note = modules["./operator_note"] = load("lib/sync/operator_note");
 const file = modules["./operator_file"] = load("lib/sync/operator_file");
 modules["./websocket_action"] = load("lib/sync/websocket_action");
-modules["../utils/helpers"].hashQueue = load("lib/utils/helpers").hashQueue;
+const { hashQueue, fullContentDigest, COMPLETE_SAMPLE_LIMIT } = load("lib/utils/helpers");
+Object.assign(modules["../utils/helpers"], { hashQueue, fullContentDigest, COMPLETE_SAMPLE_LIMIT });
 const op = load("lib/sync/operator");
 
 function setup(files = [], settings = {}) {
@@ -61,7 +62,7 @@ function setup(files = [], settings = {}) {
   const p = Object.assign(state, {
     syncState: state, sent, meta, settings: { syncEnabled: true, vault: "test", concurrencyControlEnabled: true, ...settings },
     app: { vault: {
-      adapter: { exists: async () => false, stat: async path => { const f = files.find(f => f.path === path); return f ? {type:"file",...f.stat} : null; } }, configDir: ".obsidian",
+      adapter: { exists: async () => false, stat: async path => { const f = files.find(f => f.path === path); return f ? {type:"file",...f.stat} : null; }, write: async () => {}, mkdir: async () => {}, read: async () => null }, configDir: ".obsidian",
       getFileByPath: path => files.find(f => f.path === path) ?? null,
       getAllLoadedFiles: () => files, read: async f => f.content,
     } },

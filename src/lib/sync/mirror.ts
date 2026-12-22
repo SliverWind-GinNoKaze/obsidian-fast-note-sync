@@ -4,6 +4,7 @@ import { hashContentAsync, hashFileAsync, isFolderSyncPathExcluded, isLargeBinar
 import type { SnapFile, SnapFolder } from "../utils/types";
 import { FileCloudPreview } from "../storage/file_cloud_preview";
 import { SyncLogManager } from "./sync_log_manager";
+import { clearRenameConflictSourceByNewPath } from "./operator_note";
 
 export type MirrorKind = "note" | "file" | "folder";
 export interface MirrorItem { path: string; kind: MirrorKind; contentHash?: string; revision: number; size?: number }
@@ -20,7 +21,7 @@ function inScope(p: FastSync, item: MirrorItem) {
   if (size === undefined || !Number.isSafeInteger(size) || size < 0) throw Error("Invalid attachment size");
   return !path.toLowerCase().endsWith(".md") && !isLargeBinarySyncRisk(size, p) &&
     !(p.settings.cloudPreviewEnabled && (!p.settings.cloudPreviewTypeRestricted ||
-      FileCloudPreview.isRestrictedType("." + path.split(".").pop())));
+      FileCloudPreview.isRestrictedType(path.lastIndexOf(".") > path.lastIndexOf("/") ? path.slice(path.lastIndexOf(".")) : "")));
 }
 
 function local(p: FastSync): Snapshot {
@@ -168,10 +169,22 @@ export async function prepareMirror(p: FastSync, ctx: string, direction: "push"|
           throw Error("Target modified: " + path);
         }
         // Keep mirror removals recoverable even on systems without a desktop trash service.
-        await p.app.vault.adapter.trashLocal(f.path);
+        // Suppress asynchronous watcher delete events so One-Way Pull never emits server deletes after direction clears.
+        const releaseDelay = Math.max(1500, (p.settings.syncUpdateDelay || 0) + 1000);
+        p.addIgnoredFile?.(path);
+        p.lastSyncPathDeleted?.add(path);
+        try {
+          await p.app.vault.adapter.trashLocal(f.path);
+        } finally {
+          window.setTimeout(() => {
+            p.removeIgnoredFile?.(path);
+            p.lastSyncPathDeleted?.delete(path);
+          }, releaseDelay);
+        }
       }
       if (!push && await p.app.vault.adapter.exists(path)) throw Error("Mirror cleanup failed: " + path);
-      if (kind !== "folder") p.fileHashManager.removeFileHash(path);
+      if (kind === "folder") p.folderSnapshotManager?.removeFolder?.(path);
+      else p.fileHashManager.removeFileHash(path);
       removed[kind]++;
       SyncLogManager.getInstance().addLog(push ? "send" : "receive",kind === "note" ? "NoteDelete" : kind === "file" ? "FileDelete" : "FolderDelete", "", "success", path);
     }
@@ -180,9 +193,13 @@ export async function prepareMirror(p: FastSync, ctx: string, direction: "push"|
     guard();
     if (push && !unchanged(source, local(p))) throw Error("Source changed during mirror cleanup");
     for (const path of [...p.syncState.conflictedPaths]) {
-      if (source.get(path)?.kind === "note" || target.get(path)?.kind === "note")
+      if (source.get(path)?.kind === "note" || target.get(path)?.kind === "note") {
         p.syncState.dropConflict(path, () => p.localStorageManager.setConflictedPaths(p.syncState.conflictedPaths),
           () => p.statusBarManager.updateConflictBadge());
+        if (typeof clearRenameConflictSourceByNewPath === "function") {
+          clearRenameConflictSourceByNewPath(p, path);
+        }
+      }
     }
     return removed;
   }};

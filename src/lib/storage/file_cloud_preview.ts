@@ -1,7 +1,7 @@
 import { MarkdownPostProcessorContext, MarkdownRenderChild, parseLinktext, loadPdfJs, MarkdownView, requestUrl, setIcon, Platform, normalizePath, editorInfoField } from "obsidian";
 import { ViewPlugin, ViewUpdate, EditorView } from "@codemirror/view";
 
-import { hashContent, showSyncNotice, dumpError, getDirName } from "../utils/helpers";
+import { cloudPreviewTypes, hashContent, showSyncNotice, dumpError, getDirName } from "../utils/helpers";
 import { CLIENT_TYPE } from "../utils/types";
 import type FastSync from "../../main";
 
@@ -71,10 +71,10 @@ interface PDFDocumentProxy {
 }
 
 export class FileCloudPreview {
-  public static IMAGE_EXTS = [".jpg", ".jpeg", ".png", ".gif", ".bmp", ".svg", ".webp", ".wximage"];
-  public static VIDEO_EXTS = [".mp4", ".webm", ".mov", ".avi"];
-  public static AUDIO_EXTS = [".mp3", ".wav", ".ogg", ".m4a", ".flac"];
-  public static PDF_EXTS = [".pdf"];
+  public static IMAGE_EXTS = cloudPreviewTypes.IMAGE_EXTS;
+  public static VIDEO_EXTS = cloudPreviewTypes.VIDEO_EXTS;
+  public static AUDIO_EXTS = cloudPreviewTypes.AUDIO_EXTS;
+  public static PDF_EXTS = cloudPreviewTypes.PDF_EXTS;
 
   private plugin: FastSync;
 

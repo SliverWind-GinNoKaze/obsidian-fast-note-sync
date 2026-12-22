@@ -4,7 +4,7 @@ import { noteModify, noteDelete, noteRename, noteDeleteByPath } from "../sync/op
 import { fileModify, fileDelete, fileRename, fileDeleteByPath } from "../sync/operator_file";
 import { folderModify, folderDelete, folderRename, folderDeleteByPath } from "../sync/operator_folder";
 import { NoteHistoryModal } from "../../views/note-history/history-modal";
-import { dump, configIsPathExcluded, getConfigSyncCustomDirs, isPathInConfigSyncDirs } from "./helpers";
+import { dump, isLargeBinarySyncRisk, isPathExcluded, configIsPathExcluded, getConfigSyncCustomDirs, isPathInConfigSyncDirs } from "./helpers";
 import { configShouldSyncFile } from "../sync/operator_config";
 import { ShareModal } from "../../views/share-modal";
 import type FastSync from "../../main";
@@ -348,6 +348,19 @@ export class EventManager {
     }
   }
 
+  /**
+   * Discard queued offline auth retries once a full reconnect sync round takes over,
+   * preventing stale offline renames/deletes from being deferred and replayed after handleSync finishes.
+   */
+  public discardAuthRetriesForSync() {
+    for (const [key, { timer }] of Array.from(this.authRetryTimers.entries())) {
+      window.clearTimeout(timer)
+      this.authRetryTimers.delete(key)
+      this.pendingRenameOrigin.delete(key)
+      this.pendingRenamePaths.delete(key)
+    }
+  }
+
   public flushDeferredVaultEvents(): void {
     if (
       this.plugin.isSyncing ||
@@ -378,8 +391,12 @@ export class EventManager {
   }
 
   private deferModify(file: TAbstractFile, ctx?: unknown): void {
-    if (this.plugin.isIgnoredFile?.(file.path)) return
     const path = file.path
+    if (this.plugin.isIgnoredFile?.(path)) {
+      this.deferredVaultEvents.delete(path)
+      this.clearAuthRetryTimer(path)
+      return
+    }
     this.clearTimer(path)
     dump(`EventManager: sync in progress, deferring modify for ${path}`)
     this.deferredVaultEvents.set(path, () => {
@@ -405,6 +422,12 @@ export class EventManager {
       this.deferredVaultEvents.delete(path)
       dump(`EventManager: sync in progress, collapsing deferred rename+delete (${origin} -> ${path}) to delete ${origin}`)
       this.deferredVaultEvents.set(origin, () => {
+        const normalizedOrigin = normalizePath(origin)
+        if (this.plugin.isIgnoredFile?.(origin) || this.plugin.lastSyncPathDeleted?.has(normalizedOrigin)) return
+        if (this.plugin.app?.vault?.getAbstractFileByPath?.(origin)) {
+          dump(`EventManager: deferred rename+delete skipped (origin recreated): ${origin}`)
+          return
+        }
         if (file instanceof TFile) {
           if (this.isMarkdownPath(origin)) void noteDeleteByPath(origin, this.plugin)
           else void fileDeleteByPath(origin, this.plugin)
@@ -416,6 +439,11 @@ export class EventManager {
     }
     dump(`EventManager: sync in progress, deferring delete for ${path}`)
     this.deferredVaultEvents.set(path, () => {
+      if (this.plugin.isIgnoredFile?.(path) || this.plugin.lastSyncPathDeleted?.has(normalizedPath)) return
+      if (this.plugin.app?.vault?.getAbstractFileByPath?.(path)) {
+        dump(`EventManager: deferred delete skipped (path recreated during sync): ${path}`)
+        return
+      }
       this.watchDelete(file, ctx)
     })
   }
@@ -435,6 +463,19 @@ export class EventManager {
         : file
       if (!currentFile) {
         dump(`EventManager: deferred rename skipped (target no longer exists): ${origin} -> ${newPath}`)
+        return
+      }
+      if (vault && typeof vault.getAbstractFileByPath === "function" && vault.getAbstractFileByPath(origin)) {
+        // 源路径在同步期间被重新创建：不能发送 rename（否则会覆盖/误重命名新文件），
+        // 但目标路径是新出现的本地文件，必须补发 modify/create 事件，避免同步丢失。
+        // Origin was recreated during sync: do not send a rename (that could clobber
+        // the new file), but the target path is a new local file and must still emit
+        // a modify/create event so uploads are not lost.
+        dump(`EventManager: deferred rename replayed as modify (origin restored during sync): ${origin} -> ${newPath}`)
+        if (this.plugin.isIgnoredFile?.(newPath) || this.plugin.lastSyncPathRenamed?.has(normalizePath(newPath))) {
+          return
+        }
+        this.watchModify(currentFile, ctx)
         return
       }
       this.watchRename(currentFile, origin, ctx)
@@ -488,6 +529,13 @@ export class EventManager {
   private watchModify = (file: TAbstractFile, ctx?: unknown) => {
     if (this.plugin.settings.manualSyncEnabled || this.plugin.settings.readonlySyncEnabled) return
 
+    // 内部写入/同步落盘产生的事件必须在排队 authRetry 之前拦截，并清除可能过期的延迟删除
+    if (this.plugin.isIgnoredFile?.(file.path)) {
+      this.deferredVaultEvents.delete(file.path)
+      this.clearAuthRetryTimer(file.path)
+      return
+    }
+
     // 检查 WebSocket 认证状态：未认证时排队重试，避免断连/重连瞬间静默丢事件
     if (!this.plugin.websocket || !this.plugin.websocket.isAuth) {
       dump(`EventManager: WebSocket not authenticated, queuing modify retry for ${file.path}`)
@@ -528,6 +576,15 @@ export class EventManager {
   private watchDelete = (file: TAbstractFile, ctx?: unknown) => {
     if (this.plugin.settings.manualSyncEnabled || this.plugin.settings.readonlySyncEnabled) return
 
+    // 内部删除（如云预览自动清理本地副本、远端删除、单向拉取清理）必须在排队 authRetry 前拦截，
+    // 否则在断连瞬间进入 authRetry 并在忽略窗口过期后反向删除云端副本
+    const normalizedPath = normalizePath(file.path)
+    if (this.plugin.isIgnoredFile?.(file.path) || this.plugin.lastSyncPathDeleted?.has(normalizedPath)) {
+      this.clearAuthRetryTimer(file.path)
+      this.deferredVaultEvents.delete(file.path)
+      return
+    }
+
     // 检查 WebSocket 认证状态：未认证时若未开启离线删除同步，不得把离线删除排队成重连后的在线删除（应由重连同步从远端恢复）
     if (!this.plugin.websocket || !this.plugin.websocket.isAuth) {
       if (!this.plugin.settings.offlineDeleteSyncEnabled) {
@@ -555,6 +612,9 @@ export class EventManager {
       this.runWithDelay(renameOrigin, async () => {
         if (this.shouldDeferVaultEvent()) {
           this.deferredVaultEvents.set(renameOrigin, () => {
+            const normalizedOrigin = normalizePath(renameOrigin)
+            if (this.plugin.isIgnoredFile?.(renameOrigin) || this.plugin.lastSyncPathDeleted?.has(normalizedOrigin)) return
+            if (this.plugin.app?.vault?.getAbstractFileByPath?.(renameOrigin)) return
             if (file instanceof TFile) {
               if (this.isMarkdownPath(renameOrigin)) void noteDeleteByPath(renameOrigin, this.plugin)
               else void fileDeleteByPath(renameOrigin, this.plugin)
@@ -564,6 +624,7 @@ export class EventManager {
           })
           return
         }
+        if (this.plugin.app?.vault?.getAbstractFileByPath?.(renameOrigin)) return
         if (file instanceof TFile) {
           if (this.isMarkdownPath(renameOrigin)) await noteDeleteByPath(renameOrigin, this.plugin)
           else await fileDeleteByPath(renameOrigin, this.plugin)
@@ -593,6 +654,13 @@ export class EventManager {
 
   private watchRename = (file: TAbstractFile, oldFile: string, ctx?: unknown) => {
     if (this.plugin.settings.manualSyncEnabled || this.plugin.settings.readonlySyncEnabled) return
+
+    const normalizedNewPath = normalizePath(file.path)
+    if (this.plugin.isIgnoredFile?.(file.path) || this.plugin.lastSyncPathRenamed?.has(normalizedNewPath)) {
+      this.clearAuthRetryTimer(oldFile)
+      this.clearAuthRetryTimer(file.path)
+      return
+    }
 
     // 解析链式重命名起点 (A -> B -> C 折叠为 A -> C)
     const effectiveOldPath = this.pendingRenameOrigin.get(oldFile) ?? oldFile
@@ -669,6 +737,10 @@ export class EventManager {
           const newExt = (file.extension || "").toLowerCase()
           const isDiffFileType = newExt !== oldExt
           if (isDiffFileType) {
+            // Never delete the old remote path when its replacement cannot be uploaded.
+            if (isPathExcluded(file.path, this.plugin) || (newExt === "md"
+              ? file.stat.size > (this.plugin.settings.noteSyncLimit ?? 20) * 1048576
+              : isLargeBinarySyncRisk(file.stat.size, this.plugin))) return
             // 修复：rename 完成后旧路径的 TFile 已不存在，直接使用路径字符串避免空指针崩溃
             this.runWithDelay(
               effectiveOldPath,
@@ -734,12 +806,13 @@ export class EventManager {
     const normalized = normalizePath(path)
     // 路径安全性校验
     if (!isPathInConfigSyncDirs(normalized, this.plugin)) return
-    if (configIsPathExcluded(normalized, this.plugin) || !configShouldSyncFile(normalized, this.plugin)) return
+    if (configIsPathExcluded(normalized, this.plugin)) return
+    const syncable = configShouldSyncFile(normalized, this.plugin)
     if (this.plugin.ignoredConfigFiles?.has(normalized) || this.plugin.lastSyncPathDeleted?.has(normalized)) return
 
     // 在 WebSocket 认证完成前及手动模式下也记录配置写入与脏路径，
     // 避免启动期第三方插件写盘被热索引 smartSync 遗漏或绕过启动期静默等待
-    if (!this.plugin.settings.readonlySyncEnabled) {
+    if (syncable && !this.plugin.settings.readonlySyncEnabled) {
       this.plugin.configManager?.noteRawWrite?.(normalized)
       this.plugin.smartSync?.configChanged?.(normalized)
     }

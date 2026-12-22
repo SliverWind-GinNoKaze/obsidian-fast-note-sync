@@ -75,6 +75,26 @@ class SlotQueue {
         this.lanes.clear();
         this.length = this.bypasses = 0;
     }
+
+    // 按 key 条件移除排队任务，并同步清理各 lane，避免残留已取消任务被再次准入。
+    // Remove queued tasks by key predicate and keep lanes consistent so cancelled
+    // tasks can never be admitted later.
+    cancel(predicate: (key: string) => boolean): QueuedSlotTask[] {
+        const removed = new Set<QueuedSlotTask>();
+        for (const [key, waiting] of Array.from(this.paths)) {
+            if (!predicate(key)) continue;
+            this.paths.delete(key);
+            for (const task of waiting) removed.add(task);
+        }
+        if (removed.size === 0) return [];
+        this.length = Math.max(0, this.length - removed.size);
+        for (const [laneKey, lane] of Array.from(this.lanes)) {
+            const kept = lane.filter(task => !removed.has(task));
+            if (kept.length) this.lanes.set(laneKey, kept);
+            else this.lanes.delete(laneKey);
+        }
+        return Array.from(removed);
+    }
 }
 
 /**
@@ -312,6 +332,62 @@ export class ConcurrencyLimiter {
             dump(`Concurrency: Slot acquired from queue for ${next.key}. Active: ${this.activeKeys.size}`);
             next.resolve(true);
         }
+    }
+
+    /**
+     * 取消轮次拥有的槽位、排队任务与下载簿记，保留传入的 live 任务。
+     * Cancel round-owned slots, queued waiters and download bookkeeping while
+     * keeping the listed live keys (active/queued uploads or config writes).
+     */
+    public releaseRound(preserveKeys: Iterable<string> = []): void {
+        const preserve = new Set(preserveKeys);
+        // 未获准的大文件下载请求不在普通队列里，需单独结算并清掉等待者。
+        // Large downloads waiting for the large-download quota live outside the slot queue.
+        for (const [key, waiting] of Array.from(this.waitingDownloads)) {
+            if (preserve.has(key)) continue;
+            this.waitingDownloads.delete(key);
+            for (const task of waiting) {
+                try { task.resolve(false); } catch { /* ignore */ }
+            }
+        }
+        // 先移除未保留的排队任务，再释放活跃槽位，防止取消的轮次任务被重新准入。
+        // Remove cancelled queued tasks before releasing active slots so they cannot be re-admitted.
+        const removedTasks = this.queue.cancel(key => !preserve.has(key));
+        const cancelledDownloadKeys = new Set<string>();
+        for (const task of removedTasks) {
+            cancelledDownloadKeys.add(task.key);
+            try { task.resolve(false); } catch { /* ignore */ }
+        }
+        // 排队中被取消的下载已由 admitDownload 写入 downloads/largeDownloads，需回滚。
+        // Cancelled queued downloads were already recorded by admitDownload and must be rolled back.
+        for (const key of cancelledDownloadKeys) {
+            if (preserve.has(key) || !this.downloads.has(key)) continue;
+            const large = this.downloads.get(key);
+            this.downloads.delete(key);
+            if (large) this.largeDownloads = Math.max(0, this.largeDownloads - 1);
+            const waiting = this.waitingDownloads.get(key);
+            if (waiting) {
+                this.waitingDownloads.delete(key);
+                for (const task of waiting) {
+                    try { task.resolve(false); } catch { /* ignore */ }
+                }
+            }
+        }
+        // 释放活跃槽位（releaseSlot 同时清理该 key 的下载簿记并放行后继者）。
+        // Release active slots; releaseSlot also clears matching download bookkeeping.
+        for (const key of Array.from(this.activeKeys)) {
+            if (preserve.has(key)) continue;
+            this.releaseSlot(key);
+        }
+        // 清理失去归属的下载簿记残留，避免后续同路径下载被 downloads.has 永久拦截。
+        // Sweep orphaned download bookkeeping so retries on the same path are not blocked.
+        for (const [key, large] of Array.from(this.downloads)) {
+            if (preserve.has(key) || this.activeKeys.has(key)) continue;
+            this.downloads.delete(key);
+            if (large) this.largeDownloads = Math.max(0, this.largeDownloads - 1);
+        }
+        for (const key of Array.from(this.waitingDownloads.keys())) this.admitDownload(key);
+        this.processQueue();
     }
 
     /**

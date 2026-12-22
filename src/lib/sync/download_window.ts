@@ -54,11 +54,11 @@ type Connection = { saveData?: boolean; effectiveType?: string };
 let sampling = false;
 let busyUntil = 0;
 function sampleRenderer() {
-  const schedule = typeof window !== "undefined" ? window.setTimeout.bind(window) : setTimeout;
-  if (sampling || typeof schedule !== "function") return;
+  const timerHost = typeof window !== "undefined" ? window : { setTimeout };
+  if (sampling || typeof timerHost.setTimeout !== "function") return;
   sampling = true;
   const due = performance.now() + 16;
-  schedule(() => {
+  timerHost.setTimeout(() => {
     sampling = false;
     const now = performance.now();
     if (now - due > 16) busyUntil = now + 1000;

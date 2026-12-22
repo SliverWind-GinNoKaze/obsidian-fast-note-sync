@@ -1,10 +1,10 @@
 import { moment, Platform, normalizePath } from "obsidian";
 
-import { confirmUploadPrefix, failWindowDownload, handleFileChunkDownload, BINARY_PREFIX_FILE_SYNC, clearUploadQueue, clearAllFileAckWatchdogs, receiveFileUploadSessionNotFound, resetFileDownloadSessions } from "./operator_file";
-import { clearAllNoteAckWatchdogs } from "./operator_note";
-import { clearAllConfigAckWatchdogs } from "./operator_config";
-import { clearPendingFolderRenames, clearPendingFolderRenamePath } from "./operator_folder";
-import { dump, dumpError, addRandomParam, showSyncNotice, safeStringify, conflictDirectory, conflictScope, ensureConflictDirectory, conflictBackupStem, isPathExcluded, isFolderSyncPathExcluded, configIsPathExcluded } from "../utils/helpers";
+import { confirmUploadPrefix, failWindowDownload, handleFileChunkDownload, BINARY_PREFIX_FILE_SYNC, clearUploadQueue, clearAllFileAckWatchdogs, receiveFileUploadSessionNotFound, resetFileDownloadSessions, acceptFileClientOpError } from "./operator_file";
+import { clearAllNoteAckWatchdogs, clearRenameConflictSourceByNewPath, acceptNoteClientOpError } from "./operator_note";
+import { cancelConfigWrite, clearAllConfigAckWatchdogs, clearConfigDeleteAck, acceptConfigClientOpError } from "./operator_config";
+import { clearPendingFolderRenames, clearPendingFolderRenamePath, clearPendingFolderDeletePath, acceptFolderClientOpError } from "./operator_folder";
+import { dump, dumpError, hashContentAsync, addRandomParam, showSyncNotice, safeStringify, conflictDirectory, conflictScope, ensureConflictDirectory, conflictBackupStem, isPathExcluded, isFolderSyncPathExcluded, configIsPathExcluded } from "../utils/helpers";
 import { enSendDTOToProtobuf, deReceivePacket } from "../../pb/protobuf_mapper";
 import { cancelSync, consumeQueuedManualSync, handleSync, receiveOperators, startupSync, startupFullSync, startupInventorySync, settleAllBatchSendSessionsOnClose } from "./operator";
 import { SyncLogManager } from "./sync_log_manager";
@@ -323,7 +323,10 @@ export class WebSocketManager {
     clearAllConfigAckWatchdogs(this.plugin);
     clearPendingFolderRenames(this.plugin);
     clearUploadQueue();
-    this.plugin.concurrencyLimiter.clear();
+    // Limiter is created by startLocalServices(); an imported device reads its connection
+    // before services start, so resetting the connection must tolerate a not-yet-created limiter.
+    // 并发管理器在 startLocalServices() 创建；导入设备在服务启动前读取连接，重置时须容忍未初始化。
+    this.plugin.concurrencyLimiter?.clear?.();
     settleAllBatchSendSessionsOnClose();
     this.plugin.progressTracker.forceComplete();
   }
@@ -670,7 +673,22 @@ export class WebSocketManager {
         showSyncNotice($("ui.status.failed") + " · " + normalizeNoticeValue(data.message), 10000, { tone: "error" });
         return;
       }
-      this.handleErrorMessage(msgAction, data);
+      // Error frames for paged details carry the same 1-based envelope pageIndex as success
+      // frames; convert and claim the page item so failure accounting lands on the right page.
+      // 分页明细错误帧携带与成功帧相同的 1-based pageIndex；转换并认领页面条目，确保失败归属正确页。
+      const rawPageIndex = typeof data.pageIndex === "number" ? data.pageIndex : 0;
+      const errorPageIndex = rawPageIndex > 0 ? rawPageIndex - 1 : undefined;
+      const errorPath = (data.data as { path?: string } | undefined)?.path;
+      if (incomingContext && errorPageIndex !== undefined && errorPath) {
+        const errorHandler = receiveOperators.get(msgAction);
+        if (errorHandler) {
+          const errorKind = msgAction.startsWith("Note") ? "note" : msgAction.startsWith("File") ? "file" :
+            msgAction.startsWith("Folder") ? "folder" : "setting";
+          if (this.plugin.progressTracker?.claimPageItem &&
+              !this.plugin.progressTracker.claimPageItem(errorKind, errorPageIndex, msgAction, errorPath)) return;
+        }
+      }
+      this.handleErrorMessage(msgAction, data, errorPageIndex);
       return;
     }
 
@@ -702,6 +720,56 @@ export class WebSocketManager {
       const outsideMirror = direction && path && (!this.plugin.syncState.mirror?.allowed.has(path)) &&
         /^(NoteSyncModify|NoteSyncMtime|FileSyncUpdate|FileSyncMtime|FolderSyncModify|NoteSyncNeedPush|FileUpload)$/.test(msgAction) &&
         this.plugin.syncState.activeSyncContext?.startsWith("mirror-v1-");
+      if (direction === "push" && path && !outsideMirror && /^(Note|File)SyncMtime$/.test(msgAction)) {
+        // 单向推送中，服务端对我们 NeedPush 上传的回复是 *SyncMtime：这是上传确认而非下行改动，
+        // 必须释放并发槽、清理推送登记并按登记页码记账，否则整轮挂死到 300s 超时。
+        // In one-way push, *SyncMtime is the ACK of our own NeedPush upload: settle it instead of dropping it.
+        const state = this.plugin.syncState;
+        const own = normalizePath(path);
+        const isNote = msgAction === "NoteSyncMtime";
+        const paths = isNote ? state.pendingNotePushPaths : state.pendingFilePushPaths;
+        const pages = isNote ? state.pendingNotePushPageIndex : state.pendingFilePushPageIndex;
+        if (paths.has(own) || pages.has(own)) {
+          const pushPage = pages.get(own);
+          const snapshots = isNote ? state.pendingNoteSendSnapshots : state.pendingFileSendSnapshots;
+          // Capture the confirmed upload snapshot before deleting it for baseline confirmation.
+          // 删除前先捕获已确认的上传快照，用于写入基线。
+          const snapshot = snapshots.get(own);
+          paths.delete(own);
+          pages.delete(own);
+          snapshots.delete(own);
+          const payload = data.data && typeof data.data === "object" ? data.data : {};
+          const rawMtime = Number(payload.mtime);
+          const confirmedMtime = Number.isSafeInteger(rawMtime) && rawMtime > 0
+            ? rawMtime
+            : (typeof snapshot?.mtime === "number" ? snapshot.mtime : 0);
+          const rawSize = Number(payload.size);
+          const confirmedSize = Number.isFinite(rawSize) && rawSize > 0
+            ? rawSize
+            : (typeof snapshot?.size === "number" ? snapshot.size : 0);
+          const snapshotHash = snapshot?.hash;
+          if (typeof snapshotHash === "string" && snapshotHash) {
+            snapshot?.onAccepted?.();
+            this.plugin.fileHashManager?.setFileHash?.(own, snapshotHash, confirmedMtime, confirmedSize);
+            this.plugin.lastSyncMtime?.set?.(own, confirmedMtime);
+            if (isNote) {
+              this.plugin.pendingNoteModifies?.delete?.(own);
+              if (this.plugin.pendingNoteModifies) {
+                this.plugin.localStorageManager?.savePending?.("pendingNoteModifies", this.plugin.pendingNoteModifies);
+              }
+            } else {
+              this.plugin.pendingUploadHashes?.delete?.(own);
+              if (this.plugin.pendingUploadHashes) {
+                this.plugin.localStorageManager?.savePending?.("pendingUploadHashes", this.plugin.pendingUploadHashes);
+              }
+            }
+            this.plugin.smartSync?.ackStructural?.(own);
+          }
+          this.plugin.concurrencyLimiter?.releaseSlot?.(own);
+          this.plugin.recordSyncCompleted(kind, pushPage ?? pageIndex, incomingContext);
+          return;
+        }
+      }
       if (direction && (outsideMirror || skipDirectionalAction(direction, msgAction))) {
         // Skipped page entries still count towards the ACK watermark. Live broadcasts do not.
         if (incomingContext || pageIndex !== undefined) {
@@ -724,7 +792,7 @@ export class WebSocketManager {
     }
   }
 
-  private handleErrorMessage(msgAction: string, data: StructuredMessageData): void {
+  private handleErrorMessage(msgAction: string, data: StructuredMessageData, pageIndex?: number): void {
     const payloadData = data.data;
     const rawSessionId = payloadData && typeof payloadData === "object"
       ? (payloadData.sessionID ?? payloadData.sessionId)
@@ -735,13 +803,49 @@ export class WebSocketManager {
       ? (payloadData.path ?? payloadData.Path)
       : undefined;
     const rawPathStr = typeof rawPath === "string" && rawPath !== "" ? rawPath : null;
-    const normalizedPath = rawPathStr ? normalizePath(rawPathStr) : null;
+    const rawClientOpId = payloadData && typeof payloadData === "object"
+      ? (payloadData.clientOpId ?? payloadData.ClientOpId ?? payloadData.ClientOpID)
+      : undefined;
+    const clientOpId = typeof rawClientOpId === "string" && rawClientOpId !== "" ? rawClientOpId : null;
+    if (clientOpId) {
+      // Error ACKs echo clientOpId. Only let an error that belongs to the current
+      // pending operation mutate state; stale/unknown opIds are ignored so newer
+      // snapshots, watchdogs, pending markers and slots remain intact.
+      // 错误 ACK 会回显 clientOpId；仅当它属于当前待确认操作时才清理状态，过期/未知 opId 直接忽略。
+      const accept = msgAction.startsWith("Note")
+        ? acceptNoteClientOpError
+        : msgAction.startsWith("File")
+          ? acceptFileClientOpError
+          : msgAction.startsWith("Setting") || msgAction.startsWith("Config")
+            ? acceptConfigClientOpError
+            : msgAction.startsWith("Folder")
+              ? acceptFolderClientOpError
+              : undefined;
+      if (typeof accept === "function" && accept(this.plugin, msgAction, rawPathStr ?? "", clientOpId) === false) {
+        dump(`Ignoring stale/unknown ${msgAction} error ACK (clientOpId=${clientOpId})`);
+        return;
+      }
+    }
+    const configModifyWrite = /^(Setting|Config)Modify(Ack)?$/.test(msgAction);
+    const configDelete = /^(Setting|Config)Delete(Ack)?$/.test(msgAction);
+    const configWrite = configModifyWrite || configDelete;
+    const virtualPrefix = this.plugin.localStorageManager?.syncPathPrefix;
+    const normalizedPath = rawPathStr && configWrite && virtualPrefix && rawPathStr.startsWith(virtualPrefix)
+      ? rawPathStr : rawPathStr ? normalizePath(rawPathStr) : null;
+    if (normalizedPath && configDelete) {
+      clearConfigDeleteAck?.(this.plugin, normalizedPath);
+      if (rawPathStr) clearConfigDeleteAck?.(this.plugin, rawPathStr);
+      this.plugin.pendingConfigDeleteAcks?.delete(normalizedPath);
+      if (rawPathStr) this.plugin.pendingConfigDeleteAcks?.delete(rawPathStr);
+    }
+    if (configModifyWrite && normalizedPath) cancelConfigWrite(this.plugin, normalizedPath);
 
     const isRateLimited = data.code === 303;
     const nonRetryable = data.code === 305 || data.code === 401 || data.code === 403;
+    const retriableConfigAction = /^(Setting|Config)(Modify|Delete)(Ack)?$/.test(msgAction);
     if (normalizedPath && data.code !== ERROR_SYNC_CONFLICT && !nonRetryable &&
-        /^(Note|File|Setting)(Modify|Upload|ChunkDownload|SyncChunkDownload|UploadCheck|SyncUpdate)(Ack)?$/.test(msgAction)) {
-      this.plugin.smartSync?.retryTransfer(normalizedPath, msgAction.startsWith("Setting"), isRateLimited ? 303 : undefined);
+        (retriableConfigAction || /^(Note|File|Setting)(Modify|Upload|ChunkDownload|SyncChunkDownload|UploadCheck|SyncUpdate)(Ack)?$/.test(msgAction))) {
+      this.plugin.smartSync?.retryTransfer(normalizedPath, /^(Setting|Config)/.test(msgAction), isRateLimited ? 303 : undefined);
       if (isRateLimited) {
         SyncLogManager.getInstance().addLog("receive", "RateLimited",
           `服务端限流（303）· ${msgAction} · 延迟重试`, "error", normalizedPath, this.plugin.settings.vault);
@@ -751,8 +855,24 @@ export class WebSocketManager {
       SyncLogManager.getInstance().addLog("receive", "RateLimited",
         `服务端限流（303）· ${msgAction} · 全局冷却`, "error");
     }
+    if (data.code === ERROR_SYNC_CONFLICT && configWrite && normalizedPath) {
+      // A live SettingModify/Delete rejected as conflict stays in the config
+      // domain: drop phantom pending state and let the next config scan retry,
+      // never manufacturing a note conflict record for a setting path.
+      if (configModifyWrite) {
+        this.plugin.pendingConfigModifies?.delete(normalizedPath);
+        if (rawPathStr) this.plugin.pendingConfigModifies?.delete(rawPathStr);
+        this.plugin.localStorageManager?.savePending?.("pendingConfigModifies", this.plugin.pendingConfigModifies);
+      } else if (configDelete) {
+        clearConfigDeleteAck?.(this.plugin, normalizedPath);
+        if (rawPathStr) clearConfigDeleteAck?.(this.plugin, rawPathStr);
+        this.plugin.pendingConfigDeleteAcks?.delete(normalizedPath);
+        if (rawPathStr) this.plugin.pendingConfigDeleteAcks?.delete(rawPathStr);
+      }
+      this.plugin.smartSync?.retryTransfer(normalizedPath, true);
+    }
     // 处理冲突相关错误码
-    if (data.code === ERROR_SYNC_CONFLICT) {
+    if (data.code === ERROR_SYNC_CONFLICT && !configWrite) {
       void this.handleConflictError(data);
       if (normalizedPath) {
         this.plugin.concurrencyLimiter.releaseSlot(normalizedPath);
@@ -763,19 +883,23 @@ export class WebSocketManager {
           this.plugin.syncState.pendingNotePushPaths.delete(normalizedPath) ||
           (rawPathStr !== null && this.plugin.syncState.pendingNotePushPaths.delete(rawPathStr)) ||
           this.plugin.syncState.pendingNotePushPageIndex.has(normalizedPath);
-        const pageIndex = this.plugin.syncState.pendingNotePushPageIndex.get(normalizedPath)
+        const pushPageIndex = this.plugin.syncState.pendingNotePushPageIndex.get(normalizedPath)
           ?? (rawPathStr ? this.plugin.syncState.pendingNotePushPageIndex.get(rawPathStr) : undefined);
         this.plugin.syncState.pendingNotePushPageIndex.delete(normalizedPath);
         if (rawPathStr) this.plugin.syncState.pendingNotePushPageIndex.delete(rawPathStr);
         this.plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
         if (wasSyncPush) {
-          this.plugin.recordSyncCompleted('note', pageIndex);
+          this.plugin.recordSyncCompleted('note', pushPageIndex);
         }
       }
       return;
     }
 
-    if (data.code === 463 && sessionId) {
+    if (sessionId && this.plugin.fileDownloadSessions?.has(sessionId)) {
+      void failWindowDownload(this.plugin, sessionId, "Server rejected attachment download: " + data.code);
+      return;
+    }
+    if (data.code === 463 && sessionId && !/Download|SyncUpdate/.test(msgAction)) {
       receiveFileUploadSessionNotFound(sessionId, this.plugin);
       return;
     }
@@ -785,7 +909,7 @@ export class WebSocketManager {
     showSyncNotice("Service Error: Code=" + data.code + " Message=" + errorMsg + errorDetails, 2500, { tone: "error" });
 
     // 含有 sessionID 时先按上传会话清理
-    if (sessionId) {
+    if (sessionId && !/Download|SyncUpdate/.test(msgAction)) {
       receiveFileUploadSessionNotFound(sessionId, this.plugin);
       return;
     }
@@ -810,9 +934,9 @@ export class WebSocketManager {
       if (rawPathStr && rawPathStr !== normalizedPath) {
         this.plugin.concurrencyLimiter.releaseSlot(`download_${rawPathStr}`);
       }
-      if (tempSession || this.plugin.syncState.activeSyncContext) {
+      if ((tempSession?.context || data.context) && this.plugin.syncState.activeSyncContext) {
         this.plugin.fileSyncTasks.failed++;
-        this.plugin.recordSyncCompleted('file', tempSession?.pageIndex);
+        this.plugin.recordSyncCompleted('file', tempSession?.pageIndex ?? pageIndex);
       }
       return;
     }
@@ -831,11 +955,16 @@ export class WebSocketManager {
         this.plugin.syncState.pendingNotePushPaths.delete(normalizedPath) ||
         (rawPathStr !== null && this.plugin.syncState.pendingNotePushPaths.delete(rawPathStr)) ||
         this.plugin.syncState.pendingNotePushPageIndex.has(normalizedPath);
-      const pageIndex = this.plugin.syncState.pendingNotePushPageIndex.get(normalizedPath)
+      const pushPageIndex = this.plugin.syncState.pendingNotePushPageIndex.get(normalizedPath)
         ?? (rawPathStr ? this.plugin.syncState.pendingNotePushPageIndex.get(rawPathStr) : undefined);
       this.plugin.syncState.pendingNotePushPageIndex.delete(normalizedPath);
       if (rawPathStr) this.plugin.syncState.pendingNotePushPageIndex.delete(rawPathStr);
       if (wasSyncPush) {
+        this.plugin.noteSyncTasks.failed++;
+        this.plugin.recordSyncCompleted('note', pushPageIndex);
+      } else if (data.context && data.context === this.plugin.syncState.activeSyncContext && pageIndex !== undefined) {
+        // A failed page detail still consumes its page slot; without pageIndex indexed pages never ACK.
+        // 分页明细失败也要计入所属页，否则 indexedDetails 模式下页面计数永远不推进。
         this.plugin.noteSyncTasks.failed++;
         this.plugin.recordSyncCompleted('note', pageIndex);
       }
@@ -851,11 +980,14 @@ export class WebSocketManager {
         this.plugin.syncState.pendingConfigPushPaths.delete(normalizedPath) ||
         (rawPathStr !== null && this.plugin.syncState.pendingConfigPushPaths.delete(rawPathStr)) ||
         this.plugin.syncState.pendingConfigPushPageIndex.has(normalizedPath);
-      const pageIndex = this.plugin.syncState.pendingConfigPushPageIndex.get(normalizedPath)
+      const pushPageIndex = this.plugin.syncState.pendingConfigPushPageIndex.get(normalizedPath)
         ?? (rawPathStr ? this.plugin.syncState.pendingConfigPushPageIndex.get(rawPathStr) : undefined);
       this.plugin.syncState.pendingConfigPushPageIndex.delete(normalizedPath);
       if (rawPathStr) this.plugin.syncState.pendingConfigPushPageIndex.delete(rawPathStr);
       if (wasSyncPush) {
+        this.plugin.configSyncTasks.failed++;
+        this.plugin.recordSyncCompleted('setting', pushPageIndex);
+      } else if (data.context && data.context === this.plugin.syncState.activeSyncContext && pageIndex !== undefined) {
         this.plugin.configSyncTasks.failed++;
         this.plugin.recordSyncCompleted('setting', pageIndex);
       }
@@ -864,10 +996,13 @@ export class WebSocketManager {
 
     if (msgAction.startsWith("Folder")) {
       clearPendingFolderRenamePath(this.plugin, normalizedPath);
+      clearPendingFolderDeletePath?.(this.plugin, normalizedPath || undefined);
       this.plugin.concurrencyLimiter.releaseSlot(normalizedPath);
-      if (this.plugin.syncState.activeSyncContext) {
+      if (data.context && data.context === this.plugin.syncState.activeSyncContext) {
         this.plugin.folderSyncTasks.failed++;
-        this.plugin.recordSyncCompleted('folder');
+        // Preserve page attribution for paged folder detail errors; non-page errors stay undefined.
+        // 分页文件夹明细错误保留页归属；非分页错误仍为 undefined。
+        this.plugin.recordSyncCompleted('folder', pageIndex);
       }
       return;
     }
@@ -889,11 +1024,14 @@ export class WebSocketManager {
         this.plugin.syncState.pendingFilePushPaths.delete(normalizedPath) ||
         (rawPathStr !== null && this.plugin.syncState.pendingFilePushPaths.delete(rawPathStr)) ||
         this.plugin.syncState.pendingFilePushPageIndex.has(normalizedPath);
-      const pageIndex = this.plugin.syncState.pendingFilePushPageIndex.get(normalizedPath)
+      const pushPageIndex = this.plugin.syncState.pendingFilePushPageIndex.get(normalizedPath)
         ?? (rawPathStr ? this.plugin.syncState.pendingFilePushPageIndex.get(rawPathStr) : undefined);
       this.plugin.syncState.pendingFilePushPageIndex.delete(normalizedPath);
       if (rawPathStr) this.plugin.syncState.pendingFilePushPageIndex.delete(rawPathStr);
       if (wasSyncPush) {
+        this.plugin.fileSyncTasks.failed++;
+        this.plugin.recordSyncCompleted('file', pushPageIndex);
+      } else if (data.context && data.context === this.plugin.syncState.activeSyncContext && pageIndex !== undefined) {
         this.plugin.fileSyncTasks.failed++;
         this.plugin.recordSyncCompleted('file', pageIndex);
       }
@@ -1089,12 +1227,15 @@ export class WebSocketManager {
     let hasServerContent = false;
     let baseContent = "";
     let serverHash = "";
+    let remoteMtime = 0;
 
     if (payloadData && typeof payloadData === "object") {
       const rawPath = payloadData.path ?? payloadData.Path;
       if (typeof rawPath === "string") {
         path = normalizePath(rawPath);
       }
+      const time = Number(payloadData.serverMtime ?? payloadData.ServerMtime ?? payloadData.remoteMtime ?? payloadData.RemoteMtime);
+      if (Number.isSafeInteger(time) && time > 0) remoteMtime = time;
       const rawServerContent = payloadData.serverContent ?? payloadData.ServerContent;
       if (typeof rawServerContent === "string") {
         serverContent = rawServerContent;
@@ -1117,12 +1258,42 @@ export class WebSocketManager {
          "serverHash:", serverHash,
          "strategy:", this.plugin.settings.offlineSyncStrategy);
 
+    if (path && hasServerContent && serverHash) {
+      const vault = this.plugin.app.vault;
+      const file = vault.getFileByPath?.(path);
+      if (file) {
+        const scope = conflictScope(this.plugin);
+        const { mtime, size } = file.stat;
+        try {
+          const same = await vault.read(file) === serverContent && await hashContentAsync(serverContent) === serverHash;
+          if (this.plugin.unloaded || scope !== conflictScope(this.plugin)) return;
+          if (same && file === vault.getFileByPath(path) && mtime === file.stat.mtime && size === file.stat.size &&
+              !this.plugin.syncState.pendingNoteSendSnapshots.has(path)) {
+            this.plugin.fileHashManager.setFileHash(path, serverHash, mtime, size);
+            this.plugin.pendingNoteModifies.delete(path);
+            this.plugin.localStorageManager.savePending("pendingNoteModifies", this.plugin.pendingNoteModifies);
+            this.plugin.syncState.dropConflict(path,
+              () => this.plugin.localStorageManager.setConflictedPaths(this.plugin.syncState.conflictedPaths),
+              () => this.plugin.statusBarManager.updateConflictBadge());
+            if (typeof clearRenameConflictSourceByNewPath === "function") {
+              clearRenameConflictSourceByNewPath(this.plugin, path);
+            }
+            return;
+          }
+        } catch (error) {
+          dump("Unable to verify conflict content", error);
+          if (this.plugin.unloaded || scope !== conflictScope(this.plugin)) return;
+        }
+      }
+    }
+
     if (this.plugin.settings.offlineSyncStrategy === "manualMerge" &&
         path !== "" && hasServerContent && serverHash !== "") {
 
       const conflictData = {
         scope: conflictScope(this.plugin),
         serverContent,
+        remoteMtime,
         baseContent: baseContent || "",
         serverHash,
         message: $("ui.log.error_code.530") || "检测到同步冲突，需要手动处理"
@@ -1153,10 +1324,14 @@ export class WebSocketManager {
         await adapter.write(metaBackupPath, JSON.stringify({
           path,
           serverHash,
+          remoteMtime,
           updatedAt: Date.now(),
         }));
       } catch (e) {
-        dump("Failed to create conflict-notes backup files:", e);
+        dumpError("Failed to create conflict-notes backup files:", e);
+        showSyncNotice($("ui.conflict.action_failed") || "Conflict backup failed", 4000, { tone: "error" });
+        this.plugin.smartSync?.retryTransfer(path);
+        return;
       }
 
       if (conflictData.scope !== conflictScope(this.plugin)) return;

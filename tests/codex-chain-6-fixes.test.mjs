@@ -230,6 +230,15 @@ test("#1/#2 receiveNoteSyncRename preserves unsynced edits across rename+delete,
     websocket: { ws: { readyState: 1 }, SendMessage: async () => true },
     app: {
       vault: {
+        adapter: (() => {
+          const backups = new Map();
+          return {
+            exists: async (p) => backups.has(p),
+            read: async (p) => backups.get(p),
+            write: async (p, text) => { backups.set(p, text); },
+            mkdir: async () => {},
+          };
+        })(),
         getFileByPath: (p) => files.get(p) ?? null,
         read: async (f) => contents.get(f.path),
         modify: async (f, text) => { modifyCalls++; contents.set(f.path, text); },
@@ -295,7 +304,7 @@ test("#2 receiveNoteSyncMtime aborts rewrite if note changed during read", async
 
   const plugin = {
     settings: { syncEnabled: true },
-    syncState: { activeSyncContext: "ctx", pendingNoteSendSnapshots: new Map(), pendingNotePushPaths: new Set(), pendingNotePushPageIndex: new Map() },
+    syncState: { activeSyncContext: "ctx", conflictedPaths: new Set(), pendingNoteSendSnapshots: new Map(), pendingNotePushPaths: new Set(), pendingNotePushPageIndex: new Map() },
     pendingNoteModifies: new Map(),
     lastSyncMtime: new Map(),
     noteSyncTasks: { failed: 0 },
@@ -559,8 +568,14 @@ test("#6 receiveConfigSyncDelete removes virtual pdfjs.history from localStorage
   assert.equal(storage.has("pdfjs.history"), true, "unconfirmed local virtual config must be preserved under protectLocal");
   assert.equal(plugin.configSyncTasks.failed, 1);
 
-  // Normal remote delete removes BOTH the hash AND the actual localStorage key!
+  // Turning off protection does not turn an unconfirmed value into a safe deletion.
   protect = false;
+  await receiveConfigSyncDelete({ path: "_localStorage/pdfjs.history", context: "ctx" }, plugin);
+  assert.equal(storage.has("pdfjs.history"), true);
+  assert.equal(plugin.configSyncTasks.failed, 2);
+
+  // Normal remote delete removes BOTH the hash AND the actual localStorage key!
+  confirmedHash = sha(storage.get("pdfjs.history"));
   plugin.configSyncTasks.failed = 0;
   await receiveConfigSyncDelete({ path: "_localStorage/pdfjs.history", context: "ctx" }, plugin);
   assert.equal(storage.has("pdfjs.history"), false, "remote delete must remove pdfjs.history from localStorage");

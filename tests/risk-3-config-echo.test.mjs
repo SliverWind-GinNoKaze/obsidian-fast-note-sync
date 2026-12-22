@@ -353,7 +353,7 @@ test("receiveConfigSyncModify/Mtime/Delete keep path ignored for 800ms to suppre
   await clock.advanceBy(500);
   assert.equal(plugin.ignoredConfigFiles.has(path), true);
   // Simulate Obsidian reformatting app.json on disk and firing raw event (eventEnter=true)
-  disk.set(path, { content: '{\n  "vimMode": true\n}', mtime: 205, ctime: 100, size: 22 });
+  disk.set(path, { content: '{\n  "vimMode": true\n}', mtime: 205, ctime: 100, size: Buffer.byteLength('{\n  "vimMode": true\n}') });
   await operatorConfig.configModify(path, plugin, true);
   assert.equal(sentMessages.length, 0, "echo raw event within 800ms must not upload back to server");
 
@@ -378,7 +378,8 @@ test("receiveConfigSyncModify/Mtime/Delete keep path ignored for 800ms to suppre
   assert.equal(plugin.ignoredConfigFiles.has(path), false);
   assert.equal(plugin.ignoredConfigFileCounts.has(path), false);
 
-  // 3. receiveConfigSyncDelete
+  // 3. receiveConfigSyncDelete (sync disk back to confirmed remote version so delete actually runs)
+  disk.set(path, { content: updated, mtime: 300, ctime: 100, size: Buffer.byteLength(updated) });
   await operatorConfig.receiveConfigSyncDelete({ path }, plugin);
   assert.equal(plugin.ignoredConfigFiles.has(path), true);
   await clock.advanceBy(799);
@@ -580,8 +581,160 @@ test("local configModify releases ignoredConfigFiles synchronously so consecutiv
   assert.equal(sentMessages.length, 1);
   assert.equal(plugin.ignoredConfigFiles.has(path), false, "local configModify must not hold delayed ignore");
 
-  // Consecutive user edit immediately afterward must succeed
+  // Accept a new edit immediately, but wait for the one path-only ACK before sending it.
   disk.set(path, { content: '{"v":2}', mtime: 101, ctime: 100, size: 7 });
   await operatorConfig.configModify(path, plugin, true);
+  assert.equal(sentMessages.length, 1);
+  await operatorConfig.receiveConfigModifyAck({ path }, plugin);
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(sentMessages.length, 2, "consecutive user edit immediately after upload must not be dropped");
+  assert.equal(sentMessages.at(-1).data.content, '{"v":2}');
+});
+
+function versionHarness() {
+  const clock = createFakeClock();
+  const { operatorConfig: api, helpers } = loadOperatorConfig(clock);
+  const path = ".obsidian/app.json";
+  const ctx = createPluginHarness(helpers, { diskFiles: { [path]: { content: "B", mtime: 200 } } });
+  const { plugin, disk } = ctx;
+  const snapshots = [], completions = [], releases = [], decisions = [], reconnects = [];
+  plugin.configHashManager.setFileHash = (...args) => snapshots.push(args);
+  plugin.configConflictManager = { has: () => false, isBlocked: () => false, handleModifyAck: (...args) => decisions.push(args) };
+  plugin.recordSyncCompleted = (...args) => completions.push(args);
+  plugin.concurrencyLimiter.releaseSlot = key => releases.push(key);
+  plugin.websocket.forceReconnect = reason => reconnects.push(reason);
+  const edit = (content, mtime) => disk.set(path, { content, mtime, ctime: 100, size: Buffer.byteLength(content) });
+  const ack = async () => {
+    await api.receiveConfigModifyAck({ path }, plugin);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  return { ...ctx, api, clock, hash: helpers.hashContent, path, snapshots, completions, releases, decisions, reconnects, edit, ack };
+}
+
+test("a pending config snapshot owns its metadata, slot and manual acknowledgement", async () => {
+  const { api, path, plugin, edit, ack, snapshots, sentMessages, releases, decisions, hash } = versionHarness();
+  await api.configModify(path, plugin);
+  edit("C", 201);
+  await api.configModify(path, plugin);
+  edit("newest", 202);
+  await api.configModify(path, plugin);
+  await api.receiveConfigSyncMtime({ path, mtime: 300 }, plugin);
+  await api.receiveConfigDeleteAck({ path }, plugin);
+  assert.equal(await api.configModify(path, plugin, false, undefined, () => true), false);
+  assert.deepEqual(releases, []);
+  assert.deepEqual(snapshots, []);
+  assert.equal(plugin.pendingConfigModifies.get(path), hash("B"));
+  await ack();
+  assert.deepEqual(snapshots, [[path, hash("B"), 200, 1]]);
+  assert.deepEqual(sentMessages.map(row => row.data.content), ["B", "newest"]);
+  assert.deepEqual(releases, [path]);
+  await ack();
+  assert.deepEqual(decisions, []);
+  assert.equal(await api.configModify(path, plugin, false, undefined, bytes => bytes === "newest"), true);
+  await ack();
+  assert.deepEqual(decisions, [[path, hash("newest")]]);
+  await ack();
+  assert.equal(releases.length, 3, "duplicate ACK without an owner must not release another slot");
+});
+
+test("NeedPush waits for live ACK and only its own ACK advances the correct page", async () => {
+  const { api, path, plugin, ack, edit, sentMessages, completions } = versionHarness();
+  await api.configModify(path, plugin);
+  const upload = api.receiveConfigUpload({ path, pageIndex: 7, context: "ctx-1" }, plugin);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(api.hasPendingConfigUploadWait(plugin), true, "NeedPush must expose its live-write wait");
+  edit("next", 201);
+  assert.equal(sentMessages.length, 1);
+  await ack();
+  await upload;
+  assert.equal(api.hasPendingConfigUploadWait(plugin), false);
+  assert.deepEqual(sentMessages.map(row => row.data.content), ["B", "next"]);
+  assert.equal(plugin.syncState.pendingConfigPushPaths.has(path), true);
+  assert.deepEqual(completions, []);
+  edit("last", 202);
+  await api.configModify(path, plugin);
+  await ack();
+  assert.deepEqual(completions, [["setting", 7, "ctx-1"]]);
+  assert.equal(sentMessages.at(-1).data.content, "last");
+  await ack();
+  assert.equal(completions.length, 1);
+  assert.equal(plugin.syncState.appliedConfig.upload, 1);
+});
+
+test("a config ACK timeout only requires reconnect on a same-path retry with the ACK still missing", async () => {
+  const { api, clock, path, plugin, ack, edit, sentMessages, completions, reconnects, snapshots } = versionHarness();
+  plugin.liveAckTimeoutMs = 50;
+  await api.receiveConfigUpload({ path, pageIndex: 9, context: "ctx-1" }, plugin);
+  await clock.advanceBy(50);
+  assert.deepEqual(completions, [["setting", 9, "ctx-1"]]);
+  assert.equal(plugin.configSyncTasks.failed, 1);
+  assert.equal(plugin.syncState.pendingConfigPushPaths.size, 0);
+  assert.equal(reconnects.length, 0);
+  await ack();
+  assert.deepEqual(snapshots, []);
+  edit("next", 201);
+  await api.configModify(path, plugin);
+  assert.equal(reconnects.length, 0);
+  await clock.advanceBy(50);
+  edit("last", 202);
+  assert.equal(await api.configModify(path, plugin), false);
+  assert.equal(reconnects.length, 1);
+  assert.equal(sentMessages.length, 2);
+  plugin.websocket.ws = { readyState: 1 };
+  assert.equal(await api.configModify(path, plugin), true);
+  await ack();
+  assert.equal(snapshots.length, 1);
+  assert.equal(sentMessages.at(-1).data.content, "last");
+});
+
+test("disconnect wakes a waiting NeedPush and cancels the previous session's queued edits", async () => {
+  const { api, clock, path, plugin, ack, edit, sentMessages, snapshots } = versionHarness();
+  await api.configModify(path, plugin);
+  edit("next", 201);
+  await api.configModify(path, plugin);
+  const upload = api.receiveConfigUpload({ path, pageIndex: 2, context: "ctx-1" }, plugin);
+  await new Promise(resolve => setImmediate(resolve));
+  plugin.websocket.ws = { readyState: 1 };
+  api.clearAllConfigAckWatchdogs(plugin);
+  await upload;
+  await ack();
+  assert.equal(sentMessages.length, 1);
+  assert.deepEqual(snapshots, []);
+  assert.equal(clock.activeCount(), 0);
+  assert.equal(await api.configModify(path, plugin), true);
+  await ack();
+  assert.equal(sentMessages.at(-1).data.content, "next");
+});
+
+test("virtual config updates retain only the latest successor value until acknowledgement", async () => {
+  const { api, plugin, sentMessages, snapshots, hash } = versionHarness();
+  const path = "_localStorage/test.json";
+  plugin.localStorageManager.pathToKey = () => "test";
+  plugin.localStorageManager.getKeys = () => ["test"];
+  for (const value of ["one", "two", "latest"]) {
+    plugin.localStorageManager.getItemValue = () => value;
+    await api.configModify(path, plugin, false, value);
+  }
+  assert.equal(sentMessages.length, 1);
+  await api.receiveConfigModifyAck({ path }, plugin);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(sentMessages.map(row => row.data.content), ["one", "latest"]);
+  assert.deepEqual(snapshots, [[path, hash("one"), 1_000_000, 3]]);
+});
+
+test("delayed configuration reload does not apply stale settings over a new local save",async()=>{
+  const clock=createFakeClock();
+  const {operatorConfig,helpers}=loadOperatorConfig(clock);
+  const {plugin,disk}=createPluginHarness(helpers);
+  const path=".obsidian/app.json",applied=[],rechecked=[];
+  plugin.app.vault.setConfig=(...args)=>applied.push(args);
+  plugin.websocket.isAuth=true;
+  plugin.configManager.handleRawEvent=async p=>rechecked.push(p);
+  await operatorConfig.receiveConfigSyncModify({path,content:'{"x":1}',contentHash:helpers.hashContent('{"x":1}'),mtime:100},plugin);
+  await clock.advanceBy(900);
+  disk.set(path,{content:'{"x":2}',mtime:200,size:7});
+  await clock.advanceBy(1300);
+  assert.deepEqual(applied,[]);
+  assert.deepEqual(rechecked,[path]);
+  operatorConfig.cleanupConfigReloadTimer();
 });

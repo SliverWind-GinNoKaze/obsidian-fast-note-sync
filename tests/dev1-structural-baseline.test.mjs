@@ -38,6 +38,7 @@ function transpile(relPath) {
   }).outputText;
 }
 
+const helpersCode = transpile("../src/lib/utils/helpers.ts");
 const smartSyncCode = transpile("../src/lib/sync/smart_sync.ts");
 const opNoteCode = transpile("../src/lib/sync/operator_note.ts");
 const opFileCode = transpile("../src/lib/sync/operator_file.ts");
@@ -117,6 +118,7 @@ function loadModules(overrides = {}) {
     return exports;
   };
 
+  helpers.captureRename = runModule(helpersCode).captureRename;
   const smartMod = runModule(smartSyncCode);
   const noteMod = runModule(opNoteCode);
   const fileMod = runModule(opFileCode);
@@ -332,7 +334,8 @@ test("online rename, delete, and folder ops + ACK preserve both vault baseline a
   // 1. Online note rename + NoteRenameAck
   const fileA = h.initialFile;
   await h.plugin.app.vault.rename(fileA, "b.md");
-  h.plugin.pendingNoteRenames.set("b.md", { oldPath: "a.md", newPath: "b.md", contentHash: "h" });
+  await h.noteMod.noteRename(fileA, "a.md", h.plugin);
+  assert.ok(h.plugin.pendingNoteRenames.has("b.md"));
   // Before ACK: vault falls back to inventory, config stays indexed
   assert.equal(h.s.hasConfigBaseline(), true);
   assert.equal(h.s.begin("before-note-rename-ack", true, true, false), null);
@@ -355,7 +358,8 @@ test("online rename, delete, and folder ops + ACK preserve both vault baseline a
   // 3. Online attachment rename + FileRenameAck, then delete + FileDeleteAck
   const att = h.addFile("pic.png");
   await h.plugin.app.vault.rename(att, "img.png");
-  h.plugin.pendingFileRenames.push({ oldPath: "pic.png", newPath: "img.png", contentHash: "h" });
+  await h.fileMod.fileRename(att, "pic.png", h.plugin);
+  assert.equal(h.plugin.pendingFileRenames.length, 1);
   h.fileMod.receiveFileRenameAck({ path: "img.png", lastTime: 12 }, h.plugin);
   h.plugin.pendingFileDeleteAcks.add("img.png");
   await h.plugin.app.vault.delete(att);
@@ -417,7 +421,8 @@ test("rename-then-delete race does not prematurely clear deleted path on stale R
 
   const file = h.initialFile;
   await h.plugin.app.vault.rename(file, "b.md");
-  h.plugin.pendingNoteRenames.set("b.md", { oldPath: "a.md", newPath: "b.md", contentHash: "h" });
+  await h.noteMod.noteRename(file, "a.md", h.plugin);
+  assert.ok(h.plugin.pendingNoteRenames.has("b.md"));
   // User deletes b.md before NoteRenameAck arrives
   await h.plugin.app.vault.delete(file);
   h.plugin.pendingNoteDeleteAcks.add("b.md");

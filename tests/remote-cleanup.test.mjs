@@ -5,19 +5,22 @@ import {runInNewContext} from "node:vm";
 import ts from "typescript";
 
 class TFile { constructor(path) {this.path = path;} }
+const noop=()=>{};
 const mocks = {
   obsidian:{TFile, normalizePath:x=>x},
-  "../utils/helpers":{isPathExcluded:path=>path==="excluded.md",isPathInConfigSyncDirs:()=>false,isLargeBinarySyncRisk:()=>false},
+  "../utils/helpers":{isPathExcluded:path=>path==="excluded.md",isPathInConfigSyncDirs:()=>false,isLargeBinarySyncRisk:()=>false,
+    isFolderSyncPathExcluded:()=>false,dump:noop,dumpError:noop,hashContent:String},
   "../storage/file_cloud_preview":{FileCloudPreview:{isRestrictedType:()=>true}}
 };
 function load(name) {
   const source=readFileSync(new URL("../src/lib/sync/"+name+".ts",import.meta.url),"utf8");
   const exports={};
   runInNewContext(ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,
-    {exports,require:id=>mocks[id]??{}});
+    {exports,require:id=>mocks[id]??{},window:{setInterval:noop,setTimeout:noop,clearTimeout:noop}});
   return exports;
 }
-const {SyncState}=load("sync_state"), {RemoteCleanup}=load("remote_cleanup");
+const folders=mocks["./operator_folder"]=load("operator_folder");
+const {SmartSync}=load("smart_sync"), {SyncState}=load("sync_state"), {RemoteCleanup}=load("remote_cleanup");
 function fixture(){
   const local=new Set(["excluded.md","local.md"]), calls=[];
   const files=["a.md","b.md","local.md","excluded.md","conflict.md","upload.md",".hidden.md","cloud.jpg"].map(path=>({
@@ -63,4 +66,86 @@ test("stop on failed delete and report only confirmed progress",async()=>{
   p.api.removeMirrorItem=async()=>{if(++attempts===2)throw Error("revision changed")};
   assert.equal((await plan.remove(await plan.scan())).deleted,1);
   assert.equal(attempts,2);
+});
+
+function movingFolder() {
+  const env=fixture();
+  const {p,local,files}=env;
+  p.settings.cloudPreviewEnabled=false;
+  local.add("new");
+  local.add("new/keep.md");
+  files.splice(0,files.length,...["old/keep.md","new/nested/image.png","older/keep.md","newer/free.md"]
+    .map(path=>({...files[0],kind:path.endsWith(".md")?"note":"file",path})));
+  Object.assign(p,{addIgnoredFile:noop,removeIgnoredFile:noop,lastSyncPathRenamed:new Set(),
+    folderSnapshotManager:{removeFolder:noop,setFolderMtime:noop}});
+  p.websocket.SendMessage=async(action,_,before,after)=>{
+    assert.equal(action,"FolderRename");
+    after();
+    return true;
+  };
+  return env;
+}
+
+test("folder rename before deletion protects both trees only and is released on ACK",async()=>{
+  const {p,plan,calls}=movingFolder();
+  const chosen=await plan.scan();
+  assert.equal(chosen.length,4);
+  await folders.folderRename({path:"new"},"old",p);
+  assert.deepEqual(Array.from(await plan.scan(),x=>x.path),["newer/free.md","older/keep.md"]);
+  folders.receiveFolderRenameAck({path:"new"},p);
+  const rows=await plan.scan();
+  assert.equal(rows.length,4);
+  p.app.vault.adapter.exists=async path=>{
+    if(path==="new/nested/image.png")await folders.folderRename({path:"new"},"old",p);
+    return false;
+  };
+  await plan.remove(rows);
+  assert.deepEqual(calls,["newer/free.md","older/keep.md"]);
+});
+
+for(const smartSync of [true,false]){
+  test("delayed and offline folder renames stay protected across reconnect, smartSync="+smartSync,async()=>{
+    const {p,plan,calls}=movingFolder();
+    p.settings.smartSync=smartSync;
+    const handlers={},storage=new Map();
+    p.app.vault.on=(event,fn)=>{handlers[event]=fn};
+    p.app.workspace={on:noop};
+    p.app.loadLocalStorage=k=>storage.get(k);
+    p.app.saveLocalStorage=(k,v)=>storage.set(k,v);
+    p.registerEvent=p.registerInterval=noop;
+    p.smartSync=new SmartSync(p,noop);
+    p.smartSync.start();
+    const rows=await plan.scan();
+    handlers.rename({path:"new"},"old");
+    handlers.modify(new TFile("other.md"));
+    assert.equal((await new RemoteCleanup(p,()=>true).scan()).length,2);
+    await folders.folderRename({path:"new"},"old",p);
+    p.smartSync.disconnect();
+    folders.clearPendingFolderRenames(p);
+    p.websocket.ws={};
+    await plan.remove(rows);
+    assert.deepEqual(calls,[]);
+    p.smartSync.stop();
+    p.smartSync=new SmartSync(p,noop);
+    p.smartSync.start();
+    const next=new RemoteCleanup(p,()=>true);
+    assert.deepEqual(Array.from(await next.scan(),x=>x.path),["newer/free.md","older/keep.md"]);
+    p.smartSync.ackStructural("new","old");
+    assert.equal((await next.scan()).length,4);
+  });
+}
+
+test("private conflict records stay local under explicit whitelists and renamed plugin directories",()=>{
+  const {configIsPathExcluded}=load("../utils/helpers");
+  const dir=".custom/plugins/renamed";
+  const p={manifest:{id:"test",dir:"/home/user/"+dir},app:{vault:{configDir:".custom"}},settings:{}};
+  for(const mode of ["blacklist","whitelist"]){
+    p.settings={syncListMode:mode,syncExcludeWhitelist:".*"};
+    for(const name of ["conflict-notes","conflict-configs","conflict-archive"]){
+      const path=dir+"/"+name;
+      assert.equal(configIsPathExcluded(path,p),true);
+      assert.equal(configIsPathExcluded(path+"/123/item.json",p),true);
+      assert.equal(configIsPathExcluded(path+"-public/item.json",p),false);
+    }
+  }
 });

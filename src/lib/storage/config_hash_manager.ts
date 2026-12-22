@@ -15,7 +15,10 @@ interface HashCache {
     mtime: number;
     size: number;
     confirmedBy?: string;
+    confirmedDigest?: string;
     legacyBaselineBy?: string;
+    previousHash?: string;
+    previousPeer?: string;
 }
 
 /**
@@ -33,13 +36,22 @@ export class ConfigHashManager {
         return "v1:" + hashContent(JSON.stringify([api, apiToken, vault]));
     }
 
-    confirm(path: string, hash: string): void {
+    getConfirmedDigest(path: string): string | undefined {
+        const entry = this.hashMap.get(path);
+        return entry?.confirmedBy === this.peerKey() ? entry.confirmedDigest : undefined;
+    }
+
+    confirm(path: string, hash: string, digest?: string): void {
         const entry = this.hashMap.get(path);
         if (!entry || entry.hash !== hash) return;
         const peer = this.peerKey();
-        if (entry.confirmedBy === peer && !entry.legacyBaselineBy) return;
+        if (entry.confirmedBy === peer && !entry.legacyBaselineBy && entry.confirmedDigest === digest) return;
+        if (digest) entry.confirmedDigest = digest;
+        else delete entry.confirmedDigest;
         entry.confirmedBy = peer;
         delete entry.legacyBaselineBy;
+        delete entry.previousHash;
+        delete entry.previousPeer;
         this.scheduleSave();
     }
 
@@ -61,14 +73,33 @@ export class ConfigHashManager {
         return entry.confirmedBy === peer || entry.legacyBaselineBy === peer;
     }
 
+    // A scan can replace the local cache before the peer's response pages arrive.
+    // Keep the last agreed version separate until a new version is acknowledged.
+    getConfirmedHash(path: string): string | null {
+        const entry = this.hashMap.get(path);
+        if (!entry) return null;
+        if (this.hasConfirmedBaseline(path, entry.hash)) return entry.hash;
+        return entry.previousPeer === this.peerKey() ? entry.previousHash ?? null : null;
+    }
+
     private cacheHash(path: string, hash: string, mtime: number, size: number): void {
         const previous = this.hashMap.get(path);
         const sameHash = previous?.hash === hash;
         const confirmedBy = sameHash ? previous.confirmedBy : undefined;
         const legacyBaselineBy = sameHash ? previous.legacyBaselineBy : undefined;
         const next: HashCache = { hash, mtime, size };
+        if (sameHash && previous.size === size && previous.confirmedDigest) next.confirmedDigest = previous.confirmedDigest;
         if (confirmedBy !== undefined) next.confirmedBy = confirmedBy;
         if (legacyBaselineBy !== undefined) next.legacyBaselineBy = legacyBaselineBy;
+        if (previous && !confirmedBy && !legacyBaselineBy) {
+            const committed = previous.confirmedBy ?? previous.legacyBaselineBy;
+            const priorPeer = committed ?? previous.previousPeer;
+            const priorHash = committed ? previous.hash : previous.previousHash;
+            if (priorPeer && priorHash) {
+                next.previousPeer = priorPeer;
+                next.previousHash = priorHash;
+            }
+        }
         this.hashMap.set(path, next);
     }
 
@@ -434,6 +465,11 @@ export class ConfigHashManager {
                         legacyBaselineBy = peer;
                     }
                     const next: HashCache = { hash: entry.hash, mtime: entry.mtime, size: entry.size };
+                    if (confirmedBy && typeof entry.confirmedDigest === "string") next.confirmedDigest = entry.confirmedDigest;
+                    if (typeof entry.previousHash === "string" && typeof entry.previousPeer === "string") {
+                        next.previousHash = entry.previousHash;
+                        next.previousPeer = entry.previousPeer;
+                    }
                     if (confirmedBy !== undefined) next.confirmedBy = confirmedBy;
                     if (legacyBaselineBy !== undefined) next.legacyBaselineBy = legacyBaselineBy;
                     migratedMap.set(path, next);

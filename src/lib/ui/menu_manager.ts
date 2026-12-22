@@ -927,58 +927,72 @@ export class MenuManager {
     if (ConflictResolveModal.activePaths.has(normalizedPath)) {
       return;
     }
-    if (this.plugin.configConflictManager?.has(normalizedPath)) {
+    // Reserve synchronously before any await; two quick clicks must not both
+    // pass the check and open duplicate modals for the same path.
+    ConflictResolveModal.activePaths.add(normalizedPath);
+    let opened = false;
+    try {
+      if (this.plugin.configConflictManager?.has(normalizedPath)) {
+        try {
+          const record = await this.plugin.configConflictManager.refreshLocalSnapshot(normalizedPath);
+          if (!record) {
+            showSyncNotice($("ui.conflict.file_missing"), 2500, { tone: "warning" });
+            return;
+          }
+          new ConflictResolveModal(
+            this.plugin.app,
+            this.plugin,
+            null,
+            record.localContent,
+            record.remoteContent,
+            "",
+            record.remoteHash,
+            record.scope,
+            record
+          ).open();
+          opened = true;
+        } catch (e) {
+          showSyncNotice($("ui.conflict.action_failed"), 2500, { tone: "error" });
+          console.error("Failed to open config conflict resolver for path:", e);
+        }
+        return;
+      }
+      if (!this.plugin.syncState.conflictedPaths.has(normalizedPath)) {
+        showSyncNotice($("ui.conflict.resolved_notice"), 2500, { tone: "success" });
+        return;
+      }
       try {
-        const record = await this.plugin.configConflictManager.refreshLocalSnapshot(normalizedPath);
-        if (!record) {
+        const data = await loadConflictData(this.plugin, normalizedPath);
+        if (!data) {
+          this.plugin.syncState.dropConflict(
+            normalizedPath,
+            () => this.plugin.localStorageManager.setConflictedPaths(this.plugin.syncState.conflictedPaths),
+            () => this.plugin.statusBarManager?.updateConflictBadge()
+          );
           showSyncNotice($("ui.conflict.file_missing"), 2500, { tone: "warning" });
           return;
         }
         new ConflictResolveModal(
           this.plugin.app,
           this.plugin,
+          data.file,
+          data.localContent,
+          data.serverContent,
+          data.baseContent,
+          data.serverHash,
+          data.scope,
           null,
-          record.localContent,
-          record.remoteContent,
-          "",
-          record.remoteHash,
-          record.scope,
-          record
+          data.remoteMtime,
+          data.remoteDeleted,
+          data.oldPath
         ).open();
+        opened = true;
       } catch (e) {
         showSyncNotice($("ui.conflict.action_failed"), 2500, { tone: "error" });
-        console.error("Failed to open config conflict resolver for path:", e);
+        console.error("Failed to open conflict resolver for path:", e);
       }
-      return;
-    }
-    if (!this.plugin.syncState.conflictedPaths.has(normalizedPath)) {
-      showSyncNotice($("ui.conflict.resolved_notice"), 2500, { tone: "success" });
-      return;
-    }
-    try {
-      const data = await loadConflictData(this.plugin, normalizedPath);
-      if (!data) {
-        this.plugin.syncState.dropConflict(
-          normalizedPath,
-          () => this.plugin.localStorageManager.setConflictedPaths(this.plugin.syncState.conflictedPaths),
-          () => this.plugin.statusBarManager?.updateConflictBadge()
-        );
-        showSyncNotice($("ui.conflict.file_missing"), 2500, { tone: "warning" });
-        return;
-      }
-      new ConflictResolveModal(
-        this.plugin.app,
-        this.plugin,
-        data.file,
-        data.localContent,
-        data.serverContent,
-        data.baseContent,
-        data.serverHash,
-        data.scope
-      ).open();
-    } catch (e) {
-      showSyncNotice($("ui.conflict.action_failed"), 2500, { tone: "error" });
-      console.error("Failed to open conflict resolver for path:", e);
+    } finally {
+      if (!opened) ConflictResolveModal.activePaths.delete(normalizedPath);
     }
   }
 }

@@ -1,6 +1,6 @@
 import { EventRef } from "obsidian";
 
-import { hashContent, dump, dumpError, SyncRule } from "../utils/helpers";
+import { hashContent, dump, dumpError, SyncRule, type FileSnapshot } from "../utils/helpers";
 import { configModify } from "../sync/operator_config";
 import type FastSync from "../../main";
 
@@ -46,6 +46,23 @@ export class LocalStorageManager {
         }
     }
 
+    // Remote config writes must prove the value reached localStorage before the
+    // caller acknowledges them. A quota/blocked-storage failure must never turn
+    // into a silently completed sync page.
+    private writeVerified(key: string, value: string | null): boolean {
+        try {
+            this.plugin.app.saveLocalStorage(key, value);
+        } catch (error) {
+            dumpError(`[LocalStorageManager] Failed to save localStorage key "${key}":`, error);
+            return false;
+        }
+        if (this.read(key) !== value) {
+            dumpError(`[LocalStorageManager] localStorage value did not persist: ${key}`);
+            return false;
+        }
+        return true;
+    }
+
     private getInternalKey(field: string): string {
         // Obsidian 的 loadLocalStorage/saveLocalStorage 已按 vault(appId) 隔离，无需再叠加 vault 显示名做前缀。
         // 旧实现用 `fns-${vaultName}-${field}`：vault 一旦被改名（iCloud 手机端同步冲突会把库文件夹改成 "Vault 1" 等，
@@ -83,6 +100,14 @@ export class LocalStorageManager {
         return null;
     }
 
+    /**
+     * Whether the field has an explicit stored value (including an explicit empty string).
+     * 字段是否存在显式存储值（包括显式空字符串），用于区分「未提供」与「显式清空」。
+     */
+    hasMetadata(field: MetadataField): boolean {
+        return this.readWithLegacyFallback(field) !== null;
+    }
+
     getMetadata(field: MetadataField): unknown {
         const value = this.readWithLegacyFallback(field);
         // 缺键需继承旧版时间，显式 0 表示该类型从未同步。 / Missing means pre-upgrade, zero means never synced.
@@ -98,9 +123,10 @@ export class LocalStorageManager {
 
     /**
      * 设置元数据项
+     * Set metadata; destination resets may explicitly override the active directional-round guard.
      */
-    setMetadata(field: MetadataField, value: unknown): void {
-        if (this.plugin.syncState?.direction && /^last(Note|File|Folder|Config)SyncTime$/.test(field)) return;
+    setMetadata(field: MetadataField, value: unknown, options?: { overrideDirectionGuard?: boolean }): void {
+        if (!options?.overrideDirectionGuard && this.plugin.syncState?.direction && /^last(Note|File|Folder|Config)SyncTime$/.test(field)) return;
         this.write(this.getInternalKey(field), String(value));
     }
 
@@ -181,12 +207,12 @@ export class LocalStorageManager {
      * Must be called together when the user resets the sync cache,
      * so stale conflict paths don't ghost-resurrect after a fresh sync.
      */
-    clearSyncTime(): void {
-        this.setMetadata('lastNoteSyncTime', 0);
-        this.setMetadata('lastFileSyncTime', 0);
-        this.setMetadata('lastConfigSyncTime', 0);
-        this.setMetadata('lastFolderSyncTime', 0);
-        this.setMetadata('isInitSync', false);
+    clearSyncTime(options?: { overrideDirectionGuard?: boolean }): void {
+        this.setMetadata('lastNoteSyncTime', 0, options);
+        this.setMetadata('lastFileSyncTime', 0, options);
+        this.setMetadata('lastConfigSyncTime', 0, options);
+        this.setMetadata('lastFolderSyncTime', 0, options);
+        this.setMetadata('isInitSync', false, options);
         // 同步清除持久化的冲突路径，避免重启后旧冲突记录在全新同步后误触发冲突列表弹窗
         // Also clear persisted conflicted paths so stale conflicts don't re-surface after a fresh sync
         this.setConflictedPaths(new Set());
@@ -405,6 +431,27 @@ export class LocalStorageManager {
         this.write(key, value);
     }
 
+    getKnownMtime(key: string, value: string): number {
+        return this.lastHashes.get(key) === hashContent(value) ? this.lastMtimes.get(key) ?? 0 : 0;
+    }
+
+    // Use the same content and timestamp rules for the inventory and a requested upload.
+    getStorageSnapshot(path: string): FileSnapshot | null {
+        const key = this.pathToKey(path);
+        if (key === null || !this.getKeys().includes(key)) return null;
+        const text = this.getItemValue(key);
+        if (text === null) return null;
+        const hash = hashContent(text);
+        let mtime = this.lastMtimes.get(key);
+        if (!mtime || this.lastHashes.get(key) !== hash) {
+            mtime = Date.now();
+            this.lastMtimes.set(key, mtime);
+            this.lastHashes.set(key, hash);
+            this.saveState();
+        }
+        return { text, hash, mtime, ctime: mtime, size: text.length };
+    }
+
     /**
      * 获取所有同步项的虚拟配置信息
      */
@@ -413,28 +460,16 @@ export class LocalStorageManager {
         const configs = [];
 
         for (const key of keys) {
-            const value = this.getItemValue(key);
-            if (value === null) continue;
-
-            const contentHash = hashContent(value);
             const path = this.keyToPath(key);
-
-            // 优先使用持久化记录的 mtime，若无则使用当前时间并持久化
-            let mtime = this.lastMtimes.get(key);
-            if (!mtime) {
-                mtime = Date.now();
-                this.lastMtimes.set(key, mtime);
-                this.lastHashes.set(key, contentHash);
-                this.saveState();
-            }
-
+            const snapshot = this.getStorageSnapshot(path);
+            if (!snapshot) continue;
             configs.push({
                 path: path,
                 pathHash: hashContent(path),
-                contentHash: contentHash,
-                mtime: mtime,
-                ctime: mtime,
-                size: value.length,
+                contentHash: snapshot.hash,
+                mtime: snapshot.mtime,
+                ctime: snapshot.ctime,
+                size: snapshot.size,
                 isLocalStorage: true
             });
         }
@@ -450,7 +485,7 @@ export class LocalStorageManager {
         if (key) {
             dump(`[LocalStorageManager] Received remote update for key: ${key}`);
             const contentHash = hashContent(content);
-            this.setItemValue(key, content);
+            if (!this.writeVerified(key, content)) return false;
 
             // 更新本地哈希和时间戳状态，防止产生回环同步
             this.lastHashes.set(key, contentHash);
@@ -468,7 +503,7 @@ export class LocalStorageManager {
         const key = this.pathToKey(path);
         if (!key) return false;
         dump(`[LocalStorageManager] Received remote delete for key: ${key}`);
-        this.write(key, null);
+        if (!this.writeVerified(key, null)) return false;
         this.lastHashes.delete(key);
         this.lastMtimes.delete(key);
         this.saveState();

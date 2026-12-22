@@ -31,6 +31,7 @@ stubs["./websocket_action"] = load("sync/websocket_action");
 const {handleSync,checkSyncCompletion} = stubs["./operator"] = load("sync/operator");
 const {SyncProgressTracker} = load("sync/sync_progress_tracker");
 const {SyncState} = load("sync/sync_state");
+stubs["./operator_config"] = load("sync/operator_config");
 const {WebSocketManager} = load("sync/websocket_manager");
 const {loadConflictData,resolveConflictWithContent} = load("ui/conflict_resolution");
 

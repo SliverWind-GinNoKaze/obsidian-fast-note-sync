@@ -17,7 +17,8 @@ function load(name, stubs={}) {
   return exports;
 }
 const mod = load("download_window");
-const fileApi = (hashArrayBuffer) => load("operator_file",{...mod, normalizePath:s=>s, dump:noop,dumpError:(...a)=>errors.push(a),
+const { fullContentDigest, COMPLETE_SAMPLE_LIMIT } = load("../utils/helpers");
+const fileApi = (hashArrayBuffer) => load("operator_file",{...mod, fullContentDigest, COMPLETE_SAMPLE_LIMIT, normalizePath:s=>s, dump:noop,dumpError:(...a)=>errors.push(a),
   getPluginDir:()=>"plugin", isPathExcluded:()=>false,isLargeBinarySyncRisk:()=>false,
   Platform:{isMobile:true},TFile:class{},checkAndNotifyCaseConflict:()=>false,
   ensureParentFolder:noop,hashArrayBuffer,SyncLogManager:{getInstance:()=>({addOrUpdateLog:noop})}});

@@ -8,7 +8,11 @@ import {
   dump,
   dumpError,
   getPluginDir,
+  fullContentDigest,
+  hashArrayBuffer,
+  isSyncRulesFilePath,
   hashContent,
+  isPathInConfigSyncDirs,
   showSyncNotice,
 } from "../utils/helpers";
 import { SyncLogManager } from "./sync_log_manager";
@@ -46,6 +50,14 @@ export type ConfigConflictResolveAction = "content" | "acceptRemoteDelete";
 
 const RELEASE_IGNORE_DELAY_MS = 800;
 const RESOLUTION_ACK_TIMEOUT_MS = 35000;
+const INDEX_DELAY_MS = 350;
+const NOTICE_DURATION_MS = 8000;
+
+interface PendingResolution {
+  record: ConfigConflictRecord;
+  hash: string;
+  timer?: number;
+}
 
 /** Normalize a config path while preserving the virtual localStorage prefix. */
 export function normalizeConfigConflictPath(plugin: FastSync, rawPath: string): string {
@@ -91,12 +103,77 @@ function isConfigConflictRecord(value: unknown): value is ConfigConflictRecord {
 export class ConfigConflictManager {
   private plugin: FastSync;
   private conflicts = new Map<string, ConfigConflictRecord>();
+  private unreadable = new Set<string>();
   private resolving = new Set<string>();
-  private resolutionHashes = new Map<string, string>();
+  private pendingResolutions = new Map<string, PendingResolution>();
+  private backupQueue = Promise.resolve();
   private initialized = false;
+  private readonly missing = new WeakSet<ConfigConflictRecord>();
+  private readonly unsaved = new WeakSet<ConfigConflictRecord>();
+  private notice?: ReturnType<typeof showSyncNotice>;
+  private noticeTimer?: number;
+  private indexTimer?: number;
+  private indexDirty = false;
+  private generation = 0;
 
   constructor(plugin: FastSync) {
     this.plugin = plugin;
+  }
+
+  // 磁盘设置与上传使用相同的 UTF-8 / 大文件采样规则。虚拟项仍按字符串处理。
+  // Match the actual SettingModify payload hash, including large-file sampling.
+  private async contentHash(path: string, content: string): Promise<string> {
+    return path.startsWith(this.plugin.localStorageManager.syncPathPrefix)
+      ? hashContent(content)
+      : hashArrayBuffer(new TextEncoder().encode(content).buffer);
+  }
+
+  // Serialize snapshot mutations so a delayed ACK cleanup cannot unlink a newer backup.
+  private async confirmCopy(record: ConfigConflictRecord, current: () => boolean, knownHash?: string) {
+    const plugin = this.plugin;
+    const path = record.path;
+    if (!plugin.configHashManager?.isReady()) return;
+    const virtual = path.startsWith(plugin.localStorageManager.syncPathPrefix);
+    const bytes = virtual ? undefined : new TextEncoder().encode(record.remoteContent);
+    const hash = knownHash ?? (bytes ? await hashArrayBuffer(bytes.buffer) : hashContent(record.remoteContent));
+    const digest = bytes ? await fullContentDigest(bytes.buffer) : undefined;
+    const stat = virtual ? null : await plugin.app.vault.adapter.stat?.(path);
+    if (!current()) return;
+    // Only cache a timestamp when it identifies the confirmed bytes.
+    const time = record.remoteMtime || 0;
+    const cacheTime = knownHash && stat ? stat.mtime : -1;
+    plugin.configHashManager.setFileHash(path, hash, cacheTime, bytes?.length ?? record.remoteContent.length);
+    plugin.configHashManager.confirm?.(path, hash, digest);
+    plugin.lastSyncMtime.set(path, time);
+  }
+
+  private enqueueBackup(task: () => Promise<void>): Promise<void> {
+    const result = this.backupQueue.then(task);
+    this.backupQueue = result.catch(error => dumpError("[ConfigConflict] Backup operation failed:", error));
+    return result;
+  }
+
+  /** Recover files written just before a crash, without reading indexed backups twice. */
+  private async recoverUnindexed(paths: Set<string>, scope: number): Promise<Map<string, ConfigConflictRecord>> {
+    const recovered = new Map<string, ConfigConflictRecord>();
+    const adapter = this.plugin.app.vault.adapter;
+    const dir = conflictScopeDir(this.plugin);
+    try {
+      if (!await adapter.exists(dir)) return recovered;
+      const indexed = new Set(Array.from(paths, path => conflictRecordPath(this.plugin, path)));
+      for (const file of (await adapter.list(dir)).files) {
+        if (this.plugin.unloaded || scope !== conflictScope(this.plugin)) break;
+        if (!file.endsWith(".json") || indexed.has(file)) continue;
+        const record = await this.readBackup(file);
+        if (!record || record.scope !== scope || record.path.split(/[\\/]/).includes("..") ||
+            !isPathInConfigSyncDirs(record.path, this.plugin) ||
+            file !== conflictRecordPath(this.plugin, record.path)) continue;
+        recovered.set(record.path, record);
+      }
+    } catch (error) {
+      dumpError("[ConfigConflict] Failed to enumerate conflict backups:", error);
+    }
+    return recovered;
   }
 
   /** Restore persisted config conflict paths and validate their snapshot files. */
@@ -105,52 +182,76 @@ export class ConfigConflictManager {
     this.initialized = true;
     const stored = this.plugin.localStorageManager?.getConflictedConfigPaths?.() ?? new Set<string>();
     const scope = conflictScope(this.plugin);
-    let changed = false;
+    const generation = this.generation;
+    const current = () => !this.plugin.unloaded && scope === conflictScope(this.plugin) && generation === this.generation;
+    const recovered = await this.recoverUnindexed(stored, scope);
+    if (!current()) return;
+    for (const path of recovered.keys()) stored.add(path);
+    let changed = recovered.size > 0;
 
     for (const rawPath of stored) {
       const path = normalizeConfigConflictPath(this.plugin, rawPath);
-      const record = await this.readRecordFile(path);
+      const record = recovered.get(path) ?? await this.readRecordFile(path);
+      if (!current()) return;
+      if (this.conflicts.has(path)) continue;
+      if (record === undefined) {
+        // A busy backup must remain protected until we can read it.
+        this.unreadable.add(path);
+        continue;
+      }
       if (!record || record.scope !== scope || record.path !== path) {
-        await this.removeRecordFile(path);
         changed = true;
         continue;
       }
-      const localExists = path.startsWith(this.plugin.localStorageManager.syncPathPrefix)
-        ? this.plugin.localStorageManager.getItemValue(this.plugin.localStorageManager.pathToKey(path) || "") !== null
-        : await this.plugin.app.vault.adapter.exists(path).catch(() => false);
-      if (!localExists) {
-        await this.removeRecordFile(path);
+      const local = await this.readLocal(path);
+      if (!current()) return;
+      if (this.conflicts.has(path)) continue;
+      if (!record.remoteDeleted && local === record.remoteContent) {
+        // Never drop the only snapshot while the hash baseline cannot be
+        // confirmed yet; keep the conflict visible and retry after readiness.
+        if (!this.plugin.configHashManager?.isReady?.()) {
+          this.conflicts.set(path, record);
+          continue;
+        }
+        await this.confirmCopy(record, () => current() && !this.has(path));
+        if (!current()) return;
+        await this.enqueueBackup(async () => {
+          if (current() && !this.has(path)) await this.removeRecordFile(path);
+        });
+        if (!current()) return;
         changed = true;
         continue;
       }
+      if (local === null) this.missing.add(record);
       this.conflicts.set(path, record);
     }
 
-    if (changed || this.conflicts.size !== stored.size) this.persistPaths();
+    if (changed || this.getCount() !== stored.size) this.persistPaths();
     this.plugin.statusBarManager?.updateConflictBadge();
   }
 
   /** Total number of unresolved config conflicts. */
   getCount(): number {
-    return this.conflicts.size;
+    return this.conflicts.size + this.unreadable.size;
   }
 
   getPaths(): string[] {
-    return Array.from(this.conflicts.keys());
+    return [...this.conflicts.keys(), ...this.unreadable];
   }
 
   has(path: string): boolean {
-    return this.conflicts.has(normalizeConfigConflictPath(this.plugin, path));
+    const normalized = normalizeConfigConflictPath(this.plugin, path);
+    return this.conflicts.has(normalized) || this.unreadable.has(normalized);
   }
 
   /** True when local auto uploads must not bypass an unresolved config conflict. */
   isBlocked(path: string): boolean {
-    const normalized = normalizeConfigConflictPath(this.plugin, path);
-    return this.conflicts.has(normalized) && !this.resolving.has(normalized);
+    return this.has(path);
   }
 
   isResolving(path: string): boolean {
-    return this.resolving.has(normalizeConfigConflictPath(this.plugin, path));
+    const normalized = normalizeConfigConflictPath(this.plugin, path);
+    return this.resolving.has(normalized) || this.pendingResolutions.has(normalized);
   }
 
   getLoaded(path: string): ConfigConflictRecord | null {
@@ -182,9 +283,9 @@ export class ConfigConflictManager {
       scope,
       path,
       localContent,
-      localHash: hashContent(localContent),
+      localHash: "",
       remoteContent,
-      remoteHash: input.remoteHash || hashContent(remoteContent),
+      remoteHash: input.remoteHash || "",
       remoteMtime: input.remoteMtime ?? 0,
       remoteCtime: input.remoteCtime ?? 0,
       remoteDeleted: input.remoteDeleted === true,
@@ -193,33 +294,44 @@ export class ConfigConflictManager {
       updatedAt: now,
     };
 
-    if (existing &&
+    if (existing && !this.unsaved.has(existing) && existing.scope === scope &&
         existing.localContent === record.localContent &&
         existing.remoteContent === record.remoteContent &&
         existing.remoteDeleted === record.remoteDeleted &&
-        existing.remoteHash === record.remoteHash) {
+        (!record.remoteMtime || existing.remoteMtime === record.remoteMtime) &&
+        (!record.remoteHash || existing.remoteHash === record.remoteHash)) {
       return false;
     }
 
+    // Install the new identity before yielding, fencing ACKs for older snapshots.
+    this.unreadable.delete(path);
     this.conflicts.set(path, record);
+    this.unsaved.add(record);
+    record.localHash = await this.contentHash(path, localContent);
+    if (!record.remoteHash) record.remoteHash = await this.contentHash(path, remoteContent);
+    const current = () => this.conflicts.get(path) === record && scope === conflictScope(this.plugin);
+    if (!current()) return false;
     try {
-      await this.writeRecordFile(record);
-    } catch (error) {
-      dumpError("[ConfigConflict] Failed to persist config conflict:", error);
+      await this.enqueueBackup(async () => {
+        if (!current()) return;
+        await this.writeRecordFile(record);
+        this.unsaved.delete(record);
+      });
+    } finally {
+      // Keep failed snapshots blocked and retryable. The caller must not count
+      // an undurable backup as a completed incoming operation.
+      if (current() && !this.plugin.unloaded && !existing) this.changed(path);
     }
-    this.persistPaths();
+    if (!current()) return false;
 
     const isNew = !existing;
     if (isNew) {
-      this.plugin.syncState?.newConflictedPathsThisRound?.add(path);
-      this.plugin.statusBarManager?.updateConflictBadge();
-      showSyncNotice($("ui.status.config_conflict_protected", { path }), 8000, { tone: "warning" });
       SyncLogManager.getInstance().addLog(
         "receive",
         "ConfigModifyConflict",
         record.remoteDeleted
-          ? `远端已删除配置，但本地存在未同步改动，已保留本地并标记为配置冲突: ${path}`
-          : `本地配置存在未同步的改动，已保留本地版本并标记为配置冲突: ${path}`,
+          ? `远端已删除配置，已保留本地版本，等待确认删除：${path}`
+          : `无法安全判定配置版本，已保留双方内容，等待处理：${path}`,
         "cancelled",
         path,
         this.plugin.settings?.vault
@@ -228,27 +340,48 @@ export class ConfigConflictManager {
     return isNew;
   }
 
+  /** Clear only exact matches. A sampled hash cannot establish equality on its own. */
+  async reconcileLocalCopy(path: string): Promise<boolean> {
+    const record = this.getLoaded(path);
+    const canReconcile = () => !this.isResolving(path) && !this.plugin.pendingConfigModifies.has(path) &&
+      !this.plugin.pendingConfigDeleteAcks.has(path) && !this.plugin.syncState.pendingConfigPushPaths?.has(path);
+    if (!record || record.remoteDeleted || !canReconcile()) return false;
+    const local = await this.readLocal(record.path);
+    if (local !== record.remoteContent || this.getLoaded(path) !== record || !canReconcile() ||
+        this.plugin.unloaded || conflictScope(this.plugin) !== record.scope) return false;
+    const current = () => this.getLoaded(path) === record && canReconcile() &&
+      !this.plugin.unloaded && conflictScope(this.plugin) === record.scope;
+    await this.confirmCopy(record, current);
+    if (!current()) return false;
+    await this.drop(path, true);
+    return true;
+  }
+
   /** Refresh the local snapshot from disk/localStorage before opening the resolver. */
   async refreshLocalSnapshot(path: string): Promise<ConfigConflictRecord | null> {
     const normalized = normalizeConfigConflictPath(this.plugin, path);
+    if (this.unreadable.has(normalized)) {
+      const recovered = await this.getConflict(normalized);
+      if (recovered && this.unreadable.delete(normalized)) this.conflicts.set(normalized, recovered);
+    }
     const record = this.conflicts.get(normalized);
     if (!record) return null;
     const localContent = await this.readLocal(normalized);
-    if (localContent === null) {
-      await this.drop(normalized, false);
-      return null;
+    if (localContent === undefined || this.conflicts.get(normalized) !== record) return null;
+    if ((localContent === null) !== this.missing.has(record)) {
+      if (this.isResolving(normalized)) return null;
+      // A deletion or recreation invalidates any previously displayed decision.
+      const refreshed = { ...record };
+      if (localContent === null) this.missing.add(refreshed);
+      if (this.unsaved.has(record)) this.unsaved.add(refreshed);
+      this.conflicts.set(normalized, refreshed);
+      if (localContent === null || localContent === record.localContent) return refreshed;
     }
+    if (localContent === null) return record;
     if (localContent !== record.localContent) {
-      record.localContent = localContent;
-      record.localHash = hashContent(localContent);
-      record.updatedAt = Date.now();
-      this.conflicts.set(normalized, record);
-      try {
-        await this.writeRecordFile(record);
-      } catch (error) {
-        dumpError("[ConfigConflict] Failed to update local conflict snapshot:", error);
-      }
-      this.persistPaths();
+      if (this.pendingResolutions.has(normalized)) return record;
+      await this.recordConflict({ ...record, localContent });
+      return this.getLoaded(normalized);
     }
     return record;
   }
@@ -260,113 +393,126 @@ export class ConfigConflictManager {
   async resolve(
     path: string,
     finalContent: string,
-    action: ConfigConflictResolveAction = "content"
+    action: ConfigConflictResolveAction = "content",
+    displayed?: ConfigConflictRecord
   ): Promise<ConfigConflictResolveOutcome> {
     const plugin = this.plugin;
     const normalized = normalizeConfigConflictPath(plugin, path);
     const record = this.conflicts.get(normalized);
-    if (!record) return "locked";
+    if (!record || (displayed && displayed !== record)) return "locked";
 
-    const canResolve = () => !plugin.unloaded &&
-      plugin.settings.configSyncEnabled &&
-      !plugin.syncState.direction &&
-      conflictScope(plugin) === record.scope &&
-      this.conflicts.has(normalized) &&
-      !this.resolutionHashes.has(normalized);
-
-    if (!canResolve() || plugin.settings.readonlySyncEnabled) return "locked";
-    if (!plugin.websocket?.isAuth || !plugin.websocket?.isConnected()) return "offline";
+    const { api, apiToken, vault, readonlySyncEnabled } = plugin.settings;
+    const localOnly = action === "acceptRemoteDelete" ? record.remoteDeleted :
+      !record.remoteDeleted && finalContent === record.remoteContent;
+    if (readonlySyncEnabled && !localOnly) return "locked";
+    const socket = plugin.websocket?.ws;
+    const current = () => !plugin.unloaded && plugin.settings.configSyncEnabled &&
+      plugin.settings.readonlySyncEnabled === readonlySyncEnabled && !plugin.syncState.direction &&
+      plugin.settings.api === api && plugin.settings.apiToken === apiToken &&
+      plugin.settings.vault === vault && plugin.websocket?.ws === socket &&
+      conflictScope(plugin) === record.scope && this.conflicts.get(normalized) === record;
+    const online = () => plugin.websocket?.isAuth && plugin.websocket.isConnected();
+    const available = () => current() && !this.pendingResolutions.has(normalized);
+    if (!available()) return "locked";
+    if (!online()) return "offline";
 
     return (await plugin.lockManager.withLock<ConfigConflictResolveOutcome>(normalized, async () => {
-      if (!canResolve()) return "locked";
-      if (!plugin.websocket?.isAuth || !plugin.websocket?.isConnected()) return "offline";
-
-      if (action === "acceptRemoteDelete") {
-        if (!record.remoteDeleted) return "locked";
-        this.resolving.add(normalized);
-        try {
-          await this.applyRemoteToLocal(record);
-          await this.drop(normalized, true);
-          showSyncNotice($("ui.conflict.resolved_notice"), 3000, { tone: "success" });
-          return "sent";
-        } finally {
-          this.resolving.delete(normalized);
-        }
+      if (!available()) return "locked";
+      const deleting = action === "acceptRemoteDelete";
+      if (deleting && !record.remoteDeleted) return "locked";
+      // 按完整内容判断，避免换行、非 ASCII、采样哈希与旧版本哈希导致误回传。
+      // Choosing an exact remote copy never needs a round trip.
+      const takingRemote = !record.remoteDeleted && finalContent === record.remoteContent;
+      const finalHash = deleting ? "" : await this.contentHash(normalized, finalContent);
+      const missing = this.missing.has(record);
+      if (missing && !deleting && !normalized.startsWith(plugin.localStorageManager.syncPathPrefix)) {
+        const parent = normalized.slice(0, normalized.lastIndexOf("/"));
+        const adapter = plugin.app.vault.adapter;
+        if (parent && !await adapter.exists(parent) && available()) await adapter.mkdir(parent);
       }
+      const local = await this.readLocal(normalized);
+      if (!available() || local === undefined || (local === null) !== missing) return "locked";
+      if (!online()) return "offline";
+      if (!missing && local !== record.localContent && (deleting || local !== finalContent)) return "locked";
 
-      const currentLocal = await this.readLocal(normalized);
-      if (currentLocal === null) return "locked";
-      if (currentLocal !== record.localContent && currentLocal !== finalContent) return "locked";
-
-      // Choosing the remote snapshot (or leaving it unchanged) needs no upload.
-      if (!record.remoteDeleted &&
-          finalContent === record.remoteContent &&
-          record.remoteHash &&
-          hashContent(finalContent) === record.remoteHash) {
-        this.resolving.add(normalized);
-        try {
-          await this.applyRemoteToLocal(record);
-          await this.drop(normalized, true);
-          showSyncNotice($("ui.conflict.resolved_notice"), 3000, { tone: "success" });
-          return "sent";
-        } finally {
-          this.resolving.delete(normalized);
-        }
-      }
-
-      // Keep local / merged content: write it locally and upload through SettingModify.
-      if (currentLocal !== finalContent) {
-        await this.writeLocal(normalized, finalContent);
-      }
-      plugin.configHashManager?.removeFileHash?.(normalized);
-      const finalHash = hashContent(finalContent);
-      this.resolutionHashes.set(normalized, finalHash);
       this.resolving.add(normalized);
       try {
-        const { configModify } = await import("./operator_config");
-        const isVirtual = normalized.startsWith(plugin.localStorageManager.syncPathPrefix);
-        const sent = isVirtual
-          ? await configModify(normalized, plugin, false, finalContent) === true
-          : await configModify(normalized, plugin, false) === true;
-        if (!sent) {
-          this.resolutionHashes.delete(normalized);
-          return plugin.websocket?.isAuth ? "locked" : "offline";
+        if (deleting || takingRemote) {
+          await this.applyRemoteToLocal(record, finalHash, current);
+          if (!current()) return "locked";
+          await this.drop(normalized, true);
+          if (isSyncRulesFilePath(plugin, normalized)) await plugin.reloadSyncRulesFromFile();
+          showSyncNotice($("ui.conflict.resolved_notice"), 3000, { tone: "success" });
+          return "sent";
         }
-        window.setTimeout(() => {
-          if (this.resolutionHashes.get(normalized) === finalHash) {
-            this.resolutionHashes.delete(normalized);
+        if (local !== finalContent) {
+          await this.writeLocal(normalized, finalContent);
+          if (missing) this.missing.delete(record);
+        }
+        if (isSyncRulesFilePath(plugin, normalized)) await plugin.reloadSyncRulesFromFile();
+        const { configModify } = await import("./operator_config");
+        if (!available()) return "locked";
+        if (!online()) return "offline";
+        plugin.configHashManager?.removeFileHash?.(normalized);
+        const pending: PendingResolution = { record, hash: finalHash };
+        this.pendingResolutions.set(normalized, pending);
+        const valid = (content: string) => content === finalContent && current() &&
+          this.pendingResolutions.get(normalized) === pending;
+        let sent = false;
+        try {
+          const virtual = normalized.startsWith(plugin.localStorageManager.syncPathPrefix);
+          sent = await configModify(normalized, plugin, false, virtual ? finalContent : undefined, valid) === true;
+          if (!sent) return online() ? "locked" : "offline";
+          if (this.pendingResolutions.get(normalized) === pending) {
+            pending.timer = window.setTimeout(() => this.releaseResolution(normalized, pending), RESOLUTION_ACK_TIMEOUT_MS);
           }
-        }, RESOLUTION_ACK_TIMEOUT_MS);
-        return "sent";
-      } catch (error) {
-        this.resolutionHashes.delete(normalized);
-        throw error;
+          return "sent";
+        } finally {
+          if (!sent) this.releaseResolution(normalized, pending);
+        }
       } finally {
         this.resolving.delete(normalized);
       }
     }, { maxRetries: 5, retryInterval: 50 })) ?? "locked";
   }
 
-  /** Called from receiveConfigModifyAck once the resolved content was accepted. */
+  private releaseResolution(path: string, pending: PendingResolution): void {
+    if (this.pendingResolutions.get(path) !== pending) return;
+    if (pending.timer !== undefined) window.clearTimeout(pending.timer);
+    this.pendingResolutions.delete(path);
+  }
+
+  /** ACKs are path-only on the wire. Never transfer an old ACK to a new conflict. */
+  cancelResolution(path?: string): void {
+    for (const [key, pending] of this.pendingResolutions) {
+      if (path === undefined || key === path) this.releaseResolution(key, pending);
+    }
+  }
+
   handleModifyAck(path: string, ackHash: string | undefined): void {
-    if (!ackHash) return;
     const normalized = normalizeConfigConflictPath(this.plugin, path);
-    const expected = this.resolutionHashes.get(normalized);
-    if (!expected || expected !== ackHash || !this.conflicts.has(normalized)) return;
-    this.resolutionHashes.delete(normalized);
+    const pending = this.pendingResolutions.get(normalized);
+    if (!pending || pending.hash !== ackHash) return;
+    this.releaseResolution(normalized, pending);
+    if (this.conflicts.get(normalized) !== pending.record || this.plugin.unloaded ||
+        conflictScope(this.plugin) !== pending.record.scope) return;
     void this.drop(normalized, true);
   }
 
   /** Remove a conflict record and its backup snapshot. */
   async drop(path: string, logResolved = false): Promise<void> {
     const normalized = normalizeConfigConflictPath(this.plugin, path);
-    const existed = this.conflicts.delete(normalized);
-    this.resolutionHashes.delete(normalized);
+    const existed = this.conflicts.delete(normalized) || this.unreadable.delete(normalized);
+    const pending = this.pendingResolutions.get(normalized);
+    if (pending) this.releaseResolution(normalized, pending);
     this.resolving.delete(normalized);
     if (!existed) return;
-    this.persistPaths();
-    await this.removeRecordFile(normalized);
-    this.plugin.statusBarManager?.updateConflictBadge();
+    this.changed();
+    const scope = conflictScope(this.plugin);
+    await this.enqueueBackup(async () => {
+      if (scope === conflictScope(this.plugin) && !this.has(normalized)) await this.removeRecordFile(normalized);
+    });
+    if (this.conflicts.has(normalized)) return;
     this.plugin.smartSync?.resetPathRetry?.(normalized);
     if (logResolved) {
       SyncLogManager.getInstance().addLog(
@@ -383,30 +529,88 @@ export class ConfigConflictManager {
 
   /** Clear all config conflicts, e.g. when switching remote vault/account. */
   clearAll(): void {
+    this.generation++;
+    this.cancelBatch();
     this.conflicts.clear();
+    this.unreadable.clear();
     this.resolving.clear();
-    this.resolutionHashes.clear();
+    for (const [path, pending] of this.pendingResolutions) this.releaseResolution(path, pending);
     this.persistPaths();
     const adapter = this.plugin.app.vault.adapter;
     const root = conflictRootDir(this.plugin);
-    void (async () => {
+    void this.enqueueBackup(async () => {
       try {
         if (await adapter.exists(root)) await adapter.rmdir(root, true);
       } catch (error) {
         dump("[ConfigConflict] Failed to remove config conflict directory:", error);
       }
-    })();
+    });
     this.plugin.statusBarManager?.updateConflictBadge();
   }
 
-  private persistPaths(): void {
-    this.plugin.localStorageManager?.setConflictedConfigPaths?.(new Set(this.conflicts.keys()));
+  private cancelBatch(): void {
+    if (this.noticeTimer !== undefined) window.clearTimeout(this.noticeTimer);
+    if (this.indexTimer !== undefined) window.clearTimeout(this.indexTimer);
+    this.noticeTimer = this.indexTimer = undefined;
+    this.notice?.hide();
+    this.notice = undefined;
+    this.indexDirty = false;
   }
 
-  private async readRecordFile(path: string): Promise<ConfigConflictRecord | null> {
+  dispose(): void {
+    this.generation++;
+    if (this.indexDirty) this.persistPaths();
+    this.cancelBatch();
+    for (const [path, pending] of this.pendingResolutions) this.releaseResolution(path, pending);
+  }
+
+  /** Keep file backups immediate, but share the index, badge and notice across a burst. */
+  private changed(newPath?: string): void {
+    if (!this.getCount()) {
+      this.cancelBatch();
+      this.persistPaths();
+      this.plugin.statusBarManager?.updateConflictBadge();
+      return;
+    }
+    if (newPath && !this.notice) {
+      this.notice = showSyncNotice($("ui.status.config_conflict_protected", { path: newPath }),
+        NOTICE_DURATION_MS, { tone: "warning" });
+      this.noticeTimer = window.setTimeout(() => {
+        this.notice = undefined;
+        this.noticeTimer = undefined;
+      }, NOTICE_DURATION_MS);
+    }
+    if (this.indexTimer === undefined) {
+      this.persistPaths();
+      this.plugin.statusBarManager?.updateConflictBadge();
+    } else {
+      this.indexDirty = true;
+      window.clearTimeout(this.indexTimer);
+    }
+    const scope = conflictScope(this.plugin);
+    this.indexTimer = window.setTimeout(() => {
+      this.indexTimer = undefined;
+      if (this.plugin.unloaded || scope !== conflictScope(this.plugin)) return;
+      if (this.indexDirty) {
+        this.persistPaths();
+        this.plugin.statusBarManager?.updateConflictBadge();
+      }
+      this.notice?.setMessage($("ui.status.config_conflict_summary", { count: this.getCount() }));
+    }, INDEX_DELAY_MS);
+  }
+
+  private persistPaths(): void {
+    this.indexDirty = false;
+    this.plugin.localStorageManager?.setConflictedConfigPaths?.(new Set(this.getPaths()));
+  }
+
+  private async readRecordFile(path: string): Promise<ConfigConflictRecord | null | undefined> {
+    return this.readBackup(conflictRecordPath(this.plugin, path));
+  }
+
+  private async readBackup(file: string): Promise<ConfigConflictRecord | null | undefined> {
     try {
       const adapter = this.plugin.app.vault.adapter;
-      const file = conflictRecordPath(this.plugin, path);
       if (!await adapter.exists(file)) return null;
       const parsed: unknown = JSON.parse(await adapter.read(file));
       if (!isConfigConflictRecord(parsed)) return null;
@@ -418,7 +622,7 @@ export class ConfigConflictManager {
       };
     } catch (error) {
       dumpError("[ConfigConflict] Failed to read config conflict record:", error);
-      return null;
+      return undefined;
     }
   }
 
@@ -435,6 +639,7 @@ export class ConfigConflictManager {
         }
       }
     }
+    if (record.scope !== conflictScope(this.plugin)) return;
     await adapter.write(conflictRecordPath(this.plugin, record.path), JSON.stringify(record));
   }
 
@@ -443,19 +648,14 @@ export class ConfigConflictManager {
       const adapter = this.plugin.app.vault.adapter;
       const file = conflictRecordPath(this.plugin, path);
       if (await adapter.exists(file)) await adapter.remove(file);
-      const dir = conflictScopeDir(this.plugin);
-      if (await adapter.exists(dir)) {
-        const listed = await adapter.list(dir);
-        if (listed.files.length === 0 && listed.folders.length === 0) {
-          await adapter.rmdir(dir, false).catch(() => {});
-        }
-      }
+      // Keep the private directory. Listing its remaining files on every
+      // resolution turns startup reconciliation of a large batch quadratic.
     } catch (error) {
       dump("[ConfigConflict] Failed to remove config conflict record:", error);
     }
   }
 
-  private async readLocal(path: string): Promise<string | null> {
+  private async readLocal(path: string): Promise<string | null | undefined> {
     try {
       if (path.startsWith(this.plugin.localStorageManager.syncPathPrefix)) {
         const key = this.plugin.localStorageManager.pathToKey(path);
@@ -467,7 +667,7 @@ export class ConfigConflictManager {
       return await adapter.read(path);
     } catch (error) {
       dumpError("[ConfigConflict] Failed to read local config:", error);
-      return null;
+      return undefined;
     }
   }
 
@@ -477,7 +677,8 @@ export class ConfigConflictManager {
     plugin.addIgnoredConfigFile(path);
     try {
       if (isVirtual) {
-        await plugin.localStorageManager.handleReceivedUpdate(path, content);
+        const updated = await plugin.localStorageManager.handleReceivedUpdate(path, content);
+        if (!updated) throw Error("虚拟配置写入本地存储失败：" + path);
       } else {
         await plugin.app.vault.adapter.write(path, content);
         if (plugin.configManager) plugin.configManager.updateFileState(path, Date.now());
@@ -494,52 +695,56 @@ export class ConfigConflictManager {
     }
   }
 
-  private async applyRemoteToLocal(record: ConfigConflictRecord): Promise<void> {
+  private async applyRemoteToLocal(record: ConfigConflictRecord, remoteHash: string, current: () => boolean): Promise<void> {
     const plugin = this.plugin;
     const path = record.path;
     const isVirtual = path.startsWith(plugin.localStorageManager.syncPathPrefix);
     plugin.addIgnoredConfigFile(path);
     try {
       if (isVirtual) {
-        if (!record.remoteDeleted) {
-          await plugin.localStorageManager.handleReceivedUpdate(path, record.remoteContent);
+        if (record.remoteDeleted) {
+          if (!this.missing.has(record) && !plugin.localStorageManager.handleReceivedDelete(path)) {
+            throw new Error("虚拟配置删除本地存储失败：" + path);
+          }
+          plugin.configHashManager?.removeFileHash?.(path);
+          plugin.lastSyncMtime.delete(path);
+        } else {
+          const updated = await plugin.localStorageManager.handleReceivedUpdate(path, record.remoteContent);
+          if (!updated) throw Error("虚拟配置写入本地存储失败：" + path);
+          if (!current()) return;
           if (plugin.configHashManager?.isReady()) {
-            plugin.configHashManager.setFileHash(path, record.remoteHash, record.remoteMtime || Date.now(), record.remoteContent.length);
-            plugin.configHashManager.confirm?.(path, record.remoteHash);
+            plugin.configHashManager.setFileHash(path, remoteHash, record.remoteMtime || Date.now(), record.remoteContent.length);
+            plugin.configHashManager.confirm?.(path, remoteHash);
           }
           plugin.lastSyncMtime.set(path, record.remoteMtime || Date.now());
         }
       } else {
         const adapter = plugin.app.vault.adapter;
         if (record.remoteDeleted) {
-          if (await adapter.exists(path)) {
-            plugin.lastSyncPathDeleted.add(path);
-            try {
-              await adapter.remove(path);
-            } finally {
-              window.setTimeout(() => plugin.lastSyncPathDeleted.delete(path), 500);
-            }
+          plugin.lastSyncPathDeleted.add(path);
+          try {
+            if (!this.missing.has(record)) await adapter.remove(path);
+          } finally {
+            window.setTimeout(() => plugin.lastSyncPathDeleted.delete(path), 500);
           }
+          if (!current()) return;
           plugin.configManager?.removeFileState(path);
           plugin.configHashManager?.removeFileHash?.(path);
+          plugin.lastSyncMtime.delete(path);
         } else {
           await adapter.write(path, record.remoteContent, {
             ...(record.remoteCtime > 0 && { ctime: record.remoteCtime }),
             ...(record.remoteMtime > 0 && { mtime: record.remoteMtime }),
           });
+          if (!current()) return;
           if (plugin.configManager) plugin.configManager.updateFileState(path, record.remoteMtime || Date.now());
-          if (plugin.configHashManager?.isReady()) {
-            const size = typeof TextEncoder !== "undefined"
-              ? new TextEncoder().encode(record.remoteContent).byteLength
-              : record.remoteContent.length;
-            plugin.configHashManager.setFileHash(path, record.remoteHash, record.remoteMtime || Date.now(), size);
-            plugin.configHashManager.confirm?.(path, record.remoteHash);
-          }
-          plugin.lastSyncMtime.set(path, record.remoteMtime || Date.now());
+          await this.confirmCopy(record, current, remoteHash);
+          if (!current()) return;
           const { configReload } = await import("./operator_config");
           await configReload(path, plugin, false, record.remoteContent);
         }
       }
+      if (!current()) return;
       plugin.pendingConfigModifies.delete(path);
       plugin.localStorageManager.savePending("pendingConfigModifies", plugin.pendingConfigModifies);
       plugin.pendingConfigDeleteAcks.delete(path);
@@ -559,8 +764,9 @@ export async function resolveConfigConflict(
   plugin: FastSync,
   path: string,
   finalContent: string,
-  action: ConfigConflictResolveAction = "content"
+  action: ConfigConflictResolveAction = "content",
+  displayed?: ConfigConflictRecord
 ): Promise<ConfigConflictResolveOutcome> {
   if (!plugin.configConflictManager) return "locked";
-  return plugin.configConflictManager.resolve(path, finalContent, action);
+  return plugin.configConflictManager.resolve(path, finalContent, action, displayed);
 }

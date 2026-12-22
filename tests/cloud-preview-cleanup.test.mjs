@@ -30,6 +30,7 @@ for (const change of ["none", "edited", "disk", "replaced", "exclude", "restrict
       "../utils/helpers": {
         dump: noop, dumpError: assert.fail, sleep: noop, logMemorySnapshot: noop,
         isPathExcluded: () => !!settings.excluded, isLargeBinarySyncRisk: () => false,
+        fullContentDigest: noop, COMPLETE_SAMPLE_LIMIT: 15 * 1024 * 1024,
         hashArrayBuffer: async () => "hash",
         hashFileAsync: async () => {
           hashed = true;

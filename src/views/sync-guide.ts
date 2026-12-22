@@ -11,11 +11,17 @@ import { renderStatusBarIconToggles } from "../lib/ui/status_bar_icons";
 import { renderFloatingPanelSectionToggles } from "../lib/ui/floating_panel_sections";
 import { renderFloatingButtonToggles } from "../lib/ui/floating_buttons";
 import { bindShortcutSetting } from "../lib/ui/shortcut_controls";
+import { commitRemoteDestinationChange } from "../lib/settings/vault_name";
 
 export const tr = (zh: string, en: string) => getLanguage().startsWith("zh") ? zh : en;
 
+function storedClientName(plugin: FastSync): string {
+  const name = plugin.localStorageManager.getMetadata("clientName");
+  return typeof name === "string" ? name : "";
+}
+
 function tagSetupLayout(root: HTMLElement | null | undefined) {
-  if (!root || typeof root.querySelectorAll !== "function") return;
+  if (!root || !("querySelectorAll" in root)) return;
   for (const item of Array.from(root.querySelectorAll(".setting-item"))) {
     if (item.querySelector("input[type='text'], input[type='password']")) item.classList.add("fns-setup-has-input");
     const nameEl = item.querySelector(".setting-item-name");
@@ -258,7 +264,11 @@ export class SyncGuide extends Modal {
 
   private heading(index: number, title: string) {
     const count=this.imported?2:6;
-    if (this.imported && index>2) index-=4;
+    if (this.imported && index>2) {
+      // Imported flow reuses non-imported step numbers: 3 (choose vault) -> 1, 6 (review) -> 2.
+      // 导入流程复用非导入步骤编号：3（选择远端库）→ 1，6（核对首次传输）→ 2。
+      index = index >= 6 ? 2 : 1;
+    }
     this.setTitle((index ? tr("第 "+index+" 步 / "+count, "Step "+index+" of "+count) : tr("开始前", "Before setup"))+"  ·  "+title);
     this.titleEl.tabIndex = -1;
     this.titleEl.focus();
@@ -688,7 +698,7 @@ export class SyncGuide extends Modal {
         t.inputEl.autocomplete="off";
         t.setValue(this.token).onChange(v=>{this.token=v;});
       });
-      const name = this.clientName ?? String(p.localStorageManager.getMetadata("clientName") || "");
+      const name = this.clientName ?? storedClientName(p);
       const client = new Setting(el).setName(tr("客户端名称","Client name"));
       const preview = (value:string) => client.setDesc(tr("本机显示名为 ","This device will appear as ") + (p.getClientName(value.trim()) || "Obsidian"));
       preview(name);
@@ -816,7 +826,7 @@ export class SyncGuide extends Modal {
         this.direction=direction==="pull"?"pull":"push";
         const {api,apiToken,vault:oldVault,manualSyncEnabled}=p.settings;
         if (!token) return;
-        const oldName=String(p.localStorageManager.getMetadata("clientName") || "");
+        const oldName=storedClientName(p);
         const newName=this.clientName?.trim() ?? oldName;
         const sameConnection = !!apiToken && api === this.api && oldVault === vault && apiToken === token;
         if (oldName === newName && sameConnection && !imported) {
@@ -827,21 +837,37 @@ export class SyncGuide extends Modal {
         const wasConfigured = !!apiToken;
         let saved = false;
         try {
-          if (newName !== oldName) {
-            p.localStorageManager.setMetadata("clientName",newName);
-            if (p.localStorageManager.getMetadata("clientName") !== newName) throw Error("Client name not saved");
-          }
-          if (!sameConnection || imported) p.setSetupHold(true);
-          Object.assign(p.settings,{api:this.api,apiToken:token,vault,manualSyncEnabled: apiToken ? manualSyncEnabled : true});
-          p.wsSettingChange=true;
-          if(imported) await p.acceptDevice();
-          else await p.saveAndReloadServices("api");
+          await commitRemoteDestinationChange(p, {
+            // Connecting to a different server/token/vault must start from a clean
+            // remote scope, exactly like switching vault names in settings.
+            // 连接不同服务器/令牌/库时须从干净的远端范围开始，与设置中切换库名一致。
+            shouldReset: !sameConnection && (wasConfigured || imported),
+            setItem: "api",
+            apply: () => {
+              if (newName !== oldName) {
+                p.localStorageManager.setMetadata("clientName",newName);
+                if (p.localStorageManager.getMetadata("clientName") !== newName) throw Error("Client name not saved");
+              }
+              const requiresSetupHold = !sameConnection || imported;
+              if (requiresSetupHold) p.setSetupHold(true);
+              // A changed target starts in the current runtime as manual too, so the
+              // first-transfer review cannot be bypassed by an old auto-sync session.
+              // 目标变化时当前运行态也强制手动模式，避免旧自动同步会话绕过首次传输方向核对。
+              Object.assign(p.settings,{api:this.api,apiToken:token,vault,manualSyncEnabled: requiresSetupHold ? true : (apiToken ? manualSyncEnabled : true)});
+              // Only a real connection change needs connection reset/re-register semantics;
+              // a client-name-only save must not be treated as a remote scope reset.
+              // 只有真实连接变化才需要连接重置/重注册语义；仅客户端名称变更不得视作远端范围重置。
+              if (!sameConnection) p.wsSettingChange = true;
+            },
+            persist: imported ? (afterSave) => p.acceptDevice(afterSave) : undefined,
+          });
           this.token="";
+          if (sameConnection && newName !== oldName) p.websocket?.sendClientInfo?.();
           p.settingTab?.refresh();
           saved = true;
         } catch {
-          if (newName !== oldName) p.localStorageManager.setMetadata("clientName",oldName);
-          Object.assign(p.settings,{api,apiToken,vault:oldVault,manualSyncEnabled});
+          // Transaction rollback restores settings, client name, setup hold and local metadata.
+          // 事务回滚已恢复设置、客户端名称、setup-hold 与本地元数据。
           if(active()) status.setText(tr("保存失败，请检查存储权限。","Could not save. Check storage permissions."));
         } finally {this.saving=false;if(active()) b.setDisabled(false);}
         if (saved && active()) this.show(imported || wasConfigured ? 3 : 11);

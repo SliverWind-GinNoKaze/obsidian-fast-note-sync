@@ -303,7 +303,7 @@
   outline-offset: -2px;
 }
 
-@media (max-width: 720px) {
+@media (width <= 720px) {
   .fns-setting-tab-header .fns-setting-tab-list {
     display: none;
   }
@@ -314,6 +314,18 @@
 .fns-setting-tab-content {
   min-height: 400px; /* 确保有足够的滑动区域 */
   touch-action: pan-y; /* 允许垂直滚动，由 JS 处理水平滑动 1 */
+  container-type: inline-size;
+  container-name: fns-settings;
+}
+.fns-setting-tab-content .setting-item {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.fns-setting-tab-content .setting-item-control {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
 /* 手机端及平板端强制设置项垂直排列，但排除开关按钮（保持在右侧） */
@@ -329,6 +341,7 @@
 }
 .is-mobile .fns-setting-tab-content .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox) .setting-item-control {
   width: 100%;
+  max-width: 100%;
   justify-content: flex-start;
   padding: 0;
 }
@@ -340,7 +353,7 @@
   width: 100%;
 }
 
-@media (max-width: 720px) {
+@media (width <= 720px) {
   .fns-setting-tab-content .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox) {
     display: flex;
     flex-direction: column;
@@ -355,6 +368,39 @@
     max-width: 100%;
     justify-content: flex-start;
     padding: 0;
+  }
+}
+@container fns-settings (width <= 600px) {
+  .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox) {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox) .setting-item-info {
+    width: 100%;
+    margin-bottom: 8px;
+  }
+  .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox) .setting-item-control {
+    width: 100%;
+    max-width: 100%;
+    justify-content: flex-start;
+    padding: 0;
+  }
+  .setting-item .setting-item-control.fns-status-bar-icons-control,
+  .setting-item .setting-item-control.fns-floating-sections-control {
+    flex: 1 1 100%;
+    width: 100%;
+    max-width: 100%;
+    justify-content: flex-start;
+  }
+  .setting-item .fns-status-bar-icons-grid,
+  .setting-item .fns-floating-sections-grid {
+    justify-content: flex-start;
+    width: 100%;
+    max-width: 100%;
+  }
+  .fns-support-cards-container {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 .fast-note-sync-support-info {
@@ -586,42 +632,56 @@
   flex: 0 1 auto;
   max-width: 100%;
   min-width: 0;
+  box-sizing: border-box;
 }
 
 .fns-status-bar-icons-grid {
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
+  align-items: center;
   gap: var(--size-2-2);
   max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
 }
 
 .fns-floating-sections-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, auto));
-  gap: var(--size-2-2) var(--size-4-3);
-  justify-content: end;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   align-items: center;
+  gap: 8px 12px;
   max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
 }
 
 .fns-floating-section-cell {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  flex: 0 1 auto;
   min-width: 0;
   max-width: 100%;
+  box-sizing: border-box;
 }
 
+.setting-item .setting-item-control button.fns-floating-section-toggle,
 button.fns-floating-section-toggle {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 5px;
+  flex: 0 1 auto;
   width: auto;
+  min-width: 0;
+  max-width: calc(100% - 34px);
   height: 28px;
   min-height: 28px;
+  margin: 0;
   padding: 0 9px;
+  box-sizing: border-box;
   border: 1px solid var(--background-modifier-border);
   border-radius: 999px;
   background: transparent;
@@ -631,10 +691,13 @@ button.fns-floating-section-toggle {
   font-weight: 500;
   line-height: 1;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   opacity: 0.65;
   cursor: pointer;
   transition: background-color 0.15s ease, color 0.15s ease, opacity 0.15s ease, border-color 0.15s ease;
 }
+.setting-item .setting-item-control button.fns-floating-section-toggle .fns-floating-section-toggle-icon,
 button.fns-floating-section-toggle .fns-floating-section-toggle-icon {
   display: inline-flex;
   align-items: center;
@@ -643,31 +706,39 @@ button.fns-floating-section-toggle .fns-floating-section-toggle-icon {
   height: 14px;
   flex-shrink: 0;
 }
+.setting-item .setting-item-control button.fns-floating-section-toggle .fns-floating-section-toggle-icon svg,
 button.fns-floating-section-toggle .fns-floating-section-toggle-icon svg {
   width: 14px;
   height: 14px;
   display: block;
   flex-shrink: 0;
 }
+.setting-item .setting-item-control button.fns-floating-section-toggle .fns-floating-section-toggle-label,
 button.fns-floating-section-toggle .fns-floating-section-toggle-label {
   line-height: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
+.setting-item .setting-item-control button.fns-floating-section-toggle:hover,
 button.fns-floating-section-toggle:hover {
   opacity: 1;
   color: var(--text-normal);
   background: var(--background-modifier-hover);
 }
+.setting-item .setting-item-control button.fns-floating-section-toggle.is-active,
 button.fns-floating-section-toggle.is-active {
   opacity: 1;
   color: var(--interactive-accent);
   background: color-mix(in srgb, var(--interactive-accent) 12%, transparent);
   border-color: color-mix(in srgb, var(--interactive-accent) 45%, var(--background-modifier-border));
 }
+.setting-item .setting-item-control button.fns-floating-section-toggle:focus-visible,
 button.fns-floating-section-toggle:focus-visible {
   outline: 2px solid var(--interactive-accent);
   outline-offset: 2px;
 }
 
+.setting-item .setting-item-control button.fns-floating-section-preview,
 button.fns-floating-section-preview {
   display: inline-flex;
   align-items: center;
@@ -676,8 +747,10 @@ button.fns-floating-section-preview {
   height: 28px;
   min-width: 28px;
   min-height: 28px;
+  margin: 0;
   padding: 0;
-  flex: none;
+  box-sizing: border-box;
+  flex: 0 0 28px;
   border: 1px solid transparent;
   border-radius: var(--radius-s);
   background: transparent;
@@ -687,6 +760,7 @@ button.fns-floating-section-preview {
   cursor: pointer;
   transition: background-color 0.15s ease, color 0.15s ease, opacity 0.15s ease;
 }
+.setting-item .setting-item-control button.fns-floating-section-preview .fns-floating-section-preview-icon,
 button.fns-floating-section-preview .fns-floating-section-preview-icon {
   display: inline-flex;
   align-items: center;
@@ -695,31 +769,38 @@ button.fns-floating-section-preview .fns-floating-section-preview-icon {
   height: 15px;
   flex-shrink: 0;
 }
+.setting-item .setting-item-control button.fns-floating-section-preview svg,
 button.fns-floating-section-preview svg {
   width: 15px;
   height: 15px;
   display: block;
   flex-shrink: 0;
 }
+.setting-item .setting-item-control button.fns-floating-section-preview:hover,
 button.fns-floating-section-preview:hover {
   opacity: 1;
   color: var(--text-normal);
   background: var(--background-modifier-hover);
 }
+.setting-item .setting-item-control button.fns-floating-section-preview:focus-visible,
 button.fns-floating-section-preview:focus-visible {
   outline: 2px solid var(--interactive-accent);
   outline-offset: 2px;
 }
 
+.setting-item .setting-item-control button.fns-status-bar-icon-toggle,
 button.fns-status-bar-icon-toggle {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex: 0 0 32px;
   width: 32px;
   height: 32px;
   min-width: 32px;
   min-height: 32px;
+  margin: 0;
   padding: 0;
+  box-sizing: border-box;
   border: 1px solid transparent;
   border-radius: var(--radius-s);
   background: transparent;
@@ -729,6 +810,7 @@ button.fns-status-bar-icon-toggle {
   cursor: pointer;
   transition: background-color 0.15s ease, color 0.15s ease, opacity 0.15s ease, border-color 0.15s ease;
 }
+.setting-item .setting-item-control button.fns-status-bar-icon-toggle .fns-status-bar-icon-toggle-icon,
 button.fns-status-bar-icon-toggle .fns-status-bar-icon-toggle-icon {
   display: inline-flex;
   align-items: center;
@@ -737,6 +819,7 @@ button.fns-status-bar-icon-toggle .fns-status-bar-icon-toggle-icon {
   height: 18px;
   flex-shrink: 0;
 }
+.setting-item .setting-item-control button.fns-status-bar-icon-toggle svg,
 button.fns-status-bar-icon-toggle svg {
   width: 18px;
   height: 18px;
@@ -744,20 +827,24 @@ button.fns-status-bar-icon-toggle svg {
   flex-shrink: 0;
   stroke-width: 1.75;
 }
+.setting-item .setting-item-control button.fns-status-bar-icon-toggle:hover,
 button.fns-status-bar-icon-toggle:hover {
   opacity: 1;
   color: var(--text-normal);
   background: var(--background-modifier-hover);
 }
+.setting-item .setting-item-control button.fns-status-bar-icon-toggle.is-active,
 button.fns-status-bar-icon-toggle.is-active {
   opacity: 1;
   color: var(--interactive-accent);
   background: var(--background-modifier-hover);
   border-color: var(--background-modifier-border);
 }
+.setting-item .setting-item-control button.fns-status-bar-icon-toggle.is-active svg,
 button.fns-status-bar-icon-toggle.is-active svg {
   stroke-width: 2;
 }
+.setting-item .setting-item-control button.fns-status-bar-icon-toggle:focus-visible,
 button.fns-status-bar-icon-toggle:focus-visible {
   outline: 2px solid var(--interactive-accent);
   outline-offset: 2px;
@@ -821,9 +908,10 @@ button.fns-status-bar-icon-toggle:focus-visible {
 .is-mobile .setting-item .setting-item-control button.fns-floating-section-toggle {
   width: auto;
   flex: 0 1 auto;
-  max-width: 100%;
+  max-width: calc(100% - 40px);
   height: 34px;
   min-height: 34px;
+  margin: 0;
   padding: 0 10px;
   font-size: 12.5px;
 }
@@ -868,7 +956,7 @@ button.fns-status-bar-icon-toggle:focus-visible {
   height: 22px;
 }
 
-@media (max-width: 720px) {
+@media (width <= 720px) {
   .setting-item .setting-item-control.fns-status-bar-icons-control,
   .setting-item .setting-item-control.fns-floating-sections-control {
     flex: 1 1 100%;
@@ -1081,6 +1169,10 @@ button.fns-status-bar-icon-toggle:focus-visible {
 }
 
 /* 使设置项垂直排列，控件位于描述下方 */
+.fns-setting-item-vertical.fns-conflict-window-setting .setting-item-control input[type=number] {
+  max-width: 160px;
+}
+
 .fns-setting-item-vertical {
   display: flex;
   flex-direction: column;
@@ -1231,7 +1323,7 @@ button.conflict-nav-btn svg {
   display: block;
   flex-shrink: 0;
   color: var(--text-normal);
-  stroke: currentColor;
+  stroke: currentcolor;
 }
 button.conflict-nav-btn:hover:not(:disabled) {
   background: var(--background-modifier-hover);
@@ -1701,13 +1793,13 @@ button.conflict-mode-btn.is-active {
   cursor: pointer;
 }
 
-@media (max-width: 1150px) {
+@media (width <= 1150px) {
   .conflict-resolve-modal .conflict-diff-col .conflict-col-header .col-title .tag-add,
   .conflict-resolve-modal .conflict-diff-col .conflict-col-header .col-title .tag-delete {
     display: none;
   }
 }
-@media (max-width: 960px) {
+@media (width <= 960px) {
   .conflict-resolve-modal.modal {
     width: 96vw;
     max-width: 100vw;
@@ -1738,7 +1830,7 @@ button.conflict-mode-btn.is-active {
     display: none;
   }
 }
-@media (max-width: 640px) {
+@media (width <= 640px) {
   .conflict-resolve-modal.modal .conflict-resolve-actions {
     justify-content: stretch;
   }
@@ -2442,6 +2534,7 @@ button.conflict-mode-btn.is-active {
   margin-inline-start: 26px;
   margin-bottom: var(--rail-gap);
   flex-shrink: 0;
+  border: 0;
 }
 .fns-sync-log-container .fns-sync-log-list > [data-log-id]::before,
 .fns-sync-log-container .fns-sync-log-list > .fns-log-auto::before {
@@ -2449,7 +2542,7 @@ button.conflict-mode-btn.is-active {
   position: absolute;
   inset-inline-start: -15px;
   top: 0;
-  bottom: calc(-1 * var(--rail-gap));
+  bottom: calc(-1 * var(--rail-gap) - 1px);
   width: 1px;
   background: var(--background-modifier-border-hover);
   pointer-events: none;
@@ -2480,11 +2573,12 @@ button.conflict-mode-btn.is-active {
   display: grid;
   place-items: center;
   width: 19px;
-  height: 21px;
+  height: 19px;
+  border-radius: 50%;
   background: var(--fns-log-surface);
   color: var(--event-color);
   pointer-events: none;
-  z-index: 1;
+  z-index: 2;
 }
 .fns-sync-log-container .fns-sync-log-list > [data-log-id] .fns-timeline-marker svg,
 .fns-sync-log-container .fns-sync-log-list > .fns-log-auto .fns-timeline-marker svg {
@@ -2500,8 +2594,10 @@ button.conflict-mode-btn.is-active {
   --log-type-color: var(--color-blue);
   padding: 8px;
   margin-bottom: 4px;
+  border: 0;
   border-radius: 4px;
   background-color: var(--background-secondary);
+  box-shadow: inset 0 0 0 1px var(--background-modifier-border);
 }
 .fns-sync-log-container .fns-sync-log-item .fns-sync-log-item-header {
   display: flex;
@@ -5334,12 +5430,21 @@ body .suggestion-container {
 
 .fns-support-cards-container {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
-  gap: 16px;
+  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
+  gap: 12px;
   width: 100%;
   min-width: 0;
 }
 
+.is-mobile .fns-support-cards-container {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+@media (width <= 720px) {
+  .fns-support-cards-container {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
 .fns-support-card {
   flex: 1;
   background-color: var(--background-primary-alt);
@@ -5367,13 +5472,14 @@ body .suggestion-container {
 }
 
 .fns-support-card-title {
+  flex: 1;
   font-weight: 600;
   font-size: 0.95em;
   color: var(--text-normal);
   min-width: 0;
   line-height: 1.4;
-  overflow-wrap: anywhere;
-  word-break: break-word;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 .fns-support-card-body {
@@ -8008,8 +8114,7 @@ button.fns-tool-row-action:hover {
 .modal.fns-setup .modal-content {
   flex: 1 1 auto;
   min-height: 0;
-  overflow-y: auto;
-  overflow-x: hidden;
+  overflow: hidden auto;
   padding: 1px 3px 4px;
   font-size: var(--font-ui-medium);
 }
@@ -8030,8 +8135,7 @@ button.fns-tool-row-action:hover {
   width: 100%;
   justify-content: flex-end;
   gap: 8px;
-  flex-wrap: nowrap;
-  flex-direction: row;
+  flex-flow: row nowrap;
 }
 .modal.fns-setup .fns-setup-footer .setting-item button {
   display: inline-flex;
@@ -8274,7 +8378,7 @@ button.fns-tool-row-action:hover {
   display: flex;
 }
 .modal.fns-setup button.fns-setup-choice.is-primary, .modal.fns-setup button.fns-setup-choice:hover:not(:disabled) {
-  background: rgba(var(--interactive-accent-rgb), 0.07);
+  background: rgb(var(--interactive-accent-rgb), 0.07);
   border-color: var(--interactive-accent);
 }
 .modal.fns-setup button.fns-setup-choice.is-primary .fns-setup-icon, .modal.fns-setup button.fns-setup-choice:hover:not(:disabled) .fns-setup-icon {
@@ -8343,11 +8447,9 @@ button.fns-tool-row-action:hover {
 }
 .modal.fns-setup .fns-setup-vaults {
   flex: 0 0 auto;
-  flex-direction: column;
-  flex-wrap: nowrap;
+  flex-flow: column nowrap;
   max-height: min(34vh, 260px);
-  overflow-y: auto;
-  overflow-x: hidden;
+  overflow: hidden auto;
   gap: 6px;
   padding: 2px;
 }
@@ -8440,24 +8542,30 @@ button.fns-tool-row-action:hover {
 .fns-sync-log-list > .fns-log-auto.is-realtime-pinned {
   --event-color: var(--text-success, var(--color-green));
 }
+.fns-sync-log-list > .fns-log-auto.is-realtime-pinned::before {
+  top: 38px;
+}
+.fns-sync-log-list > .fns-log-auto.is-realtime-pinned:last-child:not(.is-open)::before {
+  display: none;
+}
 .fns-sync-log-list > .fns-log-auto.is-realtime-pinned > .fns-log-auto-head {
   position: sticky;
   top: 0;
   z-index: 3;
   background: var(--fns-log-surface);
   box-shadow: -26px 0 0 0 var(--fns-log-surface);
-  padding-block: 1px;
+  padding-block: 0;
 }
 .fns-sync-log-list > .fns-log-auto.is-realtime-pinned.is-open > .fns-log-auto-head::after, .fns-sync-log-list > .fns-log-auto.is-realtime-pinned:not(:last-child) > .fns-log-auto-head::after {
   content: "";
   position: absolute;
   inset-inline-start: -15px;
   top: 50%;
-  bottom: -4px;
+  bottom: 0;
   width: 1px;
   background: var(--background-modifier-border-hover);
   pointer-events: none;
-  z-index: 0;
+  z-index: 1;
 }
 .fns-sync-log-list > .fns-log-auto .fns-log-auto-head {
   position: relative;
@@ -8896,5 +9004,3 @@ input.fns-cleanup-search {
   width: 100%;
   margin-block: var(--size-4-2);
 }
-
-/*# sourceMappingURL=styles.css.map */

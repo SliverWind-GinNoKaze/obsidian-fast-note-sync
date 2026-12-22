@@ -13,6 +13,7 @@ export class ConfigManager {
   private lastWarning = new Map<string, number>();
   private fileStates: Map<string, number> = new Map();
   private pendingChanges: Map<string, boolean> = new Map();
+  private retryTimers = new Map<string, number>();
   private lastProcessedAt: Map<string, number> = new Map();
   private initialization: Promise<void> | null = null;
   private initialized = false;
@@ -100,21 +101,22 @@ export class ConfigManager {
         this.clearAuditSnapshot();
         return {changed, missing:true, complete:false};
       }
-      if (p.configHashManager.getValidHash(path, stat.mtime, stat.size) === null) {
+      const isConflicted = !!p.configConflictManager?.has(path);
+      if (!isConflicted && p.configHashManager.getValidHash(path, stat.mtime, stat.size) === null) {
         // Persist discoveries before advancing a resumable cursor.
         p.smartSync.auditConfigChanged(path);
         changed.push(path);
       }
-      this.updateFileState(path, stat.mtime);
+      if (!isConflicted) this.updateFileState(path, stat.mtime);
       checkpoint(i + 1);
-      if (changed.length >= 32) return {changed, missing:false, complete:false};
+      if (changed.length >= 32 && i + 1 < paths.length) return {changed, missing:false, complete:false};
       if (Date.now() - slice >= 3 || (i + 1) % 20 === 0) {
         if (await pause()) return;
         slice = Date.now();
       }
     }
     const missing = p.configHashManager.getAllPaths().some(path =>
-      !seen.has(path) && !path.startsWith(p.localStorageManager.syncPathPrefix) && configShouldSyncFile(path, p));
+      !p.configConflictManager?.has(path) && !seen.has(path) && !path.startsWith(p.localStorageManager.syncPathPrefix) && configShouldSyncFile(path, p));
     this.clearAuditSnapshot();
     if (!missing) this.markInventoryReady();
     return {changed, missing, complete:true};
@@ -237,8 +239,20 @@ export class ConfigManager {
     }
   }
 
-  public scheduleDeferredPath(path: string, delayMs = ConfigManager.STEADY_DEBOUNCE_MS, eventEnter = false): void {
+  public scheduleDeferredPath(path: string, delayMs = ConfigManager.STEADY_DEBOUNCE_MS, eventEnter = false, backoff = false): void {
     const normalized = normalizePath(path);
+    if (backoff) {
+      // Keep a busy path out of the active drain loop until its own deadline.
+      const previous = this.retryTimers.get(normalized);
+      if (previous !== undefined) window.clearTimeout(previous);
+      const timer = window.setTimeout(() => {
+        this.retryTimers.delete(normalized);
+        this.pendingChanges.set(normalized, eventEnter);
+        void this.flushPendingChanges().catch(error => dumpError("ConfigManager: Retry failed", error));
+      }, delayMs);
+      this.retryTimers.set(normalized, timer);
+      return;
+    }
     this.pendingChanges.set(normalized, eventEnter);
     if (this.plugin.isSyncing) return;
     if (this.flushTimer !== null) {
@@ -255,6 +269,8 @@ export class ConfigManager {
       window.clearTimeout(this.flushTimer);
       this.flushTimer = null;
     }
+    for (const timer of this.retryTimers.values()) window.clearTimeout(timer);
+    this.retryTimers.clear();
     this.pendingChanges.clear();
     this.fileStates.clear();
     this.clearAuditSnapshot();
@@ -274,7 +290,7 @@ export class ConfigManager {
       const failedThisPass = new Set<string>();
       while (this.pendingChanges.size > 0) {
         if (!canFlush()) break;
-        const entries = Array.from(this.pendingChanges.entries()).filter(([path]) => !failedThisPass.has(path));
+        const entries = Array.from(this.pendingChanges.entries()).filter(([path]) => !failedThisPass.has(path) && !this.retryTimers.has(path));
         if (entries.length === 0) break;
         for (const [path, eventEnter] of entries) {
           if (!canFlush()) break;

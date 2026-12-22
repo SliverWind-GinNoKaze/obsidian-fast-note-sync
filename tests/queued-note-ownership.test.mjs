@@ -8,6 +8,7 @@ const noop = () => {};
 class TFile { path = "keep.md"; stat = { mtime: 1, size: 3 }; }
 const helpers = {
   dump: noop, dumpError: noop, isPathExcluded: () => false, checkAndNotifyCaseConflict: () => false,
+  hashContentAsync: async text => text,
   vaultDelete: (vault, file) => vault.delete(file),
 };
 const modules = {
@@ -32,8 +33,8 @@ function fixture() {
   const p = Object.assign(s, {
     syncState: s, settings: {syncEnabled:true}, lockManager: new LockManager(),
     websocket: { ws: { readyState: 1 } },
-    app: { vault: { getFileByPath: () => file, modify: () => events.push("modify"), delete: () => events.push("delete") } },
-    fileHashManager: { setFileHash: () => events.push("hash"), removeFileHash: () => events.push("hash") },
+    app: { vault: { getFileByPath: () => file, read: async () => 'old', modify: () => events.push("modify"), delete: () => events.push("delete") } },
+    fileHashManager: { getPathHash: () => 'old', setFileHash: () => events.push("hash"), removeFileHash: () => events.push("hash") },
     localStorageManager: { savePending: noop }, addIgnoredFile: noop,
     recordSyncCompleted: () => events.push("count"),
   });

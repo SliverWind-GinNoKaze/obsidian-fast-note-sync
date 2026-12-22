@@ -9,8 +9,11 @@ import ts from "typescript";
 const code = ts.transpileModule(readFileSync(new URL("../src/views/sync-guide.ts", import.meta.url),"utf8"),{
   compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}
 }).outputText;
+const vaultCode = ts.transpileModule(readFileSync(new URL("../src/lib/settings/vault_name.ts", import.meta.url),"utf8"),{
+  compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}
+}).outputText;
 function harness(requestUrl, fetch, desktop) {
-  const messages = [], confirmations = [], rounds = [], details = [];
+  const messages = [], confirmations = [], rounds = [], details = [], resets = [];
   const controls = [], buttons = new Map(), saves = [], exports = {};
   class Element {
     isConnected = true;
@@ -64,7 +67,7 @@ function harness(requestUrl, fetch, desktop) {
   const plugin = {
     app:{vault:{configDir:".custom",getName:()=>"Private"}},
     settings:{api:"",apiToken:"",syncExcludeFolders:"[]"},
-    localStorageManager:{name:"",getMetadata(){return this.name;},setMetadata(key,value){assert.equal(key,"clientName");this.name=value;}},
+    localStorageManager:{name:"",meta:new Map(),getMetadata(key){return key==="clientName"?this.name:this.meta.get(key);},setMetadata(key,value){if(key==="clientName")this.name=value;else this.meta.set(key,value);},clearSyncTime(){},clearPending(){}},
     getClientName(name=this.localStorageManager.name){return name+" Linux";},
     setSetupHold(enabled){this.hold=enabled;},
     saveAndReloadServices:async key=>saves.push(key),settingTab:{refresh(){}}
@@ -77,8 +80,11 @@ function harness(requestUrl, fetch, desktop) {
   if(desktop)plugin.app.vault.adapter=new FileSystemAdapter();
   const stub={...resources(),Modal,Setting,ConfirmModal,FileSystemAdapter,Platform:{isDesktopApp:!!desktop},...desktop,
     startupInventorySync:async()=>rounds.push("inventory"),
-    startupFullSync:async()=>rounds.push("deep"),setIcon(){},Notice:class{},getLanguage:()=>"en",requestUrl,parseRules:JSON.parse,stringifyRules:JSON.stringify};
-  runInNewContext(code,{exports,require:()=>stub,URL,AbortController,fetch,
+    startupFullSync:async()=>rounds.push("deep"),setIcon(){},Notice:class{},getLanguage:()=>"en",requestUrl,parseRules:JSON.parse,stringifyRules:JSON.stringify,
+    resetRemoteSyncState:p=>resets.push(p)};
+  const vaultModule={exports:{}};
+  runInNewContext(vaultCode,{module:vaultModule,exports:vaultModule.exports,require:id=>{throw new Error(`Unexpected vault_name import ${id}`)}});
+  runInNewContext(code,{exports,require:id=>id==="../lib/settings/vault_name"?vaultModule.exports:stub,URL,AbortController,fetch,
     window:{setTimeout,clearTimeout,setInterval:()=>1,clearInterval(){}}});
   const click = key=>buttons.get(key).click();
   function setup() {
@@ -88,7 +94,7 @@ function harness(requestUrl, fetch, desktop) {
     ["https://sync.example","private-token"].forEach((v,i)=>controls[i].change(v));
     return m;
   }
-  return {plugin,click,setup,controls,saves,messages,confirmations,rounds,details,...exports};
+  return {plugin,click,setup,controls,saves,messages,confirmations,rounds,details,resets,...exports};
 }
 
 test("new vault connects only after health check, on manual sync",async()=>{
@@ -207,6 +213,29 @@ test("denied or malformed listings cannot be treated as an empty server",()=>{
     assert.throws(()=>h.readVaults({status:200,json}));
   assert.equal(h.firstDirection([{vault:"A"},{vault:"B"}],"C"),"choose");
   assert.equal(h.firstDirection([{vault:"A"},{vault:"B"}],"B"),"pull");
+});
+
+test("switching destination from a configured vault resets remote scope only after save succeeds",async()=>{
+  const h=harness(async options=>options.url.endsWith("/health")
+    ? {status:200,json:{data:{status:"healthy"}}}
+    : {status:200,json:{status:true,code:1,data:[{vault:"Remote"}]}});
+  const p=h.plugin;
+  Object.assign(p.settings,{api:"https://old.example",apiToken:"old-token",vault:"OldVault",syncEnabled:true});
+  const guide=new h.SyncGuide(p,true);
+  guide.open();
+  guide.show(2);
+  h.controls[0].change("https://sync.example");
+  h.controls[1].change("new-device-token");
+  await h.click("Verify and find vaults");
+  h.controls[1].change(true);
+  await h.click("Save and review direction");
+  assert.deepEqual(h.saves,["api"]);
+  assert.equal(p.wsSettingChange,true);
+  assert.ok(Number(p.localStorageManager.meta.get("conflictScopeTime"))>0);
+  assert.equal(p.settings.api,"https://sync.example");
+  assert.equal(p.settings.apiToken,"new-device-token");
+  assert.equal(p.settings.vault,"Remote");
+  guide.close();
 });
 
 test("deployment guide stays accessible before verification and after configuration",()=>{
@@ -331,5 +360,103 @@ test("outdated server version inserts upgrade step before vault selection and re
   serverVersion="3.9.0";
   await h.click("Re-check version");
   assert.match(h.messages.join("\n"),/Choose an existing vault/);
+  guide.close();
+});
+
+test("destination switch persists before clearing remote state and reloads once",async()=>{
+  const h=harness(async options=>options.url.endsWith("/health")
+    ? {status:200,json:{data:{status:"healthy"}}}
+    : {status:200,json:{status:true,code:1,data:[{vault:"Remote"}]}});
+  const p=h.plugin;
+  Object.assign(p.settings,{api:"https://old.example",apiToken:"old-token",vault:"OldVault",syncEnabled:true});
+  const storage=p.localStorageManager;
+  storage.meta.set("apiToken","old-enc");
+  storage.meta.set("apiUrl","https://old.example");
+  storage.meta.set("vault","OldVault");
+  let duringSave={};
+  p.websocket={unRegister(){p.unregistered=(p.unregistered??0)+1;}};
+  p.saveAndReloadServices=async key=>{
+    h.saves.push(key);
+    duringSave={
+      conflictScope:storage.meta.has("conflictScopeTime"),
+      unregistered:p.unregistered??0,
+      apiToken:storage.getMetadata("apiToken"),
+    };
+  };
+  const guide=new h.SyncGuide(p,true);
+  guide.open();
+  guide.show(2);
+  h.controls[0].change("https://sync.example");
+  h.controls[1].change("new-device-token");
+  await h.click("Verify and find vaults");
+  h.controls[1].change(true);
+  await h.click("Save and review direction");
+  assert.deepEqual(h.saves,["api"]);
+  // The durable save still sees the old remote baseline; reset must happen afterwards.
+  assert.equal(duringSave.conflictScope,false);
+  assert.equal(duringSave.unregistered,0);
+  assert.equal(duringSave.apiToken,"old-enc");
+  assert.ok(Number(storage.meta.get("conflictScopeTime"))>0);
+  assert.equal(p.unregistered,1);
+  assert.equal(p.wsSettingChange,true);
+  assert.equal(p.settings.api,"https://sync.example");
+  assert.equal(p.settings.apiToken,"new-device-token");
+  assert.equal(p.settings.vault,"Remote");
+  assert.equal(p.hold,true);
+  guide.close();
+});
+
+test("failed destination switch restores settings, client name, setup-hold and local metadata",async()=>{
+  const h=harness(async options=>options.url.endsWith("/health")
+    ? {status:200,json:{data:{status:"healthy"}}}
+    : {status:200,json:{status:true,code:1,data:[{vault:"Remote"}]}});
+  const p=h.plugin;
+  const storage=p.localStorageManager;
+  storage.name="Desk";
+  Object.assign(p.settings,{api:"https://old.example",apiToken:"old-token",vault:"OldVault",syncEnabled:true});
+  storage.meta.set("apiToken","old-enc");
+  storage.meta.set("apiUrl","https://old.example");
+  storage.meta.set("vault","OldVault");
+  p.wsSettingChange=false;
+  const holdStore=new Map();
+  p.app.loadLocalStorage=key=>holdStore.has(key)?holdStore.get(key):null;
+  p.app.saveLocalStorage=(key,value)=>{
+    if(value===null||value===undefined)holdStore.delete(key);
+    else holdStore.set(key,value);
+  };
+  p.setSetupHold=enabled=>{p.app.saveLocalStorage("fns-local-setup-hold",enabled?"manual":null);};
+  let saveCalls=0, unregistered=0;
+  p.websocket={unRegister(){unregistered++;}};
+  p.saveAndReloadServices=async key=>{
+    saveCalls++;
+    assert.equal(key,"api");
+    storage.setMetadata("apiToken","new-enc");
+    storage.setMetadata("apiUrl","https://sync.example");
+    storage.setMetadata("vault","Remote");
+    throw Error("disk");
+  };
+  const guide=new h.SyncGuide(p,true);
+  guide.open();
+  guide.show(2);
+  h.controls[0].change("https://sync.example");
+  h.controls[1].change("new-device-token");
+  h.controls[2].change("Tablet");
+  await h.click("Verify and find vaults");
+  h.controls[1].change(true);
+  await h.click("Save and review direction");
+  assert.equal(saveCalls,1);
+  assert.equal(storage.name,"Desk");
+  assert.equal(p.settings.api,"https://old.example");
+  assert.equal(p.settings.apiToken,"old-token");
+  assert.equal(p.settings.vault,"OldVault");
+  assert.equal(p.settings.manualSyncEnabled,undefined);
+  assert.equal(p.settings.syncEnabled,true);
+  assert.equal(p.wsSettingChange,false);
+  assert.equal(holdStore.get("fns-local-setup-hold"),undefined);
+  assert.equal(storage.meta.get("apiToken"),"old-enc");
+  assert.equal(storage.meta.get("apiUrl"),"https://old.example");
+  assert.equal(storage.meta.get("vault"),"OldVault");
+  assert.equal(storage.meta.has("conflictScopeTime"),false);
+  assert.equal(unregistered,0);
   guide.close();
 });

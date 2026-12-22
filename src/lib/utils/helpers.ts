@@ -1,4 +1,4 @@
-import { setIcon, Notice, normalizePath, TFolder, Platform, App, PluginManifest } from "obsidian";
+import { setIcon, Notice, normalizePath, type TFile, TFolder, Platform, App, PluginManifest } from "obsidian";
 import { $ } from "../../i18n/lang";
 
 import FastSync from "../../main";
@@ -7,6 +7,30 @@ import { nativeFetch, vaultDelete, dump, dumpError, setLogEnabled, logLevel } fr
 
 export { nativeFetch, vaultDelete, dump, dumpError, setLogEnabled, logLevel };
 
+
+export const cloudPreviewTypes = {
+  IMAGE_EXTS: [".jpg", ".jpeg", ".png", ".gif", ".bmp", ".svg", ".webp", ".wximage"],
+  VIDEO_EXTS: [".mp4", ".webm", ".mov", ".avi"],
+  AUDIO_EXTS: [".mp3", ".wav", ".ogg", ".m4a", ".flac"],
+  PDF_EXTS: [".pdf"],
+}
+
+export function isCloudPreviewOnly(path: string, plugin: FastSync): boolean {
+  if (!plugin.settings.cloudPreviewEnabled || /\.md$/i.test(path)) return false
+  if (!plugin.settings.cloudPreviewTypeRestricted) return true
+  const dot = path.lastIndexOf(".")
+  if (dot <= path.lastIndexOf("/")) return false
+  const ext = path.slice(dot).toLowerCase()
+  return Object.values(cloudPreviewTypes).some(types => types.includes(ext))
+}
+
+export const DEFAULT_CONFLICT_WINDOW_SECONDS = 30
+
+export function latestTimeIsDecisive(local: number, remote: number, seconds = DEFAULT_CONFLICT_WINDOW_SECONDS): boolean {
+  const windowSeconds = Number.isSafeInteger(seconds) && seconds >= 0 ? seconds : DEFAULT_CONFLICT_WINDOW_SECONDS
+  return Number.isSafeInteger(local) && local > 0 && Number.isSafeInteger(remote) && remote > 0 &&
+    Math.abs(local - remote) > windowSeconds * 1000
+}
 
 /**
  * 获取插件真实目录 (处理手动重命名文件夹的情况)
@@ -528,8 +552,9 @@ export const configIsPathExcluded = function (relativePath: string, plugin: Fast
     normalizedPath === `${pluginSelfDir}/fileHashMap.json` ||
     normalizedPath === `${pluginSelfDir}/syncHashMap.json` ||
     normalizedPath === `${pluginSelfDir}/folderSnapshot.json` ||
-    normalizedPath === `${pluginSelfDir}/conflict-notes` ||
-    normalizedPath.startsWith(`${pluginSelfDir}/conflict-notes/`)
+    // 冲突快照含双方原文，不能通过白名单上传。 / Keep both sides of each conflict local, even in whitelist mode.
+    (normalizedPath.startsWith(`${pluginSelfDir}/conflict-`) &&
+      /^conflict-(?:notes|configs|archive)(?:\/|$)/.test(normalizedPath.slice(pluginSelfDir.length + 1)))
   ) {
     return true
   }
@@ -731,7 +756,10 @@ export const hashArrayBuffer = async function (buffer: ArrayBuffer, expectedHash
     view.set(fullView.subarray(tailStart, size), FILE_HASH_SLICE_SIZE * 2)
   }
 
-  return await computeAttachmentHash(view, expectedHash)
+  const hash = await computeAttachmentHash(view, expectedHash)
+  if (expectedHash && size > COMPLETE_SAMPLE_LIMIT && hash !== expectedHash &&
+      await computeRollingHash(new Uint8Array(buffer)) === expectedHash) return expectedHash
+  return hash
 }
 
 // Older API/MCP uploads stored a head + tail hash. Only use it while verifying
@@ -838,7 +866,11 @@ export const hashFileWithSize = async function (app: App, path: string, expected
     }
   }
 
-  const hash = await computeAttachmentHash(view, expectedHash)
+  let hash = await computeAttachmentHash(view, expectedHash)
+  if (expectedHash && actualSize > COMPLETE_SAMPLE_LIMIT && hash !== expectedHash) {
+    const bytes = await app.vault.adapter.readBinary(path)
+    if (bytes.byteLength === actualSize && await computeRollingHash(new Uint8Array(bytes)) === expectedHash) hash = expectedHash
+  }
   dump(`[HashFile] [Calc] path=${path} size=${formatFileSize(actualSize)} hash=${hash}`)
   return { hash, size: actualSize }
 }
@@ -847,7 +879,69 @@ export const hashFileAsync = async function (app: App, path: string, expectedHas
   return (await hashFileWithSize(app, path, expectedHash)).hash
 }
 
+// Three 5 MiB protocol slices leave gaps above 15 MiB. Authenticate the
+// bytes already in memory at transfer time, without changing hot scans or wire hashes.
+export const COMPLETE_SAMPLE_LIMIT = FILE_HASH_SLICE_SIZE * 3;
+export async function fullContentDigest(bytes: ArrayBuffer): Promise<string | undefined> {
+  if (bytes.byteLength <= COMPLETE_SAMPLE_LIMIT || typeof crypto === 'undefined' || !crypto.subtle) return;
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+}
+
+// Preserve the existing wire hash for unchanged bytes. If a gap edit collides
+// with the baseline, prefer the legacy hash already accepted by older clients.
+export async function attachmentVersionHash(plugin: FastSync, path: string, buffer: ArrayBuffer, sample: string): Promise<string> {
+  if (buffer.byteLength <= COMPLETE_SAMPLE_LIMIT) return sample
+  const base = plugin.fileHashManager.getPathHash(path)
+  if (!base) return sample
+  const confirmed = plugin.fileHashManager.getConfirmedDigest?.(path)
+  if (confirmed && confirmed === await fullContentDigest(buffer)) return base
+  if (base !== sample) return sample
+  const bytes = new Uint8Array(buffer)
+  const edges = new Uint8Array(2 * FILE_HASH_SLICE_SIZE)
+  edges.set(bytes.subarray(0, FILE_HASH_SLICE_SIZE))
+  edges.set(bytes.subarray(-FILE_HASH_SLICE_SIZE), FILE_HASH_SLICE_SIZE)
+  const legacy = await computeRollingHash(edges)
+  if (legacy !== base) return legacy
+  const full = await computeRollingHash(bytes)
+  if (full === base) throw Error("Unable to distinguish attachment versions: " + path)
+  return full
+}
+
+// A rename ACK confirms a path change, not the contents of a later save.
+// Only carry over the old server baseline and its validated metadata.
+export function captureRename(plugin: FastSync, file: TFile, oldPath: string, newPath: string) {
+  const { mtime, size } = file.stat
+  const hashes = plugin.fileHashManager
+  const base = hashes.getPathHash(oldPath)
+  const target = hashes.getPathHash(newPath)
+  const known = base !== null && hashes.getValidHash(oldPath, mtime, size) === base
+  const digest = hashes.getConfirmedDigest?.(oldPath)
+  const { api, apiToken, vault } = plugin.settings
+  const socket = plugin.websocket?.ws
+  const current = () => !plugin.unloaded && plugin.settings.syncEnabled && !plugin.settings.readonlySyncEnabled &&
+    plugin.websocket?.ws === socket && plugin.settings.api === api && plugin.settings.apiToken === apiToken && plugin.settings.vault === vault
+  return {
+    oldPath, newPath, current,
+    acknowledge() {
+      if (!current()) return
+      const source = plugin.app.vault.getFileByPath(oldPath)
+      const dest = plugin.app.vault.getFileByPath(newPath)
+      const sameBase = hashes.getPathHash(oldPath) === base
+      if (!source && sameBase) hashes.removeFileHash(oldPath)
+      const unchanged = known && sameBase && dest === file && file.stat.mtime === mtime && file.stat.size === size
+      if (dest === file && hashes.getPathHash(newPath) === target && sameBase && base !== null) {
+        hashes.setFileHash(newPath, base, unchanged ? mtime : -1, size, digest)
+      }
+      plugin.smartSync?.ackStructural?.(!source && sameBase ? oldPath : undefined, dest === file ? newPath : undefined)
+      if (dest && !unchanged) plugin.smartSync?.retryTransfer(newPath)
+      if (source) plugin.smartSync?.retryTransfer(oldPath)
+    }
+  }
+}
+
 export interface FileSnapshot {
+  digest?: string;
   hash: string;
   size: number;
   mtime: number;
@@ -860,6 +954,8 @@ export interface ReadFileSnapshotOptions {
   stat?: { mtime: number; ctime: number; size: number };
   expectedHash?: string;
   includeContent?: boolean;
+  /** Verify a sampled configuration without decoding its entire text. */
+  includeDigest?: boolean;
   cached?: { hash: string; mtime: number; size: number } | null;
 }
 
@@ -884,16 +980,18 @@ export const readFileSnapshot = async function (
     return { hash: cached.hash, size: cached.size, mtime, ctime }
   }
 
-  const fullRead = options.includeContent || stat.size <= FILE_HASH_THRESHOLD || stat.size === 0
+  const fullRead = options.includeContent || options.includeDigest || stat.size <= FILE_HASH_THRESHOLD || stat.size === 0
   if (fullRead) {
     const buffer = await app.vault.adapter.readBinary(path)
     const actualSize = buffer.byteLength
     const hash = await hashArrayBuffer(buffer, options.expectedHash)
-    if (options.includeContent) {
-      const text = new TextDecoder("utf-8", { fatal: true }).decode(buffer)
-      return { hash, size: actualSize, mtime, ctime, text }
+    const snapshot: FileSnapshot = { hash, size: actualSize, mtime, ctime }
+    if (options.includeContent) snapshot.text = new TextDecoder("utf-8", { fatal: true }).decode(buffer)
+    if ((options.includeContent || options.includeDigest) && actualSize > COMPLETE_SAMPLE_LIMIT) {
+      const digest = await fullContentDigest(buffer)
+      if (digest) snapshot.digest = digest
     }
-    return { hash, size: actualSize, mtime, ctime }
+    return snapshot
   }
 
   const hashed = await hashFileWithSize(app, path, options.expectedHash)
@@ -1189,6 +1287,17 @@ export function generateUUID(): string {
   })
 }
 
+let clientOpIdSequence = 0
+
+/**
+ * Generate a unique opaque operation ID echoed by the server ACK.
+ * 生成唯一的客户端操作 ID，由服务端在对应 ACK 中原样回显。
+ */
+export function generateClientOpId(): string {
+  clientOpIdSequence = (clientOpIdSequence + 1) % 0x7fffffff
+  return `op-${clientOpIdSequence.toString(36)}-${generateUUID()}`
+}
+
 /**
  * =============================================================================
  * 其他 UI 相关 (Other UI)
@@ -1392,7 +1501,14 @@ export async function saveApiUrl(app: App, plugin: FastSync, apiUrl: string): Pr
  * 获取 ApiUrl：从 LocalStorage 获取 (Load ApiUrl from LocalStorage)
  */
 export async function loadApiUrl(app: App, plugin: FastSync, dataJsonApi?: string): Promise<string> {
-  const apiUrl = plugin.localStorageManager.getMetadata("apiUrl")
+  const storage = plugin.localStorageManager as typeof plugin.localStorageManager & { hasMetadata?(field: string): boolean }
+  const apiUrl = storage.getMetadata("apiUrl")
+  // An explicit empty value stored locally is a deliberate clear and must not fall back to an
+  // older data.json value; only a missing local key uses the durable fallback.
+  // 本地显式空值是用户有意清空，不得回退旧 data.json 值；仅缺键时才使用持久兜底。
+  if (typeof storage.hasMetadata === "function" && storage.hasMetadata("apiUrl")) {
+    return (apiUrl as string) || ""
+  }
   if (!apiUrl && dataJsonApi) {
     return dataJsonApi
   }
@@ -1410,7 +1526,13 @@ export async function saveVault(app: App, plugin: FastSync, vault: string): Prom
  * 获取 Vault：从 LocalStorage 获取 (Load Vault name from LocalStorage)
  */
 export async function loadVault(app: App, plugin: FastSync, dataJsonVault?: string): Promise<string> {
-  const vault = plugin.localStorageManager.getMetadata("vault")
+  const storage = plugin.localStorageManager as typeof plugin.localStorageManager & { hasMetadata?(field: string): boolean }
+  const vault = storage.getMetadata("vault")
+  // Respect an explicit local clear instead of reviving an older data.json vault name.
+  // 尊重本地显式清空，避免旧 data.json 库名复活。
+  if (typeof storage.hasMetadata === "function" && storage.hasMetadata("vault")) {
+    return (vault as string) || ""
+  }
   if (!vault && dataJsonVault) {
     return dataJsonVault
   }
@@ -1591,9 +1713,13 @@ export async function saveApiToken(app: App, plugin: FastSync, token: string): P
  */
 export async function loadApiToken(app: App, plugin: FastSync, dataJsonToken?: string): Promise<string> {
   // 1. 优先尝试从 LocalStorage 获取
-  let token = plugin.localStorageManager.getMetadata("apiToken") as string;
+  const storage = plugin.localStorageManager as typeof plugin.localStorageManager & { hasMetadata?(field: string): boolean }
+  let token = storage.getMetadata("apiToken") as string;
+  const explicitLocal = typeof storage.hasMetadata === "function" && storage.hasMetadata("apiToken")
 
-  if (!token && dataJsonToken) {
+  // An explicit empty local token means the user cleared it; never restore a stale data.json token.
+  // 本地显式空令牌表示用户已清空，不得恢复旧 data.json 令牌。
+  if (!explicitLocal && !token && dataJsonToken) {
     token = dataJsonToken;
   }
 

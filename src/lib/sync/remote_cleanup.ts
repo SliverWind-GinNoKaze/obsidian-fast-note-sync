@@ -3,6 +3,8 @@ import type FastSync from "../../main";
 import { FileCloudPreview } from "../storage/file_cloud_preview";
 import { isPathExcluded, isPathInConfigSyncDirs, isLargeBinarySyncRisk } from "../utils/helpers";
 import type { MirrorItem } from "./mirror";
+import { hasWaitingDownload } from "./operator_file";
+import { pendingFolderRenameAffects } from "./operator_folder";
 
 export type Candidate = Readonly<MirrorItem & { excluded: boolean }>;
 const deleting = new WeakSet<FastSync>();
@@ -11,17 +13,20 @@ const deleting = new WeakSet<FastSync>();
 // Never infer deletions from counts. Bind the preview to the account, path and revision.
 export class RemoteCleanup {
   readonly vault: string;
+  private readonly sameRemote: () => boolean;
   private readonly current: () => boolean;
   private readonly reviewed = new Set<Candidate>();
 
   constructor(private p: FastSync, open: () => boolean) {
     const { api, apiToken, vault } = p.settings;
     const endpoint = p.runApi;
+    const socket = p.websocket.ws;
     this.vault = vault;
-    this.current = () => open() && !p.unloaded && !p.isSyncing && !p.syncState.activeSyncContext &&
-      !p.websocket.oneWayPending && p.websocket.isAuth && !p.settings.readonlySyncEnabled &&
-      !!vault && !!apiToken && p.settings.vault === vault && p.settings.api === api &&
+    this.sameRemote = () => p.settings.vault === vault && p.settings.api === api &&
       p.settings.apiToken === apiToken && p.runApi === endpoint;
+    this.current = () => open() && p.settings.syncEnabled !== false && !p.unloaded && !p.isSyncing && !p.syncState.activeSyncContext &&
+      !p.websocket.oneWayPending && p.websocket.isAuth && p.websocket.ws === socket && !p.settings.readonlySyncEnabled &&
+      !!vault && !!apiToken && this.sameRemote();
   }
 
   private async inventory() {
@@ -46,7 +51,9 @@ export class RemoteCleanup {
     if (kind === "file" && (isLargeBinarySyncRisk(size, p) || (p.settings.cloudPreviewEnabled &&
         (!p.settings.cloudPreviewTypeRestricted || FileCloudPreview.isRestrictedType(path.slice(path.lastIndexOf("."))))))) return false;
     if (kind === "note" && size > (p.settings.noteSyncLimit ?? 20) * 1048576) return false;
-    if (s.conflictedPaths.has(path) || s.pendingUploadHashes.has(path) || s.pendingNoteModifies.has(path) ||
+    // Both the preview and the final locked check must reject queued and unacknowledged moves.
+    if (p.smartSync?.recovering?.(path) || hasWaitingDownload?.(p, path) || p.smartSync?.hasStructuralChange(path) || pendingFolderRenameAffects(p, path) ||
+        s.conflictedPaths.has(path) || s.pendingUploadHashes.has(path) || s.pendingNoteModifies.has(path) ||
         s.pendingNoteSendSnapshots.has(path) || s.pendingFileSendSnapshots.has(path) ||
         s.pendingNoteDeleteAcks.has(path) || s.pendingFileDeleteAcks.has(path) ||
         p.fileHashManager?.requiresVerification(path) || p.fileHashManager?.awaitingRepair(path) ||
@@ -85,6 +92,10 @@ export class RemoteCleanup {
               !!p.app.vault.getAbstractFileByPath(item.path) !== item.excluded) return;
           await p.api.removeMirrorItem(now);
           deleted++;
+          if (this.sameRemote()) {
+            p.fileHashManager?.removeFileHash(item.path);
+            p.lastSyncMtime?.delete(item.path);
+          }
         });
       }
     } catch {

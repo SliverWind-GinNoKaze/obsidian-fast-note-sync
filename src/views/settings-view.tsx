@@ -3,7 +3,7 @@ import { KofiImage, WXImage } from "src/lib/utils/helpers_image";
 import { createPortal } from "react-dom";
 import { dump, showSyncNotice } from "src/lib/utils/helpers";
 import FastSync from "src/main";
-import { resetRemoteSyncState } from "../lib/settings/vault_name";
+import { applyPastedConnectionConfig, parseConnectionConfig } from "../lib/settings/vault_name";
 
 import { UserDTO, SupportRecord, SupportPager } from "../lib/api/http_api_service";
 import { LucideIcon } from "./note-history/lucide-icon";
@@ -60,6 +60,14 @@ function renderSafeInlineMarkup(text: string): ReactNode[] {
   return nodes;
 }
 
+function saveFailureMessage(): string {
+  const locale = (getLocale?.() || "en").toLowerCase();
+  if (locale.startsWith("zh")) return "保存失败，请检查存储权限。";
+  if (locale.startsWith("ja")) return "保存に失敗しました。ストレージの権限を確認してください。";
+  if (locale.startsWith("ko")) return "저장하지 못했습니다. 저장 권한을 확인하세요.";
+  return "Could not save. Check storage permissions.";
+}
+
 export const SettingsView = ({ plugin }: { plugin: FastSync }) => {
   const [isConnected, setIsConnected] = useState<boolean>(plugin.websocket.isConnected());
   const [userInfo, setUserInfo] = useState<UserDTO | null>(null);
@@ -94,40 +102,37 @@ export const SettingsView = ({ plugin }: { plugin: FastSync }) => {
   }, []);
 
   const handleClipboardClick = useCallback(async () => {
+    if (!navigator.clipboard) {
+      return;
+    }
+    let text: string;
     try {
-      if (!navigator.clipboard) {
-        return;
-      }
-
-      const text = await navigator.clipboard.readText();
-      const parsedData: unknown = JSON.parse(text);
-      if (typeof parsedData === "object" && parsedData !== null) {
-        const record = parsedData as Record<string, unknown>;
-        if (
-          typeof record.api === "string" &&
-          typeof record.apiToken === "string" &&
-          typeof record.vault === "string"
-        ) {
-          if (plugin.settings.api !== record.api || plugin.settings.apiToken !== record.apiToken ||
-              plugin.settings.vault !== record.vault) {
-            resetRemoteSyncState(plugin);
-          }
-          plugin.settings.api = record.api;
-          plugin.settings.apiToken = record.apiToken;
-          plugin.settings.vault = record.vault;
-
-          await plugin.saveAndReloadServices("api");
-          showSyncNotice($("setting.remote.paste_success"), 2500, { tone: "success" });
-          showClipboardTip($("setting.remote.paste_success"));
-          plugin.settingTab.refresh();
-          return;
-        }
-      }
-      showClipboardTip($("setting.remote.no_config"));
+      text = await navigator.clipboard.readText();
     } catch (err) {
       dump(err);
       showClipboardTip($("setting.remote.no_config"));
+      return;
     }
+    const config = parseConnectionConfig(text);
+    if (!config) {
+      showClipboardTip($("setting.remote.no_config"));
+      return;
+    }
+    try {
+      // Persist transactionally: remote scope is reset only after the durable save succeeds,
+      // and failures restore the previous settings/local token instead of reporting no_config.
+      // 事务化持久化：仅落盘成功后才重置远端范围；失败时恢复旧设置与本地令牌，不再误报未检测到配置。
+      await applyPastedConnectionConfig(plugin, config);
+    } catch (err) {
+      dump(err);
+      const message = saveFailureMessage();
+      showSyncNotice(message, 3000, { tone: "error" });
+      showClipboardTip(message);
+      return;
+    }
+    showSyncNotice($("setting.remote.paste_success"), 2500, { tone: "success" });
+    showClipboardTip($("setting.remote.paste_success"));
+    plugin.settingTab.refresh();
   }, [plugin, showClipboardTip]);
 
   useEffect(() => {

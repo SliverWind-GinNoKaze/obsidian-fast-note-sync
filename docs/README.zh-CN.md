@@ -1,6 +1,6 @@
 [简体中文](README.zh-CN.md) / [English](../README.md) / [日本語](README.ja.md) / [한국어](README.ko.md) / [繁體中文](README.zh-TW.md)
 
-<h1 align="center">Fast Note Sync Altered（v3.2.12）</h1>
+<h1 align="center">Fast Note Sync Altered（v3.2.15）</h1>
 
 <p align="center">
   <strong>快速、无感、稳妥的 Obsidian 多端实时同步插件——为桌面端、平板和手机的日常写作打磨。</strong>
@@ -43,6 +43,7 @@
 
 - 📐 **[机制设计报告](MECHANISM_DESIGN.md)** — 用通俗语言讲清 SmartSync、服务端变更序号、64 桶自愈与冲突保护是怎么协同工作的。
 - 📊 **[公开测试报告](PUBLIC_TEST_REPORT.md)** — 1.9 GB 真实大库对比数据、2.4 GiB 移动端内存上限压测、断电杀后台测试与 15 组组合矩阵全量实测结果。
+- 🧭 **[路线图：测试背景与下一阶段方向](ROADMAP.md)** — 从近期跨模块测试结论引出协议关联与服务端简化的下一步方向。
 - 🗺️ **[系统架构图（Excalidraw）](architecture/fns-sync-architecture.excalidraw)** — 可直接拖入 [excalidraw.com](https://excalidraw.com) 或 Obsidian Excalidraw 插件查看。
 
 ---

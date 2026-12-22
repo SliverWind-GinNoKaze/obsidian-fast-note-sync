@@ -3,7 +3,7 @@ import { App, PluginSettingTab, Setting, Platform, SearchComponent, MarkdownRend
 import { createRoot, Root } from "react-dom/client";
 import { unzipSync } from "fflate";
 
-import { parseRules, SyncRule, getPluginDir, debounce, showSyncNotice, dump, dumpError } from "./lib/utils/helpers";
+import { DEFAULT_CONFLICT_WINDOW_SECONDS, parseRules, SyncRule, getPluginDir, debounce, showSyncNotice, dump, dumpError } from "./lib/utils/helpers";
 import { resetSettingSyncTime, rebuildAllHashes, clearAllHashes } from "./lib/sync/operator";
 import { SettingsView, SupportView } from "./views/settings-view";
 import { RuleEditorModal } from "./views/rule-editor-modal";
@@ -15,7 +15,7 @@ import { AppWithInternal } from "./lib/utils/types";
 import { RuleEditor } from "./views/rule-editor";
 import { $ } from "./i18n/lang";
 import FastSync from "./main";
-import { updateVaultName, resetRemoteSyncState } from "./lib/settings/vault_name";
+import { updateVaultName, RemoteConnectionSaveScheduler } from "./lib/settings/vault_name";
 import { FLOATING_ACTIONS, isFloatingActionId } from "./lib/ui/floating_actions";
 import { DEFAULT_STATUS_BAR_ICONS, type StatusBarIconVisibility, renderStatusBarIconToggles } from "./lib/ui/status_bar_icons";
 import { DEFAULT_FLOATING_BUTTONS, type FloatingButtonVisibility, renderFloatingButtonToggles } from "./lib/ui/floating_buttons";
@@ -42,6 +42,8 @@ export interface PluginSettings {
   startupDelay: number
   /** 离线同步策略（如 newTimeMerge, ignoreTimeMerge 等） */
   offlineSyncStrategy: string
+  configSyncStrategy: string
+  conflictWindowSeconds: number
   /** 同步列表模式：黑名单（排除列表）或白名单（仅同步优先列表） */
   syncListMode: "blacklist" | "whitelist"
   /** 笔记/文件同步排除文件夹（每行一个） */
@@ -168,6 +170,8 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   vault: "",
   startupDelay: 500,
   offlineSyncStrategy: "",
+  configSyncStrategy: "",
+  conflictWindowSeconds: DEFAULT_CONFLICT_WINDOW_SECONDS,
   syncListMode: "blacklist",
   syncExcludeFolders: "",
   syncExcludeExtensions: "",
@@ -265,8 +269,7 @@ export class SettingTab extends PluginSettingTab {
   private renderComponent: Component | null = null
   private activeInlineEditors: Set<RuleEditor> = new Set()
   private isOpen: boolean = false
-  private remoteSaveTimer: number | null = null
-  private pendingRemoteSaveType: string | null = null
+  private remoteSaveScheduler: RemoteConnectionSaveScheduler | null = null
   private tabMenuToggle = new MenuToggleController()
 
   constructor(app: App, plugin: FastSync) {
@@ -278,34 +281,40 @@ export class SettingTab extends PluginSettingTab {
     return []
   }
 
-  private scheduleRemoteSave(setItem: string): void {
-    // Stop sending to the previous destination during the debounce interval.
-    if (this.remoteSaveTimer === null) this.plugin.websocket?.unRegister()
-    // 若待保存队列已包含 "api"，保留 "api" 以确保 runApi 同步刷新
-    if (this.pendingRemoteSaveType !== "api") {
-      this.pendingRemoteSaveType = setItem
+  private getRemoteSaveScheduler(): RemoteConnectionSaveScheduler {
+    if (!this.remoteSaveScheduler) {
+      this.remoteSaveScheduler = new RemoteConnectionSaveScheduler(this.plugin, (error) => {
+        dumpError("Failed to save remote connection settings:", error)
+        showSyncNotice(
+          tr("保存失败，请检查存储权限。", "Could not save. Check storage permissions."),
+          3000,
+          { tone: "error" },
+        )
+      })
     }
-    if (this.remoteSaveTimer !== null) {
-      window.clearTimeout(this.remoteSaveTimer)
-    }
-    this.remoteSaveTimer = window.setTimeout(() => {
-      this.remoteSaveTimer = null
-      const saveType = this.pendingRemoteSaveType ?? ""
-      this.pendingRemoteSaveType = null
-      resetRemoteSyncState(this.plugin)
-      void this.plugin.saveAndReloadServices(saveType)
-    }, 500)
+    return this.remoteSaveScheduler
+  }
+
+  cancelRemoteSave(restoreConnection: boolean = false): void {
+    const scheduler = this.remoteSaveScheduler
+    if (!scheduler) return
+    scheduler.cancel(restoreConnection)
+    // Pending input was discarded; rebuild visible fields from the restored settings.
+    // 未保存输入已丢弃；按恢复后的设置重建可见输入框。
+    if (this.isOpen && !this.plugin.unloaded) this.refresh()
+  }
+
+  private remoteConnectionValue(field: "api" | "apiToken"): string {
+    const scheduler = this.remoteSaveScheduler
+    if (scheduler) return scheduler.pendingValue(field)
+    return this.plugin.settings[field] ?? ""
   }
 
   private flushPendingRemoteSave(): void {
-    if (this.remoteSaveTimer !== null) {
-      window.clearTimeout(this.remoteSaveTimer)
-      this.remoteSaveTimer = null
-      const saveType = this.pendingRemoteSaveType ?? ""
-      this.pendingRemoteSaveType = null
-      resetRemoteSyncState(this.plugin)
-      void this.plugin.saveAndReloadServices(saveType)
-    }
+    if (this.plugin.unloaded) return this.cancelRemoteSave()
+    // flush() catches persistence failures internally and reports via the error notice.
+    // flush() 内部捕获持久化失败并通过错误通知报告，避免未处理的 Promise 拒绝。
+    void this.getRemoteSaveScheduler().flush()
   }
 
   private unloadInlineEditors(): void {
@@ -1612,18 +1621,18 @@ export class SettingTab extends PluginSettingTab {
       .addText((text) =>
         text
           .setPlaceholder($("setting.remote.api_url_placeholder"))
-          .setValue(this.plugin.settings.api)
+          .setValue(this.remoteConnectionValue("api"))
           .onChange((value) => {
-            if (value != this.plugin.settings.api) {
-              this.plugin.wsSettingChange = true
-              this.plugin.settings.api = value
-              this.scheduleRemoteSave("api")
+            const scheduler = this.getRemoteSaveScheduler()
+            if (value != scheduler.pendingValue("api")) {
+              scheduler.schedule({ api: value }, "api")
             }
           }),
       )
     this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.remote.api_url_desc"))
 
-    if (this.plugin.settings.api && this.plugin.settings.api.toLowerCase().startsWith("http://")) {
+    const effectiveApi = this.remoteConnectionValue("api")
+    if (effectiveApi && effectiveApi.toLowerCase().startsWith("http://")) {
       const warningEl = set.createDiv("fns-setting-warning");
       setIcon(warningEl.createSpan(), "alert-triangle");
       warningEl.createSpan({ text: $("setting.remote.http_warning") });
@@ -1639,12 +1648,11 @@ export class SettingTab extends PluginSettingTab {
         text.inputEl.type = "password"
         text
           .setPlaceholder($("setting.remote.api_token_placeholder"))
-          .setValue(this.plugin.settings.apiToken)
+          .setValue(this.remoteConnectionValue("apiToken"))
           .onChange((value) => {
-            if (value != this.plugin.settings.apiToken) {
-              this.plugin.wsSettingChange = true
-              this.plugin.settings.apiToken = value
-              this.scheduleRemoteSave("")
+            const scheduler = this.getRemoteSaveScheduler()
+            if (value != scheduler.pendingValue("apiToken")) {
+              scheduler.schedule({ apiToken: value }, "")
             }
           })
       })
@@ -1676,7 +1684,7 @@ export class SettingTab extends PluginSettingTab {
         text.inputEl.onclick = () => {
           new VaultNameModal(this.app, this.plugin.settings.vault, async (newValue) => {
             await updateVaultName(this.plugin, newValue);
-            text.setValue(newValue);
+            this.refresh();
             showSyncNotice($("setting.debug.clear_cache_success") || "Sync cache cleared successfully", 2500, { tone: "success" });
           }).open();
         };
@@ -1795,6 +1803,19 @@ export class SettingTab extends PluginSettingTab {
       }),
     )
     this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.auto_config_desc"))
+
+    new Setting(set)
+      .setName($("setting.sync.config_strategy"))
+      .setDesc($("setting.sync.config_strategy_desc"))
+      .addDropdown(dropdown => dropdown
+        .addOption("", $("setting.sync.inherit_strategy"))
+        .addOption("latest", $("setting.sync.strategy_default"))
+        .addOption("manualMerge", $("setting.sync.strategy_manual"))
+        .setValue(this.plugin.settings.configSyncStrategy || "")
+        .onChange(async value => {
+          this.plugin.settings.configSyncStrategy = value
+          await this.plugin.saveAndReloadServices("configSyncStrategy")
+        }))
 
     new Setting(set).setName($("setting.sync.binary_limit")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
       toggle.setValue(this.plugin.settings.binarySyncLimitEnabled).onChange(async (value) => {
@@ -2146,6 +2167,33 @@ export class SettingTab extends PluginSettingTab {
           }),
       )
     this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.merge_strategy_desc"))
+
+    new Setting(set)
+      .setName($("setting.sync.conflict_window"))
+      .setClass("fns-setting-item-vertical fns-conflict-window-setting")
+      .setDesc($("setting.sync.conflict_window_desc"))
+      .addText(text => {
+        const input = text.inputEl
+        input.type = "number"
+        input.min = "0"
+        input.step = "1"
+        input.inputMode = "numeric"
+        input.required = true
+        input.setAttribute("aria-label", $("setting.sync.conflict_window"))
+        const restore = () => text.setValue(String(this.plugin.settings.conflictWindowSeconds ?? DEFAULT_CONFLICT_WINDOW_SECONDS))
+        restore()
+        input.addEventListener("change", () => {
+          const settings = this.plugin.settings
+          const seconds = input.valueAsNumber
+          if (!input.validity.valid || !Number.isSafeInteger(seconds) || seconds < 0) {
+            restore()
+            return
+          }
+          if (settings.conflictWindowSeconds === seconds) return
+          settings.conflictWindowSeconds = seconds
+          void this.plugin.saveSettings()
+        })
+      })
   }
 
   private renderCloudSettings(set: HTMLElement) {
@@ -2344,6 +2392,7 @@ export class VaultNameModal extends Modal {
   private onSubmit: (value: string) => Promise<void> | void;
   private currentValue: string;
   private inputEl: HTMLInputElement;
+  private submitting = false;
 
   constructor(
     app: App,
@@ -2406,9 +2455,24 @@ export class VaultNameModal extends Modal {
       showSyncNotice($("setting.remote.vault_name_empty") || "库名不能为空！", 2500, { tone: "warning" });
       return;
     }
-    this.close();
-    if (val !== this.currentValue) {
+    if (this.submitting) return;
+    if (val === this.currentValue) {
+      this.close();
+      return;
+    }
+    this.submitting = true;
+    try {
       await this.onSubmit(val);
+      this.close();
+    } catch (error) {
+      dumpError("Failed to update remote vault name:", error);
+      showSyncNotice(
+        tr("修改远端库名失败，请检查存储权限。", "Could not update the remote vault name. Check storage permissions."),
+        3000,
+        { tone: "error" },
+      );
+    } finally {
+      this.submitting = false;
     }
   }
 

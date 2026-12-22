@@ -170,6 +170,8 @@ test("a partial list cannot declare any other note, file or folder deleted or mi
         plugin: { fileHashManager: {getAllPaths: () => ["a.md","a.jpg"]},
           folderSnapshotManager: {isReady: () => true, getAllPaths: () => ["folder"]} },
         isPathExcluded: () => false, isFolderSyncPathExcluded: () => false, hashContent: String, hashContentAsync: async text => text,
+        pendingFolderRenameAffects: () => false, pendingFolderDeleteAffects: () => false,
+        isPendingRenameConflictSource: () => false,
         missingFolders:missing, missingNotes:missing, missingFiles:missing, delFolders:del, delNotes:del, delFiles:del };
       await runInNewContext("(async () => {" + block + "})()",env);
       assert.equal(del.length,!partial && allowed ? 3 : 0);

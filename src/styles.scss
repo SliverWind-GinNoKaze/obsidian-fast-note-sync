@@ -344,7 +344,7 @@
 
 // 窄窗口（手机/平板窄分屏）显示下拉菜单，宽窗口显示顶栏标签
 // Narrow window (phone / narrow tablet split) shows the dropdown picker; wide window shows the top tab bar
-@media (max-width: 720px) {
+@media (width <= 720px) {
   .fns-setting-tab-header {
     .fns-setting-tab-list {
       display: none;
@@ -359,6 +359,20 @@
 .fns-setting-tab-content {
   min-height: 400px; /* 确保有足够的滑动区域 */
   touch-action: pan-y; /* 允许垂直滚动，由 JS 处理水平滑动 1 */
+  container-type: inline-size;
+  container-name: fns-settings;
+
+  .setting-item {
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
+  }
+
+  .setting-item-control {
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
+  }
 }
 
 /* 手机端及平板端强制设置项垂直排列，但排除开关按钮（保持在右侧） */
@@ -376,6 +390,7 @@
 
   .setting-item-control {
     width: 100%;
+    max-width: 100%;
     justify-content: flex-start;
     padding: 0;
 
@@ -389,7 +404,7 @@
   }
 }
 
-@media (max-width: 720px) {
+@media (width <= 720px) {
   .fns-setting-tab-content .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox) {
     display: flex;
     flex-direction: column;
@@ -406,6 +421,45 @@
       justify-content: flex-start;
       padding: 0;
     }
+  }
+}
+
+@container fns-settings (width <= 600px) {
+  .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox) {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+
+    .setting-item-info {
+      width: 100%;
+      margin-bottom: 8px;
+    }
+
+    .setting-item-control {
+      width: 100%;
+      max-width: 100%;
+      justify-content: flex-start;
+      padding: 0;
+    }
+  }
+
+  .setting-item .setting-item-control.fns-status-bar-icons-control,
+  .setting-item .setting-item-control.fns-floating-sections-control {
+    flex: 1 1 100%;
+    width: 100%;
+    max-width: 100%;
+    justify-content: flex-start;
+  }
+
+  .setting-item .fns-status-bar-icons-grid,
+  .setting-item .fns-floating-sections-grid {
+    justify-content: flex-start;
+    width: 100%;
+    max-width: 100%;
+  }
+
+  .fns-support-cards-container {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -675,43 +729,57 @@
   flex: 0 1 auto;
   max-width: 100%;
   min-width: 0;
+  box-sizing: border-box;
 }
 
 .fns-status-bar-icons-grid {
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
+  align-items: center;
   gap: var(--size-2-2);
   max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
 }
 
 .fns-floating-sections-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, auto));
-  gap: var(--size-2-2) var(--size-4-3);
-  justify-content: end;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   align-items: center;
+  gap: 8px 12px;
   max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
 }
 
 .fns-floating-section-cell {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  flex: 0 1 auto;
   min-width: 0;
   max-width: 100%;
+  box-sizing: border-box;
 }
 
 // 组件标签：仅用于切换显示/隐藏 / Section label chip: toggles visibility only
+.setting-item .setting-item-control button.fns-floating-section-toggle,
 button.fns-floating-section-toggle {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 5px;
+  flex: 0 1 auto;
   width: auto;
+  min-width: 0;
+  max-width: calc(100% - 34px);
   height: 28px;
   min-height: 28px;
+  margin: 0;
   padding: 0 9px;
+  box-sizing: border-box;
   border: 1px solid var(--background-modifier-border);
   border-radius: 999px;
   background: transparent;
@@ -721,6 +789,8 @@ button.fns-floating-section-toggle {
   font-weight: 500;
   line-height: 1;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   opacity: 0.65;
   cursor: pointer;
   transition: background-color 0.15s ease, color 0.15s ease, opacity 0.15s ease, border-color 0.15s ease;
@@ -743,6 +813,8 @@ button.fns-floating-section-toggle {
 
   .fns-floating-section-toggle-label {
     line-height: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   &:hover {
@@ -765,6 +837,7 @@ button.fns-floating-section-toggle {
 }
 
 // 预览按钮：点击仅预览组件样式 / Preview button: click only to preview the section style
+.setting-item .setting-item-control button.fns-floating-section-preview,
 button.fns-floating-section-preview {
   display: inline-flex;
   align-items: center;
@@ -773,8 +846,10 @@ button.fns-floating-section-preview {
   height: 28px;
   min-width: 28px;
   min-height: 28px;
+  margin: 0;
   padding: 0;
-  flex: none;
+  box-sizing: border-box;
+  flex: 0 0 28px;
   border: 1px solid transparent;
   border-radius: var(--radius-s);
   background: transparent;
@@ -812,15 +887,19 @@ button.fns-floating-section-preview {
   }
 }
 
+.setting-item .setting-item-control button.fns-status-bar-icon-toggle,
 button.fns-status-bar-icon-toggle {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex: 0 0 32px;
   width: 32px;
   height: 32px;
   min-width: 32px;
   min-height: 32px;
+  margin: 0;
   padding: 0;
+  box-sizing: border-box;
   border: 1px solid transparent;
   border-radius: var(--radius-s);
   background: transparent;
@@ -934,9 +1013,10 @@ button.fns-status-bar-icon-toggle {
 .is-mobile .setting-item .setting-item-control button.fns-floating-section-toggle {
   width: auto;
   flex: 0 1 auto;
-  max-width: 100%;
+  max-width: calc(100% - 40px);
   height: 34px;
   min-height: 34px;
+  margin: 0;
   padding: 0 10px;
   font-size: 12.5px;
 
@@ -987,7 +1067,7 @@ button.fns-status-bar-icon-toggle {
   }
 }
 
-@media (max-width: 720px) {
+@media (width <= 720px) {
   .setting-item .setting-item-control.fns-status-bar-icons-control,
   .setting-item .setting-item-control.fns-floating-sections-control {
     flex: 1 1 100%;
@@ -1249,6 +1329,10 @@ button.fns-status-bar-icon-toggle {
 }
 
 /* 使设置项垂直排列，控件位于描述下方 */
+.fns-setting-item-vertical.fns-conflict-window-setting .setting-item-control input[type="number"] {
+  max-width: 160px;
+}
+
 .fns-setting-item-vertical {
   display: flex;
   flex-direction: column;
@@ -1413,7 +1497,7 @@ button.conflict-nav-btn {
     display: block;
     flex-shrink: 0;
     color: var(--text-normal);
-    stroke: currentColor;
+    stroke: currentcolor;
   }
 
   &:hover:not(:disabled) {
@@ -1958,7 +2042,7 @@ button.conflict-mode-btn {
 
 // 中等宽度（平板横屏 / 窄桌面三栏）隐藏增删标签，避免列头换行导致三栏高度不一致
 // Medium widths (tablet landscape / narrow desktop 3 columns): hide add/delete tags so headers stay single-line
-@media (max-width: 1150px) {
+@media (width <= 1150px) {
   .conflict-resolve-modal .conflict-diff-col .conflict-col-header .col-title {
     .tag-add,
     .tag-delete {
@@ -1968,7 +2052,7 @@ button.conflict-mode-btn {
 }
 
 // Width-driven responsive layout (works identically on Desktop, Tablet split-screen, and Phone!)
-@media (max-width: 960px) {
+@media (width <= 960px) {
   .conflict-resolve-modal.modal {
     width: 96vw;
     max-width: 100vw;
@@ -2009,7 +2093,7 @@ button.conflict-mode-btn {
   }
 }
 
-@media (max-width: 640px) {
+@media (width <= 640px) {
   .conflict-resolve-modal.modal {
     .conflict-resolve-actions {
       justify-content: stretch;
@@ -2442,11 +2526,13 @@ button.conflict-mode-btn {
   height: 100%;
   padding: 10px;
   background: transparent;
+
   // Keep the drawer surface visible. Only sticky elements need an opaque colour.
   --fns-log-surface: var(--background-primary);
   --fns-log-ink: var(--text-normal);
   --fns-log-secondary: color-mix(in srgb, var(--fns-log-ink) 78%, transparent);
   --fns-log-field: color-mix(in srgb, var(--fns-log-ink) 8%, transparent);
+
   color: var(--fns-log-ink);
 
   :is(.workspace-drawer, .workspace-split.mod-sidedock) & {
@@ -2459,6 +2545,7 @@ button.conflict-mode-btn {
   }
 
   .fns-sync-log-header h3 { color: inherit; }
+
   .fns-sync-log-header-actions .clickable-icon, .fns-log-find .clickable-icon {
     --icon-color: var(--fns-log-secondary);
     --icon-color-hover: var(--fns-log-ink);
@@ -2772,13 +2859,14 @@ button.conflict-mode-btn {
     margin-inline-start: 26px;
     margin-bottom: var(--rail-gap);
     flex-shrink: 0;
+    border: 0;
 
     &::before {
       content: "";
       position: absolute;
       inset-inline-start: -15px;
       top: 0;
-      bottom: calc(-1 * var(--rail-gap));
+      bottom: calc(-1 * var(--rail-gap) - 1px);
       width: 1px;
       background: var(--background-modifier-border-hover);
       pointer-events: none;
@@ -2796,11 +2884,12 @@ button.conflict-mode-btn {
       display: grid;
       place-items: center;
       width: 19px;
-      height: 21px;
+      height: 19px;
+      border-radius: 50%;
       background: var(--fns-log-surface);
       color: var(--event-color);
       pointer-events: none;
-      z-index: 1;
+      z-index: 2;
     }
     .fns-timeline-marker svg { width: 14px; height: 14px; }
     &.fns-sync-log-status-error, &.is-cancelled-card { --event-color: var(--text-error); }
@@ -2811,8 +2900,10 @@ button.conflict-mode-btn {
 
     padding: 8px;
     margin-bottom: 4px;
+    border: 0;
     border-radius: 4px;
     background-color: var(--background-secondary);
+    box-shadow: inset 0 0 0 1px var(--background-modifier-border);
 
 
     .fns-sync-log-item-header {
@@ -4692,6 +4783,7 @@ body .suggestion-container {
   }
   .fns-ws-clients-filter { margin-inline-end: auto; min-height: 36px; gap: 6px; }
   .fns-ws-clients-refresh-btn { width: 36px; height: 36px; border-radius: var(--radius-m); }
+
   .fns-ws-clients-item-name-row, .fns-recycle-actions, .fns-actions-left, .fns-recycle-tabs {
     flex-wrap: wrap;
     row-gap: 6px;
@@ -5611,10 +5703,20 @@ body .suggestion-container {
 
 .fns-support-cards-container {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
-  gap: 16px;
+  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
+  gap: 12px;
   width: 100%;
   min-width: 0;
+}
+
+.is-mobile .fns-support-cards-container {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+@media (width <= 720px) {
+  .fns-support-cards-container {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .fns-support-card {
@@ -5645,13 +5747,14 @@ body .suggestion-container {
 }
 
 .fns-support-card-title {
+  flex: 1;
   font-weight: 600;
   font-size: 0.95em;
   color: var(--text-normal);
   min-width: 0;
   line-height: 1.4;
-  overflow-wrap: anywhere;
-  word-break: break-word;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 .fns-support-card-body {
@@ -5729,8 +5832,6 @@ body .suggestion-container {
   display: flex;
   flex-direction: column;
   gap: 12px;
-
-
   min-inline-size: 0;
 
   .fns-supporters-list-header {
@@ -5808,6 +5909,7 @@ body .suggestion-container {
         color: var(--text-on-accent);
         font-weight: 600;
       }
+
       &:hover:not(.is-active) {
         background: var(--background-modifier-hover);
         color: var(--text-normal);
@@ -6767,8 +6869,10 @@ button.fns-floating-status.is-idle:active { opacity: 1; }
 
 @keyframes fns-ball-spin { to { transform: rotate(1turn); } }
 button.fns-floating-status[data-tone="active"] { --fns-ball-tone: var(--color-blue, #2786cf); }
+
 button.fns-floating-status[data-tone="success"] {
   --fns-ball-tone: var(--color-green, #25885f);
+
   background: linear-gradient(180deg, rgb(255 255 255 / 14%), transparent 58%, rgb(0 0 0 / 14%)) var(--fns-ball-tone);
 
   &.is-success-settled {
@@ -6948,6 +7052,7 @@ button.fns-floating-status[data-tone="error"] { --fns-ball-tone: var(--color-red
   }
 }
 .fns-popup-actions .fns-icon { color: inherit; }
+
 .fns-floating-popup .fns-popup-summary {
   margin: var(--size-4-3);
   padding: var(--size-4-1) var(--size-4-2);
@@ -7051,6 +7156,7 @@ button.fns-floating-status[data-tone="error"] { --fns-ball-tone: var(--color-red
     appearance: none;
     color: var(--fns-log-ink);
     &::placeholder { color: var(--fns-log-secondary); opacity: 1; }
+
     margin: 0;
     border-radius: 0;
     outline: none;
@@ -7292,6 +7398,7 @@ button.fns-tool-row-action:hover {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: var(--size-4-3);
     font-size: var(--font-ui-small);
+
     > div > div:first-child {
       font-size: var(--font-ui-smaller);
       span:first-child { flex: none; }
@@ -7306,12 +7413,14 @@ button.fns-tool-row-action:hover {
   padding: 8px;
 
   > header .fns-vault-card-head { margin-bottom: 2px; }
+
   .fns-cumulative-hint {
     color: var(--text-muted);
     font-size: var(--font-ui-smaller);
     line-height: 1.4;
     overflow-wrap: anywhere;
   }
+
   display: flex;
   flex-direction: column;
   gap: var(--size-2-2);
@@ -8203,14 +8312,15 @@ button.fns-tool-row-action:hover {
     text-overflow: clip;
     overflow-wrap: anywhere;
   }
+
   .modal-content {
     flex: 1 1 auto;
     min-height: 0;
-    overflow-y: auto;
-    overflow-x: hidden;
+    overflow: hidden auto;
     padding: 1px 3px 4px;
     font-size: var(--font-ui-medium);
   }
+
   .fns-setup-footer {
     flex: 0 0 auto;
     margin-top: 8px;
@@ -8228,8 +8338,7 @@ button.fns-tool-row-action:hover {
         width: 100%;
         justify-content: flex-end;
         gap: 8px;
-        flex-wrap: nowrap;
-        flex-direction: row;
+        flex-flow: row nowrap;
       }
 
       button {
@@ -8267,6 +8376,7 @@ button.fns-tool-row-action:hover {
     }
   }
   .fns-setup-hidden { display: none; }
+
   .fns-setup-stepper {
     position: sticky;
     top: 0;
@@ -8284,10 +8394,12 @@ button.fns-tool-row-action:hover {
       margin: 0;
     }
   }
+
   .fns-setup-track {
     display: flex;
     gap: 6px;
     margin: 6px 0 20px;
+
     div {
       flex: 1;
       height: 4px;
@@ -8296,6 +8408,7 @@ button.fns-tool-row-action:hover {
     }
     .is-filled { background: var(--interactive-accent); }
   }
+
   button.fns-setup-step-nav {
     display: inline-flex;
     align-items: center;
@@ -8353,6 +8466,7 @@ button.fns-tool-row-action:hover {
       outline-offset: 2px;
     }
   }
+
   p {
     color: var(--text-muted);
     line-height: 1.6;
@@ -8361,6 +8475,7 @@ button.fns-tool-row-action:hover {
     &:empty { display: none; }
   }
   p[role="status"] { color: var(--text-normal); }
+
   .fns-setup-callout {
     // modal-content 是纵向 flex 容器，必须阻止 callout 被压缩
     // modal-content is a column flex container; prevent the callout from being shrunk
@@ -8385,6 +8500,7 @@ button.fns-tool-row-action:hover {
       display: block;
     }
   }
+
   .fns-setup-status {
     flex: 0 0 auto;
     display: flex;
@@ -8438,6 +8554,7 @@ button.fns-tool-row-action:hover {
       .fns-setup-status-icon { color: var(--text-warning); }
     }
   }
+
   button.fns-setup-choice {
     width: 100%;
     display: flex;
@@ -8451,6 +8568,7 @@ button.fns-tool-row-action:hover {
     border: 1px solid var(--background-modifier-border);
     border-radius: 12px;
     box-shadow: none;
+
     .fns-setup-icon {
       display: grid;
       place-items: center;
@@ -8465,16 +8583,19 @@ button.fns-tool-row-action:hover {
     strong { font-size: var(--font-ui-medium); }
     small { margin-top: 4px; font-size: var(--font-ui-small); color: var(--text-muted); }
     .fns-setup-arrow { color: var(--text-muted); display: flex; }
+
     &.is-primary, &:hover:not(:disabled) {
-      background: rgba(var(--interactive-accent-rgb), .07);
+      background: rgb(var(--interactive-accent-rgb), .07);
       border-color: var(--interactive-accent);
       .fns-setup-icon { background: var(--interactive-accent); color: var(--text-on-accent); }
     }
     &:disabled { opacity: .55; }
   }
+
   .setting-item {
     border: none;
     padding: 7px 0;
+
     &.fns-setup-has-input {
       display: block;
       .setting-item-name { font-size: var(--font-ui-small); font-weight: 600; margin-bottom: 6px; }
@@ -8485,12 +8606,14 @@ button.fns-tool-row-action:hover {
     button { min-height: 36px; border-radius: 8px; white-space: normal; height: auto; }
     button.mod-cta { flex: 1; }
   }
+
   .fns-setup-links, .fns-setup-vaults {
     display: flex;
     flex-wrap: wrap;
     gap: 8px;
     button { box-shadow: none; border-radius: 8px; height: auto; white-space: normal; overflow-wrap: anywhere; padding: 7px 10px; }
   }
+
   .fns-setup-links {
     justify-content: space-between;
     border-top: 1px solid var(--background-modifier-border);
@@ -8499,15 +8622,14 @@ button.fns-tool-row-action:hover {
     button { background: transparent; color: var(--text-muted); }
     button:hover { background: var(--background-modifier-hover); }
   }
+
   .fns-setup-vaults {
     // 阻止在纵向 flex 容器中被压缩为 0，并给远端库列表足够可视高度
     // Prevent collapsing to 0 inside the column flex container and give the vault list enough height
     flex: 0 0 auto;
-    flex-direction: column;
-    flex-wrap: nowrap;
+    flex-flow: column nowrap;
     max-height: min(34vh, 260px);
-    overflow-y: auto;
-    overflow-x: hidden;
+    overflow: hidden auto;
     gap: 6px;
     padding: 2px;
 
@@ -8537,12 +8659,14 @@ button.fns-tool-row-action:hover {
     a { text-underline-offset: 3px; }
     button { font-weight: 550; min-height: 34px; }
   }
+
   .fns-service-code {
     margin: 10px 0 0;
     padding: 10px 12px;
     background: var(--background-secondary);
     border-radius: 10px;
     summary { font-size: var(--font-ui-small); cursor: pointer; }
+
     pre {
       white-space: pre-wrap;
       overflow-wrap: anywhere;
@@ -8574,13 +8698,22 @@ button.fns-tool-row-action:hover {
   &.is-realtime-pinned {
     --event-color: var(--text-success, var(--color-green));
 
+    // Sticky head owns the lower-half rail segment (50%..100%); parent ::before starts at 38px so semi-transparent rails never double-paint.
+    &::before {
+      top: 38px;
+    }
+
+    &:last-child:not(.is-open)::before {
+      display: none;
+    }
+
     > .fns-log-auto-head {
       position: sticky;
       top: 0;
       z-index: 3;
       background: var(--fns-log-surface);
       box-shadow: -26px 0 0 0 var(--fns-log-surface);
-      padding-block: 1px;
+      padding-block: 0;
     }
 
     &.is-open > .fns-log-auto-head::after,
@@ -8589,11 +8722,11 @@ button.fns-tool-row-action:hover {
       position: absolute;
       inset-inline-start: -15px;
       top: 50%;
-      bottom: -4px;
+      bottom: 0;
       width: 1px;
       background: var(--background-modifier-border-hover);
       pointer-events: none;
-      z-index: 0;
+      z-index: 1;
     }
   }
 
@@ -8740,6 +8873,7 @@ button.fns-tool-row-action:hover {
 
 .note-history-modal {
   .modal { container-type: inline-size; }
+
   .modal-title {
     display: flex;
     align-items: center;
@@ -8751,9 +8885,11 @@ button.fns-tool-row-action:hover {
   .title-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .title-prefix { flex: none; }
   input.fns-history-input { width: 100%; height: 40px; margin-bottom: 10px; }
+
   .fns-history-options {
     max-height: 55vh;
     overflow-y: auto;
+
     button {
       display: flex;
       justify-content: flex-start;
@@ -8772,6 +8908,7 @@ button.fns-tool-row-action:hover {
     }
     [role="status"] { color: var(--text-muted); padding: 8px; }
   }
+
   .fns-compare-tools {
     display: flex;
     align-items: center;
@@ -8851,6 +8988,7 @@ button.fns-tool-row-action:hover {
   .note-history-view { gap: 10px; max-height: none; overflow: visible; }
   .history-list-section { max-height: 52vh; }
   .history-actions button { white-space: nowrap; }
+
   @container (max-width: 760px) {
     .fns-compare-tools {
       flex-direction: column;
@@ -8865,6 +9003,7 @@ button.fns-tool-row-action:hover {
         }
       }
     }
+
     .history-table {
       display: block;
       thead { display: none; }
@@ -8874,6 +9013,7 @@ button.fns-tool-row-action:hover {
       td:nth-child(1) { font-weight: 600; }
       td:nth-child(4) { width: 100%; color: var(--text-muted); font-size: 12px; }
       td:last-child { width: 100%; margin-top: 2px; }
+
       .history-actions {
         gap: 6px;
         flex-wrap: wrap;
@@ -8888,6 +9028,7 @@ button.fns-tool-row-action:hover {
   width: min(96vw, 1280px);
   max-width: 96vw;
   max-height: 90vh;
+
   .modal-title {
     text-align: left;
     justify-content: flex-start;
@@ -8895,20 +9036,23 @@ button.fns-tool-row-action:hover {
     padding-inline-end: 36px;
   }
   .modal-content { overflow: auto; }
+
   .fns-compare-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 0 1px;
     background: var(--background-modifier-border);
     > * { background: var(--background-primary); }
+
     pre, .fns-compare-cell {
       margin: 0;
       padding: 3px 6px;
-      font: var(--font-ui-small)/1.55 var(--font-monospace);
+      font: var(--font-ui-small) / 1.55 var(--font-monospace);
       white-space: pre-wrap;
       overflow-wrap: anywhere;
     }
   }
+
   .fns-compare-head, .fns-compare-info {
     padding: 10px;
     text-align: center;
@@ -8917,6 +9061,7 @@ button.fns-tool-row-action:hover {
   }
   .fns-compare-head { position: sticky; top: 0; background: var(--background-secondary); }
   .fns-compare-info { grid-column: 1 / -1; }
+
   .fns-compare-cell {
     display: flex;
     gap: 8px;
@@ -8939,6 +9084,7 @@ button.fns-vault-stats-hint {
   .fns-cleanup-link { color: var(--text-accent); align-self: center; text-decoration: underline; }
   &:focus-visible { outline: 2px solid var(--interactive-accent); }
 }
+
 .fns-cleanup-list {
   max-height: 45vh;
   overflow: auto;

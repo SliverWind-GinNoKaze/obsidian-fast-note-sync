@@ -1,6 +1,7 @@
 import { TFile, TFolder, normalizePath, type TAbstractFile } from "obsidian";
 import type FastSync from "../../main";
-import { dumpError, hashContent, hashContentAsync, hashFileWithSize, isFolderSyncPathExcluded, isPathExcluded, isLargeBinarySyncRisk } from "../utils/helpers";
+import { isCloudPreviewOnly, COMPLETE_SAMPLE_LIMIT, attachmentVersionHash, hashArrayBuffer, dumpError, hashContent, hashContentAsync, hashFileWithSize, isFolderSyncPathExcluded, isPathExcluded, isLargeBinarySyncRisk } from "../utils/helpers";
+import { isPendingRenameConflictSource } from "./operator_note";
 
 const MAX_DIRTY = 4096;
 const AUDIT_MS = 5 * 60_000;
@@ -28,9 +29,14 @@ type Round = {
   indexed: boolean;
   paths: Map<string, number>;
   head?: Head;
+  headKinds?: Set<Kind>;
+  headKindsKnown: boolean;
+  headKindsComplete: boolean;
   completeScope: boolean;
+  configComplete: boolean;
   structuralPaths: Map<string, number>;
   structuralOverflow: boolean;
+  deferredRenameSources: Set<string>;
 };
 
 // A path is a hint to read local state, never a delete instruction or proof of delivery.
@@ -122,7 +128,7 @@ export class SmartSync {
   private policy() {
     const s = this.plugin.settings;
     return hashContent(JSON.stringify([s.syncEnabled, s.configSyncEnabled, s.syncExcludeFolders,
-      s.syncExcludeExtensions, s.syncExcludeWhitelist, s.configSyncOtherDirs, s.cloudPreviewEnabled,
+      s.syncExcludeExtensions, s.syncExcludeWhitelist, s.configSyncOtherDirs, s.cloudPreviewEnabled, s.cloudPreviewTypeRestricted, s.pdfSyncEnabled,
       s.offlineDeleteSyncEnabled, s.readonlySyncEnabled, s.binarySyncLimitEnabled, s.attachmentSyncLimit,
       s.noteSyncLimit, s.syncListMode ?? "blacklist", this.plugin.app.vault.configDir]));
   }
@@ -163,6 +169,8 @@ export class SmartSync {
   private announced = new Set<string>();
   private lastProbeRepair?: Head;
   private applied?: Head;
+  private observedKinds?: { epoch: string; seq: number; from: number; kinds: Set<Kind>; known: boolean; complete: boolean };
+  private configDeferred = false;
   private checkRemote?: () => void;
   private reconcile: (full: boolean) => void;
 
@@ -179,6 +187,9 @@ export class SmartSync {
   private ensureScope() {
     const key = this.scopeKey();
     if (key === this.scope) return;
+    this.structuralPaths.clear();
+    this.structuralOverflow = false;
+    this.mergeRequested = false;
     this.invalidate();
     this.paths.clear();
     this.configPaths.clear();
@@ -192,6 +203,8 @@ export class SmartSync {
     this.inventory = false;
     this.rewind = undefined;
     this.applied = this.observed = undefined;
+    this.observedKinds = undefined;
+    this.configDeferred = false;
     this.scope = key;
     this.contentPaths = undefined;
     this.contentOffset = this.contentCheckedAt = 0;
@@ -249,6 +262,7 @@ export class SmartSync {
       if (Array.isArray(state.paths) && state.paths.length <= MAX_DIRTY) {
         for (const path of state.paths) if (typeof path === "string") this.paths.set(path, ++this.version);
       }
+      this.mergeRequested = state.mergeRequested === true && this.paths.size > 0;
       if (state.structuralOverflow === true) this.structuralOverflow = true;
       if (Array.isArray(state.structuralPaths)) {
         if (state.structuralPaths.length > MAX_DIRTY || !state.structuralPaths.every((x: unknown): x is string => typeof x === "string")) {
@@ -325,7 +339,7 @@ export class SmartSync {
         contentOffset: this.contentOffset, contentCheckedAt: this.contentCheckedAt,
         configOffset: this.configOffset, lastChecked: this.lastChecked,
         lastAudit: this.lastAudit, configVerifiedAt: this.configVerifiedAt,
-        running: this.started, interrupted: this.interrupted.size > 0,
+        mergeRequested: this.mergeRequested, running: this.started, interrupted: this.interrupted.size > 0,
         offset: this.auditOffset, phase: this.auditPhase,
         paths: [...this.paths.keys()], configs: [...this.configPaths.keys()], head: this.applied,
         structuralPaths: [...this.structuralPaths.keys()], structuralOverflow: this.structuralOverflow,
@@ -488,13 +502,15 @@ export class SmartSync {
   }
 
   invalidate() {
+    this.invalidateBaselines();
+  }
+
+  private invalidateBaselines() {
     this.contentPaths = undefined;
     this.contentCheckedAt = this.contentOffset = 0;
     this.baseline = undefined;
     this.auditDue = false;
     this.trusted = false;
-    this.structuralPaths.clear();
-    this.structuralOverflow = false;
     this.vaultGeneration++;
     this.invalidateConfig();
   }
@@ -525,6 +541,17 @@ export class SmartSync {
 
   private hasPendingStructural() {
     return this.structuralOverflow || this.structuralPaths.size > 0;
+  }
+
+  // A path can disappear locally while its folder rename is delayed, offline or awaiting an ACK.
+  // Check exact ancestors, not string prefixes (e.g. "docs" must not match "docs-old").
+  hasStructuralChange(path: string): boolean {
+    if (this.structuralOverflow) return true;
+    if (!this.structuralPaths.size) return false;
+    for (let key = path; key; key = key.substring(0, key.lastIndexOf("/"))) {
+      if (this.structuralPaths.has(key)) return true;
+    }
+    return false;
   }
 
   private scheduleSave() {
@@ -567,8 +594,14 @@ export class SmartSync {
   }
 
   private changed(file: TAbstractFile, structural = false, oldPath?: string) {
+    if (!structural && file instanceof TFile &&
+        (this.plugin.isIgnoredFile?.(file.path) || isPathExcluded(file.path, this.plugin))) return;
     this.lastEdit = Date.now();
-    if (!this.plugin.settings.smartSync) { this.invalidate(); return; }
+    if (!this.plugin.settings.smartSync) {
+      // Even full-inventory mode needs the rename journal to protect selective remote cleanup.
+      this.invalidateBaselines();
+      if (!oldPath) return;
+    }
     this.ensureScope();
     const isFolder = !(file instanceof TFile);
     const path = this.normalize(file.path);
@@ -619,6 +652,11 @@ export class SmartSync {
   configChanged(path: string) {
     if (!this.started || !this.plugin.settings.configSyncEnabled) return;
     this.ensureScope();
+    // A config edit deferred by an active/mirror round must still reach a
+    // reconciliation if the post-round flush cannot run immediately.
+    if (this.plugin.isSyncing || this.plugin.syncState.direction || this.plugin.websocket?.oneWayPending) {
+      this.configDeferred = true;
+    }
     if (this.configPaths.size >= MAX_DIRTY) {
       this.invalidateConfig();
       this.configPaths.clear();
@@ -627,17 +665,24 @@ export class SmartSync {
     if (this.timer === undefined) this.timer = window.setTimeout(() => this.save(), 300);
   }
 
+  private mergeRequested = false;
+
   requestMerge(path: string) {
     if (!path || this.plugin.syncState.direction || this.plugin.websocket?.oneWayPending) return;
     this.ensureScope();
     this.paths.set(path, ++this.version);
+    // 同步中或刚输入时无法立即合并：登记待办，由 idle() 在空闲后重放，避免远端修改被 lastNoteSyncTime 越过而静默丢失
+    this.mergeRequested = true;
     this.save();
-    if (!this.round && this.available()) this.reconcile(false);
+    if (!this.round && this.available()) {
+      this.mergeRequested = false;
+      this.reconcile(false);
+    }
   }
 
   configCandidates(context: string, quick: boolean) {
     const round = this.round;
-    if (!round || round.context !== context || !round.completeScope) return null;
+    if (!round || round.context !== context || !round.configComplete) return null;
     round.configs = new Map(this.configPaths);
     const s = this.plugin.settings;
     const configResume = this.canResumeConfig();
@@ -645,6 +690,7 @@ export class SmartSync {
     if (configResume || configFresh) for (const path of this.configRetries) {
       if (path && !round.configs.has(path)) round.configs.set(path, -1);
     }
+    for (const path of this.missingStoragePaths()) if (!round.configs.has(path)) round.configs.set(path, -1);
     const virtualPrefix = this.plugin.localStorageManager?.syncPathPrefix;
     for (const path of this.plugin.pendingConfigModifies?.keys?.() ?? []) {
       if (path && (!virtualPrefix || !path.startsWith(virtualPrefix)) && !round.configs.has(path)) {
@@ -689,6 +735,7 @@ export class SmartSync {
     }
     p.registerInterval(window.setInterval(() => { void this.idle(); }, 30_000));
     this.startedAt = Date.now();
+    this.lastEdit = 0;
     this.started = true;
     this.save();
   }
@@ -733,27 +780,46 @@ export class SmartSync {
     this.inventory = false;
     const packet = head as Head & { inventory?: boolean; changes?: Array<{seq:number; kind:Kind; stamp:number}> };
     const checkpoint = this.applied;
-    if (head.epoch !== checkpoint?.epoch || head.seq !== checkpoint.seq) {
+    const kinds = new Set<Kind>();
+    let kindsKnown = false;
+    let kindsComplete = false;
+    if (head.epoch === checkpoint?.epoch && head.seq === checkpoint.seq) {
+      // Nothing new since the committed cursor: no pending change kinds.
+      kindsKnown = true;
+      kindsComplete = true;
+    } else if (head.epoch !== checkpoint?.epoch || head.seq !== checkpoint.seq) {
       this.inventory = packet.inventory === true;
       if (packet.changes !== undefined) {
         const floors: Replay = {};
         let n = checkpoint?.seq ?? 0;
-        if (!Array.isArray(packet.changes) || packet.changes.length > 256) this.inventory = true;
+        let valid = Array.isArray(packet.changes) && packet.changes.length <= 256;
+        if (!valid) this.inventory = true;
         else for (const r of packet.changes) {
           if (!r || !Number.isSafeInteger(r.seq) || r.seq > n + 1 ||
               !["note","file","folder","setting"].includes(r.kind) ||
               !Number.isSafeInteger(r.stamp) || r.stamp <= 1) {
+            valid = false;
             this.inventory = true;
             break;
           }
           if (r.seq <= n) continue; // an older probe can overlap a completed round
           n = r.seq;
+          kinds.add(r.kind);
           floors[r.kind] = Math.min(floors[r.kind] ?? Infinity, r.stamp - 1);
         }
-        if (n !== head.seq) this.inventory = true;
+        if (valid && n !== head.seq) {
+          valid = false;
+          this.inventory = true;
+        }
+        kindsKnown = valid;
+        kindsComplete = valid && !this.inventory;
         if (!this.inventory) this.rewind = floors;
       }
     }
+    this.observedKinds = {
+      epoch: head.epoch, seq: head.seq, from: checkpoint?.seq ?? 0,
+      kinds, known: kindsKnown, complete: kindsComplete,
+    };
     this.observed = { epoch: head.epoch, seq: head.seq };
     if (this.idleProbe) {
       this.idleProbe = false;
@@ -778,7 +844,7 @@ export class SmartSync {
       this.requiresFullScan();
   }
 
-  begin(context: string, quick: boolean, completeScope: boolean, retry: boolean) {
+  begin(context: string, quick: boolean, completeScope: boolean, retry: boolean, configComplete: boolean = completeScope) {
     this.ensureScope();
     const p = this.plugin;
     if (this.round) this.invalidate(); // previous scan was cancelled or superseded
@@ -787,19 +853,24 @@ export class SmartSync {
     if (this.configPolicy && this.configPolicy !== policy) this.invalidateConfig();
     if (completeScope && p.settings.syncEnabled) this.resumeRepaired();
     const resume = this.canResume();
-    const paths = p.settings.syncEnabled ? new Map(this.paths) : new Map<string, number>();
+    const paths = completeScope && p.settings.syncEnabled ? new Map(this.paths) : new Map<string, number>();
     const candidates: TFile[] = [];
     const missingRetries: string[] = [];
     const vaultRetries = new Map<string, number>();
     const configRetries = new Map<string, number>();
-    if (completeScope) {
+    if (completeScope || configComplete) {
       for (const [path, version] of this.enabledRetries()) {
+        if (this.configRetries.has(path)) {
+          if (!configComplete || this.isPathHeldForRepair(path)) continue;
+          configRetries.set(path, version);
+          continue;
+        }
+        if (!completeScope) continue;
         if (this.isPathHeldForRepair(path)) {
           if (p.settings.syncEnabled) this.holdRepair(path);
           continue;
         }
-        if (this.configRetries.has(path)) configRetries.set(path, version);
-        else vaultRetries.set(path, version);
+        vaultRetries.set(path, version);
       }
     }
     if (p.settings.syncEnabled) {
@@ -815,6 +886,10 @@ export class SmartSync {
         if (path && !paths.has(path)) paths.set(path, -1);
       }
     }
+    const deferredRenameSources = new Set<string>();
+    for (const path of paths.keys()) {
+      if (isPendingRenameConflictSource?.(p, path)) deferredRenameSources.add(path);
+    }
     const hasStructural = this.hasPendingStructural();
     let indexed = p.settings.syncEnabled && completeScope && quick && !hasStructural &&
       (!vaultRetries.size || (resume && !vaultRetries.has(""))) &&
@@ -824,7 +899,7 @@ export class SmartSync {
       p.fileHashManager.isReady() && p.folderSnapshotManager.isReady();
     if (indexed) {
       for (const path of paths.keys()) {
-        if (p.syncState.conflictedPaths.has(path)) continue;
+        if (p.syncState.conflictedPaths.has(path) || isPendingRenameConflictSource?.(p, path)) continue;
         if (this.isPathHeldForRepair(path)) {
           this.holdRepair(path);
           continue;
@@ -857,25 +932,41 @@ export class SmartSync {
       }
       if (budgetUpdated) this.save();
     }
+    const head = p.settings.changeSequence && !(quick && this.requiresFullScan()) ? this.observed : undefined;
+    const observedKinds = head && this.observedKinds &&
+      this.observedKinds.epoch === head.epoch && this.observedKinds.seq === head.seq ? this.observedKinds : undefined;
+    const kindsMatch = !!observedKinds && observedKinds.known && observedKinds.from === (this.applied?.seq ?? 0) &&
+      (!this.applied || this.applied.epoch === head?.epoch);
     this.round = {
       vaultRetries,
       configRetries,
       vaultRetryAdded: false,
       configRetryAdded: false,
       missingRetries,
-      rewind: completeScope && p.settings.changeSequence ? this.rewind : undefined,
+      rewind: p.settings.changeSequence ? this.rewind : undefined,
       context,
       scope: this.scope,
       paths,
       vaultGeneration: this.vaultGeneration,
       configGeneration: this.configGeneration,
       indexed,
-      head: p.settings.changeSequence && !(quick && this.requiresFullScan()) ? this.observed : undefined,
+      head,
+      headKinds: kindsMatch ? new Set(observedKinds?.kinds ?? []) : undefined,
+      headKindsKnown: kindsMatch,
+      headKindsComplete: kindsMatch && observedKinds?.complete === true,
       completeScope,
+      configComplete,
       structuralPaths: new Map(this.structuralPaths),
       structuralOverflow: this.structuralOverflow,
+      deferredRenameSources,
     };
     return indexed ? candidates : null;
+  }
+
+  abortRound(context?: string) {
+    if (!this.round) return;
+    if (context && this.round.context !== context) return;
+    this.round = undefined;
   }
 
   missingRetries(context: string) {
@@ -900,7 +991,7 @@ export class SmartSync {
     const configSettled = configOk && round.configGeneration === this.configGeneration;
     let shouldSave = false;
 
-    if (configSettled) {
+    if (configSettled && round.configComplete) {
       if (round.configs) {
         for (const [path, version] of round.configs) {
           if (this.configPaths.get(path) === version) this.configPaths.delete(path);
@@ -929,7 +1020,9 @@ export class SmartSync {
     if (vaultSettled) {
       for (const [path, version] of round.paths) {
         if (!this.isPathHeldForRepair(path) && round.completeScope && this.paths.get(path) === version &&
-            !this.plugin.syncState.conflictedPaths.has(path)) {
+            !this.plugin.syncState.conflictedPaths.has(path) &&
+            !round.deferredRenameSources.has(path) &&
+            !isPendingRenameConflictSource?.(this.plugin, path)) {
           this.paths.delete(path);
           if (!this.retries.has(path) && !this.delayed.has(path)) this.interrupted.delete(path);
         }
@@ -948,15 +1041,21 @@ export class SmartSync {
         }
       }
       for (const [path, version] of round.vaultRetries) {
-        if (!this.isPathHeldForRepair(path) && this.retries.get(path) === version && !this.plugin.syncState.conflictedPaths.has(path)) {
+        if (!this.isPathHeldForRepair(path) && this.retries.get(path) === version &&
+            !this.plugin.syncState.conflictedPaths.has(path) &&
+            !round.deferredRenameSources.has(path) &&
+            !isPendingRenameConflictSource?.(this.plugin, path)) {
           this.budgets.delete(path);
           this.announced.delete(path);
           this.retries.delete(path);
         }
       }
-      const hasUnconflictedPaths = [...this.paths.keys()].some(path => !this.plugin.syncState.conflictedPaths.has(path));
+      const hasUnconflictedPaths = [...this.paths.keys()].some(path =>
+        !this.plugin.syncState.conflictedPaths.has(path) && !round.deferredRenameSources.has(path) &&
+        !isPendingRenameConflictSource?.(this.plugin, path));
       const hasVaultRetries = [...this.retries.keys()].some(path =>
-        !this.configRetries.has(path) && !this.plugin.syncState.conflictedPaths.has(path));
+        !this.configRetries.has(path) && !this.plugin.syncState.conflictedPaths.has(path) &&
+        !round.deferredRenameSources.has(path) && !isPendingRenameConflictSource?.(this.plugin, path));
       const hasVaultDelayed = [...this.delayed.values()].some(item => !item.config);
       let auditCleared = false;
       // Only a successful complete inventory covers an overdue local audit.
@@ -981,16 +1080,47 @@ export class SmartSync {
       }
     }
 
+    if (round.configComplete && configSettled && !round.configRetryAdded && this.configPaths.size === 0) {
+      this.configDeferred = false;
+    }
+
     const vaultEnabled = !!this.plugin.settings.syncEnabled;
     const configEnabled = !!this.plugin.settings.configSyncEnabled;
-    const allEnabledSettled = (vaultEnabled || configEnabled) &&
-      (!vaultEnabled || (vaultSettled && !round.vaultRetryAdded)) &&
-      (!configEnabled || (configSettled && !round.configRetryAdded));
-    if (allEnabledSettled && round.completeScope && round.head && !this.held.size) {
+    const vaultCovered = round.completeScope && vaultSettled && !round.vaultRetryAdded;
+    const configCovered = round.configComplete && configSettled && !round.configRetryAdded;
+    let canSettleHead = false;
+    if (round.head && !this.held.size && (vaultEnabled || configEnabled)) {
+      // A participating domain that failed blocks its head commitment.
+      // A non-participating enabled domain only blocks changes of its own kinds,
+      // so a completed config-only round can settle a config-only head without
+      // skipping unscanned vault changes.
+      if (!(vaultEnabled && round.completeScope && !vaultCovered) &&
+          !(configEnabled && round.configComplete && !configCovered)) {
+        if (round.headKindsKnown && round.headKindsComplete) {
+          const kinds = round.headKinds ?? new Set<Kind>();
+          const hasVaultKind = kinds.has("note") || kinds.has("file") || kinds.has("folder");
+          const hasConfigKind = kinds.has("setting");
+          canSettleHead =
+            !(vaultEnabled && !round.completeScope && hasVaultKind) &&
+            !(configEnabled && !round.configComplete && hasConfigKind);
+        } else if (round.headKindsKnown && !round.headKindsComplete) {
+          // An inventory-required head needs every enabled domain in this round.
+          canSettleHead = (!vaultEnabled || round.completeScope) && (!configEnabled || round.configComplete);
+        } else {
+          // Unknown change kinds: only a round covering every enabled domain may commit.
+          canSettleHead = (!vaultEnabled || round.completeScope) && (!configEnabled || round.configComplete);
+        }
+      }
+    }
+    if (canSettleHead && round.head) {
       this.applied = round.head;
       if (this.observed?.epoch === round.head.epoch && this.observed.seq === round.head.seq) {
         this.inventory = false;
         this.rewind = undefined;
+        this.observedKinds = {
+          epoch: round.head.epoch, seq: round.head.seq, from: round.head.seq,
+          kinds: new Set(), known: true, complete: true,
+        };
       }
       shouldSave = true;
     }
@@ -1037,8 +1167,8 @@ export class SmartSync {
       const base = p.fileHashManager.getPathHash(path);
       const note = path.toLowerCase().endsWith(".md");
       if (!file || !base || this.paths.has(path) || this.recovering(path) || this.isPathHeldForRepair(path) ||
-          p.syncState.conflictedPaths.has(path) || isPathExcluded(path, p) || (note ? file.stat.size > s.noteSyncLimit * 1048576 :
-          s.cloudPreviewEnabled || isLargeBinarySyncRisk(file.stat.size, p))) {
+          p.syncState.conflictedPaths.has(path) || isPendingRenameConflictSource?.(p, path) || isPathExcluded(path, p) || (note ? file.stat.size > s.noteSyncLimit * 1048576 :
+          (s.cloudPreviewEnabled && isCloudPreviewOnly(file.path, p)) || isLargeBinarySyncRisk(file.stat.size, p))) {
         this.contentOffset++;
         continue;
       }
@@ -1046,8 +1176,11 @@ export class SmartSync {
       bytes += size;
       let hash: string;
       try {
-        hash = note ? await hashContentAsync(await p.app.vault.read(file)) :
-          (await hashFileWithSize(p.app, path, base)).hash;
+        if (note) hash = await hashContentAsync(await p.app.vault.read(file));
+        else if (size > COMPLETE_SAMPLE_LIMIT) {
+          const bytes = await p.app.vault.readBinary(file);
+          hash = await attachmentVersionHash(p, path, bytes, await hashArrayBuffer(bytes, base));
+        } else hash = (await hashFileWithSize(p.app, path, base)).hash;
       } catch {
         if (!current()) { saveProgress(); return; }
         // Let the ordinary per-file retry path diagnose persistent read errors.
@@ -1072,6 +1205,19 @@ export class SmartSync {
       completed = true;
     }
     if (this.contentOffset !== startOffset || this.contentCheckedAt !== startCheckedAt || completed) this.save();
+  }
+
+  private missingStoragePaths() {
+    const p = this.plugin;
+    const missing: string[] = [];
+    if (!p.settings.configSyncEnabled || !p.settings.pdfSyncEnabled || !p.configHashManager?.isReady?.()) return missing;
+    const storage = p.localStorageManager;
+    for (const key of storage?.getKeys?.() ?? []) {
+      const path = storage.keyToPath(key);
+      if (p.configHashManager.getPathHash(path) && !p.configConflictManager?.has(path) &&
+          !p.pendingConfigDeleteAcks.has(path) && storage.getItemValue(key) === null) missing.push(path);
+    }
+    return missing;
   }
 
   private async idle() {
@@ -1148,8 +1294,25 @@ export class SmartSync {
         this.reconcile(false);
         return;
       }
+      if (!this.round && this.missingStoragePaths().length) {
+        this.reconcile(false);
+        return;
+      }
+      if (s.syncEnabled && this.mergeRequested && this.paths.size && !this.round) {
+        this.mergeRequested = false;
+        this.reconcile(false);
+        return;
+      }
       if (!s.smartSync || !s.backgroundAudit || this.editing() || !owner()) return;
       if (this.startedAt !== undefined && Date.now() - this.startedAt < STARTUP_QUIET_MS) return;
+      if (s.configSyncEnabled && this.configDeferred) {
+        if (this.configPaths.size && !this.round) {
+          this.configDeferred = false;
+          this.reconcile(false);
+          return;
+        }
+        if (!this.configPaths.size) this.configDeferred = false;
+      }
       if (this.auditFound) {
         this.auditFound = false;
         if (this.paths.size || this.configPaths.size) { this.reconcile(false); return; }
@@ -1172,11 +1335,11 @@ export class SmartSync {
               p.folderSnapshotManager?.getMtime?.(file.path) === null && !isFolderSyncPathExcluded(file.path, p)) {
             structural = true; break;
           }
-          if (!(file instanceof TFile) || pending.has(file.path) || p.syncState.conflictedPaths.has(file.path) ||
+          if (!(file instanceof TFile) || pending.has(file.path) || p.syncState.conflictedPaths.has(file.path) || isPendingRenameConflictSource?.(p, file.path) ||
               p.fileHashManager.awaitingRepair?.(file.path) || isPathExcluded(file.path, p)) continue;
           const note = file.extension.toLowerCase() === "md";
           if (note ? file.stat.size > s.noteSyncLimit * 1048576 :
-              (s.cloudPreviewEnabled || isLargeBinarySyncRisk(file.stat.size, p))) continue;
+              ((s.cloudPreviewEnabled && isCloudPreviewOnly(file.path, p)) || isLargeBinarySyncRisk(file.stat.size, p))) continue;
           const hash = p.fileHashManager.getValidHash(file.path, file.stat.mtime, file.stat.size);
           if (!hash || (!s.readonlySyncEnabled && hash !== p.fileHashManager.getPathHash(file.path))) {
             this.paths.set(file.path, ++this.version);
@@ -1202,8 +1365,8 @@ export class SmartSync {
             count++; this.checked++;
             const path = tracked[this.auditOffset++];
             if (folders ? !vault.getAbstractFileByPath(path) && !isFolderSyncPathExcluded(path, p) :
-                !pending.has(path) && !vault.getFileByPath(path) && !isPathExcluded(path, p) &&
-                (!s.cloudPreviewEnabled || path.toLowerCase().endsWith(".md"))) { structural = true; break; }
+                !pending.has(path) && !isPendingRenameConflictSource?.(p, path) && !vault.getFileByPath(path) && !isPathExcluded(path, p) &&
+                (!s.cloudPreviewEnabled || !isCloudPreviewOnly(path, p))) { structural = true; break; }
           }
           if (folders || structural) break;
           this.auditPhase = "folders"; this.auditOffset = 0;

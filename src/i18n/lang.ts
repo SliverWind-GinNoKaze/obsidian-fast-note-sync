@@ -151,10 +151,10 @@ export function logActionLabel(action: string, developer: boolean): string {
 // Keep structured conflict payloads and filenames untouched.
 export function logMessageLabel(text: string): string {
     if (!text.includes("ui.")) return text;
-    if (/^\s*[\[{]/.test(text) && /[\]}]\s*$/.test(text)) {
+    if (/^\s*[[{]/.test(text) && /[\]}]\s*$/.test(text)) {
         try { JSON.parse(text); return text; } catch { /* bracketed status prefix */ }
     }
-    return text.replace(/(^|[\s:：·,，;；(（【\[="'「])ui\.[\w-]+(?:\.[\w-]+)+(?=$|[\s,，:：;；!?。！？)）】\]"'·」]|\.(?:\s|$))/g,
+    return text.replace(/(^|[\s:：·,，;；(（【[="'「])ui\.[\w-]+(?:\.[\w-]+)+(?=$|[\s,，:：;；!?。！？)）】\]"'·」]|\.(?:\s|$))/g,
         (match: string, prefix: string) => {
             const key = match.slice(prefix.length);
             if (/\.(?:md|json|canvas|css|js|txt|pdf|png|jpe?g|svg|webp|yaml|yml)$/i.test(key)) return match;

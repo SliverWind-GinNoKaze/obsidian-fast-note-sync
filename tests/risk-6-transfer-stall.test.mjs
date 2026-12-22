@@ -328,6 +328,7 @@ function createOperatorFileHarness() {
       TFile: class {},
       checkAndNotifyCaseConflict: () => false,
       ensureParentFolder: noop,
+      fullContentDigest: noop, COMPLETE_SAMPLE_LIMIT: 15 * 1024 * 1024,
       hashArrayBuffer: sha,
       SyncLogManager: {
         getInstance: () => ({
@@ -500,7 +501,7 @@ test("live (non-batch) file download stall watchdog fails idle session, cleans t
     h.rmdirCalls.includes(`plugin/temp-chunks/${sessionId}`),
     "temp chunk directory must be removed for stalled live download"
   );
-  assert.equal(h.plugin.fileSyncTasks.failed, 1);
+  assert.equal(h.plugin.fileSyncTasks.failed, 0, "live failures do not belong to an inventory round");
   assert.ok(
     h.logs.some((entry) => entry && entry.status === "error" && String(entry.message).includes("stalled")),
     "stall error must be recorded in SyncLogManager"

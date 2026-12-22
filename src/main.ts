@@ -31,7 +31,7 @@ import { cleanupConfigReloadTimer, clearAllConfigAckWatchdogs } from "./lib/sync
 import { clearPendingFolderRenames } from "./lib/sync/operator_folder";
 import { HttpApiService } from "./lib/api/http_api_service";
 import { SyncState } from "./lib/sync/sync_state";
-import { resetRemoteSyncState } from "./lib/settings/vault_name";
+import { resetRemoteSyncState, commitRemoteDestinationChange } from "./lib/settings/vault_name";
 import { RuntimeConfig } from "./lib/sync/runtime_config";
 import { $ } from "./i18n/lang";
 import {
@@ -88,6 +88,8 @@ export default class FastSync extends Plugin {
   readonly progressTracker = new SyncProgressTracker() // 进度追踪器
   private menuManagerInitialized = false          // 防止 onLayoutReady 重复初始化 / Guard against duplicate onLayoutReady init
   get unloaded() { return this.isUnloaded }
+  private serviceGeneration = 0
+  private attachmentPolicy?: Pick<PluginSettings, "cloudPreviewEnabled" | "cloudPreviewTypeRestricted" | "binarySyncLimitEnabled" | "attachmentSyncLimit">
   private isUnloaded = false                      // 插件卸载标记，阻断异步回调复活 / Unload guard to prevent post-unload resurrection
   private activityTimer: number | null = null     // 活动指示器定时器 / Activity indicator timer
   private applyingExternalSettings = false        // 防止 onExternalSettingsChange 重入保存循环 / Re-entrancy guard
@@ -427,6 +429,10 @@ export default class FastSync extends Plugin {
   importedConnection?: { api: string; vault: string };
   private importedSavedConfigSync?: boolean;
   private waitingForDevice = false;
+  private acceptingDevice = false;
+  private localServicesStarted = false;
+  private deviceVerifyRegistered = false;
+  private deviceVerifyGuide?: SyncGuide;
 
   // A shared rules file must not opt a new device into automatic sync.
   setSetupHold(enabled: boolean) {
@@ -478,27 +484,37 @@ export default class FastSync extends Plugin {
     if (window.sessionStorage.getItem("fast-note-sync:paused:" + this.app.vault.getName())) this.websocket.isRegister = false
 
     await this.loadSettings()
+    this.updateAttachmentPolicy()
 
     if (this.importedConnection) {
       this.waitingForDevice = true;
-      let current: SyncGuide | undefined;
-      const verify = () => {
-        if (this.isUnloaded || !this.waitingForDevice) return;
-        current?.close();
-        current = new SyncGuide(this);
-        current.open();
-      };
-      this.register(() => current?.close());
-      this.addCommand({id:"verify-local-device", name:tr("验证此设备","Verify this device"),
-        checkCallback: checking => {
-          if (!this.waitingForDevice) return false;
-          if (!checking) verify();
-          return true;
-        }});
-      this.app.workspace.onLayoutReady(verify);
+      this.registerDeviceVerification();
+      this.app.workspace.onLayoutReady(() => this.openDeviceVerification());
       return;
     }
     this.startLocalServices();
+  }
+
+  private registerDeviceVerification() {
+    if (this.deviceVerifyRegistered) return;
+    this.deviceVerifyRegistered = true;
+    this.register(() => this.deviceVerifyGuide?.close());
+    this.addCommand({
+      id: "verify-local-device",
+      name: tr("验证此设备", "Verify this device"),
+      checkCallback: checking => {
+        if (!this.waitingForDevice || !this.importedConnection) return false;
+        if (!checking) this.openDeviceVerification();
+        return true;
+      },
+    });
+  }
+
+  private openDeviceVerification() {
+    if (this.isUnloaded || !this.waitingForDevice || !this.importedConnection) return;
+    this.deviceVerifyGuide?.close();
+    this.deviceVerifyGuide = new SyncGuide(this);
+    this.deviceVerifyGuide.open();
   }
 
   async matchesImportedToken(token: string) {
@@ -506,25 +522,114 @@ export default class FastSync extends Plugin {
     return !!data?.apiToken && (data.apiToken === token || data.apiToken === obfuscateToken(this.app, token));
   }
 
-  async acceptDevice() {
+  async acceptDevice(afterSave?: () => void) {
     if (this.isUnloaded) return;
-    if (!this.waitingForDevice) {
-      await this.saveAndReloadServices("api");
-      this.importedConnection = undefined;
-      return;
-    }
+    const previousConfigSync = this.settings.configSyncEnabled;
+    const previousImportedConfigSync = this.importedSavedConfigSync;
+    const previousImportedConnection = this.importedConnection;
     if (this.importedSavedConfigSync !== undefined) {
       this.settings.configSyncEnabled = this.importedSavedConfigSync;
-      this.importedSavedConfigSync = undefined;
     }
-    await this.saveSettings();
-    if (this.isUnloaded) return;
-    this.importedConnection = undefined;
-    this.waitingForDevice = false;
-    this.startLocalServices();
+    this.acceptingDevice = true;
+    try {
+      if (!this.waitingForDevice) {
+        // External settings changes can create importedConnection while services already run.
+        // 外部设置变更可能在服务已运行时产生 importedConnection。
+        await this.saveAndReloadServices("api", afterSave);
+        this.importedSavedConfigSync = undefined;
+        this.importedConnection = undefined;
+        return;
+      }
+      await this.saveSettings();
+      if (this.isUnloaded) return;
+      this.importedSavedConfigSync = undefined;
+      // Reset stale remote scope after the durable save succeeds and before services start/reconnect.
+      // 落盘成功后再重置旧远端范围，且早于本地服务启动/重连。
+      afterSave?.();
+      this.importedConnection = undefined;
+      this.waitingForDevice = false;
+      if (this.localServicesStarted) {
+        this.reloadServices(true, "api");
+      } else {
+        this.startLocalServices();
+      }
+    } catch (error) {
+      if (!this.isUnloaded) {
+        this.settings.configSyncEnabled = previousConfigSync;
+        // A failed save/reset must keep the pending verification state retryable instead of
+        // clearing the imported marker and stranding the device.
+        // 保存/重置失败必须保留待验证状态以便重试，避免清空导入标记导致设备卡死。
+        if (this.waitingForDevice) {
+          this.importedSavedConfigSync = previousImportedConfigSync;
+          this.importedConnection = previousImportedConnection;
+          this.waitingForDevice = true;
+        }
+      }
+      throw error;
+    } finally {
+      this.acceptingDevice = false;
+    }
+  }
+
+  /**
+   * Import an SSO-provided connection transactionally: apply, persist durably, then reset
+   * stale remote state/reload; failures restore settings, local token metadata and connection.
+   * 事务化导入 SSO 连接：先应用并落盘，成功后再重置旧远端状态并重载；
+   * 失败时恢复设置、本地令牌元数据与旧连接。
+   */
+  async importSsoConnection(data: Record<string, string>, isHighRisk: boolean): Promise<void> {
+    try {
+      const nextApi = (data.pushApi || "").trim().replace(/\/+$/, "");
+      const nextToken = (data.pushApiToken || "").trim();
+      const nextVault = data?.pushVault ? data.pushVault.trim() : this.settings.vault;
+      const existingApi = (this.settings.api || "").trim().replace(/\/+$/, "");
+      const existingToken = (this.settings.apiToken || "").trim();
+      // Switching target server/vault or device token invalidates the old remote scope.
+      // 切换目标服务器/库或设备令牌会使旧远端范围失效。
+      const endpointChanged = nextApi !== existingApi ||
+        nextVault !== this.settings.vault ||
+        (!!nextToken && nextToken !== existingToken);
+      const clearOldToken = isHighRisk && !nextToken;
+
+      // Cancel any pending debounced settings edit before committing this explicit import.
+      // 显式导入前取消设置页中防抖中的连接编辑。
+      this.settingTab?.cancelRemoteSave?.(true);
+      await commitRemoteDestinationChange(this, {
+        shouldReset: endpointChanged,
+        setItem: "api",
+        clearEmptyToken: clearOldToken,
+        clearEmptyApi: nextApi === "",
+        clearEmptyVault: !!data?.pushVault && nextVault === "",
+        apply: () => {
+          this.settings.api = nextApi;
+          if (nextToken) {
+            this.settings.apiToken = nextToken;
+          } else if (isHighRisk) {
+            // 切换目标服务器或库时，禁止沿用旧服务器的 token。
+            // Never carry over an old server's token across host switches.
+            this.settings.apiToken = "";
+          }
+          if (data?.pushVault) {
+            this.settings.vault = nextVault;
+          }
+          this.wsSettingChange = true;
+        },
+      });
+      this.settingTab?.refresh?.();
+      showSyncNotice($("ui.status.config_imported"), 5000, { tone: "success" });
+    } catch (error) {
+      this.settingTab?.refresh?.();
+      dumpError("Fast Note Sync: Failed to import SSO configuration", error);
+      showSyncNotice(
+        tr("导入配置失败，请检查存储权限。", "Could not import configuration. Check storage permissions."),
+        5000,
+        { tone: "error" },
+      );
+    }
   }
 
   private startLocalServices() {
+    this.localServicesStarted = true;
     // Initialize VersionManager after settings are loaded to avoid reading undefined 'settings.vault'
     // 在加载设置后初始化 VersionManager，避免在 settings 未加载时访问 settings.vault
     this.versionManager = new VersionManager(this)
@@ -583,31 +688,7 @@ export default class FastSync extends Plugin {
               pushVault: data.pushVault,
             },
             () => {
-              void (async () => {
-                const nextApi = (data.pushApi || "").trim().replace(/\/+$/, "");
-                const nextToken = (data.pushApiToken || "").trim();
-                const nextVault = data?.pushVault ? data.pushVault.trim() : this.settings.vault;
-                const endpointChanged = nextApi !== currentApi || nextVault !== this.settings.vault || (!!nextToken && nextToken !== currentToken);
-
-                // 切换目标服务器或库时，禁止沿用旧服务器的 token，并清理旧库哈希快照防跨库误删
-                // Never carry over an old server's token across host switches, and clear stale sync baselines
-                this.settings.api = nextApi;
-                if (nextToken) {
-                  this.settings.apiToken = nextToken;
-                } else if (isHighRisk) {
-                  this.settings.apiToken = "";
-                  await saveApiToken(this.app, this, "");
-                }
-                if (data?.pushVault) {
-                  this.settings.vault = nextVault;
-                }
-
-                this.wsSettingChange = true;
-                if (endpointChanged) resetRemoteSyncState(this);
-                await this.saveSettings();
-                showSyncNotice($("ui.status.config_imported"), 5000, { tone: "success" });
-                this.reloadServices(true, "api");
-              })();
+              void this.importSsoConnection(data, isHighRisk);
             },
             isHighRisk
           ).open();
@@ -711,8 +792,6 @@ export default class FastSync extends Plugin {
       this.configHashManager = new ConfigHashManager(this)
       this.folderSnapshotManager = new FolderSnapshotManager(this)
       this.configManager = new ConfigManager(this)
-      await this.configConflictManager.initialize()
-      if (this.isUnloaded) return;
 
       // 5. 并行初始化哈希和快照 (耗时任务)
       const initPromises: Promise<void>[] = [
@@ -723,6 +802,10 @@ export default class FastSync extends Plugin {
         initPromises.push(this.configHashManager.initialize())
       }
       await Promise.all(initPromises)
+      if (this.isUnloaded) return;
+      // Restore config conflicts only after the hash manager is ready, so an
+      // auto-resolved conflict can record its confirmed remote baseline first.
+      await this.configConflictManager.initialize()
       if (this.isUnloaded) return;
 
       // 崩溃恢复：从 localStorage 恢复持久化的 pending Map，过滤本地已不存在的路径
@@ -818,8 +901,9 @@ export default class FastSync extends Plugin {
   }
 
   onunload() {
-    this.smartSync.stop()
     this.isUnloaded = true
+    this.settingTab?.cancelRemoteSave()
+    this.smartSync.stop()
     if (this.syncTimer) {
       window.clearTimeout(this.syncTimer)
       this.syncTimer = null
@@ -830,7 +914,7 @@ export default class FastSync extends Plugin {
     }
     // 静默取消当前正在进行的同步并清理全部运行时状态，不写伪造取消日志或挂新的 10s 定时器
     // Silently cancel any active sync and release all runtime resources without spawning new timers
-    cancelSync(this, true, true)
+    if (this.concurrencyLimiter) cancelSync(this, true, true)
     abortAllFileOperations()
     resetFileDownloadSessions(this)
     clearAllNoteAckWatchdogs(this)
@@ -846,6 +930,7 @@ export default class FastSync extends Plugin {
     // 清理配置重载模块级计时器与 ConfigManager 待刷队列，避免插件卸载后仍触发回调
     cleanupConfigReloadTimer()
     this.configManager?.clearPendingChanges()
+    this.configConflictManager?.dispose()
     // 卸载前强制落盘防抖累积的哈希/快照写入，避免丢失
     this.fileHashManager?.flush()
     this.configHashManager?.flush()
@@ -1062,19 +1147,56 @@ export default class FastSync extends Plugin {
     }
   }
 
+  private updateAttachmentPolicy() {
+    const previous = this.attachmentPolicy
+    const { cloudPreviewEnabled, cloudPreviewTypeRestricted, binarySyncLimitEnabled, attachmentSyncLimit } = this.settings
+    this.attachmentPolicy = { cloudPreviewEnabled, cloudPreviewTypeRestricted, binarySyncLimitEnabled, attachmentSyncLimit }
+    if (!previous) return
+    const expanded = (previous.cloudPreviewEnabled && (!cloudPreviewEnabled ||
+        (!previous.cloudPreviewTypeRestricted && cloudPreviewTypeRestricted))) ||
+      (previous.binarySyncLimitEnabled && (!binarySyncLimitEnabled || attachmentSyncLimit > previous.attachmentSyncLimit))
+    if (expanded) {
+      this.localStorageManager.setMetadata("lastFileSyncTime", 0)
+      this.smartSync.invalidate()
+    }
+  }
+
   async onExternalSettingsChange() {
-    if (this.applyingExternalSettings || this.isUnloaded || this.waitingForDevice) return
+    if (this.applyingExternalSettings || this.isUnloaded || this.waitingForDevice || this.acceptingDevice) return
     this.applyingExternalSettings = true
     try {
       dump("onExternalSettingsChange")
       // 仅重载设置（若发生格式迁移 loadSettings 会按需落盘），不再无条件回写 data.json 避免死循环
       // Reload only (loadSettings persists only when migration is needed); avoid unconditional rewrite loops
+      const previous = this.settings
       await this.loadSettings()
+      if (this.isUnloaded) return
+      this.updateAttachmentPolicy()
       if (this.importedConnection) {
+        // Keep the pending-verification guard active while the imported device awaits acceptance.
+        // 导入设备等待确认期间保持重入/导入守卫生效。
+        this.waitingForDevice = true;
         this.websocket.unRegister();
-        const guide = new SyncGuide(this);
-        this.register(() => guide.close());
-        guide.open();
+        this.registerDeviceVerification();
+        this.openDeviceVerification();
+      } else {
+        const connectionChanged = previous.api !== this.settings.api || previous.vault !== this.settings.vault ||
+          previous.apiToken !== this.settings.apiToken
+        const controlsChanged = SYNC_CONTROL_KEYS.some(key => previous[key] !== this.settings[key])
+        if (connectionChanged) {
+          // Cancel any round still bound to the old destination before clearing its state,
+          // then reset the remote scope exactly once before reloading services.
+          // 先取消仍绑定旧目标的同步轮次，再在重载服务前清空一次远端范围。
+          if (this.syncState.activeSyncContext) cancelSync(this, true, true, "scope")
+          resetRemoteSyncState(this)
+        }
+        if (connectionChanged || controlsChanged || previous.cloudPreviewEnabled !== this.settings.cloudPreviewEnabled ||
+            previous.cloudPreviewTypeRestricted !== this.settings.cloudPreviewTypeRestricted) {
+          this.smartSync.invalidateIfPolicyChanged()
+          this.reloadServices(true, connectionChanged ? "api" : "configSyncEnabled")
+          if (previous.offlineSyncStrategy !== this.settings.offlineSyncStrategy) this.websocket?.sendClientInfo()
+          this.app.workspace.trigger("fns:settings-change")
+        }
       }
       setLogEnabled(this.settings.logEnabled || "off")
       this.applyMobileToastTop()
@@ -1108,23 +1230,29 @@ export default class FastSync extends Plugin {
   /**
    * 将当前同步控制页设置写入独立配置文件
    * Write current Sync Control settings to the standalone config file
-   * @returns 是否实际写入了文件 / Whether the file was actually written
+   * @returns 是否有实际变化 / Whether the file content changed
+   * @throws 当读取或写入异常失败时抛出，由调用方保留 data.json 兜底并报错
    */
-  private async writeSyncRulesFile(externalFolderRules: ReturnType<typeof parseRules>): Promise<boolean> {
+  private async writeSyncRulesFile(externalFolderRules: ReturnType<typeof parseRules>): Promise<"changed" | "unchanged"> {
     const path = getSyncRulesFilePath(this)
     const payload = buildSyncRulesFilePayload(this.settings, externalFolderRules)
     const content = JSON.stringify(payload, null, 2) + "\n"
+    let current: string | null = null
     try {
       const adapter = this.app.vault.adapter
-      let current: string | null = null
       if (await adapter.exists(path)) current = await adapter.read(path)
-      if (current === content) return false
-      await adapter.write(path, content)
-      return true
+    } catch (e) {
+      dumpError("Failed to read sync rules file:", e)
+      throw e
+    }
+    if (current === content) return "unchanged"
+    try {
+      await this.app.vault.adapter.write(path, content)
     } catch (e) {
       dumpError("Failed to write sync rules file:", e)
-      return false
+      throw e
     }
+    return "changed"
   }
 
   /**
@@ -1169,6 +1297,7 @@ export default class FastSync extends Plugin {
       }
     }
     if (!changed) return
+    this.updateAttachmentPolicy()
     this.smartSync.invalidate()
     this.fileHashManager?.cleanupExcludedHashes()
     this.configHashManager?.cleanupExcludedHashes()
@@ -1184,7 +1313,8 @@ export default class FastSync extends Plugin {
     await this.saveSettings()
   }
 
-  async saveSettings() {
+  async saveSettings(options?: { clearEmptyToken?: boolean; clearEmptyApi?: boolean; clearEmptyVault?: boolean }) {
+    this.updateAttachmentPolicy()
     this.smartSync.invalidateIfPolicyChanged()
     if (this.settings.api && this.settings.apiToken) {
       this.settings.api = this.settings.api.replace(/\/+$/, "") // 去除尾部斜杠
@@ -1201,9 +1331,24 @@ export default class FastSync extends Plugin {
 
     this.localStorageManager.setInternalExcludes(internalRules);
 
-    // 同步控制页设置全部存入 fns-sync-rules.json（随配置同步）；data.json 不再保存这些字段
-    // All Sync Control settings live in fns-sync-rules.json (synced by config sync); data.json no longer stores them
-    const rulesFileChanged = await this.writeSyncRulesFile(externalRules);
+    // 同步控制页设置全部存入 fns-sync-rules.json（随配置同步）。
+    // 若规则文件写入失败，必须保留 data.json 兜底字段并向用户报错，避免静默丢失设置。
+    // All Sync Control settings live in fns-sync-rules.json (synced by config sync). If writing
+    // the rules file fails, keep the data.json fallback fields and report an error instead of
+    // silently dropping user settings.
+    let rulesFileSaveFailed = false;
+    let rulesFileChanged = false;
+    try {
+      rulesFileChanged = (await this.writeSyncRulesFile(externalRules)) === "changed";
+    } catch (error) {
+      rulesFileSaveFailed = true;
+      dumpError("Failed to write sync rules file; retaining data.json fallback:", error);
+      showSyncNotice(
+        tr("保存同步设置失败，已保留本地兜底。请检查存储权限。", "Could not save sync settings. A local fallback was kept. Check storage permissions."),
+        4000,
+        { tone: "error" },
+      );
+    }
     if (rulesFileChanged && this.settings.configSyncEnabled) {
       void this.configManager?.handleRawEvent(getSyncRulesFilePath(this), true).catch(err => {
         dumpError("Failed to notify sync rules file change:", err);
@@ -1226,24 +1371,29 @@ export default class FastSync extends Plugin {
     const storedApi = (this.localStorageManager.getMetadata("apiUrl") as string) || "";
     const storedVault = (this.localStorageManager.getMetadata("vault") as string) || "";
 
-    // 1) 写 LocalStorage 缓存（内存值为空且存储已有非空值时跳过）
-    if (apiToken || !storedTokenEnc) {
+    // 1) 写 LocalStorage 缓存（内存值为空且存储已有非空值时跳过；显式清空除外）
+    // Write LocalStorage cache; skip empty over existing values unless an explicit clear is requested.
+    const clearEmptyToken = options?.clearEmptyToken === true && !apiToken;
+    const clearEmptyApi = options?.clearEmptyApi === true && !api;
+    const clearEmptyVault = options?.clearEmptyVault === true && !vault;
+    if (apiToken || !storedTokenEnc || clearEmptyToken) {
       await saveApiToken(this.app, this, apiToken || "");
     }
-    if (api || !storedApi) {
+    if (api || !storedApi || clearEmptyApi) {
       await saveApiUrl(this.app, this, api || "");
     }
-    if (vault || !storedVault) {
+    if (vault || !storedVault || clearEmptyVault) {
       await saveVault(this.app, this, vault || "");
     }
     await saveAutoRedirect(this.app, this, autoRedirectEnabled || false);
     await saveWsPreProbe(this.app, this, wsPreProbeEnabled !== false);
 
     // 2) 计算 data.json 兜底值：优先用内存有效值，否则沿用 LocalStorage 里已有的（token 存混淆串）
-    //    三者同时为空才会写空——此时 LocalStorage 与内存皆空，说明确实无配置，不构成误删。
-    const persistTokenEnc = apiToken ? obfuscateToken(this.app, apiToken) : storedTokenEnc;
-    const persistApi = api || storedApi;
-    const persistVault = vault || storedVault;
+    //    显式清空的字段写空值，未提供且内存为空时才沿用存储兜底。
+    // Explicit clears persist empty; otherwise missing in-memory values keep the stored fallback.
+    const persistTokenEnc = apiToken ? obfuscateToken(this.app, apiToken) : (clearEmptyToken ? "" : storedTokenEnc);
+    const persistApi = api || (clearEmptyApi ? "" : storedApi);
+    const persistVault = vault || (clearEmptyVault ? "" : storedVault);
 
     const settingsToSave: Record<string, unknown> = {
       ...restSettings,
@@ -1251,23 +1401,51 @@ export default class FastSync extends Plugin {
       api: persistApi,
       vault: persistVault,
     };
-    for (const key of SYNC_CONTROL_KEYS) delete settingsToSave[key];
+    // 规则文件写入失败时保留 data.json 中的同步控制字段作为兜底，成功时继续从 data.json 移除。
+    // Keep Sync Control fields in data.json when the rules file write failed; remove them on success.
+    if (!rulesFileSaveFailed) {
+      for (const key of SYNC_CONTROL_KEYS) delete settingsToSave[key];
+    }
 
     await this.saveData(settingsToSave)
   }
 
-  async saveAndReloadServices(setItem: string = "") {
+  async saveAndReloadServices(setItem: string = "", beforeReload?: () => void) {
     // 先取消，避免保存期间又开启开关而掩盖已跳过的明细。
     // Cancel before saving so a quick re-enable cannot hide skipped details.
     if (setItem === "syncEnabled" || setItem === "configSyncEnabled") cancelDisabledRound(this);
     await this.saveSettings()
+    // Destination changes use this hook to clear stale remote state after a durable save
+    // and before services reconnect.
+    // 目标变更通过此钩子在落盘成功后、服务重连前清理旧远端状态。
+    beforeReload?.()
     this.reloadServices(true, setItem)
+  }
+
+  /**
+   * Cancel an active sync round (including directional rounds) before a destination reset
+   * clears its stale watermarks, hashes and pending queues.
+   * 目标重置清空旧水位线、哈希与待确认队列前，取消活跃同步轮次（含单向轮次）。
+   */
+  cancelActiveSyncRoundForDestinationChange() {
+    if (this.syncState?.direction || this.syncState?.activeSyncContext) {
+      cancelSync(this, true, true, "scope")
+    }
   }
 
   reloadServices(forceRegister: boolean = true, setItem: string = "") {
     if (this.isUnloaded || this.waitingForDevice) return;
+    const generation = this.serviceGeneration = (this.serviceGeneration ?? 0) + 1;
     // 规则文件的变更直接走这里。 / Rule-file changes enter here directly.
-    if (this.syncState.activeSyncContext) cancelDisabledRound(this);
+    if (this.syncState.activeSyncContext) {
+      if (this.wsSettingChange) {
+        // A destination reset must cancel the old active round even when sync domains stay enabled.
+        // 目标重置即使同步域仍开启，也必须取消旧的活跃轮次。
+        cancelSync(this, true, true, "scope");
+      } else {
+        cancelDisabledRound(this);
+      }
+    }
 
     if (setItem === "api" || !this.runApi) {
       this.runtimeConfig.update(this.settings.api || "");
@@ -1305,7 +1483,7 @@ export default class FastSync extends Plugin {
       }
 
       const runRegister = () => {
-        if (this.isUnloaded) return;
+        if (this.isUnloaded || generation !== this.serviceGeneration) return;
 
         if (this.wsSettingChange) {
           this.websocket?.unRegister();
@@ -1348,7 +1526,7 @@ export default class FastSync extends Plugin {
       if (needProbe) {
         // 1. 前置探测跳转，更新 runApi (后台异步执行)
         this.api?.probeApiRedirect().then(() => {
-          if (!this.isUnloaded) {
+          if (!this.isUnloaded && generation === this.serviceGeneration) {
             runRegister();
           }
         }).catch(e => {

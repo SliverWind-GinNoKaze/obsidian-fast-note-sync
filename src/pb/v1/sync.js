@@ -3707,6 +3707,7 @@ export const proto = $root.proto = (() => {
              * @property {boolean|null} [createOnly] NoteModifyOrCreateRequest createOnly
              * @property {string|null} [context] NoteModifyOrCreateRequest context
              * @property {boolean|null} [isConflictResolved] NoteModifyOrCreateRequest isConflictResolved
+             * @property {string|null} [clientOpId] NoteModifyOrCreateRequest clientOpId
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -3835,6 +3836,14 @@ export const proto = $root.proto = (() => {
             NoteModifyOrCreateRequest.prototype.isConflictResolved = false;
 
             /**
+             * NoteModifyOrCreateRequest clientOpId.
+             * @member {string} clientOpId
+             * @memberof proto.v1.NoteModifyOrCreateRequest
+             * @instance
+             */
+            NoteModifyOrCreateRequest.prototype.clientOpId = "";
+
+            /**
              * Creates a new NoteModifyOrCreateRequest instance using the specified properties.
              * @function create
              * @memberof proto.v1.NoteModifyOrCreateRequest
@@ -3890,6 +3899,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 11, wireType 2 =*/90).string(message.context);
                 if (message.isConflictResolved != null && $Object.hasOwnProperty.call(message, "isConflictResolved") && message.isConflictResolved !== false)
                     writer.uint32(/* id 12, wireType 0 =*/96).bool(message.isConflictResolved);
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId") && message.clientOpId !== "")
+                    writer.uint32(/* id 13, wireType 2 =*/106).string(message.clientOpId);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -4045,6 +4056,15 @@ export const proto = $root.proto = (() => {
                                 delete message.isConflictResolved;
                             continue;
                         }
+                    case 13: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.clientOpId = value;
+                            else
+                                delete message.clientOpId;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -4124,6 +4144,9 @@ export const proto = $root.proto = (() => {
                 if (message.isConflictResolved != null && $Object.hasOwnProperty.call(message, "isConflictResolved"))
                     if (typeof message.isConflictResolved !== "boolean")
                         return "isConflictResolved: boolean expected";
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    if (!$util.isString(message.clientOpId))
+                        return "clientOpId: string expected";
                 return null;
             };
 
@@ -4195,6 +4218,9 @@ export const proto = $root.proto = (() => {
                 if (object.isConflictResolved != null)
                     if (object.isConflictResolved)
                         message.isConflictResolved = $Boolean(object.isConflictResolved);
+                if (object.clientOpId != null)
+                    if (typeof object.clientOpId !== "string" || object.clientOpId.length)
+                        message.clientOpId = $String(object.clientOpId);
                 return message;
             };
 
@@ -4236,6 +4262,7 @@ export const proto = $root.proto = (() => {
                     object.createOnly = false;
                     object.context = "";
                     object.isConflictResolved = false;
+                    object.clientOpId = "";
                 }
                 if (message.vault != null && $Object.hasOwnProperty.call(message, "vault"))
                     object.vault = message.vault;
@@ -4271,6 +4298,8 @@ export const proto = $root.proto = (() => {
                     object.context = message.context;
                 if (message.isConflictResolved != null && $Object.hasOwnProperty.call(message, "isConflictResolved"))
                     object.isConflictResolved = message.isConflictResolved;
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    object.clientOpId = message.clientOpId;
                 return object;
             };
 
@@ -4749,6 +4778,7 @@ export const proto = $root.proto = (() => {
              * @property {string|null} [path] NoteDeleteRequest path
              * @property {string|null} [pathHash] NoteDeleteRequest pathHash
              * @property {string|null} [context] NoteDeleteRequest context
+             * @property {string|null} [clientOpId] NoteDeleteRequest clientOpId
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -4813,6 +4843,14 @@ export const proto = $root.proto = (() => {
             NoteDeleteRequest.prototype.context = "";
 
             /**
+             * NoteDeleteRequest clientOpId.
+             * @member {string} clientOpId
+             * @memberof proto.v1.NoteDeleteRequest
+             * @instance
+             */
+            NoteDeleteRequest.prototype.clientOpId = "";
+
+            /**
              * Creates a new NoteDeleteRequest instance using the specified properties.
              * @function create
              * @memberof proto.v1.NoteDeleteRequest
@@ -4852,6 +4890,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 3, wireType 2 =*/26).string(message.pathHash);
                 if (message.context != null && $Object.hasOwnProperty.call(message, "context") && message.context !== "")
                     writer.uint32(/* id 4, wireType 2 =*/34).string(message.context);
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId") && message.clientOpId !== "")
+                    writer.uint32(/* id 5, wireType 2 =*/42).string(message.clientOpId);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -4935,6 +4975,15 @@ export const proto = $root.proto = (() => {
                                 delete message.context;
                             continue;
                         }
+                    case 5: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.clientOpId = value;
+                            else
+                                delete message.clientOpId;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -4990,6 +5039,9 @@ export const proto = $root.proto = (() => {
                 if (message.context != null && $Object.hasOwnProperty.call(message, "context"))
                     if (!$util.isString(message.context))
                         return "context: string expected";
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    if (!$util.isString(message.clientOpId))
+                        return "clientOpId: string expected";
                 return null;
             };
 
@@ -5023,6 +5075,9 @@ export const proto = $root.proto = (() => {
                 if (object.context != null)
                     if (typeof object.context !== "string" || object.context.length)
                         message.context = $String(object.context);
+                if (object.clientOpId != null)
+                    if (typeof object.clientOpId !== "string" || object.clientOpId.length)
+                        message.clientOpId = $String(object.clientOpId);
                 return message;
             };
 
@@ -5048,6 +5103,7 @@ export const proto = $root.proto = (() => {
                     object.path = "";
                     object.pathHash = "";
                     object.context = "";
+                    object.clientOpId = "";
                 }
                 if (message.vault != null && $Object.hasOwnProperty.call(message, "vault"))
                     object.vault = message.vault;
@@ -5057,6 +5113,8 @@ export const proto = $root.proto = (() => {
                     object.pathHash = message.pathHash;
                 if (message.context != null && $Object.hasOwnProperty.call(message, "context"))
                     object.context = message.context;
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    object.clientOpId = message.clientOpId;
                 return object;
             };
 
@@ -5099,6 +5157,7 @@ export const proto = $root.proto = (() => {
              * @property {string|null} [oldPath] NoteRenameRequest oldPath
              * @property {string|null} [oldPathHash] NoteRenameRequest oldPathHash
              * @property {string|null} [context] NoteRenameRequest context
+             * @property {string|null} [clientOpId] NoteRenameRequest clientOpId
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -5179,6 +5238,14 @@ export const proto = $root.proto = (() => {
             NoteRenameRequest.prototype.context = "";
 
             /**
+             * NoteRenameRequest clientOpId.
+             * @member {string} clientOpId
+             * @memberof proto.v1.NoteRenameRequest
+             * @instance
+             */
+            NoteRenameRequest.prototype.clientOpId = "";
+
+            /**
              * Creates a new NoteRenameRequest instance using the specified properties.
              * @function create
              * @memberof proto.v1.NoteRenameRequest
@@ -5222,6 +5289,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 5, wireType 2 =*/42).string(message.oldPathHash);
                 if (message.context != null && $Object.hasOwnProperty.call(message, "context") && message.context !== "")
                     writer.uint32(/* id 6, wireType 2 =*/50).string(message.context);
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId") && message.clientOpId !== "")
+                    writer.uint32(/* id 7, wireType 2 =*/58).string(message.clientOpId);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -5323,6 +5392,15 @@ export const proto = $root.proto = (() => {
                                 delete message.context;
                             continue;
                         }
+                    case 7: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.clientOpId = value;
+                            else
+                                delete message.clientOpId;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -5384,6 +5462,9 @@ export const proto = $root.proto = (() => {
                 if (message.context != null && $Object.hasOwnProperty.call(message, "context"))
                     if (!$util.isString(message.context))
                         return "context: string expected";
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    if (!$util.isString(message.clientOpId))
+                        return "clientOpId: string expected";
                 return null;
             };
 
@@ -5423,6 +5504,9 @@ export const proto = $root.proto = (() => {
                 if (object.context != null)
                     if (typeof object.context !== "string" || object.context.length)
                         message.context = $String(object.context);
+                if (object.clientOpId != null)
+                    if (typeof object.clientOpId !== "string" || object.clientOpId.length)
+                        message.clientOpId = $String(object.clientOpId);
                 return message;
             };
 
@@ -5450,6 +5534,7 @@ export const proto = $root.proto = (() => {
                     object.oldPath = "";
                     object.oldPathHash = "";
                     object.context = "";
+                    object.clientOpId = "";
                 }
                 if (message.vault != null && $Object.hasOwnProperty.call(message, "vault"))
                     object.vault = message.vault;
@@ -5463,6 +5548,8 @@ export const proto = $root.proto = (() => {
                     object.oldPathHash = message.oldPathHash;
                 if (message.context != null && $Object.hasOwnProperty.call(message, "context"))
                     object.context = message.context;
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    object.clientOpId = message.clientOpId;
                 return object;
             };
 
@@ -8590,6 +8677,7 @@ export const proto = $root.proto = (() => {
              * @property {number|Long|null} [lastTime] NoteModifyAckMessage lastTime
              * @property {string|null} [path] NoteModifyAckMessage path
              * @property {string|null} [pathHash] NoteModifyAckMessage pathHash
+             * @property {string|null} [clientOpId] NoteModifyAckMessage clientOpId
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -8646,6 +8734,14 @@ export const proto = $root.proto = (() => {
             NoteModifyAckMessage.prototype.pathHash = "";
 
             /**
+             * NoteModifyAckMessage clientOpId.
+             * @member {string} clientOpId
+             * @memberof proto.v1.NoteModifyAckMessage
+             * @instance
+             */
+            NoteModifyAckMessage.prototype.clientOpId = "";
+
+            /**
              * Creates a new NoteModifyAckMessage instance using the specified properties.
              * @function create
              * @memberof proto.v1.NoteModifyAckMessage
@@ -8683,6 +8779,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 2, wireType 2 =*/18).string(message.path);
                 if (message.pathHash != null && $Object.hasOwnProperty.call(message, "pathHash") && message.pathHash !== "")
                     writer.uint32(/* id 3, wireType 2 =*/26).string(message.pathHash);
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId") && message.clientOpId !== "")
+                    writer.uint32(/* id 4, wireType 2 =*/34).string(message.clientOpId);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -8757,6 +8855,15 @@ export const proto = $root.proto = (() => {
                                 delete message.pathHash;
                             continue;
                         }
+                    case 4: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.clientOpId = value;
+                            else
+                                delete message.clientOpId;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -8809,6 +8916,9 @@ export const proto = $root.proto = (() => {
                 if (message.pathHash != null && $Object.hasOwnProperty.call(message, "pathHash"))
                     if (!$util.isString(message.pathHash))
                         return "pathHash: string expected";
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    if (!$util.isString(message.clientOpId))
+                        return "clientOpId: string expected";
                 return null;
             };
 
@@ -8846,6 +8956,9 @@ export const proto = $root.proto = (() => {
                 if (object.pathHash != null)
                     if (typeof object.pathHash !== "string" || object.pathHash.length)
                         message.pathHash = $String(object.pathHash);
+                if (object.clientOpId != null)
+                    if (typeof object.clientOpId !== "string" || object.clientOpId.length)
+                        message.clientOpId = $String(object.clientOpId);
                 return message;
             };
 
@@ -8874,6 +8987,7 @@ export const proto = $root.proto = (() => {
                         object.lastTime = options.longs === $String ? "0" : typeof $BigInt !== "undefined" && options.longs === $BigInt ? $BigInt("0") : 0;
                     object.path = "";
                     object.pathHash = "";
+                    object.clientOpId = "";
                 }
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime"))
                     if (typeof $BigInt !== "undefined" && options.longs === $BigInt)
@@ -8886,6 +9000,8 @@ export const proto = $root.proto = (() => {
                     object.path = message.path;
                 if (message.pathHash != null && $Object.hasOwnProperty.call(message, "pathHash"))
                     object.pathHash = message.pathHash;
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    object.clientOpId = message.clientOpId;
                 return object;
             };
 
@@ -8925,6 +9041,7 @@ export const proto = $root.proto = (() => {
              * @property {number|Long|null} [lastTime] NoteRenameAckMessage lastTime
              * @property {string|null} [path] NoteRenameAckMessage path
              * @property {string|null} [pathHash] NoteRenameAckMessage pathHash
+             * @property {string|null} [clientOpId] NoteRenameAckMessage clientOpId
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -8981,6 +9098,14 @@ export const proto = $root.proto = (() => {
             NoteRenameAckMessage.prototype.pathHash = "";
 
             /**
+             * NoteRenameAckMessage clientOpId.
+             * @member {string} clientOpId
+             * @memberof proto.v1.NoteRenameAckMessage
+             * @instance
+             */
+            NoteRenameAckMessage.prototype.clientOpId = "";
+
+            /**
              * Creates a new NoteRenameAckMessage instance using the specified properties.
              * @function create
              * @memberof proto.v1.NoteRenameAckMessage
@@ -9018,6 +9143,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 2, wireType 2 =*/18).string(message.path);
                 if (message.pathHash != null && $Object.hasOwnProperty.call(message, "pathHash") && message.pathHash !== "")
                     writer.uint32(/* id 3, wireType 2 =*/26).string(message.pathHash);
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId") && message.clientOpId !== "")
+                    writer.uint32(/* id 4, wireType 2 =*/34).string(message.clientOpId);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -9092,6 +9219,15 @@ export const proto = $root.proto = (() => {
                                 delete message.pathHash;
                             continue;
                         }
+                    case 4: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.clientOpId = value;
+                            else
+                                delete message.clientOpId;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -9144,6 +9280,9 @@ export const proto = $root.proto = (() => {
                 if (message.pathHash != null && $Object.hasOwnProperty.call(message, "pathHash"))
                     if (!$util.isString(message.pathHash))
                         return "pathHash: string expected";
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    if (!$util.isString(message.clientOpId))
+                        return "clientOpId: string expected";
                 return null;
             };
 
@@ -9181,6 +9320,9 @@ export const proto = $root.proto = (() => {
                 if (object.pathHash != null)
                     if (typeof object.pathHash !== "string" || object.pathHash.length)
                         message.pathHash = $String(object.pathHash);
+                if (object.clientOpId != null)
+                    if (typeof object.clientOpId !== "string" || object.clientOpId.length)
+                        message.clientOpId = $String(object.clientOpId);
                 return message;
             };
 
@@ -9209,6 +9351,7 @@ export const proto = $root.proto = (() => {
                         object.lastTime = options.longs === $String ? "0" : typeof $BigInt !== "undefined" && options.longs === $BigInt ? $BigInt("0") : 0;
                     object.path = "";
                     object.pathHash = "";
+                    object.clientOpId = "";
                 }
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime"))
                     if (typeof $BigInt !== "undefined" && options.longs === $BigInt)
@@ -9221,6 +9364,8 @@ export const proto = $root.proto = (() => {
                     object.path = message.path;
                 if (message.pathHash != null && $Object.hasOwnProperty.call(message, "pathHash"))
                     object.pathHash = message.pathHash;
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    object.clientOpId = message.clientOpId;
                 return object;
             };
 
@@ -9260,6 +9405,7 @@ export const proto = $root.proto = (() => {
              * @property {number|Long|null} [lastTime] NoteDeleteAckMessage lastTime
              * @property {string|null} [path] NoteDeleteAckMessage path
              * @property {string|null} [pathHash] NoteDeleteAckMessage pathHash
+             * @property {string|null} [clientOpId] NoteDeleteAckMessage clientOpId
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -9316,6 +9462,14 @@ export const proto = $root.proto = (() => {
             NoteDeleteAckMessage.prototype.pathHash = "";
 
             /**
+             * NoteDeleteAckMessage clientOpId.
+             * @member {string} clientOpId
+             * @memberof proto.v1.NoteDeleteAckMessage
+             * @instance
+             */
+            NoteDeleteAckMessage.prototype.clientOpId = "";
+
+            /**
              * Creates a new NoteDeleteAckMessage instance using the specified properties.
              * @function create
              * @memberof proto.v1.NoteDeleteAckMessage
@@ -9353,6 +9507,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 2, wireType 2 =*/18).string(message.path);
                 if (message.pathHash != null && $Object.hasOwnProperty.call(message, "pathHash") && message.pathHash !== "")
                     writer.uint32(/* id 3, wireType 2 =*/26).string(message.pathHash);
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId") && message.clientOpId !== "")
+                    writer.uint32(/* id 4, wireType 2 =*/34).string(message.clientOpId);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -9427,6 +9583,15 @@ export const proto = $root.proto = (() => {
                                 delete message.pathHash;
                             continue;
                         }
+                    case 4: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.clientOpId = value;
+                            else
+                                delete message.clientOpId;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -9479,6 +9644,9 @@ export const proto = $root.proto = (() => {
                 if (message.pathHash != null && $Object.hasOwnProperty.call(message, "pathHash"))
                     if (!$util.isString(message.pathHash))
                         return "pathHash: string expected";
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    if (!$util.isString(message.clientOpId))
+                        return "clientOpId: string expected";
                 return null;
             };
 
@@ -9516,6 +9684,9 @@ export const proto = $root.proto = (() => {
                 if (object.pathHash != null)
                     if (typeof object.pathHash !== "string" || object.pathHash.length)
                         message.pathHash = $String(object.pathHash);
+                if (object.clientOpId != null)
+                    if (typeof object.clientOpId !== "string" || object.clientOpId.length)
+                        message.clientOpId = $String(object.clientOpId);
                 return message;
             };
 
@@ -9544,6 +9715,7 @@ export const proto = $root.proto = (() => {
                         object.lastTime = options.longs === $String ? "0" : typeof $BigInt !== "undefined" && options.longs === $BigInt ? $BigInt("0") : 0;
                     object.path = "";
                     object.pathHash = "";
+                    object.clientOpId = "";
                 }
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime"))
                     if (typeof $BigInt !== "undefined" && options.longs === $BigInt)
@@ -9556,6 +9728,8 @@ export const proto = $root.proto = (() => {
                     object.path = message.path;
                 if (message.pathHash != null && $Object.hasOwnProperty.call(message, "pathHash"))
                     object.pathHash = message.pathHash;
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    object.clientOpId = message.clientOpId;
                 return object;
             };
 
@@ -10906,6 +11080,7 @@ export const proto = $root.proto = (() => {
              * @property {number|Long|null} [ctime] FileUploadCheckRequest ctime
              * @property {number|Long|null} [mtime] FileUploadCheckRequest mtime
              * @property {string|null} [context] FileUploadCheckRequest context
+             * @property {string|null} [clientOpId] FileUploadCheckRequest clientOpId
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -11002,6 +11177,14 @@ export const proto = $root.proto = (() => {
             FileUploadCheckRequest.prototype.context = "";
 
             /**
+             * FileUploadCheckRequest clientOpId.
+             * @member {string} clientOpId
+             * @memberof proto.v1.FileUploadCheckRequest
+             * @instance
+             */
+            FileUploadCheckRequest.prototype.clientOpId = "";
+
+            /**
              * Creates a new FileUploadCheckRequest instance using the specified properties.
              * @function create
              * @memberof proto.v1.FileUploadCheckRequest
@@ -11049,6 +11232,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 7, wireType 0 =*/56).int64(message.mtime);
                 if (message.context != null && $Object.hasOwnProperty.call(message, "context") && message.context !== "")
                     writer.uint32(/* id 8, wireType 2 =*/66).string(message.context);
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId") && message.clientOpId !== "")
+                    writer.uint32(/* id 9, wireType 2 =*/74).string(message.clientOpId);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -11168,6 +11353,15 @@ export const proto = $root.proto = (() => {
                                 delete message.context;
                             continue;
                         }
+                    case 9: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.clientOpId = value;
+                            else
+                                delete message.clientOpId;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -11235,6 +11429,9 @@ export const proto = $root.proto = (() => {
                 if (message.context != null && $Object.hasOwnProperty.call(message, "context"))
                     if (!$util.isString(message.context))
                         return "context: string expected";
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    if (!$util.isString(message.clientOpId))
+                        return "clientOpId: string expected";
                 return null;
             };
 
@@ -11301,6 +11498,9 @@ export const proto = $root.proto = (() => {
                 if (object.context != null)
                     if (typeof object.context !== "string" || object.context.length)
                         message.context = $String(object.context);
+                if (object.clientOpId != null)
+                    if (typeof object.clientOpId !== "string" || object.clientOpId.length)
+                        message.clientOpId = $String(object.clientOpId);
                 return message;
             };
 
@@ -11342,6 +11542,7 @@ export const proto = $root.proto = (() => {
                     } else
                         object.mtime = options.longs === $String ? "0" : typeof $BigInt !== "undefined" && options.longs === $BigInt ? $BigInt("0") : 0;
                     object.context = "";
+                    object.clientOpId = "";
                 }
                 if (message.vault != null && $Object.hasOwnProperty.call(message, "vault"))
                     object.vault = message.vault;
@@ -11374,6 +11575,8 @@ export const proto = $root.proto = (() => {
                         object.mtime = options.longs === $String ? $util.Long.prototype.toString.call(message.mtime) : options.longs === $Number ? new $util.LongBits(message.mtime.low >>> 0, message.mtime.high >>> 0).toNumber() : message.mtime;
                 if (message.context != null && $Object.hasOwnProperty.call(message, "context"))
                     object.context = message.context;
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    object.clientOpId = message.clientOpId;
                 return object;
             };
 
@@ -11414,6 +11617,7 @@ export const proto = $root.proto = (() => {
              * @property {string|null} [path] FileDeleteRequest path
              * @property {string|null} [pathHash] FileDeleteRequest pathHash
              * @property {string|null} [context] FileDeleteRequest context
+             * @property {string|null} [clientOpId] FileDeleteRequest clientOpId
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -11478,6 +11682,14 @@ export const proto = $root.proto = (() => {
             FileDeleteRequest.prototype.context = "";
 
             /**
+             * FileDeleteRequest clientOpId.
+             * @member {string} clientOpId
+             * @memberof proto.v1.FileDeleteRequest
+             * @instance
+             */
+            FileDeleteRequest.prototype.clientOpId = "";
+
+            /**
              * Creates a new FileDeleteRequest instance using the specified properties.
              * @function create
              * @memberof proto.v1.FileDeleteRequest
@@ -11517,6 +11729,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 3, wireType 2 =*/26).string(message.pathHash);
                 if (message.context != null && $Object.hasOwnProperty.call(message, "context") && message.context !== "")
                     writer.uint32(/* id 4, wireType 2 =*/34).string(message.context);
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId") && message.clientOpId !== "")
+                    writer.uint32(/* id 5, wireType 2 =*/42).string(message.clientOpId);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -11600,6 +11814,15 @@ export const proto = $root.proto = (() => {
                                 delete message.context;
                             continue;
                         }
+                    case 5: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.clientOpId = value;
+                            else
+                                delete message.clientOpId;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -11655,6 +11878,9 @@ export const proto = $root.proto = (() => {
                 if (message.context != null && $Object.hasOwnProperty.call(message, "context"))
                     if (!$util.isString(message.context))
                         return "context: string expected";
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    if (!$util.isString(message.clientOpId))
+                        return "clientOpId: string expected";
                 return null;
             };
 
@@ -11688,6 +11914,9 @@ export const proto = $root.proto = (() => {
                 if (object.context != null)
                     if (typeof object.context !== "string" || object.context.length)
                         message.context = $String(object.context);
+                if (object.clientOpId != null)
+                    if (typeof object.clientOpId !== "string" || object.clientOpId.length)
+                        message.clientOpId = $String(object.clientOpId);
                 return message;
             };
 
@@ -11713,6 +11942,7 @@ export const proto = $root.proto = (() => {
                     object.path = "";
                     object.pathHash = "";
                     object.context = "";
+                    object.clientOpId = "";
                 }
                 if (message.vault != null && $Object.hasOwnProperty.call(message, "vault"))
                     object.vault = message.vault;
@@ -11722,6 +11952,8 @@ export const proto = $root.proto = (() => {
                     object.pathHash = message.pathHash;
                 if (message.context != null && $Object.hasOwnProperty.call(message, "context"))
                     object.context = message.context;
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    object.clientOpId = message.clientOpId;
                 return object;
             };
 
@@ -11764,6 +11996,7 @@ export const proto = $root.proto = (() => {
              * @property {string|null} [oldPath] FileRenameRequest oldPath
              * @property {string|null} [oldPathHash] FileRenameRequest oldPathHash
              * @property {string|null} [context] FileRenameRequest context
+             * @property {string|null} [clientOpId] FileRenameRequest clientOpId
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -11844,6 +12077,14 @@ export const proto = $root.proto = (() => {
             FileRenameRequest.prototype.context = "";
 
             /**
+             * FileRenameRequest clientOpId.
+             * @member {string} clientOpId
+             * @memberof proto.v1.FileRenameRequest
+             * @instance
+             */
+            FileRenameRequest.prototype.clientOpId = "";
+
+            /**
              * Creates a new FileRenameRequest instance using the specified properties.
              * @function create
              * @memberof proto.v1.FileRenameRequest
@@ -11887,6 +12128,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 5, wireType 2 =*/42).string(message.oldPathHash);
                 if (message.context != null && $Object.hasOwnProperty.call(message, "context") && message.context !== "")
                     writer.uint32(/* id 6, wireType 2 =*/50).string(message.context);
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId") && message.clientOpId !== "")
+                    writer.uint32(/* id 7, wireType 2 =*/58).string(message.clientOpId);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -11988,6 +12231,15 @@ export const proto = $root.proto = (() => {
                                 delete message.context;
                             continue;
                         }
+                    case 7: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.clientOpId = value;
+                            else
+                                delete message.clientOpId;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -12049,6 +12301,9 @@ export const proto = $root.proto = (() => {
                 if (message.context != null && $Object.hasOwnProperty.call(message, "context"))
                     if (!$util.isString(message.context))
                         return "context: string expected";
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    if (!$util.isString(message.clientOpId))
+                        return "clientOpId: string expected";
                 return null;
             };
 
@@ -12088,6 +12343,9 @@ export const proto = $root.proto = (() => {
                 if (object.context != null)
                     if (typeof object.context !== "string" || object.context.length)
                         message.context = $String(object.context);
+                if (object.clientOpId != null)
+                    if (typeof object.clientOpId !== "string" || object.clientOpId.length)
+                        message.clientOpId = $String(object.clientOpId);
                 return message;
             };
 
@@ -12115,6 +12373,7 @@ export const proto = $root.proto = (() => {
                     object.oldPath = "";
                     object.oldPathHash = "";
                     object.context = "";
+                    object.clientOpId = "";
                 }
                 if (message.vault != null && $Object.hasOwnProperty.call(message, "vault"))
                     object.vault = message.vault;
@@ -12128,6 +12387,8 @@ export const proto = $root.proto = (() => {
                     object.oldPathHash = message.oldPathHash;
                 if (message.context != null && $Object.hasOwnProperty.call(message, "context"))
                     object.context = message.context;
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    object.clientOpId = message.clientOpId;
                 return object;
             };
 
@@ -16253,6 +16514,7 @@ export const proto = $root.proto = (() => {
              * @property {number|Long|null} [lastTime] FileRenameAckMessage lastTime
              * @property {string|null} [path] FileRenameAckMessage path
              * @property {string|null} [pathHash] FileRenameAckMessage pathHash
+             * @property {string|null} [clientOpId] FileRenameAckMessage clientOpId
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -16309,6 +16571,14 @@ export const proto = $root.proto = (() => {
             FileRenameAckMessage.prototype.pathHash = "";
 
             /**
+             * FileRenameAckMessage clientOpId.
+             * @member {string} clientOpId
+             * @memberof proto.v1.FileRenameAckMessage
+             * @instance
+             */
+            FileRenameAckMessage.prototype.clientOpId = "";
+
+            /**
              * Creates a new FileRenameAckMessage instance using the specified properties.
              * @function create
              * @memberof proto.v1.FileRenameAckMessage
@@ -16346,6 +16616,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 2, wireType 2 =*/18).string(message.path);
                 if (message.pathHash != null && $Object.hasOwnProperty.call(message, "pathHash") && message.pathHash !== "")
                     writer.uint32(/* id 3, wireType 2 =*/26).string(message.pathHash);
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId") && message.clientOpId !== "")
+                    writer.uint32(/* id 4, wireType 2 =*/34).string(message.clientOpId);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -16420,6 +16692,15 @@ export const proto = $root.proto = (() => {
                                 delete message.pathHash;
                             continue;
                         }
+                    case 4: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.clientOpId = value;
+                            else
+                                delete message.clientOpId;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -16472,6 +16753,9 @@ export const proto = $root.proto = (() => {
                 if (message.pathHash != null && $Object.hasOwnProperty.call(message, "pathHash"))
                     if (!$util.isString(message.pathHash))
                         return "pathHash: string expected";
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    if (!$util.isString(message.clientOpId))
+                        return "clientOpId: string expected";
                 return null;
             };
 
@@ -16509,6 +16793,9 @@ export const proto = $root.proto = (() => {
                 if (object.pathHash != null)
                     if (typeof object.pathHash !== "string" || object.pathHash.length)
                         message.pathHash = $String(object.pathHash);
+                if (object.clientOpId != null)
+                    if (typeof object.clientOpId !== "string" || object.clientOpId.length)
+                        message.clientOpId = $String(object.clientOpId);
                 return message;
             };
 
@@ -16537,6 +16824,7 @@ export const proto = $root.proto = (() => {
                         object.lastTime = options.longs === $String ? "0" : typeof $BigInt !== "undefined" && options.longs === $BigInt ? $BigInt("0") : 0;
                     object.path = "";
                     object.pathHash = "";
+                    object.clientOpId = "";
                 }
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime"))
                     if (typeof $BigInt !== "undefined" && options.longs === $BigInt)
@@ -16549,6 +16837,8 @@ export const proto = $root.proto = (() => {
                     object.path = message.path;
                 if (message.pathHash != null && $Object.hasOwnProperty.call(message, "pathHash"))
                     object.pathHash = message.pathHash;
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    object.clientOpId = message.clientOpId;
                 return object;
             };
 
@@ -16588,6 +16878,7 @@ export const proto = $root.proto = (() => {
              * @property {number|Long|null} [lastTime] FileUploadAckMessage lastTime
              * @property {string|null} [path] FileUploadAckMessage path
              * @property {string|null} [pathHash] FileUploadAckMessage pathHash
+             * @property {string|null} [clientOpId] FileUploadAckMessage clientOpId
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -16644,6 +16935,14 @@ export const proto = $root.proto = (() => {
             FileUploadAckMessage.prototype.pathHash = "";
 
             /**
+             * FileUploadAckMessage clientOpId.
+             * @member {string} clientOpId
+             * @memberof proto.v1.FileUploadAckMessage
+             * @instance
+             */
+            FileUploadAckMessage.prototype.clientOpId = "";
+
+            /**
              * Creates a new FileUploadAckMessage instance using the specified properties.
              * @function create
              * @memberof proto.v1.FileUploadAckMessage
@@ -16681,6 +16980,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 2, wireType 2 =*/18).string(message.path);
                 if (message.pathHash != null && $Object.hasOwnProperty.call(message, "pathHash") && message.pathHash !== "")
                     writer.uint32(/* id 3, wireType 2 =*/26).string(message.pathHash);
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId") && message.clientOpId !== "")
+                    writer.uint32(/* id 4, wireType 2 =*/34).string(message.clientOpId);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -16755,6 +17056,15 @@ export const proto = $root.proto = (() => {
                                 delete message.pathHash;
                             continue;
                         }
+                    case 4: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.clientOpId = value;
+                            else
+                                delete message.clientOpId;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -16807,6 +17117,9 @@ export const proto = $root.proto = (() => {
                 if (message.pathHash != null && $Object.hasOwnProperty.call(message, "pathHash"))
                     if (!$util.isString(message.pathHash))
                         return "pathHash: string expected";
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    if (!$util.isString(message.clientOpId))
+                        return "clientOpId: string expected";
                 return null;
             };
 
@@ -16844,6 +17157,9 @@ export const proto = $root.proto = (() => {
                 if (object.pathHash != null)
                     if (typeof object.pathHash !== "string" || object.pathHash.length)
                         message.pathHash = $String(object.pathHash);
+                if (object.clientOpId != null)
+                    if (typeof object.clientOpId !== "string" || object.clientOpId.length)
+                        message.clientOpId = $String(object.clientOpId);
                 return message;
             };
 
@@ -16872,6 +17188,7 @@ export const proto = $root.proto = (() => {
                         object.lastTime = options.longs === $String ? "0" : typeof $BigInt !== "undefined" && options.longs === $BigInt ? $BigInt("0") : 0;
                     object.path = "";
                     object.pathHash = "";
+                    object.clientOpId = "";
                 }
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime"))
                     if (typeof $BigInt !== "undefined" && options.longs === $BigInt)
@@ -16884,6 +17201,8 @@ export const proto = $root.proto = (() => {
                     object.path = message.path;
                 if (message.pathHash != null && $Object.hasOwnProperty.call(message, "pathHash"))
                     object.pathHash = message.pathHash;
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    object.clientOpId = message.clientOpId;
                 return object;
             };
 
@@ -16923,6 +17242,7 @@ export const proto = $root.proto = (() => {
              * @property {number|Long|null} [lastTime] FileDeleteAckMessage lastTime
              * @property {string|null} [path] FileDeleteAckMessage path
              * @property {string|null} [pathHash] FileDeleteAckMessage pathHash
+             * @property {string|null} [clientOpId] FileDeleteAckMessage clientOpId
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -16979,6 +17299,14 @@ export const proto = $root.proto = (() => {
             FileDeleteAckMessage.prototype.pathHash = "";
 
             /**
+             * FileDeleteAckMessage clientOpId.
+             * @member {string} clientOpId
+             * @memberof proto.v1.FileDeleteAckMessage
+             * @instance
+             */
+            FileDeleteAckMessage.prototype.clientOpId = "";
+
+            /**
              * Creates a new FileDeleteAckMessage instance using the specified properties.
              * @function create
              * @memberof proto.v1.FileDeleteAckMessage
@@ -17016,6 +17344,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 2, wireType 2 =*/18).string(message.path);
                 if (message.pathHash != null && $Object.hasOwnProperty.call(message, "pathHash") && message.pathHash !== "")
                     writer.uint32(/* id 3, wireType 2 =*/26).string(message.pathHash);
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId") && message.clientOpId !== "")
+                    writer.uint32(/* id 4, wireType 2 =*/34).string(message.clientOpId);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -17090,6 +17420,15 @@ export const proto = $root.proto = (() => {
                                 delete message.pathHash;
                             continue;
                         }
+                    case 4: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.clientOpId = value;
+                            else
+                                delete message.clientOpId;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -17142,6 +17481,9 @@ export const proto = $root.proto = (() => {
                 if (message.pathHash != null && $Object.hasOwnProperty.call(message, "pathHash"))
                     if (!$util.isString(message.pathHash))
                         return "pathHash: string expected";
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    if (!$util.isString(message.clientOpId))
+                        return "clientOpId: string expected";
                 return null;
             };
 
@@ -17179,6 +17521,9 @@ export const proto = $root.proto = (() => {
                 if (object.pathHash != null)
                     if (typeof object.pathHash !== "string" || object.pathHash.length)
                         message.pathHash = $String(object.pathHash);
+                if (object.clientOpId != null)
+                    if (typeof object.clientOpId !== "string" || object.clientOpId.length)
+                        message.clientOpId = $String(object.clientOpId);
                 return message;
             };
 
@@ -17207,6 +17552,7 @@ export const proto = $root.proto = (() => {
                         object.lastTime = options.longs === $String ? "0" : typeof $BigInt !== "undefined" && options.longs === $BigInt ? $BigInt("0") : 0;
                     object.path = "";
                     object.pathHash = "";
+                    object.clientOpId = "";
                 }
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime"))
                     if (typeof $BigInt !== "undefined" && options.longs === $BigInt)
@@ -17219,6 +17565,8 @@ export const proto = $root.proto = (() => {
                     object.path = message.path;
                 if (message.pathHash != null && $Object.hasOwnProperty.call(message, "pathHash"))
                     object.pathHash = message.pathHash;
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    object.clientOpId = message.clientOpId;
                 return object;
             };
 
@@ -18495,6 +18843,7 @@ export const proto = $root.proto = (() => {
              * @property {number|Long|null} [ctime] SettingModifyOrCreateRequest ctime
              * @property {number|Long|null} [mtime] SettingModifyOrCreateRequest mtime
              * @property {string|null} [context] SettingModifyOrCreateRequest context
+             * @property {string|null} [clientOpId] SettingModifyOrCreateRequest clientOpId
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -18591,6 +18940,14 @@ export const proto = $root.proto = (() => {
             SettingModifyOrCreateRequest.prototype.context = "";
 
             /**
+             * SettingModifyOrCreateRequest clientOpId.
+             * @member {string} clientOpId
+             * @memberof proto.v1.SettingModifyOrCreateRequest
+             * @instance
+             */
+            SettingModifyOrCreateRequest.prototype.clientOpId = "";
+
+            /**
              * Creates a new SettingModifyOrCreateRequest instance using the specified properties.
              * @function create
              * @memberof proto.v1.SettingModifyOrCreateRequest
@@ -18638,6 +18995,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 7, wireType 0 =*/56).int64(message.mtime);
                 if (message.context != null && $Object.hasOwnProperty.call(message, "context") && message.context !== "")
                     writer.uint32(/* id 8, wireType 2 =*/66).string(message.context);
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId") && message.clientOpId !== "")
+                    writer.uint32(/* id 9, wireType 2 =*/74).string(message.clientOpId);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -18757,6 +19116,15 @@ export const proto = $root.proto = (() => {
                                 delete message.context;
                             continue;
                         }
+                    case 9: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.clientOpId = value;
+                            else
+                                delete message.clientOpId;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -18824,6 +19192,9 @@ export const proto = $root.proto = (() => {
                 if (message.context != null && $Object.hasOwnProperty.call(message, "context"))
                     if (!$util.isString(message.context))
                         return "context: string expected";
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    if (!$util.isString(message.clientOpId))
+                        return "clientOpId: string expected";
                 return null;
             };
 
@@ -18883,6 +19254,9 @@ export const proto = $root.proto = (() => {
                 if (object.context != null)
                     if (typeof object.context !== "string" || object.context.length)
                         message.context = $String(object.context);
+                if (object.clientOpId != null)
+                    if (typeof object.clientOpId !== "string" || object.clientOpId.length)
+                        message.clientOpId = $String(object.clientOpId);
                 return message;
             };
 
@@ -18920,6 +19294,7 @@ export const proto = $root.proto = (() => {
                     } else
                         object.mtime = options.longs === $String ? "0" : typeof $BigInt !== "undefined" && options.longs === $BigInt ? $BigInt("0") : 0;
                     object.context = "";
+                    object.clientOpId = "";
                 }
                 if (message.vault != null && $Object.hasOwnProperty.call(message, "vault"))
                     object.vault = message.vault;
@@ -18947,6 +19322,8 @@ export const proto = $root.proto = (() => {
                         object.mtime = options.longs === $String ? $util.Long.prototype.toString.call(message.mtime) : options.longs === $Number ? new $util.LongBits(message.mtime.low >>> 0, message.mtime.high >>> 0).toNumber() : message.mtime;
                 if (message.context != null && $Object.hasOwnProperty.call(message, "context"))
                     object.context = message.context;
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    object.clientOpId = message.clientOpId;
                 return object;
             };
 
@@ -19425,6 +19802,7 @@ export const proto = $root.proto = (() => {
              * @property {string|null} [path] SettingDeleteRequest path
              * @property {string|null} [pathHash] SettingDeleteRequest pathHash
              * @property {string|null} [context] SettingDeleteRequest context
+             * @property {string|null} [clientOpId] SettingDeleteRequest clientOpId
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -19489,6 +19867,14 @@ export const proto = $root.proto = (() => {
             SettingDeleteRequest.prototype.context = "";
 
             /**
+             * SettingDeleteRequest clientOpId.
+             * @member {string} clientOpId
+             * @memberof proto.v1.SettingDeleteRequest
+             * @instance
+             */
+            SettingDeleteRequest.prototype.clientOpId = "";
+
+            /**
              * Creates a new SettingDeleteRequest instance using the specified properties.
              * @function create
              * @memberof proto.v1.SettingDeleteRequest
@@ -19528,6 +19914,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 3, wireType 2 =*/26).string(message.pathHash);
                 if (message.context != null && $Object.hasOwnProperty.call(message, "context") && message.context !== "")
                     writer.uint32(/* id 4, wireType 2 =*/34).string(message.context);
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId") && message.clientOpId !== "")
+                    writer.uint32(/* id 5, wireType 2 =*/42).string(message.clientOpId);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -19611,6 +19999,15 @@ export const proto = $root.proto = (() => {
                                 delete message.context;
                             continue;
                         }
+                    case 5: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.clientOpId = value;
+                            else
+                                delete message.clientOpId;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -19666,6 +20063,9 @@ export const proto = $root.proto = (() => {
                 if (message.context != null && $Object.hasOwnProperty.call(message, "context"))
                     if (!$util.isString(message.context))
                         return "context: string expected";
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    if (!$util.isString(message.clientOpId))
+                        return "clientOpId: string expected";
                 return null;
             };
 
@@ -19699,6 +20099,9 @@ export const proto = $root.proto = (() => {
                 if (object.context != null)
                     if (typeof object.context !== "string" || object.context.length)
                         message.context = $String(object.context);
+                if (object.clientOpId != null)
+                    if (typeof object.clientOpId !== "string" || object.clientOpId.length)
+                        message.clientOpId = $String(object.clientOpId);
                 return message;
             };
 
@@ -19724,6 +20127,7 @@ export const proto = $root.proto = (() => {
                     object.path = "";
                     object.pathHash = "";
                     object.context = "";
+                    object.clientOpId = "";
                 }
                 if (message.vault != null && $Object.hasOwnProperty.call(message, "vault"))
                     object.vault = message.vault;
@@ -19733,6 +20137,8 @@ export const proto = $root.proto = (() => {
                     object.pathHash = message.pathHash;
                 if (message.context != null && $Object.hasOwnProperty.call(message, "context"))
                     object.context = message.context;
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    object.clientOpId = message.clientOpId;
                 return object;
             };
 
@@ -22401,6 +22807,7 @@ export const proto = $root.proto = (() => {
              * @property {number|Long|null} [lastTime] SettingModifyAckMessage lastTime
              * @property {string|null} [path] SettingModifyAckMessage path
              * @property {string|null} [pathHash] SettingModifyAckMessage pathHash
+             * @property {string|null} [clientOpId] SettingModifyAckMessage clientOpId
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -22457,6 +22864,14 @@ export const proto = $root.proto = (() => {
             SettingModifyAckMessage.prototype.pathHash = "";
 
             /**
+             * SettingModifyAckMessage clientOpId.
+             * @member {string} clientOpId
+             * @memberof proto.v1.SettingModifyAckMessage
+             * @instance
+             */
+            SettingModifyAckMessage.prototype.clientOpId = "";
+
+            /**
              * Creates a new SettingModifyAckMessage instance using the specified properties.
              * @function create
              * @memberof proto.v1.SettingModifyAckMessage
@@ -22494,6 +22909,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 2, wireType 2 =*/18).string(message.path);
                 if (message.pathHash != null && $Object.hasOwnProperty.call(message, "pathHash") && message.pathHash !== "")
                     writer.uint32(/* id 3, wireType 2 =*/26).string(message.pathHash);
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId") && message.clientOpId !== "")
+                    writer.uint32(/* id 4, wireType 2 =*/34).string(message.clientOpId);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -22568,6 +22985,15 @@ export const proto = $root.proto = (() => {
                                 delete message.pathHash;
                             continue;
                         }
+                    case 4: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.clientOpId = value;
+                            else
+                                delete message.clientOpId;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -22620,6 +23046,9 @@ export const proto = $root.proto = (() => {
                 if (message.pathHash != null && $Object.hasOwnProperty.call(message, "pathHash"))
                     if (!$util.isString(message.pathHash))
                         return "pathHash: string expected";
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    if (!$util.isString(message.clientOpId))
+                        return "clientOpId: string expected";
                 return null;
             };
 
@@ -22657,6 +23086,9 @@ export const proto = $root.proto = (() => {
                 if (object.pathHash != null)
                     if (typeof object.pathHash !== "string" || object.pathHash.length)
                         message.pathHash = $String(object.pathHash);
+                if (object.clientOpId != null)
+                    if (typeof object.clientOpId !== "string" || object.clientOpId.length)
+                        message.clientOpId = $String(object.clientOpId);
                 return message;
             };
 
@@ -22685,6 +23117,7 @@ export const proto = $root.proto = (() => {
                         object.lastTime = options.longs === $String ? "0" : typeof $BigInt !== "undefined" && options.longs === $BigInt ? $BigInt("0") : 0;
                     object.path = "";
                     object.pathHash = "";
+                    object.clientOpId = "";
                 }
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime"))
                     if (typeof $BigInt !== "undefined" && options.longs === $BigInt)
@@ -22697,6 +23130,8 @@ export const proto = $root.proto = (() => {
                     object.path = message.path;
                 if (message.pathHash != null && $Object.hasOwnProperty.call(message, "pathHash"))
                     object.pathHash = message.pathHash;
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    object.clientOpId = message.clientOpId;
                 return object;
             };
 
@@ -22736,6 +23171,7 @@ export const proto = $root.proto = (() => {
              * @property {number|Long|null} [lastTime] SettingDeleteAckMessage lastTime
              * @property {string|null} [path] SettingDeleteAckMessage path
              * @property {string|null} [pathHash] SettingDeleteAckMessage pathHash
+             * @property {string|null} [clientOpId] SettingDeleteAckMessage clientOpId
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -22792,6 +23228,14 @@ export const proto = $root.proto = (() => {
             SettingDeleteAckMessage.prototype.pathHash = "";
 
             /**
+             * SettingDeleteAckMessage clientOpId.
+             * @member {string} clientOpId
+             * @memberof proto.v1.SettingDeleteAckMessage
+             * @instance
+             */
+            SettingDeleteAckMessage.prototype.clientOpId = "";
+
+            /**
              * Creates a new SettingDeleteAckMessage instance using the specified properties.
              * @function create
              * @memberof proto.v1.SettingDeleteAckMessage
@@ -22829,6 +23273,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 2, wireType 2 =*/18).string(message.path);
                 if (message.pathHash != null && $Object.hasOwnProperty.call(message, "pathHash") && message.pathHash !== "")
                     writer.uint32(/* id 3, wireType 2 =*/26).string(message.pathHash);
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId") && message.clientOpId !== "")
+                    writer.uint32(/* id 4, wireType 2 =*/34).string(message.clientOpId);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -22903,6 +23349,15 @@ export const proto = $root.proto = (() => {
                                 delete message.pathHash;
                             continue;
                         }
+                    case 4: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.clientOpId = value;
+                            else
+                                delete message.clientOpId;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -22955,6 +23410,9 @@ export const proto = $root.proto = (() => {
                 if (message.pathHash != null && $Object.hasOwnProperty.call(message, "pathHash"))
                     if (!$util.isString(message.pathHash))
                         return "pathHash: string expected";
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    if (!$util.isString(message.clientOpId))
+                        return "clientOpId: string expected";
                 return null;
             };
 
@@ -22992,6 +23450,9 @@ export const proto = $root.proto = (() => {
                 if (object.pathHash != null)
                     if (typeof object.pathHash !== "string" || object.pathHash.length)
                         message.pathHash = $String(object.pathHash);
+                if (object.clientOpId != null)
+                    if (typeof object.clientOpId !== "string" || object.clientOpId.length)
+                        message.clientOpId = $String(object.clientOpId);
                 return message;
             };
 
@@ -23020,6 +23481,7 @@ export const proto = $root.proto = (() => {
                         object.lastTime = options.longs === $String ? "0" : typeof $BigInt !== "undefined" && options.longs === $BigInt ? $BigInt("0") : 0;
                     object.path = "";
                     object.pathHash = "";
+                    object.clientOpId = "";
                 }
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime"))
                     if (typeof $BigInt !== "undefined" && options.longs === $BigInt)
@@ -23032,6 +23494,8 @@ export const proto = $root.proto = (() => {
                     object.path = message.path;
                 if (message.pathHash != null && $Object.hasOwnProperty.call(message, "pathHash"))
                     object.pathHash = message.pathHash;
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    object.clientOpId = message.clientOpId;
                 return object;
             };
 
@@ -24259,6 +24723,7 @@ export const proto = $root.proto = (() => {
              * @property {string|null} [path] FolderCreateRequest path
              * @property {string|null} [pathHash] FolderCreateRequest pathHash
              * @property {string|null} [context] FolderCreateRequest context
+             * @property {string|null} [clientOpId] FolderCreateRequest clientOpId
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -24323,6 +24788,14 @@ export const proto = $root.proto = (() => {
             FolderCreateRequest.prototype.context = "";
 
             /**
+             * FolderCreateRequest clientOpId.
+             * @member {string} clientOpId
+             * @memberof proto.v1.FolderCreateRequest
+             * @instance
+             */
+            FolderCreateRequest.prototype.clientOpId = "";
+
+            /**
              * Creates a new FolderCreateRequest instance using the specified properties.
              * @function create
              * @memberof proto.v1.FolderCreateRequest
@@ -24362,6 +24835,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 3, wireType 2 =*/26).string(message.pathHash);
                 if (message.context != null && $Object.hasOwnProperty.call(message, "context") && message.context !== "")
                     writer.uint32(/* id 4, wireType 2 =*/34).string(message.context);
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId") && message.clientOpId !== "")
+                    writer.uint32(/* id 5, wireType 2 =*/42).string(message.clientOpId);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -24445,6 +24920,15 @@ export const proto = $root.proto = (() => {
                                 delete message.context;
                             continue;
                         }
+                    case 5: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.clientOpId = value;
+                            else
+                                delete message.clientOpId;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -24500,6 +24984,9 @@ export const proto = $root.proto = (() => {
                 if (message.context != null && $Object.hasOwnProperty.call(message, "context"))
                     if (!$util.isString(message.context))
                         return "context: string expected";
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    if (!$util.isString(message.clientOpId))
+                        return "clientOpId: string expected";
                 return null;
             };
 
@@ -24533,6 +25020,9 @@ export const proto = $root.proto = (() => {
                 if (object.context != null)
                     if (typeof object.context !== "string" || object.context.length)
                         message.context = $String(object.context);
+                if (object.clientOpId != null)
+                    if (typeof object.clientOpId !== "string" || object.clientOpId.length)
+                        message.clientOpId = $String(object.clientOpId);
                 return message;
             };
 
@@ -24558,6 +25048,7 @@ export const proto = $root.proto = (() => {
                     object.path = "";
                     object.pathHash = "";
                     object.context = "";
+                    object.clientOpId = "";
                 }
                 if (message.vault != null && $Object.hasOwnProperty.call(message, "vault"))
                     object.vault = message.vault;
@@ -24567,6 +25058,8 @@ export const proto = $root.proto = (() => {
                     object.pathHash = message.pathHash;
                 if (message.context != null && $Object.hasOwnProperty.call(message, "context"))
                     object.context = message.context;
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    object.clientOpId = message.clientOpId;
                 return object;
             };
 
@@ -24607,6 +25100,7 @@ export const proto = $root.proto = (() => {
              * @property {string|null} [path] FolderDeleteRequest path
              * @property {string|null} [pathHash] FolderDeleteRequest pathHash
              * @property {string|null} [context] FolderDeleteRequest context
+             * @property {string|null} [clientOpId] FolderDeleteRequest clientOpId
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -24671,6 +25165,14 @@ export const proto = $root.proto = (() => {
             FolderDeleteRequest.prototype.context = "";
 
             /**
+             * FolderDeleteRequest clientOpId.
+             * @member {string} clientOpId
+             * @memberof proto.v1.FolderDeleteRequest
+             * @instance
+             */
+            FolderDeleteRequest.prototype.clientOpId = "";
+
+            /**
              * Creates a new FolderDeleteRequest instance using the specified properties.
              * @function create
              * @memberof proto.v1.FolderDeleteRequest
@@ -24710,6 +25212,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 3, wireType 2 =*/26).string(message.pathHash);
                 if (message.context != null && $Object.hasOwnProperty.call(message, "context") && message.context !== "")
                     writer.uint32(/* id 4, wireType 2 =*/34).string(message.context);
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId") && message.clientOpId !== "")
+                    writer.uint32(/* id 5, wireType 2 =*/42).string(message.clientOpId);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -24793,6 +25297,15 @@ export const proto = $root.proto = (() => {
                                 delete message.context;
                             continue;
                         }
+                    case 5: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.clientOpId = value;
+                            else
+                                delete message.clientOpId;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -24848,6 +25361,9 @@ export const proto = $root.proto = (() => {
                 if (message.context != null && $Object.hasOwnProperty.call(message, "context"))
                     if (!$util.isString(message.context))
                         return "context: string expected";
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    if (!$util.isString(message.clientOpId))
+                        return "clientOpId: string expected";
                 return null;
             };
 
@@ -24881,6 +25397,9 @@ export const proto = $root.proto = (() => {
                 if (object.context != null)
                     if (typeof object.context !== "string" || object.context.length)
                         message.context = $String(object.context);
+                if (object.clientOpId != null)
+                    if (typeof object.clientOpId !== "string" || object.clientOpId.length)
+                        message.clientOpId = $String(object.clientOpId);
                 return message;
             };
 
@@ -24906,6 +25425,7 @@ export const proto = $root.proto = (() => {
                     object.path = "";
                     object.pathHash = "";
                     object.context = "";
+                    object.clientOpId = "";
                 }
                 if (message.vault != null && $Object.hasOwnProperty.call(message, "vault"))
                     object.vault = message.vault;
@@ -24915,6 +25435,8 @@ export const proto = $root.proto = (() => {
                     object.pathHash = message.pathHash;
                 if (message.context != null && $Object.hasOwnProperty.call(message, "context"))
                     object.context = message.context;
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    object.clientOpId = message.clientOpId;
                 return object;
             };
 
@@ -24957,6 +25479,7 @@ export const proto = $root.proto = (() => {
              * @property {string|null} [oldPath] FolderRenameRequest oldPath
              * @property {string|null} [oldPathHash] FolderRenameRequest oldPathHash
              * @property {string|null} [context] FolderRenameRequest context
+             * @property {string|null} [clientOpId] FolderRenameRequest clientOpId
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -25037,6 +25560,14 @@ export const proto = $root.proto = (() => {
             FolderRenameRequest.prototype.context = "";
 
             /**
+             * FolderRenameRequest clientOpId.
+             * @member {string} clientOpId
+             * @memberof proto.v1.FolderRenameRequest
+             * @instance
+             */
+            FolderRenameRequest.prototype.clientOpId = "";
+
+            /**
              * Creates a new FolderRenameRequest instance using the specified properties.
              * @function create
              * @memberof proto.v1.FolderRenameRequest
@@ -25080,6 +25611,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 5, wireType 2 =*/42).string(message.oldPathHash);
                 if (message.context != null && $Object.hasOwnProperty.call(message, "context") && message.context !== "")
                     writer.uint32(/* id 6, wireType 2 =*/50).string(message.context);
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId") && message.clientOpId !== "")
+                    writer.uint32(/* id 7, wireType 2 =*/58).string(message.clientOpId);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -25181,6 +25714,15 @@ export const proto = $root.proto = (() => {
                                 delete message.context;
                             continue;
                         }
+                    case 7: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.clientOpId = value;
+                            else
+                                delete message.clientOpId;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -25242,6 +25784,9 @@ export const proto = $root.proto = (() => {
                 if (message.context != null && $Object.hasOwnProperty.call(message, "context"))
                     if (!$util.isString(message.context))
                         return "context: string expected";
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    if (!$util.isString(message.clientOpId))
+                        return "clientOpId: string expected";
                 return null;
             };
 
@@ -25281,6 +25826,9 @@ export const proto = $root.proto = (() => {
                 if (object.context != null)
                     if (typeof object.context !== "string" || object.context.length)
                         message.context = $String(object.context);
+                if (object.clientOpId != null)
+                    if (typeof object.clientOpId !== "string" || object.clientOpId.length)
+                        message.clientOpId = $String(object.clientOpId);
                 return message;
             };
 
@@ -25308,6 +25856,7 @@ export const proto = $root.proto = (() => {
                     object.oldPath = "";
                     object.oldPathHash = "";
                     object.context = "";
+                    object.clientOpId = "";
                 }
                 if (message.vault != null && $Object.hasOwnProperty.call(message, "vault"))
                     object.vault = message.vault;
@@ -25321,6 +25870,8 @@ export const proto = $root.proto = (() => {
                     object.oldPathHash = message.oldPathHash;
                 if (message.context != null && $Object.hasOwnProperty.call(message, "context"))
                     object.context = message.context;
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    object.clientOpId = message.clientOpId;
                 return object;
             };
 
@@ -27060,6 +27611,7 @@ export const proto = $root.proto = (() => {
              * @property {number|Long|null} [lastTime] FolderModifyAckMessage lastTime
              * @property {string|null} [path] FolderModifyAckMessage path
              * @property {string|null} [pathHash] FolderModifyAckMessage pathHash
+             * @property {string|null} [clientOpId] FolderModifyAckMessage clientOpId
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -27116,6 +27668,14 @@ export const proto = $root.proto = (() => {
             FolderModifyAckMessage.prototype.pathHash = "";
 
             /**
+             * FolderModifyAckMessage clientOpId.
+             * @member {string} clientOpId
+             * @memberof proto.v1.FolderModifyAckMessage
+             * @instance
+             */
+            FolderModifyAckMessage.prototype.clientOpId = "";
+
+            /**
              * Creates a new FolderModifyAckMessage instance using the specified properties.
              * @function create
              * @memberof proto.v1.FolderModifyAckMessage
@@ -27153,6 +27713,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 2, wireType 2 =*/18).string(message.path);
                 if (message.pathHash != null && $Object.hasOwnProperty.call(message, "pathHash") && message.pathHash !== "")
                     writer.uint32(/* id 3, wireType 2 =*/26).string(message.pathHash);
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId") && message.clientOpId !== "")
+                    writer.uint32(/* id 4, wireType 2 =*/34).string(message.clientOpId);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -27227,6 +27789,15 @@ export const proto = $root.proto = (() => {
                                 delete message.pathHash;
                             continue;
                         }
+                    case 4: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.clientOpId = value;
+                            else
+                                delete message.clientOpId;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -27279,6 +27850,9 @@ export const proto = $root.proto = (() => {
                 if (message.pathHash != null && $Object.hasOwnProperty.call(message, "pathHash"))
                     if (!$util.isString(message.pathHash))
                         return "pathHash: string expected";
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    if (!$util.isString(message.clientOpId))
+                        return "clientOpId: string expected";
                 return null;
             };
 
@@ -27316,6 +27890,9 @@ export const proto = $root.proto = (() => {
                 if (object.pathHash != null)
                     if (typeof object.pathHash !== "string" || object.pathHash.length)
                         message.pathHash = $String(object.pathHash);
+                if (object.clientOpId != null)
+                    if (typeof object.clientOpId !== "string" || object.clientOpId.length)
+                        message.clientOpId = $String(object.clientOpId);
                 return message;
             };
 
@@ -27344,6 +27921,7 @@ export const proto = $root.proto = (() => {
                         object.lastTime = options.longs === $String ? "0" : typeof $BigInt !== "undefined" && options.longs === $BigInt ? $BigInt("0") : 0;
                     object.path = "";
                     object.pathHash = "";
+                    object.clientOpId = "";
                 }
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime"))
                     if (typeof $BigInt !== "undefined" && options.longs === $BigInt)
@@ -27356,6 +27934,8 @@ export const proto = $root.proto = (() => {
                     object.path = message.path;
                 if (message.pathHash != null && $Object.hasOwnProperty.call(message, "pathHash"))
                     object.pathHash = message.pathHash;
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    object.clientOpId = message.clientOpId;
                 return object;
             };
 
@@ -27395,6 +27975,7 @@ export const proto = $root.proto = (() => {
              * @property {number|Long|null} [lastTime] FolderRenameAckMessage lastTime
              * @property {string|null} [path] FolderRenameAckMessage path
              * @property {string|null} [pathHash] FolderRenameAckMessage pathHash
+             * @property {string|null} [clientOpId] FolderRenameAckMessage clientOpId
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -27451,6 +28032,14 @@ export const proto = $root.proto = (() => {
             FolderRenameAckMessage.prototype.pathHash = "";
 
             /**
+             * FolderRenameAckMessage clientOpId.
+             * @member {string} clientOpId
+             * @memberof proto.v1.FolderRenameAckMessage
+             * @instance
+             */
+            FolderRenameAckMessage.prototype.clientOpId = "";
+
+            /**
              * Creates a new FolderRenameAckMessage instance using the specified properties.
              * @function create
              * @memberof proto.v1.FolderRenameAckMessage
@@ -27488,6 +28077,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 2, wireType 2 =*/18).string(message.path);
                 if (message.pathHash != null && $Object.hasOwnProperty.call(message, "pathHash") && message.pathHash !== "")
                     writer.uint32(/* id 3, wireType 2 =*/26).string(message.pathHash);
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId") && message.clientOpId !== "")
+                    writer.uint32(/* id 4, wireType 2 =*/34).string(message.clientOpId);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -27562,6 +28153,15 @@ export const proto = $root.proto = (() => {
                                 delete message.pathHash;
                             continue;
                         }
+                    case 4: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.clientOpId = value;
+                            else
+                                delete message.clientOpId;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -27614,6 +28214,9 @@ export const proto = $root.proto = (() => {
                 if (message.pathHash != null && $Object.hasOwnProperty.call(message, "pathHash"))
                     if (!$util.isString(message.pathHash))
                         return "pathHash: string expected";
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    if (!$util.isString(message.clientOpId))
+                        return "clientOpId: string expected";
                 return null;
             };
 
@@ -27651,6 +28254,9 @@ export const proto = $root.proto = (() => {
                 if (object.pathHash != null)
                     if (typeof object.pathHash !== "string" || object.pathHash.length)
                         message.pathHash = $String(object.pathHash);
+                if (object.clientOpId != null)
+                    if (typeof object.clientOpId !== "string" || object.clientOpId.length)
+                        message.clientOpId = $String(object.clientOpId);
                 return message;
             };
 
@@ -27679,6 +28285,7 @@ export const proto = $root.proto = (() => {
                         object.lastTime = options.longs === $String ? "0" : typeof $BigInt !== "undefined" && options.longs === $BigInt ? $BigInt("0") : 0;
                     object.path = "";
                     object.pathHash = "";
+                    object.clientOpId = "";
                 }
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime"))
                     if (typeof $BigInt !== "undefined" && options.longs === $BigInt)
@@ -27691,6 +28298,8 @@ export const proto = $root.proto = (() => {
                     object.path = message.path;
                 if (message.pathHash != null && $Object.hasOwnProperty.call(message, "pathHash"))
                     object.pathHash = message.pathHash;
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    object.clientOpId = message.clientOpId;
                 return object;
             };
 
@@ -27730,6 +28339,7 @@ export const proto = $root.proto = (() => {
              * @property {number|Long|null} [lastTime] FolderDeleteAckMessage lastTime
              * @property {string|null} [path] FolderDeleteAckMessage path
              * @property {string|null} [pathHash] FolderDeleteAckMessage pathHash
+             * @property {string|null} [clientOpId] FolderDeleteAckMessage clientOpId
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -27786,6 +28396,14 @@ export const proto = $root.proto = (() => {
             FolderDeleteAckMessage.prototype.pathHash = "";
 
             /**
+             * FolderDeleteAckMessage clientOpId.
+             * @member {string} clientOpId
+             * @memberof proto.v1.FolderDeleteAckMessage
+             * @instance
+             */
+            FolderDeleteAckMessage.prototype.clientOpId = "";
+
+            /**
              * Creates a new FolderDeleteAckMessage instance using the specified properties.
              * @function create
              * @memberof proto.v1.FolderDeleteAckMessage
@@ -27823,6 +28441,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 2, wireType 2 =*/18).string(message.path);
                 if (message.pathHash != null && $Object.hasOwnProperty.call(message, "pathHash") && message.pathHash !== "")
                     writer.uint32(/* id 3, wireType 2 =*/26).string(message.pathHash);
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId") && message.clientOpId !== "")
+                    writer.uint32(/* id 4, wireType 2 =*/34).string(message.clientOpId);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -27897,6 +28517,15 @@ export const proto = $root.proto = (() => {
                                 delete message.pathHash;
                             continue;
                         }
+                    case 4: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.clientOpId = value;
+                            else
+                                delete message.clientOpId;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -27949,6 +28578,9 @@ export const proto = $root.proto = (() => {
                 if (message.pathHash != null && $Object.hasOwnProperty.call(message, "pathHash"))
                     if (!$util.isString(message.pathHash))
                         return "pathHash: string expected";
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    if (!$util.isString(message.clientOpId))
+                        return "clientOpId: string expected";
                 return null;
             };
 
@@ -27986,6 +28618,9 @@ export const proto = $root.proto = (() => {
                 if (object.pathHash != null)
                     if (typeof object.pathHash !== "string" || object.pathHash.length)
                         message.pathHash = $String(object.pathHash);
+                if (object.clientOpId != null)
+                    if (typeof object.clientOpId !== "string" || object.clientOpId.length)
+                        message.clientOpId = $String(object.clientOpId);
                 return message;
             };
 
@@ -28014,6 +28649,7 @@ export const proto = $root.proto = (() => {
                         object.lastTime = options.longs === $String ? "0" : typeof $BigInt !== "undefined" && options.longs === $BigInt ? $BigInt("0") : 0;
                     object.path = "";
                     object.pathHash = "";
+                    object.clientOpId = "";
                 }
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime"))
                     if (typeof $BigInt !== "undefined" && options.longs === $BigInt)
@@ -28026,6 +28662,8 @@ export const proto = $root.proto = (() => {
                     object.path = message.path;
                 if (message.pathHash != null && $Object.hasOwnProperty.call(message, "pathHash"))
                     object.pathHash = message.pathHash;
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    object.clientOpId = message.clientOpId;
                 return object;
             };
 

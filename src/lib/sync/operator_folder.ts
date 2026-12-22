@@ -1,7 +1,7 @@
 import { TFolder, normalizePath } from "obsidian";
 
 import { SyncEndData, FolderSyncRenameMessage } from "../utils/types";
-import { hashContent, dump, dumpError, isFolderSyncPathExcluded, waitForFolderEmpty, vaultDelete, checkAndNotifyCaseConflict, ensureParentFolder } from "../utils/helpers";
+import { hashContent, dump, dumpError, isFolderSyncPathExcluded, waitForFolderEmpty, vaultDelete, checkAndNotifyCaseConflict, ensureParentFolder, generateClientOpId } from "../utils/helpers";
 import { SyncLogManager } from "./sync_log_manager";
 import type FastSync from "../../main";
 
@@ -11,8 +11,54 @@ const DIRTY_FOLDER_MTIME = Number.MAX_SAFE_INTEGER;
 // Remote folders are already known to the server; never echo them back as local changes.
 const RECEIVED_FOLDER_MTIME = 1;
 
+let localFolderClientOpSeq = 0;
+function newFolderClientOpId(): string {
+    if (typeof generateClientOpId === "function") return generateClientOpId();
+    return `folder-op-${Date.now().toString(36)}-${++localFolderClientOpSeq}-${Math.random().toString(36).slice(2, 10)}`;
+}
+const hasFolderClientOpId = (value: unknown): value is string => typeof value === "string" && value.length > 0;
+function getFolderOpIds(store: WeakMap<FastSync, Map<string, string>>, plugin: FastSync): Map<string, string> {
+    let map = store.get(plugin);
+    if (!map) {
+        map = new Map<string, string>();
+        store.set(plugin, map);
+    }
+    return map;
+}
+
 // Pending live folder renames (newPath -> oldPath) so FolderRenameAck can clear both paths.
 const pendingFolderRenames = new WeakMap<FastSync, Map<string, string>>();
+const pendingFolderRenameOpIds = new WeakMap<FastSync, Map<string, string>>();
+const pendingFolderModifyOpIds = new WeakMap<FastSync, Map<string, string>>();
+const pendingFolderDeleteOpIds = new WeakMap<FastSync, Map<string, string>>();
+// Local folder deletes stay in the folder snapshot until the server ACKs them.
+const pendingFolderDeletes = new WeakMap<FastSync, string[]>();
+function getPendingFolderDeletes(plugin: FastSync): string[] {
+    let paths = pendingFolderDeletes.get(plugin);
+    if (!paths) {
+        paths = [];
+        pendingFolderDeletes.set(plugin, paths);
+    }
+    return paths;
+}
+function addPendingFolderDelete(plugin: FastSync, path: string): void {
+    const paths = getPendingFolderDeletes(plugin);
+    if (!paths.includes(path)) paths.push(path);
+}
+function takePendingFolderDelete(plugin: FastSync, path?: string): string {
+    const paths = pendingFolderDeletes.get(plugin);
+    if (!paths?.length) return "";
+    const index = path ? paths.indexOf(path) : 0;
+    if (index < 0) return "";
+    const removed = paths.splice(index, 1)[0];
+    pendingFolderDeleteOpIds.get(plugin)?.delete(removed);
+    return removed;
+}
+export function pendingFolderDeleteAffects(plugin: FastSync, path: string): boolean {
+    const paths = pendingFolderDeletes.get(plugin);
+    if (!paths?.length) return false;
+    return paths.some(deleted => path === deleted || path.startsWith(deleted + "/"));
+}
 function getPendingFolderRenames(plugin: FastSync): Map<string, string> {
     let map = pendingFolderRenames.get(plugin);
     if (!map) {
@@ -24,11 +70,58 @@ function getPendingFolderRenames(plugin: FastSync): Map<string, string> {
 
 export function clearPendingFolderRenames(plugin: FastSync): void {
     pendingFolderRenames.get(plugin)?.clear();
+    pendingFolderRenameOpIds.get(plugin)?.clear();
+    pendingFolderModifyOpIds.get(plugin)?.clear();
+    pendingFolderDeleteOpIds.get(plugin)?.clear();
+    pendingFolderDeletes.get(plugin)?.splice(0);
+}
+
+/** A live rename owns both directory trees until the server acknowledges it. */
+export function pendingFolderRenameAffects(plugin: FastSync, path: string): boolean {
+    const pending = pendingFolderRenames.get(plugin);
+    if (!pending?.size) return false;
+    for (const [to, from] of pending) {
+        if (path === from || path === to || path.startsWith(from + "/") || path.startsWith(to + "/")) return true;
+    }
+    return false;
 }
 
 export function clearPendingFolderRenamePath(plugin: FastSync, path: string): void {
     if (!path) return;
-    pendingFolderRenames.get(plugin)?.delete(normalizePath(path));
+    const normalized = normalizePath(path);
+    pendingFolderRenames.get(plugin)?.delete(normalized);
+    pendingFolderRenameOpIds.get(plugin)?.delete(normalized);
+}
+
+export function clearPendingFolderDeletePath(plugin: FastSync, path?: string): void {
+    const paths = pendingFolderDeletes.get(plugin);
+    if (!path) {
+        paths?.splice(0);
+        pendingFolderDeleteOpIds.get(plugin)?.clear();
+        return;
+    }
+    pendingFolderDeleteOpIds.get(plugin)?.delete(normalizePath(path));
+    if (!paths?.length) return;
+    const index = paths.indexOf(normalizePath(path));
+    if (index !== -1) paths.splice(index, 1);
+}
+
+// A queued folder operation must never run against the next vault or session.
+function folderSession(plugin: FastSync, context?: string) {
+    const {api, apiToken, vault} = plugin.settings;
+    const socket = plugin.websocket?.ws;
+    return () => !plugin.unloaded && plugin.settings.syncEnabled &&
+        plugin.settings.api === api && plugin.settings.apiToken === apiToken && plugin.settings.vault === vault &&
+        plugin.websocket?.ws === socket && (!socket || socket.readyState === 1) &&
+        (!context || context === plugin.syncState?.activeSyncContext);
+}
+
+// A path may point at an entirely different directory after a lock or an I/O wait.
+function checkFolder(plugin: FastSync, path: string, expected: TFolder | null, empty = false) {
+    const actual = plugin.app.vault.getAbstractFileByPath(path);
+    if (actual !== expected || (empty && expected?.children.length) || isFolderSyncPathExcluded(path, plugin)) {
+        throw Error("目录已变化，保留本地内容等待重新同步：" + path);
+    }
 }
 
 function isNotFoundError(error: unknown): boolean {
@@ -56,13 +149,21 @@ export const folderModify = async function (folder: TFolder, plugin: FastSync, e
         plugin.addIgnoredFile(normalizedPath);
         try {
             const dirtyMarker = DIRTY_FOLDER_MTIME;
+            const clientOpId = newFolderClientOpId();
             const data = {
                 vault: plugin.settings.vault,
                 path: normalizedPath,
                 pathHash: hashContent(normalizedPath),
+                clientOpId,
             };
+            const opIds = getFolderOpIds(pendingFolderModifyOpIds, plugin);
+            opIds.set(normalizedPath, clientOpId);
             void plugin.websocket.SendMessage("FolderModify", data, undefined, () => {
                 plugin.folderSnapshotManager.setFolderMtime(normalizedPath, dirtyMarker);
+            }).then(sent => {
+                if (!sent && opIds.get(normalizedPath) === clientOpId) opIds.delete(normalizedPath);
+            }, () => {
+                if (opIds.get(normalizedPath) === clientOpId) opIds.delete(normalizedPath);
             });
             dump(`Folder modify send`, data.path, data.pathHash);
         } finally {
@@ -89,14 +190,22 @@ export const folderDelete = async function (folder: TFolder, plugin: FastSync, e
     await plugin.lockManager.withLock(normalizedPath, async () => {
         plugin.addIgnoredFile(normalizedPath);
         try {
+            const clientOpId = newFolderClientOpId();
+            const opIds = getFolderOpIds(pendingFolderDeleteOpIds, plugin);
             const data = {
                 vault: plugin.settings.vault,
                 path: normalizedPath,
                 pathHash: hashContent(normalizedPath),
+                clientOpId,
             };
-            void plugin.websocket.SendMessage("FolderDelete", data, undefined, () => {
-                plugin.folderSnapshotManager.removeFolder(normalizedPath);
+            const sent = await plugin.websocket.SendMessage("FolderDelete", data, undefined, () => {
+                addPendingFolderDelete(plugin, normalizedPath);
+                opIds.set(normalizedPath, clientOpId);
             });
+            if (sent === false && (opIds.get(normalizedPath) === clientOpId || !opIds.has(normalizedPath))) {
+                opIds.delete(normalizedPath);
+                takePendingFolderDelete(plugin, normalizedPath);
+            }
             dump(`Folder delete send`, normalizedPath);
         } finally {
             plugin.removeIgnoredFile(normalizedPath);
@@ -117,14 +226,22 @@ export const folderDeleteByPath = async function (folderPath: string, plugin: Fa
     await plugin.lockManager.withLock(normalizedPath, async () => {
         plugin.addIgnoredFile(normalizedPath);
         try {
+            const clientOpId = newFolderClientOpId();
+            const opIds = getFolderOpIds(pendingFolderDeleteOpIds, plugin);
             const data = {
                 vault: plugin.settings.vault,
                 path: normalizedPath,
                 pathHash: hashContent(normalizedPath),
+                clientOpId,
             };
-            void plugin.websocket.SendMessage("FolderDelete", data, undefined, () => {
-                plugin.folderSnapshotManager.removeFolder(normalizedPath);
+            const sent = await plugin.websocket.SendMessage("FolderDelete", data, undefined, () => {
+                addPendingFolderDelete(plugin, normalizedPath);
+                opIds.set(normalizedPath, clientOpId);
             });
+            if (sent === false && (opIds.get(normalizedPath) === clientOpId || !opIds.has(normalizedPath))) {
+                opIds.delete(normalizedPath);
+                takePendingFolderDelete(plugin, normalizedPath);
+            }
             dump('Folder delete by path send', normalizedPath);
         } finally {
             plugin.removeIgnoredFile(normalizedPath);
@@ -173,21 +290,27 @@ export const folderRename = async function (folder: TFolder, oldPath: string, pl
         plugin.addIgnoredFile(normalizedNewPath);
         try {
             const dirtyMarker = DIRTY_FOLDER_MTIME;
+            const clientOpId = newFolderClientOpId();
             const data = {
                 vault: plugin.settings.vault,
                 path: normalizedNewPath,
                 pathHash: hashContent(normalizedNewPath),
                 oldPath: normalizedOldPath,
                 oldPathHash: hashContent(normalizedOldPath),
+                clientOpId,
             };
             const pendingMap = getPendingFolderRenames(plugin);
+            const renameOpIds = getFolderOpIds(pendingFolderRenameOpIds, plugin);
             pendingMap.set(normalizedNewPath, normalizedOldPath);
+            renameOpIds.set(normalizedNewPath, clientOpId);
             const sent = await plugin.websocket.SendMessage("FolderRename", data, undefined, () => {
-                plugin.folderSnapshotManager.removeFolder(normalizedOldPath);
+                // Keep the old snapshot until FolderRenameAck confirms the server moved it.
                 plugin.folderSnapshotManager.setFolderMtime(normalizedNewPath, dirtyMarker);
             });
-            if (sent === false && pendingMap.get(normalizedNewPath) === normalizedOldPath) {
+            if (sent === false && pendingMap.get(normalizedNewPath) === normalizedOldPath &&
+                renameOpIds.get(normalizedNewPath) === clientOpId) {
                 pendingMap.delete(normalizedNewPath);
+                renameOpIds.delete(normalizedNewPath);
             }
             dump(`Folder rename send`, data.path, data.pathHash);
         } finally {
@@ -207,9 +330,11 @@ export const receiveFolderSyncModify = async function (data: { path: string, mti
         return;
     }
     dump(`Receive folder modify:`, normalizedPath, data.pathHash);
+    const current = folderSession(plugin, data.context);
 
     try {
         await plugin.lockManager.withLock(normalizedPath, async () => {
+            if (!current() || isFolderSyncPathExcluded(normalizedPath, plugin)) return;
             plugin.addIgnoredFile(normalizedPath);
             try {
                 const existingFolder = plugin.app.vault.getAbstractFileByPath(normalizedPath);
@@ -230,6 +355,7 @@ export const receiveFolderSyncModify = async function (data: { path: string, mti
                         dump(`Folder create ignored (already exists): ${normalizedPath}`, e);
                     }
                 }
+                if (!current()) return;
                 plugin.folderSnapshotManager.setFolderMtime(normalizedPath, RECEIVED_FOLDER_MTIME);
                 plugin.smartSync?.ackStructural?.(normalizedPath);
             } finally {
@@ -239,13 +365,14 @@ export const receiveFolderSyncModify = async function (data: { path: string, mti
             }
         }, { maxRetries: 5, retryInterval: 100 });
     } catch (e) {
+        if (!current()) return;
         dumpError(`[FastSync] Failed to receiveFolderSyncModify: ${normalizedPath}`, e);
         if (!checkAndNotifyCaseConflict(e, normalizedPath, plugin, 'FolderModify')) {
             SyncLogManager.getInstance().addLog('receive', 'FolderModify', e instanceof Error ? e.message : String(e), 'error', normalizedPath);
         }
         plugin.folderSyncTasks.failed++;
     } finally {
-        plugin.recordSyncCompleted('folder', data.pageIndex, data.context ?? "");
+        if (current()) plugin.recordSyncCompleted('folder', data.pageIndex, data.context ?? "");
     }
 };
 
@@ -260,15 +387,20 @@ export const receiveFolderSyncDelete = async function (data: { path: string, las
         return;
     }
     dump(`Receive folder delete:`, normalizedPath, data.pathHash);
+    const current = folderSession(plugin, data.context);
+    const original = plugin.app.vault.getAbstractFileByPath(normalizedPath);
 
     try {
         await plugin.lockManager.withLock(normalizedPath, async () => {
+            if (!current()) return;
             const folder = plugin.app.vault.getAbstractFileByPath(normalizedPath);
+            if (folder && folder !== original) throw Error("目录已被替换，跳过删除：" + normalizedPath);
             if (folder instanceof TFolder) {
                 plugin.addIgnoredFile(normalizedPath);
                 try {
                     // 必须检测并等到目录里的所有文件数量为 0 之后再执行
                     const isEmpty = await waitForFolderEmpty(normalizedPath, plugin);
+                    if (!current()) return;
                     if (!isEmpty) {
                         // 超时后目录仍非空（可能有文件未下载完或用户新建了文件），放弃本次删除，
                         // 避免强制递归删除误删用户数据；不推进 lastFolderSyncTime，等待下一轮同步重新判定
@@ -279,10 +411,11 @@ export const receiveFolderSyncDelete = async function (data: { path: string, las
                     }
                     // 重新确认文件夹仍然存在
                     const latestFolder = plugin.app.vault.getAbstractFileByPath(normalizedPath);
-                    if (latestFolder instanceof TFolder) {
+                    if (latestFolder) {
+                        checkFolder(plugin, normalizedPath, folder, true);
                         plugin.lastSyncPathDeleted.add(normalizedPath);
                         try {
-                            await vaultDelete(plugin.app.vault, latestFolder, true);
+                            await vaultDelete(plugin.app.vault, folder, false);
                         } catch (deleteErr) {
                             // Issue #257: 删除时若目录已被系统/父目录删除（ENOENT），视为幂等成功
                             if (isNotFoundError(deleteErr) || !plugin.app.vault.getAbstractFileByPath(normalizedPath)) {
@@ -292,6 +425,8 @@ export const receiveFolderSyncDelete = async function (data: { path: string, las
                             }
                         }
                     }
+                    if (!current()) return;
+                    checkFolder(plugin, normalizedPath, null);
                     plugin.folderSnapshotManager.removeFolder(normalizedPath);
                     plugin.smartSync?.ackStructural?.(normalizedPath);
                 } finally {
@@ -307,11 +442,13 @@ export const receiveFolderSyncDelete = async function (data: { path: string, las
             }
         }, { maxRetries: 10, retryInterval: 200 });
     } catch (e) {
+        if (!current()) return;
         dumpError(`[FastSync] Failed to receiveFolderSyncDelete: ${normalizedPath}`, e);
         SyncLogManager.getInstance().addLog('receive', 'FolderDelete', e instanceof Error ? e.message : String(e), 'error', normalizedPath);
+        plugin.smartSync?.retryTransfer?.(normalizedPath);
         plugin.folderSyncTasks.failed++;
     } finally {
-        plugin.recordSyncCompleted('folder', data.pageIndex, data.context ?? "");
+        if (current()) plugin.recordSyncCompleted('folder', data.pageIndex, data.context ?? "");
     }
 };
 
@@ -334,10 +471,17 @@ export const receiveFolderSyncRename = async function (data: FolderSyncRenameMes
     }
 
     dump(`Receive folder rename:`, normalizedOldPath, "->", normalizedNewPath);
+    const current = folderSession(plugin, data.context);
+    const original = plugin.app.vault.getAbstractFileByPath(normalizedOldPath);
+    const destination = plugin.app.vault.getAbstractFileByPath(normalizedNewPath);
 
     try {
         const runRename = async () => {
+            if (!current()) return;
             const folder = plugin.app.vault.getAbstractFileByPath(normalizedOldPath);
+            if (folder !== original || plugin.app.vault.getAbstractFileByPath(normalizedNewPath) !== destination) {
+                throw Error("目录已变化，跳过重命名：" + normalizedOldPath);
+            }
             if (folder instanceof TFolder) {
                 plugin.addIgnoredFile(normalizedNewPath);
                 plugin.addIgnoredFile(normalizedOldPath);
@@ -351,6 +495,7 @@ export const receiveFolderSyncRename = async function (data: FolderSyncRenameMes
                         if (target instanceof TFolder) {
                             // 绝不强制递归删除非空目标目录，防止误删用户数据
                             const isEmpty = await waitForFolderEmpty(normalizedNewPath, plugin);
+                            if (!current()) return;
                             if (!isEmpty) {
                                 dump(`[FastSync] Target folder not empty, skip rename: ${normalizedOldPath} -> ${normalizedNewPath}`);
                                 SyncLogManager.getInstance().addLog('receive', 'FolderRenameSkipped', `目标目录非空，跳过重命名: ${normalizedOldPath} -> ${normalizedNewPath}`, 'cancelled', normalizedNewPath);
@@ -359,15 +504,22 @@ export const receiveFolderSyncRename = async function (data: FolderSyncRenameMes
                                 plugin.folderSyncTasks.failed++;
                                 return;
                             }
-                            await vaultDelete(plugin.app.vault, target, true);
+                            checkFolder(plugin, normalizedOldPath, folder);
+                            checkFolder(plugin, normalizedNewPath, target, true);
+                            await vaultDelete(plugin.app.vault, target, false);
                         } else {
                             // 远端文件夹重命名绝不允许删除占位的本地同名文件（无论 protectLocal 是否开启）
                             throw new Error(`重命名目标已有同名本地文件，已保留：${normalizedNewPath}`);
                         }
                     }
 
+                    if (!current()) return;
                     await ensureParentFolder(plugin, normalizedNewPath);
+                    if (!current()) return;
+                    checkFolder(plugin, normalizedOldPath, folder);
+                    checkFolder(plugin, normalizedNewPath, target === folder ? folder : null);
                     await plugin.app.vault.rename(folder, normalizedNewPath);
+                    if (!current()) return;
                     plugin.folderSnapshotManager.removeFolder(normalizedOldPath);
                     plugin.folderSnapshotManager.setFolderMtime(normalizedNewPath, RECEIVED_FOLDER_MTIME);
                     plugin.smartSync?.ackStructural?.(normalizedOldPath, normalizedNewPath);
@@ -398,6 +550,7 @@ export const receiveFolderSyncRename = async function (data: FolderSyncRenameMes
                             dump(`Folder create ignored (already exists): ${normalizedNewPath}`, e);
                         }
                     }
+                    if (!current()) return;
                     plugin.folderSnapshotManager.removeFolder(normalizedOldPath);
                     plugin.folderSnapshotManager.setFolderMtime(normalizedNewPath, RECEIVED_FOLDER_MTIME);
                     plugin.smartSync?.ackStructural?.(normalizedOldPath, normalizedNewPath);
@@ -415,6 +568,7 @@ export const receiveFolderSyncRename = async function (data: FolderSyncRenameMes
             await plugin.lockManager.withLock(first, () => first === second ? runRename() : plugin.lockManager.withLock(second, runRename), { maxRetries: 10, retryInterval: 100 });
         }
     } catch (e) {
+        if (!current()) return;
         dumpError(`[FastSync] Failed to receiveFolderSyncRename: ${normalizedOldPath} -> ${normalizedNewPath}`, e);
         if (!checkAndNotifyCaseConflict(e, normalizedNewPath, plugin, 'FolderRename')) {
             SyncLogManager.getInstance().addLog('receive', 'FolderRename', e instanceof Error ? e.message : String(e), 'error', normalizedNewPath);
@@ -423,44 +577,186 @@ export const receiveFolderSyncRename = async function (data: FolderSyncRenameMes
         plugin.smartSync?.retryTransfer(normalizedNewPath);
         plugin.folderSyncTasks.failed++;
     } finally {
-        plugin.recordSyncCompleted('folder', data.pageIndex, data.context ?? "");
+        if (current()) plugin.recordSyncCompleted('folder', data.pageIndex, data.context ?? "");
     }
 };
 
 // Folder ACKs confirm a single operation, never a complete inventory.
-export const receiveFolderModifyAck = function (data?: { lastTime?: number; path?: string }, plugin?: FastSync) {
-    const normalizedPath = data?.path ? normalizePath(data.path) : "";
+export const receiveFolderModifyAck = function (data?: { lastTime?: number; path?: string; clientOpId?: string }, plugin?: FastSync) {
+    let normalizedPath = data?.path ? normalizePath(data.path) : "";
+    const clientOpId = hasFolderClientOpId(data?.clientOpId) ? (data?.clientOpId ?? "") : "";
+    if (clientOpId) {
+        if (!plugin) return;
+        const opIds = pendingFolderModifyOpIds.get(plugin);
+        let matchedPath = "";
+        if (normalizedPath && opIds?.get(normalizedPath) === clientOpId) matchedPath = normalizedPath;
+        if (!matchedPath && opIds) {
+            for (const [candidatePath, candidateOpId] of opIds) {
+                if (candidateOpId === clientOpId) {
+                    matchedPath = candidatePath;
+                    break;
+                }
+            }
+        }
+        if (!matchedPath) {
+            dump(`FolderModifyAck ignored (unknown/stale clientOpId): ${clientOpId}`);
+            return;
+        }
+        opIds?.delete(matchedPath);
+        normalizedPath = matchedPath;
+    }
     if (normalizedPath && (!plugin?.app?.vault?.getAbstractFileByPath || plugin.app.vault.getAbstractFileByPath(normalizedPath))) {
         plugin?.smartSync?.ackStructural?.(normalizedPath);
     }
 };
-export const receiveFolderRenameAck = function (data?: { lastTime?: number; path?: string }, plugin?: FastSync) {
+export const receiveFolderRenameAck = function (data?: { lastTime?: number; path?: string; clientOpId?: string }, plugin?: FastSync) {
     if (!plugin) return;
     const normalizedPath = data?.path ? normalizePath(data.path) : "";
+    const clientOpId = hasFolderClientOpId(data?.clientOpId) ? (data?.clientOpId ?? "") : "";
     const pendingMap = pendingFolderRenames.get(plugin);
+    const renameOpIds = pendingFolderRenameOpIds.get(plugin);
     let newPath = normalizedPath;
     let oldPath: string | undefined;
-    if (normalizedPath && pendingMap?.has(normalizedPath)) {
+    if (clientOpId) {
+        let matchedKey = "";
+        if (normalizedPath && pendingMap?.has(normalizedPath) && renameOpIds?.get(normalizedPath) === clientOpId) {
+            matchedKey = normalizedPath;
+        }
+        if (!matchedKey && pendingMap && renameOpIds) {
+            for (const [candidatePath, candidateOpId] of renameOpIds) {
+                if (candidateOpId === clientOpId && pendingMap.has(candidatePath)) {
+                    matchedKey = candidatePath;
+                    break;
+                }
+            }
+        }
+        if (!matchedKey) {
+            dump(`FolderRenameAck ignored (unknown/stale clientOpId): ${clientOpId}`);
+            return;
+        }
+        newPath = matchedKey;
+        oldPath = pendingMap!.get(matchedKey);
+        pendingMap!.delete(matchedKey);
+        renameOpIds!.delete(matchedKey);
+    } else if (normalizedPath && pendingMap?.has(normalizedPath)) {
         oldPath = pendingMap.get(normalizedPath);
         pendingMap.delete(normalizedPath);
+        renameOpIds?.delete(normalizedPath);
     } else if (!normalizedPath && pendingMap?.size) {
         const firstKey = Array.from(pendingMap.keys())[0];
         if (firstKey !== undefined) {
             newPath = firstKey;
             oldPath = pendingMap.get(firstKey);
             pendingMap.delete(firstKey);
+            renameOpIds?.delete(firstKey);
         }
     }
     if (newPath) {
+        if (oldPath) plugin.folderSnapshotManager?.removeFolder(oldPath);
         const exists = !plugin.app?.vault?.getAbstractFileByPath || !!plugin.app.vault.getAbstractFileByPath(newPath);
         plugin.smartSync?.ackStructural?.(oldPath, exists ? newPath : undefined);
     }
 };
-export const receiveFolderDeleteAck = function (data?: { lastTime?: number; path?: string }, plugin?: FastSync) {
-    const normalizedPath = data?.path ? normalizePath(data.path) : "";
-    if (normalizedPath && !plugin?.app?.vault?.getAbstractFileByPath?.(normalizedPath)) {
-        plugin?.smartSync?.ackStructural?.(normalizedPath);
+export const receiveFolderDeleteAck = function (data?: { lastTime?: number; path?: string; clientOpId?: string }, plugin?: FastSync) {
+    if (!plugin) return;
+    let normalizedPath = data?.path ? normalizePath(data.path) : "";
+    const clientOpId = hasFolderClientOpId(data?.clientOpId) ? (data?.clientOpId ?? "") : "";
+    let deletedPath = "";
+    if (clientOpId) {
+        const paths = pendingFolderDeletes.get(plugin) ?? [];
+        const opIds = pendingFolderDeleteOpIds.get(plugin);
+        let matchedPath = "";
+        if (normalizedPath && paths.includes(normalizedPath) && opIds?.get(normalizedPath) === clientOpId) {
+            matchedPath = normalizedPath;
+        }
+        if (!matchedPath && opIds) {
+            for (const [candidatePath, candidateOpId] of opIds) {
+                if (candidateOpId === clientOpId && paths.includes(candidatePath)) {
+                    matchedPath = candidatePath;
+                    break;
+                }
+            }
+        }
+        if (!matchedPath) {
+            dump(`FolderDeleteAck ignored (unknown/stale clientOpId): ${clientOpId}`);
+            return;
+        }
+        deletedPath = takePendingFolderDelete(plugin, matchedPath) || matchedPath;
+        normalizedPath = matchedPath;
+    } else {
+        deletedPath = takePendingFolderDelete(plugin, normalizedPath || undefined) || normalizedPath;
     }
+    if (deletedPath && !plugin.app?.vault?.getAbstractFileByPath?.(deletedPath)) {
+        plugin.folderSnapshotManager?.removeFolder(deletedPath);
+        plugin.smartSync?.ackStructural?.(deletedPath);
+    }
+};
+
+/**
+ * 判断带 clientOpId 的错误 ACK 是否属于当前待确认文件夹操作。
+ * Legacy errors (no clientOpId) pass through; stale/unknown opIds must not
+ * clear newer pending folder operations or structural snapshots.
+ */
+export function acceptFolderClientOpError(plugin: FastSync, action: string, path: string, clientOpId?: string | null): boolean {
+    if (!clientOpId) return true;
+    const normalizedPath = path ? normalizePath(path) : "";
+    if (action.includes("Rename")) {
+        const pendingMap = pendingFolderRenames.get(plugin);
+        const opIds = pendingFolderRenameOpIds.get(plugin);
+        if (!pendingMap || !opIds) return false;
+        let matchedKey = "";
+        if (normalizedPath && pendingMap.has(normalizedPath) && opIds.get(normalizedPath) === clientOpId) matchedKey = normalizedPath;
+        if (!matchedKey) {
+            for (const [candidatePath, candidateOpId] of opIds) {
+                if (candidateOpId === clientOpId && pendingMap.has(candidatePath)) {
+                    matchedKey = candidatePath;
+                    break;
+                }
+            }
+        }
+        if (!matchedKey) return false;
+        if (matchedKey !== normalizedPath) {
+            pendingMap.delete(matchedKey);
+            opIds.delete(matchedKey);
+        }
+        return true;
+    }
+    if (action.includes("Delete")) {
+        const paths = pendingFolderDeletes.get(plugin) ?? [];
+        const opIds = pendingFolderDeleteOpIds.get(plugin);
+        if (!opIds) return false;
+        let matchedPath = "";
+        if (normalizedPath && paths.includes(normalizedPath) && opIds.get(normalizedPath) === clientOpId) matchedPath = normalizedPath;
+        if (!matchedPath) {
+            for (const [candidatePath, candidateOpId] of opIds) {
+                if (candidateOpId === clientOpId && paths.includes(candidatePath)) {
+                    matchedPath = candidatePath;
+                    break;
+                }
+            }
+        }
+        if (!matchedPath) return false;
+        if (matchedPath !== normalizedPath) {
+            opIds.delete(matchedPath);
+            takePendingFolderDelete(plugin, matchedPath);
+        }
+        return true;
+    }
+    const opIds = pendingFolderModifyOpIds.get(plugin);
+    if (!opIds) return false;
+    let matchedPath = "";
+    if (normalizedPath && opIds.get(normalizedPath) === clientOpId) matchedPath = normalizedPath;
+    if (!matchedPath) {
+        for (const [candidatePath, candidateOpId] of opIds) {
+            if (candidateOpId === clientOpId) {
+                matchedPath = candidatePath;
+                break;
+            }
+        }
+    }
+    if (!matchedPath) return false;
+    opIds.delete(matchedPath);
+    return true;
 };
 
 /**

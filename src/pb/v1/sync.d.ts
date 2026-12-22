@@ -1283,6 +1283,9 @@ export namespace proto {
             /** NoteModifyOrCreateRequest isConflictResolved. */
             isConflictResolved: boolean;
 
+            /** NoteModifyOrCreateRequest clientOpId. */
+            clientOpId: string;
+
             /**
              * Creates a new NoteModifyOrCreateRequest instance using the specified properties.
              * @param [properties] Properties to set
@@ -1402,6 +1405,9 @@ export namespace proto {
 
                 /** NoteModifyOrCreateRequest isConflictResolved */
                 isConflictResolved?: (boolean|null);
+
+                /** NoteModifyOrCreateRequest clientOpId */
+                clientOpId?: (string|null);
 
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
@@ -1587,6 +1593,9 @@ export namespace proto {
             /** NoteDeleteRequest context. */
             context: string;
 
+            /** NoteDeleteRequest clientOpId. */
+            clientOpId: string;
+
             /**
              * Creates a new NoteDeleteRequest instance using the specified properties.
              * @param [properties] Properties to set
@@ -1683,6 +1692,9 @@ export namespace proto {
                 /** NoteDeleteRequest context */
                 context?: (string|null);
 
+                /** NoteDeleteRequest clientOpId */
+                clientOpId?: (string|null);
+
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
             }
@@ -1726,6 +1738,9 @@ export namespace proto {
 
             /** NoteRenameRequest context. */
             context: string;
+
+            /** NoteRenameRequest clientOpId. */
+            clientOpId: string;
 
             /**
              * Creates a new NoteRenameRequest instance using the specified properties.
@@ -1828,6 +1843,9 @@ export namespace proto {
 
                 /** NoteRenameRequest context */
                 context?: (string|null);
+
+                /** NoteRenameRequest clientOpId */
+                clientOpId?: (string|null);
 
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
@@ -2874,6 +2892,9 @@ export namespace proto {
             /** NoteModifyAckMessage pathHash. */
             pathHash: string;
 
+            /** NoteModifyAckMessage clientOpId. */
+            clientOpId: string;
+
             /**
              * Creates a new NoteModifyAckMessage instance using the specified properties.
              * @param [properties] Properties to set
@@ -2967,6 +2988,9 @@ export namespace proto {
                 /** NoteModifyAckMessage pathHash */
                 pathHash?: (string|null);
 
+                /** NoteModifyAckMessage clientOpId */
+                clientOpId?: (string|null);
+
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
             }
@@ -3001,6 +3025,9 @@ export namespace proto {
 
             /** NoteRenameAckMessage pathHash. */
             pathHash: string;
+
+            /** NoteRenameAckMessage clientOpId. */
+            clientOpId: string;
 
             /**
              * Creates a new NoteRenameAckMessage instance using the specified properties.
@@ -3095,6 +3122,9 @@ export namespace proto {
                 /** NoteRenameAckMessage pathHash */
                 pathHash?: (string|null);
 
+                /** NoteRenameAckMessage clientOpId */
+                clientOpId?: (string|null);
+
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
             }
@@ -3129,6 +3159,9 @@ export namespace proto {
 
             /** NoteDeleteAckMessage pathHash. */
             pathHash: string;
+
+            /** NoteDeleteAckMessage clientOpId. */
+            clientOpId: string;
 
             /**
              * Creates a new NoteDeleteAckMessage instance using the specified properties.
@@ -3222,6 +3255,9 @@ export namespace proto {
 
                 /** NoteDeleteAckMessage pathHash */
                 pathHash?: (string|null);
+
+                /** NoteDeleteAckMessage clientOpId */
+                clientOpId?: (string|null);
 
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
@@ -3705,6 +3741,9 @@ export namespace proto {
             /** FileUploadCheckRequest context. */
             context: string;
 
+            /** FileUploadCheckRequest clientOpId. */
+            clientOpId: string;
+
             /**
              * Creates a new FileUploadCheckRequest instance using the specified properties.
              * @param [properties] Properties to set
@@ -3813,6 +3852,9 @@ export namespace proto {
                 /** FileUploadCheckRequest context */
                 context?: (string|null);
 
+                /** FileUploadCheckRequest clientOpId */
+                clientOpId?: (string|null);
+
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
             }
@@ -3850,6 +3892,9 @@ export namespace proto {
 
             /** FileDeleteRequest context. */
             context: string;
+
+            /** FileDeleteRequest clientOpId. */
+            clientOpId: string;
 
             /**
              * Creates a new FileDeleteRequest instance using the specified properties.
@@ -3947,6 +3992,9 @@ export namespace proto {
                 /** FileDeleteRequest context */
                 context?: (string|null);
 
+                /** FileDeleteRequest clientOpId */
+                clientOpId?: (string|null);
+
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
             }
@@ -3990,6 +4038,9 @@ export namespace proto {
 
             /** FileRenameRequest context. */
             context: string;
+
+            /** FileRenameRequest clientOpId. */
+            clientOpId: string;
 
             /**
              * Creates a new FileRenameRequest instance using the specified properties.
@@ -4092,6 +4143,9 @@ export namespace proto {
 
                 /** FileRenameRequest context */
                 context?: (string|null);
+
+                /** FileRenameRequest clientOpId */
+                clientOpId?: (string|null);
 
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
@@ -5442,6 +5496,9 @@ export namespace proto {
             /** FileRenameAckMessage pathHash. */
             pathHash: string;
 
+            /** FileRenameAckMessage clientOpId. */
+            clientOpId: string;
+
             /**
              * Creates a new FileRenameAckMessage instance using the specified properties.
              * @param [properties] Properties to set
@@ -5535,6 +5592,9 @@ export namespace proto {
                 /** FileRenameAckMessage pathHash */
                 pathHash?: (string|null);
 
+                /** FileRenameAckMessage clientOpId */
+                clientOpId?: (string|null);
+
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
             }
@@ -5569,6 +5629,9 @@ export namespace proto {
 
             /** FileUploadAckMessage pathHash. */
             pathHash: string;
+
+            /** FileUploadAckMessage clientOpId. */
+            clientOpId: string;
 
             /**
              * Creates a new FileUploadAckMessage instance using the specified properties.
@@ -5663,6 +5726,9 @@ export namespace proto {
                 /** FileUploadAckMessage pathHash */
                 pathHash?: (string|null);
 
+                /** FileUploadAckMessage clientOpId */
+                clientOpId?: (string|null);
+
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
             }
@@ -5697,6 +5763,9 @@ export namespace proto {
 
             /** FileDeleteAckMessage pathHash. */
             pathHash: string;
+
+            /** FileDeleteAckMessage clientOpId. */
+            clientOpId: string;
 
             /**
              * Creates a new FileDeleteAckMessage instance using the specified properties.
@@ -5790,6 +5859,9 @@ export namespace proto {
 
                 /** FileDeleteAckMessage pathHash */
                 pathHash?: (string|null);
+
+                /** FileDeleteAckMessage clientOpId */
+                clientOpId?: (string|null);
 
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
@@ -6261,6 +6333,9 @@ export namespace proto {
             /** SettingModifyOrCreateRequest context. */
             context: string;
 
+            /** SettingModifyOrCreateRequest clientOpId. */
+            clientOpId: string;
+
             /**
              * Creates a new SettingModifyOrCreateRequest instance using the specified properties.
              * @param [properties] Properties to set
@@ -6368,6 +6443,9 @@ export namespace proto {
 
                 /** SettingModifyOrCreateRequest context */
                 context?: (string|null);
+
+                /** SettingModifyOrCreateRequest clientOpId */
+                clientOpId?: (string|null);
 
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
@@ -6553,6 +6631,9 @@ export namespace proto {
             /** SettingDeleteRequest context. */
             context: string;
 
+            /** SettingDeleteRequest clientOpId. */
+            clientOpId: string;
+
             /**
              * Creates a new SettingDeleteRequest instance using the specified properties.
              * @param [properties] Properties to set
@@ -6648,6 +6729,9 @@ export namespace proto {
 
                 /** SettingDeleteRequest context */
                 context?: (string|null);
+
+                /** SettingDeleteRequest clientOpId */
+                clientOpId?: (string|null);
 
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
@@ -7616,6 +7700,9 @@ export namespace proto {
             /** SettingModifyAckMessage pathHash. */
             pathHash: string;
 
+            /** SettingModifyAckMessage clientOpId. */
+            clientOpId: string;
+
             /**
              * Creates a new SettingModifyAckMessage instance using the specified properties.
              * @param [properties] Properties to set
@@ -7709,6 +7796,9 @@ export namespace proto {
                 /** SettingModifyAckMessage pathHash */
                 pathHash?: (string|null);
 
+                /** SettingModifyAckMessage clientOpId */
+                clientOpId?: (string|null);
+
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
             }
@@ -7743,6 +7833,9 @@ export namespace proto {
 
             /** SettingDeleteAckMessage pathHash. */
             pathHash: string;
+
+            /** SettingDeleteAckMessage clientOpId. */
+            clientOpId: string;
 
             /**
              * Creates a new SettingDeleteAckMessage instance using the specified properties.
@@ -7836,6 +7929,9 @@ export namespace proto {
 
                 /** SettingDeleteAckMessage pathHash */
                 pathHash?: (string|null);
+
+                /** SettingDeleteAckMessage clientOpId */
+                clientOpId?: (string|null);
 
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
@@ -8289,6 +8385,9 @@ export namespace proto {
             /** FolderCreateRequest context. */
             context: string;
 
+            /** FolderCreateRequest clientOpId. */
+            clientOpId: string;
+
             /**
              * Creates a new FolderCreateRequest instance using the specified properties.
              * @param [properties] Properties to set
@@ -8385,6 +8484,9 @@ export namespace proto {
                 /** FolderCreateRequest context */
                 context?: (string|null);
 
+                /** FolderCreateRequest clientOpId */
+                clientOpId?: (string|null);
+
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
             }
@@ -8422,6 +8524,9 @@ export namespace proto {
 
             /** FolderDeleteRequest context. */
             context: string;
+
+            /** FolderDeleteRequest clientOpId. */
+            clientOpId: string;
 
             /**
              * Creates a new FolderDeleteRequest instance using the specified properties.
@@ -8519,6 +8624,9 @@ export namespace proto {
                 /** FolderDeleteRequest context */
                 context?: (string|null);
 
+                /** FolderDeleteRequest clientOpId */
+                clientOpId?: (string|null);
+
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
             }
@@ -8562,6 +8670,9 @@ export namespace proto {
 
             /** FolderRenameRequest context. */
             context: string;
+
+            /** FolderRenameRequest clientOpId. */
+            clientOpId: string;
 
             /**
              * Creates a new FolderRenameRequest instance using the specified properties.
@@ -8664,6 +8775,9 @@ export namespace proto {
 
                 /** FolderRenameRequest context */
                 context?: (string|null);
+
+                /** FolderRenameRequest clientOpId */
+                clientOpId?: (string|null);
 
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
@@ -9260,6 +9374,9 @@ export namespace proto {
             /** FolderModifyAckMessage pathHash. */
             pathHash: string;
 
+            /** FolderModifyAckMessage clientOpId. */
+            clientOpId: string;
+
             /**
              * Creates a new FolderModifyAckMessage instance using the specified properties.
              * @param [properties] Properties to set
@@ -9353,6 +9470,9 @@ export namespace proto {
                 /** FolderModifyAckMessage pathHash */
                 pathHash?: (string|null);
 
+                /** FolderModifyAckMessage clientOpId */
+                clientOpId?: (string|null);
+
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
             }
@@ -9387,6 +9507,9 @@ export namespace proto {
 
             /** FolderRenameAckMessage pathHash. */
             pathHash: string;
+
+            /** FolderRenameAckMessage clientOpId. */
+            clientOpId: string;
 
             /**
              * Creates a new FolderRenameAckMessage instance using the specified properties.
@@ -9481,6 +9604,9 @@ export namespace proto {
                 /** FolderRenameAckMessage pathHash */
                 pathHash?: (string|null);
 
+                /** FolderRenameAckMessage clientOpId */
+                clientOpId?: (string|null);
+
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
             }
@@ -9515,6 +9641,9 @@ export namespace proto {
 
             /** FolderDeleteAckMessage pathHash. */
             pathHash: string;
+
+            /** FolderDeleteAckMessage clientOpId. */
+            clientOpId: string;
 
             /**
              * Creates a new FolderDeleteAckMessage instance using the specified properties.
@@ -9608,6 +9737,9 @@ export namespace proto {
 
                 /** FolderDeleteAckMessage pathHash */
                 pathHash?: (string|null);
+
+                /** FolderDeleteAckMessage clientOpId */
+                clientOpId?: (string|null);
 
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];

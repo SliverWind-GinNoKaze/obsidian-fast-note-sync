@@ -104,6 +104,7 @@ test("#1 configReload never disables self (fast-note-sync-rev) and sorts self la
     app: {
       vault: {
         configDir: ".obsidian",
+        adapter: { read: async (p) => p.endsWith("community-plugins.json") ? JSON.stringify(["other-plugin"]) : "" },
         getConfig: () => null,
         setConfig: noop,
       },
@@ -594,6 +595,7 @@ test("#4 fileModify FileUploadCheck watchdog releases slot & decays priority whe
   // FileDelete sent, server never sends FileDeleteAck -> op watchdog releases slot & clears pendingFileDeleteAcks
   released.length = 0;
   retried.length = 0;
+  plugin.app.vault.getFileByPath = () => null;
   await fileDelete(file, plugin, false);
   assert.equal(plugin.pendingFileDeleteAcks.has(file.path), true);
   await new Promise((r) => setTimeout(r, 70));

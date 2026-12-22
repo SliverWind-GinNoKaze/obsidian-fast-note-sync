@@ -323,7 +323,16 @@ export class HttpApiService {
      * 该方法应在插件加载、配置保存后、WebSocket 启动前调用。
      * 它基于 settings.api 进行探测，并同步更新运行时的 runApi。
      */
+    private probeGeneration = 0;
     async probeApiRedirect(targetUrl?: string): Promise<boolean> {
+        const generation = ++this.probeGeneration;
+        const { api, vault, autoRedirectEnabled, wsPreProbeEnabled } = this.plugin.settings;
+        const apply = (url: string) => {
+            const live = this.plugin.settings;
+            if (!this.plugin.unloaded && this.probeGeneration === generation && live.api === api && live.vault === vault &&
+                live.autoRedirectEnabled === autoRedirectEnabled && live.wsPreProbeEnabled === wsPreProbeEnabled)
+                this.plugin.updateRuntimeApi(url);
+        };
         const urlToProbe = targetUrl || this.plugin.settings.api;
         if (!urlToProbe) return false;
 
@@ -345,11 +354,11 @@ export class HttpApiService {
                     // 2xx 表示健康，404 表示旧版服务端（也允许连接）
                     const isOk = (status >= 200 && status < 300) || status === 404;
                     if (isOk) {
-                        this.plugin.updateRuntimeApi(base);
+                        apply(base);
                     }
                     return isOk;
                 } catch {
-                    this.plugin.updateRuntimeApi(base);
+                    apply(base);
                     return false;
                 }
             }
@@ -366,14 +375,14 @@ export class HttpApiService {
                 dump("probeApiRedirect", res.url);
                 if (!isAllowedRedirect(probeUrl, res.url, this.plugin.settings.allowedRedirectDomains)) {
                     dumpError("probeApiRedirect blocked unsafe redirect:", res.url);
-                    this.plugin.updateRuntimeApi(base);
+                    apply(base);
                     return false;
                 }
                 const newBase = this.extractBaseFromRedirectUrl(res.url, "/api/health");
                 if (newBase) {
-                    this.plugin.updateRuntimeApi(newBase);
+                    apply(newBase);
                 } else {
-                    this.plugin.updateRuntimeApi(base);
+                    apply(base);
                 }
             }
 
@@ -388,7 +397,7 @@ export class HttpApiService {
         } catch (e) {
             // 即使失败，也确保 runApi 有值（回退到探测的 base）
             dumpError("probeApiRedirect error/timeout:", e);
-            this.plugin.updateRuntimeApi(base);
+            apply(base);
             return false;
         } finally {
             window.clearTimeout(timeoutId);

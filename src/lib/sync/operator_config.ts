@@ -1,6 +1,6 @@
 import { normalizePath, App } from "obsidian";
 
-import { getConfigSyncCustomDirs, hashContent, dump, dumpError, configIsPathExcluded, isPathInConfigSyncDirs, showSyncNotice, isInWhitelist, readFileSnapshot, checkAndNotifyCaseConflict, parseRules, isPathMatch, SyncRule, isSyncRulesFilePath, isSyncRulesAncestor } from "../utils/helpers";
+import { COMPLETE_SAMPLE_LIMIT, fullContentDigest, getPluginDir, latestTimeIsDecisive, conflictScope, getConfigSyncCustomDirs, hashContent, dump, dumpError, configIsPathExcluded, isPathInConfigSyncDirs, showSyncNotice, isInWhitelist, readFileSnapshot, checkAndNotifyCaseConflict, parseRules, isPathMatch, SyncRule, isSyncRulesFilePath, isSyncRulesAncestor, generateClientOpId } from "../utils/helpers";
 import { SyncLogManager } from "./sync_log_manager";
 import { ReceiveMessage, ReceiveMtimeMessage, ReceivePathMessage, SyncEndData } from "../utils/types";
 import type FastSync from "../../main";
@@ -29,6 +29,249 @@ const SILENT_CONFIG_RETRY_DELAYS = [1500, 4000, 8000];
 // 实时配置写操作 ACK 看门狗：防止 SettingModify/SettingDelete 丢 ACK 时长期占用并发槽位
 const LIVE_CONFIG_ACK_TIMEOUT_MS = 30000;
 const configAckTimers = new WeakMap<FastSync, Map<string, number>>();
+// Ownership token for each SettingDelete attempt so a stale watchdog can never
+// release a slot or pending marker that now belongs to a newer write/delete.
+const configDeleteAckOwners = new WeakMap<FastSync, Map<string, number>>();
+const configDeleteOpIds = new WeakMap<FastSync, Map<string, string>>();
+let configDeleteOwnerSeq = 0;
+let localConfigClientOpSeq = 0;
+function newConfigClientOpId(): string {
+    if (typeof generateClientOpId === "function") return generateClientOpId();
+    return `config-op-${Date.now().toString(36)}-${++localConfigClientOpSeq}-${Math.random().toString(36).slice(2, 10)}`;
+}
+const hasConfigClientOpId = (value: unknown): value is string => typeof value === "string" && value.length > 0;
+
+// SettingModifyAck only names a path. Reserve it before reading bytes, including
+// while the (re-entrant) global limiter is busy. Never retain the file body.
+type ConfigWrite = {
+    snapshot?: { hash: string; mtime: number; size: number; digest?: string };
+    base: string | null;
+    current: () => boolean;
+    queued?: { content?: string; deleted?: boolean };
+    manual: boolean;
+    clientOpId?: string;
+    push?: { pageIndex?: number; context?: string };
+    // True only after this write actually acquired the path's concurrency slot.
+    // A reserved write still reading bytes must not block delete slot release.
+    slotHeld: boolean;
+    done: Promise<void>;
+    release: () => void;
+};
+const configWrites = new WeakMap<FastSync, Map<string, ConfigWrite>>();
+// Counts NeedPush upload coroutines waiting for an earlier live config ACK.
+const pendingConfigUploadWaits = new WeakMap<FastSync, number>();
+
+// Read-only rounds must not treat refused upload requests as peer-confirmed
+// baselines or advance the config checkpoint for them. Limit the marker to the
+// active sync context so a later round starts clean.
+type ConfigUploadRefusal = { context: string | null | undefined; paths: Set<string> };
+const configUploadRefusals = new WeakMap<FastSync, ConfigUploadRefusal>();
+
+function configPathKey(plugin: FastSync, path: string): string {
+    const prefix = plugin.localStorageManager?.syncPathPrefix;
+    const isVirtual = !!prefix && path.startsWith(prefix);
+    return isVirtual ? path : normalizePath(path);
+}
+
+function markConfigUploadRefused(plugin: FastSync, path: string): void {
+    const context = plugin.syncState?.activeSyncContext ?? null;
+    let entry = configUploadRefusals.get(plugin);
+    if (!entry || entry.context !== context) {
+        const next: ConfigUploadRefusal = { context, paths: new Set() };
+        configUploadRefusals.set(plugin, next);
+        entry = next;
+    }
+    entry.paths.add(configPathKey(plugin, path));
+}
+
+export function isConfigUploadRefused(plugin: FastSync, path: string): boolean {
+    const entry = configUploadRefusals.get(plugin);
+    if (!entry || entry.context !== plugin.syncState?.activeSyncContext) return false;
+    return entry.paths.has(configPathKey(plugin, path));
+}
+
+export function hasRefusedConfigUpload(plugin: FastSync): boolean {
+    const entry = configUploadRefusals.get(plugin);
+    return !!entry && entry.context === plugin.syncState?.activeSyncContext && entry.paths.size > 0;
+}
+
+export function clearConfigUploadRefusals(plugin: FastSync): void {
+    configUploadRefusals.delete(plugin);
+}
+
+export function hasPendingConfigUploadWait(plugin: FastSync): boolean {
+    return (pendingConfigUploadWaits.get(plugin) ?? 0) > 0;
+}
+
+// A timeout leaves an ambiguous ACK on this connection. Only a retry of the
+// same path needs a fresh socket, and only if the old ACK has not arrived.
+const expiredConfigWrites = new WeakMap<WebSocket, Set<string>>();
+
+function needsFreshConfigSocket(plugin: FastSync, path: string) {
+    const socket = plugin.websocket?.ws;
+    if (!socket || !expiredConfigWrites.get(socket)?.has(path)) return false;
+    plugin.smartSync?.retryTransfer(path, true);
+    plugin.websocket.forceReconnect?.("SettingModifyAck timeout");
+    return true;
+}
+
+function reserveConfigWrite(plugin: FastSync, path: string, manual = false): ConfigWrite {
+    let writes = configWrites.get(plugin);
+    if (!writes) configWrites.set(plugin, writes = new Map<string, ConfigWrite>());
+    const { api, apiToken, vault } = plugin.settings;
+    const socket = plugin.websocket?.ws;
+    let release!: () => void;
+    const done = new Promise<void>(resolve => { release = resolve; });
+    const write: ConfigWrite = {
+        base: confirmedConfigHash(plugin, path), manual, done, release, slotHeld: false,
+        current: () => writes.get(path) === write && !plugin.unloaded &&
+            plugin.websocket?.ws === socket && plugin.settings.api === api &&
+            plugin.settings.apiToken === apiToken && plugin.settings.vault === vault,
+    };
+    writes.set(path, write);
+    return write;
+}
+
+function activeConfigWrite(plugin: FastSync, path: string) {
+    const write = configWrites.get(plugin)?.get(path);
+    if (write?.current()) return write;
+    if (write) cancelConfigWrite(plugin, path);
+}
+
+function hasActiveConfigWrite(plugin: FastSync, path: string) {
+    return !!activeConfigWrite(plugin, path);
+}
+
+// A reserved write that has not reached waitForSlot does not own the slot.
+function configWriteOwnsSlot(plugin: FastSync, path: string) {
+    const write = configWrites.get(plugin)?.get(path);
+    return !!write?.slotHeld && write.current();
+}
+
+// 本地配置删除等待 SettingDeleteAck 时也拥有该路径槽位；远端删除处理不得误释放。
+// A local delete awaiting SettingDeleteAck also owns the path slot.
+function configDeleteOwnsSlot(plugin: FastSync, path: string) {
+    return plugin.pendingConfigDeleteAcks?.has?.(path) === true ||
+        configDeleteAckOwners.get(plugin)?.has(path) === true;
+}
+
+// Slot-owning live writes (no round push context) must survive round cleanup.
+export function liveConfigWriteSlotPaths(plugin: FastSync): string[] {
+    const paths: string[] = [];
+    const writes = configWrites.get(plugin);
+    if (!writes) return paths;
+    for (const [path, write] of writes) {
+        if (write.slotHeld && write.current() && (!write.push || !write.push.context)) paths.push(path);
+    }
+    return paths;
+}
+
+function isSupersededConfigEcho(plugin: FastSync, path: string, hash?: string, content?: string) {
+    const write = activeConfigWrite(plugin, path);
+    // Large snapshots use a sampled hash, so equality alone cannot prove identity.
+    if (!write || !hash || (hash !== write.base && hash !== write.snapshot?.hash)) return false;
+    const threshold = 10 * 1024 * 1024;
+    return !content || content.length <= threshold / 3 ||
+        (content.length <= threshold && new TextEncoder().encode(content).byteLength <= threshold);
+}
+
+// Transport cleanup owns the limiter and round counters.
+export function cancelConfigWrite(plugin: FastSync, path: string) {
+    plugin.configConflictManager?.cancelResolution?.(path);
+    const writes = configWrites.get(plugin);
+    const write = writes?.get(path);
+    if (!write) return;
+    writes?.delete(path);
+    clearConfigAckWatchdog(plugin, `modify:${path}`);
+    write.release();
+}
+
+function queueConfigDelete(plugin: FastSync, path: string) {
+    const write = activeConfigWrite(plugin, path);
+    if (!write) return false;
+    write.queued = { deleted: true };
+    plugin.smartSync?.configChanged?.(path);
+    return true;
+}
+
+function replayQueuedConfigWrite(plugin: FastSync, path: string, queued: ConfigWrite["queued"]) {
+    if (!queued || plugin.settings.manualSyncEnabled) return;
+    if (queued.deleted && !path.startsWith(plugin.localStorageManager.syncPathPrefix)) {
+        // Recheck the filesystem and sync root. An atomic save can recreate the path.
+        plugin.configManager?.scheduleDeferredPath?.(path, 0, false);
+        return;
+    }
+    const task = queued.deleted ? configDelete(path, plugin) : configModify(path, plugin, false, queued.content);
+    void task.catch(() => plugin.smartSync?.retryTransfer(path, true));
+}
+
+function finishConfigWrite(plugin: FastSync, path: string, write: ConfigWrite) {
+    if (!write.current()) return;
+    const queued = write.queued;
+    if (write.slotHeld) {
+        write.slotHeld = false;
+        plugin.concurrencyLimiter?.releaseSlot?.(path);
+    }
+    cancelConfigWrite(plugin, path);
+    replayQueuedConfigWrite(plugin, path, queued);
+}
+
+// 轮次取消/失败时清理带 push.context 的 ConfigWrite：解绑槽位/看门狗/等待者并补发排队修改；
+// 无 context 的 live 写保留，交给 ACK 或自身看门狗继续结算。
+// Cancel round-owned config writes while preserving context-less live writes.
+export function releaseRoundConfigWrites(plugin: FastSync): void {
+    const writes = configWrites.get(plugin);
+    if (!writes) return;
+    for (const [path, write] of Array.from(writes)) {
+        if (!write.push?.context || writes.get(path) !== write) continue;
+        const queued = write.queued;
+        const ownedSlot = write.slotHeld;
+        write.slotHeld = false;
+        writes.delete(path);
+        clearConfigAckWatchdog(plugin, `modify:${path}`);
+        plugin.configConflictManager?.cancelResolution?.(path);
+        write.release();
+        if (ownedSlot) plugin.concurrencyLimiter?.releaseSlot?.(path);
+        // 延后到本轮清理完成后再补发，避免立即抢到刚释放的槽位又被轮次清理误撤销。
+        // Replay after the synchronous round cleanup so the new write never races it.
+        if (queued) void Promise.resolve().then(() => replayQueuedConfigWrite(plugin, path, queued));
+    }
+}
+
+function watchConfigWrite(plugin: FastSync, path: string, write: ConfigWrite) {
+    if (!write.current()) return; // ACK may have arrived inside SendMessage.
+    scheduleConfigAckWatchdog(plugin, `modify:${path}`, () => {
+        if (!write.current()) return;
+        dump(`[LiveAckWatchdog] SettingModifyAck timeout for ${path}; releasing slot`);
+        const socket = plugin.websocket.ws;
+        if (socket) {
+            let expired = expiredConfigWrites.get(socket);
+            if (!expired) expiredConfigWrites.set(socket, expired = new Set());
+            expired.add(path);
+        }
+        const ownedSlot = write.slotHeld;
+        const queued = write.queued;
+        write.slotHeld = false;
+        cancelConfigWrite(plugin, path);
+        if (ownedSlot) plugin.concurrencyLimiter.releaseSlot(path);
+        // 排队的新内容会完全取代超时写入；清掉过期标记以便立即补发，由新写入自身看门狗兜底。
+        // Queued content supersedes the timed-out write, so allow its immediate replay.
+        if (socket && queued && !queued.deleted) expiredConfigWrites.get(socket)?.delete(path);
+        plugin.smartSync?.retryTransfer(path, true);
+        completeConfigPush(plugin, path, write, false);
+        replayQueuedConfigWrite(plugin, path, queued);
+    });
+}
+
+function completeConfigPush(plugin: FastSync, path: string, write: ConfigWrite, success: boolean) {
+    const push = write.push;
+    if (!push || (push.context && push.context !== plugin.syncState.activeSyncContext) ||
+        !plugin.syncState.pendingConfigPushPaths.delete(path)) return;
+    plugin.syncState.pendingConfigPushPageIndex.delete(path);
+    if (!success) plugin.configSyncTasks.failed++;
+    else if (plugin.syncState.appliedConfig) plugin.syncState.appliedConfig.upload++;
+    plugin.recordSyncCompleted('setting', push.pageIndex, push.context ?? "");
+}
 
 function getConfigAckTimeoutMs(plugin: FastSync): number {
     const custom = (plugin as FastSync & { liveAckTimeoutMs?: number }).liveAckTimeoutMs;
@@ -44,12 +287,44 @@ function clearConfigAckWatchdog(plugin: FastSync, key: string): void {
     }
 }
 
+export function clearConfigDeleteAck(plugin: FastSync, path: string): void {
+    clearConfigAckWatchdog(plugin, `delete:${path}`);
+    configDeleteAckOwners.get(plugin)?.delete(path);
+    configDeleteOpIds.get(plugin)?.delete(path);
+}
+
+function dropPendingConfigDeleteAck(plugin: FastSync, path: string): void {
+    clearConfigDeleteAck(plugin, path);
+    plugin.pendingConfigDeleteAcks?.delete(path);
+}
+
 export function clearAllConfigAckWatchdogs(plugin: FastSync): void {
+    plugin.configConflictManager?.cancelResolution?.();
+    transientConfigReadAttempts.clear();
+    const writes = configWrites.get(plugin);
+    writes?.forEach(write => { write.slotHeld = false; write.release(); });
+    writes?.clear();
+    configDeleteAckOwners.delete(plugin);
+    configDeleteOpIds.delete(plugin);
     const timers = configAckTimers.get(plugin);
     if (timers) {
         for (const timer of timers.values()) window.clearTimeout(timer);
         timers.clear();
     }
+}
+
+export function releasePendingConfigDeleteAckSlots(plugin: FastSync): void {
+    for (const path of plugin.pendingConfigDeleteAcks) {
+        const isVirtual = path.startsWith(plugin.localStorageManager.syncPathPrefix);
+        const key = isVirtual ? path : normalizePath(path);
+        clearConfigDeleteAck(plugin, key);
+        if (!configWriteOwnsSlot(plugin, key)) {
+            plugin.concurrencyLimiter?.releaseSlot?.(key);
+        }
+    }
+    configDeleteAckOwners.delete(plugin);
+    configDeleteOpIds.delete(plugin);
+    plugin.pendingConfigDeleteAcks.clear();
 }
 
 function scheduleConfigAckWatchdog(plugin: FastSync, key: string, onTimeout: () => void): void {
@@ -97,8 +372,32 @@ function couldWhitelistMatchDescendant(dir: string, whitelist: SyncRule[]): bool
  */
 
 let reloadTimer: number | null = null;
-const pendingConfigUpdates = new Map<string, { data: string; current: () => boolean }>();
-const ignoredConfigReleaseTimers = new Map<FastSync, Map<string, { timer: number; count: number; deadline: number }>>();
+const pendingConfigUpdates = new Map<string, { data: string; current: () => boolean; baseline?: {mtime: number; size: number} }>();
+const ignoredConfigReleaseTimers = new Map<FastSync, Map<string, { timer: number; count: number; deadline: number; onReleased?: () => void }>>();
+
+function recheckConfigAfterIgnore(plugin: FastSync, normalizedPath: string, expected: { mtime: number; size: number } | null): void {
+    if (plugin.unloaded || !plugin.settings.configSyncEnabled || plugin.settings.readonlySyncEnabled) return;
+    if (plugin.ignoredConfigFiles?.has(normalizedPath)) return;
+    if (normalizedPath.startsWith(plugin.localStorageManager.syncPathPrefix)) return;
+    if (plugin.configConflictManager?.has(normalizedPath)) return;
+    void (async () => {
+        try {
+            const stat = await configRead(normalizedPath, () => plugin.app.vault.adapter.stat(normalizedPath));
+            if (plugin.unloaded || plugin.ignoredConfigFiles?.has(normalizedPath)) return;
+            if (expected === null) {
+                if (!stat) return;
+            } else if (stat && stat.mtime === expected.mtime && (stat.size === 0 || expected.size === 0 || stat.size === expected.size)) {
+                return;
+            }
+            plugin.smartSync?.configChanged?.(normalizedPath);
+            if (plugin.websocket?.isAuth && !plugin.settings.manualSyncEnabled && !plugin.settings.readonlySyncEnabled) {
+                await plugin.configManager?.handleRawEvent(normalizedPath, true);
+            }
+        } catch (error) {
+            dump("[ConfigEcho] Post-ignore recheck failed:", error);
+        }
+    })();
+}
 
 /**
  * 取消某路径上待执行的延迟解除忽略定时器，并结算其持有的忽略计数
@@ -131,7 +430,7 @@ function acquireIgnoredConfigFile(plugin: FastSync, normalizedPath: string): voi
  * 延迟解除配置文件的忽略状态，避免写盘或重载后 Obsidian / 第三方插件触发的 raw 回声事件回传服务端
  * Release a config path from ignoredConfigFiles after a delay to suppress post-write / post-reload raw event echoes
  */
-export function releaseIgnoredConfigFileDelayed(plugin: FastSync, normalizedPath: string, delayMs = 800): void {
+export function releaseIgnoredConfigFileDelayed(plugin: FastSync, normalizedPath: string, delayMs = 800, onReleased?: () => void): void {
     if (plugin.unloaded) {
         cancelPendingIgnoredConfigRelease(plugin, normalizedPath);
         plugin.removeIgnoredConfigFile(normalizedPath);
@@ -146,6 +445,7 @@ export function releaseIgnoredConfigFileDelayed(plugin: FastSync, normalizedPath
     const now = Date.now();
     let releaseCount = 1;
     let effectiveDelay = delayMs;
+    const effectiveOnReleased = onReleased ?? existing?.onReleased;
     if (existing) {
         window.clearTimeout(existing.timer);
         releaseCount += existing.count;
@@ -163,8 +463,11 @@ export function releaseIgnoredConfigFileDelayed(plugin: FastSync, normalizedPath
         for (let i = 0; i < entry.count; i++) {
             plugin.removeIgnoredConfigFile(normalizedPath);
         }
+        if (entry.onReleased && !plugin.unloaded && !plugin.ignoredConfigFiles.has(normalizedPath)) {
+            entry.onReleased();
+        }
     }, effectiveDelay);
-    pluginTimers.set(normalizedPath, { timer, count: releaseCount, deadline });
+    pluginTimers.set(normalizedPath, { timer, count: releaseCount, deadline, onReleased: effectiveOnReleased });
 }
 
 /**
@@ -199,7 +502,8 @@ function liveConfigGuard(plugin: FastSync, path: string) {
         plugin.settings.configSyncEnabled && !plugin.settings.readonlySyncEnabled && configShouldSyncFile(path, plugin);
 }
 
-export const configModify = async function (path: string, plugin: FastSync, eventEnter: boolean = false, content?: string) {
+export const configModify = async function (path: string, plugin: FastSync, eventEnter: boolean = false, content?: string,
+    resolverGuard?: (content: string) => boolean) {
     if (plugin.settings.configSyncEnabled == false || plugin.settings.readonlySyncEnabled) return;
     const isVirtual = path.startsWith(plugin.localStorageManager.syncPathPrefix);
     const normalizedPath = isVirtual ? path : normalizePath(path);
@@ -212,15 +516,33 @@ export const configModify = async function (path: string, plugin: FastSync, even
 
     // 未解决的配置冲突锁住该路径，避免本地自动上传在用户选择前覆盖远端
     // Keep unresolved config conflicts from auto-uploading over the remote copy
-    if (plugin.configConflictManager?.isBlocked(normalizedPath)) {
-        dump(`ConfigModify skipped (unresolved config conflict): ${normalizedPath}`);
+    if (!resolverGuard && plugin.configConflictManager?.isBlocked(normalizedPath)) {
+        // An external editor may have resolved the conflict without opening the dialog.
+        await plugin.configConflictManager.reconcileLocalCopy?.(normalizedPath);
+        if (plugin.configConflictManager.has?.(normalizedPath)) {
+            dump(`ConfigModify skipped (unresolved config conflict): ${normalizedPath}`);
+        }
         return false;
     }
 
     plugin.syncState?.pendingConfigComparisons?.delete(normalizedPath);
+    plugin.syncState?.pendingSampledConfigChanges?.delete(normalizedPath);
+    const previous = activeConfigWrite(plugin, normalizedPath);
+    if (previous) {
+        // A manual decision must revalidate its exact content. Tell the resolver
+        // it is locked rather than replaying the choice against another version.
+        if (resolverGuard) return false;
+        previous.queued = { content };
+        plugin.smartSync?.configChanged?.(normalizedPath);
+        return false;
+    }
+
     const canSend = liveConfigGuard(plugin, normalizedPath);
-    plugin.addIgnoredConfigFile(normalizedPath);
+    if (needsFreshConfigSocket(plugin, normalizedPath)) return false;
+    const write = reserveConfigWrite(plugin, normalizedPath, !!resolverGuard);
     try {
+        let digest: string | undefined;
+        let size = content?.length ?? 0;
         let contentStr = content || "";
         let contentHash = "";
         let mtime = 0;
@@ -240,6 +562,8 @@ export const configModify = async function (path: string, plugin: FastSync, even
                     transientConfigReadAttempts.delete(normalizedPath);
                     contentHash = res.snapshot.hash;
                     contentStr = res.snapshot.text ?? "";
+                    size = res.snapshot.size;
+                    digest = res.snapshot.digest;
                     mtime = res.snapshot.mtime;
                     ctime = res.snapshot.ctime;
                 } else if (res.status === "busy") {
@@ -248,7 +572,7 @@ export const configModify = async function (path: string, plugin: FastSync, even
                         transientConfigReadAttempts.set(normalizedPath, attempt);
                         const delay = SILENT_CONFIG_RETRY_DELAYS[attempt - 1] ?? 4000;
                         dump(`[ConfigModify] Config busy (${attempt}/${MAX_SILENT_CONFIG_RETRIES}), auto-retrying in ${delay}ms: ${normalizedPath}`);
-                        plugin.configManager?.scheduleDeferredPath?.(normalizedPath, delay, eventEnter);
+                        plugin.configManager?.scheduleDeferredPath?.(normalizedPath, delay, eventEnter, true);
                         plugin.smartSync?.configChanged?.(normalizedPath);
                         return;
                     }
@@ -263,7 +587,7 @@ export const configModify = async function (path: string, plugin: FastSync, even
                     transientConfigReadAttempts.set(normalizedPath, attempt);
                     const delay = SILENT_CONFIG_RETRY_DELAYS[attempt - 1] ?? 4000;
                     dump(`[ConfigModify] Transient read error (${attempt}/${MAX_SILENT_CONFIG_RETRIES}), auto-retrying in ${delay}ms: ${normalizedPath}`, error);
-                    plugin.configManager?.scheduleDeferredPath?.(normalizedPath, delay, eventEnter);
+                    plugin.configManager?.scheduleDeferredPath?.(normalizedPath, delay, eventEnter, true);
                     plugin.smartSync?.configChanged?.(normalizedPath);
                     return;
                 }
@@ -274,13 +598,17 @@ export const configModify = async function (path: string, plugin: FastSync, even
             }
         }
 
-        if (contentHash === "" || mtime === 0) {
+        if (!write.current() || contentHash === "" || mtime === 0) {
             return;
         }
 
         // --- 哈希校验：相同内容即使 mtime 改变也无需再次上传，避免插件重写配置导致回声 ---
         const savedHash = plugin.configHashManager?.getPathHash(normalizedPath);
-        if (savedHash === contentHash) {
+        // A later save can change only the gaps between the protocol samples.
+        const verified = isVirtual || size <= COMPLETE_SAMPLE_LIMIT ||
+            (!!digest && digest === plugin.configHashManager?.getConfirmedDigest?.(normalizedPath));
+        if (!resolverGuard && verified && savedHash === contentHash &&
+            (!plugin.configHashManager?.getConfirmedHash || plugin.configHashManager.getConfirmedHash(normalizedPath) === contentHash)) {
             if (plugin.configManager && !isVirtual) {
                 plugin.configManager.updateFileState(normalizedPath, mtime);
             }
@@ -299,30 +627,48 @@ export const configModify = async function (path: string, plugin: FastSync, even
         };
 
         const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedPath);
-        if (!acquired) return;
-        if (!canSend()) {
+        if (!acquired) {
+            // 实时写队列被清理时重新排队，避免静默丢失。 / Live edits must retry after round cleanup.
+            plugin.smartSync?.retryTransfer(normalizedPath, true);
+            return;
+        }
+        write.slotHeld = true;
+        const virtualKey = isVirtual ? plugin.localStorageManager.pathToKey(normalizedPath) : null;
+        const valid = () => write.current() && canSend() &&
+            (!isVirtual || (virtualKey !== null && plugin.localStorageManager.getItemValue(virtualKey) === contentStr)) &&
+            (resolverGuard ? resolverGuard(contentStr) : !plugin.configConflictManager?.isBlocked(normalizedPath));
+        if (!valid()) {
+            write.slotHeld = false;
             plugin.concurrencyLimiter.releaseSlot(normalizedPath);
             return;
         }
 
-        plugin.pendingConfigDeleteAcks.delete(normalizedPath);
+        dropPendingConfigDeleteAck(plugin, normalizedPath);
+        const clientOpId = newConfigClientOpId();
+        write.clientOpId = clientOpId;
+        write.snapshot = { hash: contentHash, mtime, size, digest };
         plugin.pendingConfigModifies.set(normalizedPath, contentHash);
         plugin.localStorageManager.savePending('pendingConfigModifies', plugin.pendingConfigModifies);
 
-        const sent = await plugin.websocket.SendMessage("SettingModify", data).catch(() => false);
-        if (!sent) {
+        const sent = await plugin.websocket.SendMessage("SettingModify", { ...data, clientOpId }, () => !valid()).catch(() => false);
+        if (sent) {
+            watchConfigWrite(plugin, normalizedPath, write);
+        } else if (write.current()) {
+            write.snapshot = undefined;
+            write.clientOpId = undefined;
+            write.slotHeld = false;
             plugin.smartSync?.retryTransfer(normalizedPath, true);
             plugin.concurrencyLimiter.releaseSlot(normalizedPath);
-        } else {
-            scheduleConfigAckWatchdog(plugin, `modify:${normalizedPath}`, () => {
-                dump(`[LiveAckWatchdog] SettingModifyAck timeout for ${normalizedPath}; releasing slot`);
-                plugin.concurrencyLimiter.releaseSlot(normalizedPath);
-                plugin.smartSync?.retryTransfer(normalizedPath, true);
-            });
         }
         return sent;
     } finally {
-        plugin.removeIgnoredConfigFile(normalizedPath);
+        if (!write.snapshot) {
+            if (write.slotHeld) {
+                write.slotHeld = false;
+                plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+            }
+            finishConfigWrite(plugin, normalizedPath, write);
+        }
     }
 };
 
@@ -334,51 +680,102 @@ export const configDelete = async function (path: string, plugin: FastSync, even
     if (eventEnter && plugin.ignoredConfigFiles.has(normalizedPath)) return;
     if (!configShouldSyncFile(normalizedPath, plugin)) return;
 
+    if (plugin.configConflictManager?.has(normalizedPath)) return;
+
     // --- 新增：删除拦截 ---
     if (plugin.lastSyncPathDeleted.has(normalizedPath)) {
         dump(`Config delete intercepted: ${normalizedPath}`);
         return;
     }
 
+    if (queueConfigDelete(plugin, normalizedPath)) return;
     plugin.syncState?.pendingConfigComparisons?.delete(normalizedPath);
+    plugin.syncState?.pendingSampledConfigChanges?.delete(normalizedPath);
     const canSend = liveConfigGuard(plugin, normalizedPath);
+    let ownsSlot = false;
     plugin.addIgnoredConfigFile(normalizedPath);
     try {
-        const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedPath);
-        if (!acquired) return;
-        if (!canSend()) {
-            plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+        ownsSlot = await plugin.concurrencyLimiter.waitForSlot(normalizedPath);
+        if (!ownsSlot) {
+            plugin.smartSync?.retryTransfer(normalizedPath, true);
+            return;
+        }
+        const valid = () => canSend() && !plugin.configConflictManager?.has(normalizedPath) &&
+            !hasActiveConfigWrite(plugin, normalizedPath);
+        if (!valid()) return;
+
+        // Atomic saves may recreate the path while deletion waits for its slot.
+        // The watcher is muted, so explicitly queue the replacement for upload.
+        const key = isVirtual ? plugin.localStorageManager.pathToKey(normalizedPath) : null;
+        const recreated = isVirtual
+            ? key !== null && plugin.localStorageManager.getItemValue(key) !== null
+            : await configRead(normalizedPath, () => plugin.app.vault.adapter.exists(normalizedPath));
+        if (!valid()) return;
+        if (recreated) {
+            keepLocalConfig(plugin, normalizedPath);
             return;
         }
 
+        const clientOpId = newConfigClientOpId();
+        const token = ++configDeleteOwnerSeq;
         const data = {
             vault: plugin.settings.vault,
             path: normalizedPath,
             pathHash: hashContent(normalizedPath),
+            clientOpId,
         };
-        const sent = await plugin.websocket.SendMessage("SettingDelete", data, undefined, () => {
+        const sent = await plugin.websocket.SendMessage("SettingDelete", data, () => !valid(), () => {
             // 消息真正写入 TCP 缓冲区后加入 pending set，等待 SettingDeleteAck 再删 hash
             plugin.pendingConfigDeleteAcks.add(normalizedPath);
+            let owners = configDeleteAckOwners.get(plugin);
+            if (!owners) configDeleteAckOwners.set(plugin, owners = new Map<string, number>());
+            owners.set(normalizedPath, token);
+            let opIds = configDeleteOpIds.get(plugin);
+            if (!opIds) configDeleteOpIds.set(plugin, opIds = new Map<string, string>());
+            opIds.set(normalizedPath, clientOpId);
         });
         if (!sent) {
-            plugin.smartSync?.retryTransfer(normalizedPath, true);
-            plugin.concurrencyLimiter.releaseSlot(normalizedPath);
-        } else {
-            scheduleConfigAckWatchdog(plugin, `delete:${normalizedPath}`, () => {
-                dump(`[LiveAckWatchdog] SettingDeleteAck timeout for ${normalizedPath}; releasing slot`);
+            if (configDeleteAckOwners.get(plugin)?.get(normalizedPath) === token) {
+                configDeleteAckOwners.get(plugin)?.delete(normalizedPath);
+                configDeleteOpIds.get(plugin)?.delete(normalizedPath);
                 plugin.pendingConfigDeleteAcks.delete(normalizedPath);
+            }
+            plugin.smartSync?.retryTransfer(normalizedPath, true);
+        } else {
+            ownsSlot = false; // The ACK or its watchdog is now responsible for release.
+            scheduleConfigAckWatchdog(plugin, `delete:${normalizedPath}`, () => {
+                const owners = configDeleteAckOwners.get(plugin);
+                const currentOwner = owners?.get(normalizedPath);
+                if (currentOwner !== token) return;
+                owners?.delete(normalizedPath);
+                configDeleteOpIds.get(plugin)?.delete(normalizedPath);
+                if (!plugin.pendingConfigDeleteAcks.has(normalizedPath)) return;
+                // The outstanding delete is settled regardless; only release the
+                // slot when no submitted write took over ownership of it.
+                plugin.pendingConfigDeleteAcks.delete(normalizedPath);
+                if (configWriteOwnsSlot(plugin, normalizedPath)) {
+                    dump(`[LiveAckWatchdog] SettingDeleteAck timeout for ${normalizedPath}; slot owned by active write`);
+                    return;
+                }
+                dump(`[LiveAckWatchdog] SettingDeleteAck timeout for ${normalizedPath}; releasing slot`);
                 plugin.concurrencyLimiter.releaseSlot(normalizedPath);
                 plugin.smartSync?.retryTransfer(normalizedPath, true);
             });
         }
+    } catch (error) {
+        if (canSend()) plugin.smartSync?.retryTransfer(normalizedPath, true);
+        dumpError("[ConfigDelete] Failed to verify or send deletion", error);
     } finally {
+        if (ownsSlot && !configWriteOwnsSlot(plugin, normalizedPath)) {
+            plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+        }
         plugin.removeIgnoredConfigFile(normalizedPath);
     }
 };
 
 // A local file watcher may ignore our writes. Incoming server changes must instead
 // wait for earlier changes to that path. Keep these slots independent of outbound
-// uploads: a queued mtime may itself be the acknowledgement that releases one.
+// uploads so a queued mtime cannot block subsequent remote changes.
 type ConfigQueue = {
     tails: Map<string, Promise<void>>;
     available: number;
@@ -439,11 +836,77 @@ function isConfigBaselineConfirmed(plugin: FastSync, path: string, hash: string)
     return !!manager.wasConfirmed?.(path, hash);
 }
 
+// Only a peer-confirmed version is a common ancestor. A scan may already have
+// cached the new local bytes before the first page from the server arrives.
+function confirmedConfigHash(plugin: FastSync, path: string) {
+    const manager = plugin.configHashManager;
+    if (manager?.getConfirmedHash) return manager.getConfirmedHash(path);
+    const cached = manager?.getPathHash?.(path);
+    return cached && isConfigBaselineConfirmed(plugin, path, cached) ? cached : null;
+}
+
+function queueRoundWinner(plugin: FastSync, path: string, mtime: number, context?: string) {
+    const state = plugin.syncState;
+    if (!context || context !== state.activeSyncContext || !state.pendingSampledConfigChanges) return false;
+    // Let the guarded upload at SyncEnd own the ACK, including in manual rounds.
+    state.pendingSampledConfigChanges.set(path, mtime);
+    return true;
+}
+
+function keepLocalConfig(plugin: FastSync, path: string) {
+    plugin.smartSync?.configChanged?.(path);
+    // The watcher may have been muted by the incoming change. Re-read after
+    // this round, without converting manual sync into a live upload.
+    if (!plugin.settings.manualSyncEnabled) plugin.configManager?.scheduleDeferredPath?.(path, 900, false);
+}
+
+function canChooseLatest(plugin: FastSync, localTime: number, remoteTime: number) {
+    const policy = plugin.settings.configSyncStrategy || plugin.settings.offlineSyncStrategy;
+    return (policy === "" || policy === "latest") && !plugin.settings.readonlySyncEnabled &&
+        !plugin.syncState.direction && !plugin.websocket?.oneWayPending &&
+        latestTimeIsDecisive(localTime, remoteTime, plugin.settings.conflictWindowSeconds);
+}
+
+// Only a persisted pending marker for the exact on-disk version may be
+// superseded. Never compete with a live upload, deletion or user resolution.
+function canSettleConfig(plugin: FastSync, path: string, localHash: string, pending: string | undefined) {
+    return plugin.pendingConfigModifies.get(path) === pending &&
+        (pending === undefined || pending === localHash) &&
+        !plugin.syncState?.pendingConfigPushPaths?.has(path) && !hasActiveConfigWrite(plugin, path) &&
+        !plugin.pendingConfigDeleteAcks.has(path) && !plugin.configConflictManager?.isResolving?.(path);
+}
+
+// Store the losing version locally before allowing either device to overwrite it.
+async function archiveConfig(plugin: FastSync, path: string, content: string, mtime: number, side: "local" | "remote") {
+    const adapter = plugin.app.vault.adapter;
+    const dir = getPluginDir(plugin) + "/conflict-archive";
+    if (!await adapter.exists(dir)) {
+        try { await adapter.mkdir(dir); }
+        catch (error) { if (!await adapter.exists(dir)) throw error; }
+    }
+    const file = dir + "/" + conflictScope(plugin) + "-" + hashContent(path) + "-" + Date.now() + "-" + side + ".json";
+    if (await adapter.exists(file)) throw Error("Backup already exists");
+    const copy = JSON.stringify({path, mtime, side, content});
+    await adapter.write(file, copy);
+    if (await adapter.read(file) !== copy) throw Error("Incomplete configuration backup");
+}
+
+// Reuse the initial stat as the read boundary. A changed version must get a
+// new sync decision instead of applying the old decision to a new local edit.
+async function configBeforeApply(app: App, path: string, stat: { type?: string; mtime: number; ctime?: number; size: number }) {
+    const result = await readStableConfigSnapshot(app, path, {
+        stat, includeContent: true, verifyConsistency: true, maxRetries: 0,
+    });
+    if (result.status !== "ok") throw Error("配置读取期间发生变化，已保留并等待重试：" + path);
+    return result.snapshot;
+}
+
 export const receiveConfigSyncModify = orderedConfigChange(async function (data: ReceiveMessage, plugin: FastSync, current: () => boolean) {
     if (plugin.settings.configSyncEnabled == false) return;
 
     const isVirtual = data.path.startsWith(plugin.localStorageManager.syncPathPrefix);
     const normalizedPath = isVirtual ? data.path : normalizePath(data.path);
+    plugin.syncState?.pendingSampledConfigChanges?.delete(normalizedPath);
 
     if (!isPathInConfigSyncDirs(normalizedPath, plugin)) {
         plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
@@ -455,65 +918,75 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
         return;
     }
 
-    acquireIgnoredConfigFile(plugin, normalizedPath);
+    if (isSupersededConfigEcho(plugin, normalizedPath, data.contentHash, data.content)) {
+        plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
+        return;
+    }
+    let ignored = false;
+    let writeBaseline: { mtime: number; size: number } | undefined;
     try {
         // 拦截 LocalStorage 更新
         if (isVirtual) {
             const key = plugin.localStorageManager.pathToKey(normalizedPath);
             const value = key === null ? null : plugin.localStorageManager.getItemValue(key);
-            if (plugin.configConflictManager?.has(normalizedPath)) {
-                const remoteContent = data.content || "";
-                const remoteHash = data.contentHash || hashContent(remoteContent);
-                if (value !== null && value === remoteContent && (!data.contentHash || hashContent(value) === data.contentHash)) {
-                    dump(`[FastSync] Config already matches server hash, converging cleanly: ${normalizedPath}`);
-                    if (plugin.configHashManager && plugin.configHashManager.isReady()) {
-                        const mtime = data.mtime || Date.now();
-                        plugin.configHashManager.setFileHash(normalizedPath, remoteHash, mtime, remoteContent.length);
-                        plugin.configHashManager.confirm?.(normalizedPath, remoteHash);
-                        plugin.lastSyncMtime.set(normalizedPath, mtime);
+            const conflicts = plugin.configConflictManager;
+            const prior = conflicts?.getLoaded?.(normalizedPath);
+            if (!prior && conflicts?.has(normalizedPath)) throw Error("配置冲突备份暂时不可读，已保留：" + normalizedPath);
+            const pending = plugin.pendingConfigModifies.get(normalizedPath);
+            const localHash = value === null ? "" : hashContent(value);
+            const remote = data.content ?? "";
+            const remoteHash = data.contentHash || hashContent(remote);
+            const changed = value !== null && (hasActiveConfigWrite(plugin, normalizedPath) ||
+                pending !== undefined || !isConfigBaselineConfirmed(plugin, normalizedPath, localHash));
+            if ((prior || changed) && value !== data.content) {
+                const localTime = key !== null && value !== null ? plugin.localStorageManager.getKnownMtime?.(key, value) ?? 0 : 0;
+                const base = confirmedConfigHash(plugin, normalizedPath);
+                const eligible = () => !prior?.remoteDeleted && canChooseLatest(plugin, localTime, data.mtime) &&
+                    canSettleConfig(plugin, normalizedPath, localHash, pending) &&
+                    conflicts?.getLoaded?.(normalizedPath) === prior && confirmedConfigHash(plugin, normalizedPath) === base;
+                let apply = false;
+                if (key !== null && value !== null && typeof data.content === "string" && eligible()) {
+                    const keep = localTime > data.mtime;
+                    try {
+                        await archiveConfig(plugin, normalizedPath, keep ? remote : value,
+                            keep ? data.mtime : localTime, keep ? "remote" : "local");
+                        if (!current() || !configShouldSyncFile(normalizedPath, plugin)) return;
+                        if (plugin.localStorageManager.getItemValue(key) !== value ||
+                            plugin.localStorageManager.getKnownMtime(key, value) !== localTime) {
+                            throw Error("配置已更改，等待重新同步：" + normalizedPath);
+                        }
+                        if (eligible()) {
+                            if (keep) {
+                                if (prior) await conflicts.drop(normalizedPath, true);
+                                if (!current()) return;
+                                if (queueRoundWinner(plugin, normalizedPath, localTime, data.context)) return;
+                                plugin.smartSync?.configChanged?.(normalizedPath);
+                                // A virtual key has no disk watcher to replay this decision.
+                                if (!plugin.settings.manualSyncEnabled && plugin.websocket?.isAuth &&
+                                    plugin.localStorageManager.getItemValue(key) === value) {
+                                    await configModify(normalizedPath, plugin, false, value);
+                                }
+                                return;
+                            }
+                            apply = true;
+                        }
+                    } catch (error) {
+                        if (!current()) return;
+                        if (plugin.localStorageManager.getItemValue(key) !== value || prior !== conflicts?.getLoaded?.(normalizedPath)) throw error;
+                        dumpError("Could not preserve the previous configuration version", error);
                     }
-                    plugin.pendingConfigModifies.delete(normalizedPath);
-                    plugin.localStorageManager.savePending('pendingConfigModifies', plugin.pendingConfigModifies);
-                    plugin.pendingConfigDeleteAcks.delete(normalizedPath);
-                    await plugin.configConflictManager.drop(normalizedPath, true);
-                    plugin.websocket?.confirmApplied?.(data.receipt);
-                    return;
                 }
-                if (value !== null) {
-                    await plugin.configConflictManager.recordConflict({
-                        path: normalizedPath,
-                        localContent: value,
-                        remoteContent,
-                        remoteHash,
-                        remoteMtime: data.mtime || 0,
-                        remoteCtime: data.ctime || 0,
-                        reason: "localStorage",
+                if (!apply) {
+                    if (!conflicts) throw Error("此设备的设置有未同步的变化，已保留：" + normalizedPath);
+                    await conflicts.recordConflict({
+                        path: normalizedPath, localContent: value ?? prior?.localContent ?? "",
+                        remoteContent: remote, remoteHash, remoteMtime: data.mtime || 0,
+                        remoteCtime: data.ctime || 0, reason: "localStorage",
                     });
                     return;
                 }
             }
-            if (plugin.smartSync?.protectLocal?.()) {
-                if (value !== null && value !== data.content &&
-                    (plugin.pendingConfigModifies.has(normalizedPath) ||
-                     !isConfigBaselineConfirmed(plugin, normalizedPath, hashContent(value)))) {
-                    if (plugin.configConflictManager) {
-                        await plugin.configConflictManager.recordConflict({
-                            path: normalizedPath,
-                            localContent: value,
-                            remoteContent: data.content || "",
-                            remoteHash: data.contentHash || hashContent(data.content || ""),
-                            remoteMtime: data.mtime || 0,
-                            remoteCtime: data.ctime || 0,
-                            reason: "localStorage",
-                        });
-                        return;
-                    }
-                    throw Error("此设备的设置有未同步的变化，已保留：" + normalizedPath);
-                }
-            }
-            const updated = await plugin.localStorageManager.handleReceivedUpdate(normalizedPath, data.content);
-            if (current() && updated) {
-                if (data.context && plugin.syncState.appliedConfig) plugin.syncState.appliedConfig.modify++;
+            if (value === data.content) {
                 if (plugin.configHashManager && plugin.configHashManager.isReady()) {
                     const mtime = data.mtime || Date.now();
                     const size = data.content?.length || 0;
@@ -522,10 +995,36 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
                     plugin.configHashManager.confirm?.(normalizedPath, hash);
                     plugin.lastSyncMtime.set(normalizedPath, mtime);
                 }
+                if (!hasActiveConfigWrite(plugin, normalizedPath)) {
+                    plugin.pendingConfigModifies.delete(normalizedPath);
+                    plugin.localStorageManager.savePending('pendingConfigModifies', plugin.pendingConfigModifies);
+                    dropPendingConfigDeleteAck(plugin, normalizedPath);
+                }
+                if (prior) await conflicts.drop(normalizedPath, true);
+                plugin.websocket?.confirmApplied?.(data.receipt);
+                return;
+            }
+            acquireIgnoredConfigFile(plugin, normalizedPath);
+            ignored = true;
+            const updated = await plugin.localStorageManager.handleReceivedUpdate(normalizedPath, data.content);
+            if (!current()) return;
+            if (!updated) throw Error("虚拟配置写入本地存储失败，已保留并等待重试：" + normalizedPath);
+            if (data.context && plugin.syncState.appliedConfig) plugin.syncState.appliedConfig.modify++;
+            if (plugin.configHashManager && plugin.configHashManager.isReady()) {
+                const mtime = data.mtime || Date.now();
+                const size = data.content?.length || 0;
+                const hash = data.contentHash || hashContent(data.content || "");
+                plugin.configHashManager.setFileHash(normalizedPath, hash, mtime, size);
+                plugin.configHashManager.confirm?.(normalizedPath, hash);
+                plugin.lastSyncMtime.set(normalizedPath, mtime);
+            }
+            if (!hasActiveConfigWrite(plugin, normalizedPath)) {
                 plugin.pendingConfigModifies.delete(normalizedPath);
                 plugin.localStorageManager.savePending('pendingConfigModifies', plugin.pendingConfigModifies);
-                plugin.pendingConfigDeleteAcks.delete(normalizedPath);
+                dropPendingConfigDeleteAck(plugin, normalizedPath);
             }
+            if (prior && conflicts.getLoaded(normalizedPath) === prior) await conflicts.drop(normalizedPath, true);
+            plugin.websocket?.confirmApplied?.(data.receipt);
             return;
         }
 
@@ -538,148 +1037,110 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
             }
         }
 
-        // Fail-safe：写盘前检查本地是否有未推送的编辑，避免服务端推送盲覆盖用户刚做的改动
-        const hasPendingLocalEdit = plugin.pendingConfigModifies.has(normalizedPath);
-        let hasDivergedSinceLastSync = false;
-        let localContentHash: string | null = null;
-        let localSnapshot: Awaited<ReturnType<typeof readFileSnapshot>> = null;
-        const existingStat = await configRead(normalizedPath, () => plugin.app.vault.adapter.stat(normalizedPath));
-
-        // 已记录配置冲突：只刷新远端快照或检测收敛，绝不覆盖本地内容
-        // Existing config conflict: refresh remote snapshot or converge without overwriting local
-        if (plugin.configConflictManager?.has(normalizedPath)) {
-            if (!existingStat) {
-                await plugin.configConflictManager.recordConflict({
-                    path: normalizedPath,
-                    localContent: "",
-                    remoteContent: data.content || "",
-                    remoteHash: data.contentHash || hashContent(data.content || ""),
-                    remoteMtime: data.mtime || 0,
-                    remoteCtime: data.ctime || 0,
-                    reason: "modify",
-                });
-                return;
+        const adapter = plugin.app.vault.adapter;
+        const path = normalizedPath;
+        const existing = await configRead(path, () => adapter.stat(path));
+        const prior = plugin.configConflictManager?.getLoaded?.(path);
+        if (!prior && plugin.configConflictManager?.has(path)) {
+            throw Error("配置冲突备份暂时不可读，已保留：" + path);
+        }
+        const base = confirmedConfigHash(plugin, path);
+        const snapshot = existing ? await configBeforeApply(plugin.app, path, existing) : null;
+        if (!current() || !configShouldSyncFile(path, plugin)) return;
+        if (base !== confirmedConfigHash(plugin, path)) throw Error("配置基线已变化，等待重新同步：" + path);
+        const local = snapshot?.text;
+        const remote = data.content ?? "";
+        const remoteHash = data.contentHash;
+        const conflicts = plugin.configConflictManager;
+        if (snapshot && local === remote && typeof data.content === "string") {
+            const mtime = snapshot.mtime || data.mtime || 0;
+            if (plugin.configHashManager?.isReady()) {
+                plugin.configHashManager.setFileHash(path, snapshot.hash, mtime, snapshot.size);
+                plugin.configHashManager.confirm?.(path, snapshot.hash, snapshot.digest);
+                plugin.lastSyncMtime.set(path, data.mtime || mtime);
             }
-            const conflictSnapshot = await configRead(normalizedPath, () => readFileSnapshot(plugin.app, normalizedPath, { includeContent: true }), 30000);
-            if (!current()) return;
-            const remoteContent = data.content || "";
-            const localConflictHash = conflictSnapshot?.hash ?? null;
-            if (conflictSnapshot?.text === remoteContent &&
-                (!data.contentHash || localConflictHash === data.contentHash)) {
-                dump(`[FastSync] Config already matches server hash, converging cleanly: ${normalizedPath}`);
-                const effectiveMtime = existingStat.mtime || data.mtime || 0;
-                const conflictHash = data.contentHash || localConflictHash || hashContent(remoteContent);
-                if (plugin.configHashManager && plugin.configHashManager.isReady()) {
-                    plugin.configHashManager.setFileHash(normalizedPath, conflictHash, effectiveMtime, conflictSnapshot?.size ?? existingStat.size ?? 0);
-                    plugin.configHashManager.confirm?.(normalizedPath, conflictHash);
-                    plugin.lastSyncMtime.set(normalizedPath, data.mtime || effectiveMtime);
+            plugin.configManager?.updateFileState(path, mtime);
+            if (!hasActiveConfigWrite(plugin, path)) {
+                if (plugin.pendingConfigModifies.delete(path)) {
+                    plugin.localStorageManager.savePending("pendingConfigModifies", plugin.pendingConfigModifies);
                 }
-                plugin.configManager?.updateFileState(normalizedPath, effectiveMtime);
-                plugin.pendingConfigModifies.delete(normalizedPath);
-                plugin.localStorageManager.savePending('pendingConfigModifies', plugin.pendingConfigModifies);
-                plugin.pendingConfigDeleteAcks.delete(normalizedPath);
-                await plugin.configConflictManager.drop(normalizedPath, true);
-                plugin.websocket?.confirmApplied?.(data.receipt);
+                dropPendingConfigDeleteAck(plugin, path);
+            }
+            if (conflicts?.has(path)) await conflicts.drop(path, true);
+            plugin.websocket?.confirmApplied?.(data.receipt);
+            return;
+        }
+
+        const pendingNow = plugin.pendingConfigModifies.get(path);
+        const activeUpload = plugin.syncState?.pendingConfigPushPaths?.has(path) || hasActiveConfigWrite(plugin, path);
+        const redundant = base && snapshot?.hash === base && pendingNow === base && !activeUpload;
+        const outstanding = (pendingNow !== undefined && !redundant) || !!activeUpload ||
+            !!conflicts?.isResolving?.(path) || plugin.pendingConfigDeleteAcks.has(path);
+        // A matching sampled hash cannot rule out edits between the sampled blocks.
+        const sampled = !!snapshot && snapshot.size > COMPLETE_SAMPLE_LIMIT;
+        const verified = !sampled || (!!snapshot?.digest && snapshot.digest === plugin.configHashManager?.getConfirmedDigest?.(path));
+        const changed = snapshot && (!verified || base === null || snapshot.hash !== base);
+        const remoteOnly = prior && !prior.remoteDeleted && snapshot && verified &&
+            snapshot.hash === base && !outstanding && !plugin.syncState.direction;
+        let conflict = !!((conflicts?.has(path) && !remoteOnly) || outstanding || changed);
+        // Replayed base, local-only edit. Do not manufacture a second author.
+        // A sampled large-file hash alone cannot establish remote equality.
+        const remoteSampled = remoteHash === base && remote.length > COMPLETE_SAMPLE_LIMIT / 3 &&
+            new TextEncoder().encode(remote).length > COMPLETE_SAMPLE_LIMIT;
+        if (changed && !sampled && !remoteSampled && base && remoteHash === base && !prior?.remoteDeleted &&
+            canSettleConfig(plugin, path, snapshot.hash, pendingNow) &&
+            !plugin.settings.readonlySyncEnabled && !plugin.syncState.direction) {
+            if (prior) await conflicts.drop(path, true);
+            if (current()) keepLocalConfig(plugin, path);
+            return;
+        }
+
+        // For other note strategies we leave divergent configuration files to
+        // the resolver. Never text-merge CSS, JavaScript or JSON.
+        if (changed && snapshot && local !== undefined && typeof data.content === "string" && remoteHash &&
+            (remoteHash !== base || sampled || remoteSampled) &&
+            !prior?.remoteDeleted && canSettleConfig(plugin, path, snapshot.hash, pendingNow) && canChooseLatest(plugin, snapshot.mtime, data.mtime)) {
+            const localWins = snapshot.mtime > data.mtime;
+            try {
+                await archiveConfig(plugin, path, localWins ? remote : local,
+                    localWins ? data.mtime : snapshot.mtime, localWins ? "remote" : "local");
+                if (!current() || !configShouldSyncFile(path, plugin)) return;
+                const fresh = await configRead(path, () => adapter.read(path));
+                const stat = await configRead(path, () => adapter.stat(path));
+                if (!current()) return;
+                if (fresh === local && stat?.mtime === snapshot.mtime && (!stat.size || stat.size === snapshot.size) &&
+                    canSettleConfig(plugin, path, snapshot.hash, pendingNow) && confirmedConfigHash(plugin, path) === base &&
+                    canChooseLatest(plugin, snapshot.mtime, data.mtime) && prior === conflicts?.getLoaded?.(path)) {
+                    if (localWins) {
+                        if (prior) await conflicts.drop(path, true);
+                        if (current() && !queueRoundWinner(plugin, path, snapshot.mtime, data.context)) keepLocalConfig(plugin, path);
+                        return;
+                    }
+                    conflict = false;
+                }
+            } catch (error) {
+                dumpError("Could not preserve the previous configuration version", error);
+            }
+        }
+        if (!current()) return;
+        if (conflict) {
+            if (!conflicts) {
+                plugin.configSyncTasks.failed++;
+                plugin.smartSync?.retryTransfer(path, true);
+                showSyncNotice($("ui.status.config_conflict_protected", { path }), 8000, {tone: "warning"});
                 return;
             }
-            await plugin.configConflictManager.recordConflict({
-                path: normalizedPath,
-                localContent: conflictSnapshot?.text ?? "",
-                remoteContent,
-                remoteHash: data.contentHash || hashContent(remoteContent),
-                remoteMtime: data.mtime || 0,
-                remoteCtime: data.ctime || 0,
-                reason: "modify",
+            await conflicts.recordConflict({
+                path, localContent: local ?? prior?.localContent ?? "", remoteContent: remote,
+                remoteHash, remoteMtime: data.mtime || 0,
+                remoteCtime: data.ctime || 0, reason: "modify",
             });
             return;
         }
 
-        if (!hasPendingLocalEdit && existingStat) {
-            const knownBaseHash = plugin.configHashManager.getPathHash(normalizedPath);
-            if (knownBaseHash !== null || plugin.smartSync?.protectLocal?.()) {
-                localSnapshot = await configRead(normalizedPath, () => readFileSnapshot(plugin.app, normalizedPath, { includeContent: true }), 30000);
-                localContentHash = localSnapshot?.hash ?? null;
-                hasDivergedSinceLastSync = localContentHash !== knownBaseHash ||
-                    (!!plugin.smartSync?.protectLocal?.() && (!knownBaseHash ||
-                        !isConfigBaselineConfirmed(plugin, normalizedPath, knownBaseHash)));
-            }
-        }
-
-        // A delta can echo our own upload after the previous round's read watermark.
-        // Do not rewrite/reload an unchanged file. A sampled hash alone is insufficient.
-        if (!hasPendingLocalEdit && !hasDivergedSinceLastSync && existingStat &&
-            data.contentHash && localContentHash === data.contentHash &&
-            typeof data.content === "string" && localSnapshot?.text === data.content) {
-            if (!current()) return;
-            plugin.configHashManager.setFileHash(normalizedPath, data.contentHash, existingStat.mtime, localSnapshot?.size ?? existingStat.size);
-            plugin.configHashManager.confirm?.(normalizedPath, data.contentHash);
-            plugin.configManager?.updateFileState(normalizedPath, existingStat.mtime);
-            plugin.websocket?.confirmApplied?.(data.receipt);
-            dump(`[ConfigSync] Identical replay, no disk write: ${normalizedPath} context=${data.context ?? "live"}`);
-            return;
-        }
-
-        if (!current()) return;
-        if (hasPendingLocalEdit || hasDivergedSinceLastSync) {
-            // P1-10: 若本地内容哈希与服务端一致，说明已收敛，直接更新状态而不产生误报冲突
-            if (existingStat) {
-                if (localContentHash === null || localSnapshot === null) {
-                    localSnapshot = await configRead(normalizedPath, () => readFileSnapshot(plugin.app, normalizedPath, { includeContent: true }), 30000);
-                    localContentHash = localSnapshot?.hash ?? null;
-                }
-                if (!current()) return;
-                if (data.contentHash && localContentHash === data.contentHash &&
-                    localSnapshot?.text === data.content) {
-                    if (!current()) return;
-                    dump(`[FastSync] Config already matches server hash, converging cleanly: ${normalizedPath}`);
-                    const effectiveMtime = existingStat.mtime || data.mtime || 0;
-                    if (plugin.configHashManager && plugin.configHashManager.isReady()) {
-                        plugin.configHashManager.setFileHash(normalizedPath, data.contentHash, effectiveMtime, localSnapshot?.size ?? existingStat.size ?? 0);
-                        plugin.configHashManager.confirm?.(normalizedPath, data.contentHash);
-                        plugin.lastSyncMtime.set(normalizedPath, effectiveMtime);
-                    }
-                    plugin.configManager?.updateFileState(normalizedPath, effectiveMtime);
-                    plugin.pendingConfigModifies.delete(normalizedPath);
-                    plugin.localStorageManager.savePending('pendingConfigModifies', plugin.pendingConfigModifies);
-                    plugin.pendingConfigDeleteAcks.delete(normalizedPath);
-                    plugin.websocket?.confirmApplied?.(data.receipt);
-                    await plugin.configConflictManager?.drop(normalizedPath, true);
-                    return;
-                }
-            }
-
-            if (plugin.configConflictManager) {
-                let conflictLocalContent = localSnapshot?.text ?? "";
-                if (!localSnapshot && existingStat) {
-                    localSnapshot = await configRead(normalizedPath, () => readFileSnapshot(plugin.app, normalizedPath, { includeContent: true }), 30000);
-                    if (!current()) return;
-                    conflictLocalContent = localSnapshot?.text ?? "";
-                } else if (!existingStat) {
-                    conflictLocalContent = "";
-                }
-                await plugin.configConflictManager.recordConflict({
-                    path: normalizedPath,
-                    localContent: conflictLocalContent,
-                    remoteContent: data.content || "",
-                    remoteHash: data.contentHash || hashContent(data.content || ""),
-                    remoteMtime: data.mtime || 0,
-                    remoteCtime: data.ctime || 0,
-                    reason: "modify",
-                });
-                return;
-            }
-
-            if (plugin.smartSync?.protectLocal?.()) {
-                plugin.configSyncTasks.failed++;
-                plugin.smartSync.retryTransfer(normalizedPath, true);
-            }
-            dump(`[FastSync] Skip config overwrite, local unsynced edit detected: ${normalizedPath}`);
-            showSyncNotice($("ui.status.config_conflict_protected", { path: normalizedPath }), 8000, { tone: "warning" });
-            SyncLogManager.getInstance().addLog('receive', 'ConfigModifyConflict', `本地配置存在未同步的改动，跳过服务端覆盖，等待下一轮同步处理冲突: ${normalizedPath}`, 'cancelled', normalizedPath);
-            return;
-        }
-
         if (!configShouldSyncFile(normalizedPath, plugin)) return;
+        acquireIgnoredConfigFile(plugin, normalizedPath);
+        ignored = true;
         await plugin.app.vault.adapter.write(normalizedPath, data.content, { ...(data.ctime > 0 && { ctime: data.ctime }), ...(data.mtime > 0 && { mtime: data.mtime }) });
 
         if (!current()) return;
@@ -689,17 +1150,18 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
         }
 
         if (!current()) return;
-        await configReload(normalizedPath, plugin, false, data.content);
+
 
         // P2-9: 写盘后优先以磁盘实际 stat.mtime 为准（部分移动端/文件系统不支持自定义 mtime）
         const stat = await configRead(normalizedPath, () => plugin.app.vault.adapter.stat(normalizedPath));
         if (!current()) return;
         const effectiveMtime = stat?.mtime || data.mtime || 0;
         // Android 个别文件 stat.size=0；刚写入的正文长度是可靠的真实大小兜底。
-        const contentBytes = data.content
-            ? (typeof TextEncoder !== "undefined" ? new TextEncoder().encode(data.content).byteLength : data.content.length)
-            : 0;
+        const contentBytesArr = data.content && typeof TextEncoder !== "undefined" ? new TextEncoder().encode(data.content) : null;
+        const contentBytes = contentBytesArr ? contentBytesArr.byteLength : (data.content?.length || 0);
         const effectiveSize = stat?.size || contentBytes;
+        if (stat) writeBaseline = { mtime: effectiveMtime, size: effectiveSize };
+        await configReload(normalizedPath, plugin, false, data.content, writeBaseline);
 
         if (plugin.configManager) {
             plugin.configManager.updateFileState(normalizedPath, effectiveMtime);
@@ -707,14 +1169,21 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
 
 
         if (plugin.configHashManager && plugin.configHashManager.isReady()) {
+            const digest = contentBytesArr && contentBytesArr.byteLength > COMPLETE_SAMPLE_LIMIT
+                ? await fullContentDigest(contentBytesArr.buffer)
+                : undefined;
+            if (!current()) return;
             plugin.configHashManager.setFileHash(normalizedPath, data.contentHash, effectiveMtime, effectiveSize);
-            plugin.configHashManager.confirm?.(normalizedPath, data.contentHash);
+            plugin.configHashManager.confirm?.(normalizedPath, data.contentHash, digest);
             plugin.lastSyncMtime.set(normalizedPath, effectiveMtime);
         }
 
-        plugin.pendingConfigModifies.delete(normalizedPath);
-        plugin.localStorageManager.savePending('pendingConfigModifies', plugin.pendingConfigModifies);
-        plugin.pendingConfigDeleteAcks.delete(normalizedPath);
+        if (!hasActiveConfigWrite(plugin, normalizedPath)) {
+            plugin.pendingConfigModifies.delete(normalizedPath);
+            plugin.localStorageManager.savePending('pendingConfigModifies', plugin.pendingConfigModifies);
+            dropPendingConfigDeleteAck(plugin, normalizedPath);
+        }
+        if (prior && conflicts?.getLoaded?.(path) === prior) await conflicts.drop(path, true);
         plugin.websocket?.confirmApplied?.(data.receipt);
         SyncLogManager.getInstance().addLog("receive", data.context ? "ConfigAppliedScan" : "ConfigAppliedLive",
             undefined, "success", normalizedPath, plugin.settings.vault, { skipPersist: true });
@@ -727,7 +1196,14 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
         plugin.smartSync?.retryTransfer(normalizedPath, true);
         plugin.configSyncTasks.failed++;
     } finally {
-        releaseIgnoredConfigFileDelayed(plugin, normalizedPath, 800);
+        if (ignored) {
+            releaseIgnoredConfigFileDelayed(
+                plugin,
+                normalizedPath,
+                800,
+                writeBaseline ? () => recheckConfigAfterIgnore(plugin, normalizedPath, writeBaseline!) : undefined
+            );
+        }
         if (current()) plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
     }
 });
@@ -737,6 +1213,10 @@ export const receiveConfigUpload = orderedConfigChange(async function (data: Rec
     if (!plugin.settings.configSyncEnabled || plugin.settings.readonlySyncEnabled) {
         if (plugin.settings.readonlySyncEnabled) {
             dump(`Read-only mode: Intercepted config upload request for ${data.path}`);
+            markConfigUploadRefused(plugin, data.path);
+            const refusedPath = configPathKey(plugin, data.path);
+            plugin.syncState?.pendingConfigComparisons?.delete(refusedPath);
+            plugin.syncState?.pendingSampledConfigChanges?.delete(refusedPath);
         }
         plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
         return;
@@ -744,6 +1224,10 @@ export const receiveConfigUpload = orderedConfigChange(async function (data: Rec
 
     const isVirtual = data.path.startsWith(plugin.localStorageManager.syncPathPrefix);
     const normalizedPath = isVirtual ? data.path : normalizePath(data.path);
+    // The peer explicitly says it lacks this local version; only a completed
+    // upload can confirm it, never the end-of-round comparison settlement.
+    plugin.syncState?.pendingConfigComparisons?.delete(normalizedPath);
+    plugin.syncState?.pendingSampledConfigChanges?.delete(normalizedPath);
 
     if (!isPathInConfigSyncDirs(normalizedPath, plugin)) {
         plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
@@ -754,34 +1238,77 @@ export const receiveConfigUpload = orderedConfigChange(async function (data: Rec
         plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
         return;
     }
-    if (isVirtual) {
-        plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
-        return;
-    }
     if (plugin.configConflictManager?.has(normalizedPath)) {
         dump(`[ConfigUpload] Skipped while config conflict is unresolved: ${normalizedPath}`);
         plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
         return;
     }
 
+    for (let previous = activeConfigWrite(plugin, normalizedPath); previous; previous = activeConfigWrite(plugin, normalizedPath)) {
+        pendingConfigUploadWaits.set(plugin, (pendingConfigUploadWaits.get(plugin) ?? 0) + 1);
+        try {
+            await previous.done;
+        } finally {
+            const remaining = (pendingConfigUploadWaits.get(plugin) ?? 1) - 1;
+            if (remaining > 0) pendingConfigUploadWaits.set(plugin, remaining);
+            else pendingConfigUploadWaits.delete(plugin);
+        }
+        if (!current()) return;
+    }
+    if (needsFreshConfigSocket(plugin, normalizedPath)) {
+        if (current()) {
+            plugin.configSyncTasks.failed++;
+            plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
+        }
+        return;
+    }
+    const write = reserveConfigWrite(plugin, normalizedPath);
+    try {
+        await uploadConfigSnapshot(data, plugin, normalizedPath, write, current);
+    } finally {
+        if (!write.snapshot) {
+            if (write.slotHeld) {
+                write.slotHeld = false;
+                plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+            }
+            finishConfigWrite(plugin, normalizedPath, write);
+        }
+    }
+}, uploadQueues);
+
+async function uploadConfigSnapshot(data: ReceivePathMessage, plugin: FastSync, normalizedPath: string, write: ConfigWrite, current: () => boolean) {
+    // 标记本次上传是否属于同步轮次，用于 waitForSlot 被取消时区分重试与取消语义。
+    // Whether this upload belongs to a sync round; drives cancel vs retry semantics.
+    const roundOwnedUpload = !!(data.context || data.pageIndex !== undefined);
+    let size = 0;
     let contentStr = "";
     let contentHash = "";
     let mtime = 0;
     let ctime = 0;
     let found = false;
+    let digest: string | undefined;
 
     try {
-        const res = await readStableConfigSnapshot(plugin.app, normalizedPath, { includeContent: true, ms: 12000 });
+        let res: StableConfigSnapshotResult;
+        if (normalizedPath.startsWith(plugin.localStorageManager.syncPathPrefix)) {
+            const snapshot = plugin.localStorageManager.getStorageSnapshot(normalizedPath);
+            res = snapshot ? { status: "ok", snapshot } : { status: "missing" };
+        } else {
+            res = await readStableConfigSnapshot(plugin.app, normalizedPath, { includeContent: true, verifyConsistency: true, ms: 12000 });
+        }
         if (res.status === "ok") {
             contentStr = res.snapshot.text ?? "";
             contentHash = res.snapshot.hash;
+            size = res.snapshot.size;
+            digest = res.snapshot.digest;
             mtime = res.snapshot.mtime;
             ctime = res.snapshot.ctime;
             found = true;
         } else if (res.status === "busy") {
             if (!current()) return;
             dump(`[ConfigUpload] Config file is actively being written, deferring upload: ${normalizedPath}`);
-            plugin.configManager?.scheduleDeferredPath?.(normalizedPath, 1000, false);
+            plugin.configSyncTasks.failed++;
+            plugin.configManager?.scheduleDeferredPath?.(normalizedPath, 1000, false, true);
             plugin.smartSync?.configChanged?.(normalizedPath);
             plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
             return;
@@ -816,17 +1343,28 @@ export const receiveConfigUpload = orderedConfigChange(async function (data: Rec
 
     const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedPath);
     if (!acquired) {
+        if (plugin.settings.readonlySyncEnabled) markConfigUploadRefused(plugin, normalizedPath);
+        if (!roundOwnedUpload) plugin.smartSync?.retryTransfer(normalizedPath, true);
         dump(`Config upload aborted (concurrency slot cancelled): ${normalizedPath}`);
         return;
     }
+    write.slotHeld = true;
 
-    if (!current() || !configShouldSyncFile(normalizedPath, plugin)) {
+    const validUpload = () => write.current() && current() && !plugin.settings.readonlySyncEnabled &&
+        !plugin.configConflictManager?.has(normalizedPath) && configShouldSyncFile(normalizedPath, plugin);
+    if (!validUpload()) {
+        write.slotHeld = false;
         plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+        if (plugin.settings.readonlySyncEnabled) markConfigUploadRefused(plugin, normalizedPath);
         if (!current()) return;
         plugin.recordSyncCompleted("setting", data.pageIndex, data.context ?? "");
         return;
     }
     // 登记 NeedPush 驱动的配置上传路径，供 SettingModifyAck 精确归账（P2-3）
+    const clientOpId = newConfigClientOpId();
+    write.clientOpId = clientOpId;
+    write.snapshot = { hash: contentHash, mtime, size, digest };
+    write.push = { pageIndex: data.pageIndex, context: data.context || plugin.syncState.activeSyncContext || undefined };
     plugin.syncState.pendingConfigPushPaths.add(normalizedPath);
     if (data.pageIndex !== undefined) {
         plugin.syncState.pendingConfigPushPageIndex.set(normalizedPath, data.pageIndex);
@@ -834,17 +1372,18 @@ export const receiveConfigUpload = orderedConfigChange(async function (data: Rec
     plugin.pendingConfigModifies.set(normalizedPath, contentHash);
     plugin.localStorageManager.savePending('pendingConfigModifies', plugin.pendingConfigModifies);
 
-    const pushContext = (data as ReceivePathMessage & { context?: string }).context || plugin.syncState.activeSyncContext || undefined;
-    const sent = await plugin.websocket.SendMessage("SettingModify", sendData, undefined, undefined, pushContext).catch(() => false);
-    if (!sent) {
+    const sent = await plugin.websocket.SendMessage("SettingModify", { ...sendData, clientOpId }, () => !validUpload(), undefined, write.push.context).catch(() => false);
+    if (sent) {
+        watchConfigWrite(plugin, normalizedPath, write);
+    } else if (write.current()) {
+        write.snapshot = undefined;
+        write.clientOpId = undefined;
+        write.slotHeld = false;
         plugin.concurrencyLimiter.releaseSlot(normalizedPath);
-        plugin.syncState.pendingConfigPushPaths.delete(normalizedPath);
-        plugin.syncState.pendingConfigPushPageIndex.delete(normalizedPath);
         plugin.smartSync?.retryTransfer(normalizedPath, true);
-        plugin.configSyncTasks.failed++;
-        plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
+        completeConfigPush(plugin, normalizedPath, write, false);
     }
-}, uploadQueues);
+}
 
 export const receiveConfigSyncMtime = orderedConfigChange(async function (data: ReceiveMtimeMessage & { context?: string }, plugin: FastSync, current: () => boolean) {
     if (plugin.settings.configSyncEnabled == false) return;
@@ -852,46 +1391,66 @@ export const receiveConfigSyncMtime = orderedConfigChange(async function (data: 
     const isVirtual = data.path.startsWith(plugin.localStorageManager.syncPathPrefix);
     const normalizedPath = isVirtual ? data.path : normalizePath(data.path);
 
-    if (!isPathInConfigSyncDirs(normalizedPath, plugin)) {
-        plugin.concurrencyLimiter.releaseSlot(normalizedPath);
-        plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
+    // SettingSyncMtime has no content identity and cannot acknowledge a write.
+    const writing = () => hasActiveConfigWrite(plugin, normalizedPath) ||
+        plugin.pendingConfigModifies?.has(normalizedPath) || plugin.pendingConfigDeleteAcks?.has(normalizedPath);
+    const complete = () => {
+        if (current() && (data.pageIndex !== undefined || data.context)) {
+            plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
+        }
+    };
+    const changedAt = plugin.syncState?.pendingSampledConfigChanges?.get(normalizedPath);
+    if (changedAt !== undefined) {
+        // Never stamp over the edit or push blindly over a newer remote copy.
+        if (data.mtime > changedAt) {
+            plugin.syncState.pendingSampledConfigChanges.delete(normalizedPath);
+            plugin.smartSync?.retryTransfer(normalizedPath, true);
+            plugin.configSyncTasks.failed++;
+        }
+        complete();
+        return;
+    }
+    if (writing() || !isPathInConfigSyncDirs(normalizedPath, plugin) || !configShouldSyncFile(normalizedPath, plugin)) {
+        complete();
         return;
     }
 
-    if (!configShouldSyncFile(normalizedPath, plugin)) {
-        plugin.concurrencyLimiter.releaseSlot(normalizedPath);
-        plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
-        return;
-    }
-
-    acquireIgnoredConfigFile(plugin, normalizedPath);
+    let ignored = false;
+    let writeBaseline: { mtime: number; size: number } | undefined;
     try {
         if (plugin.configConflictManager?.has(normalizedPath)) {
             dump(`[ConfigMtime] Skipped while config conflict is unresolved: ${normalizedPath}`);
             return;
         }
         if (!isVirtual && await configRead(normalizedPath, () => plugin.app.vault.adapter.exists(normalizedPath))) {
-            const content = await configRead(normalizedPath, () => plugin.app.vault.adapter.readBinary(normalizedPath));
-            if (!current() || !configShouldSyncFile(normalizedPath, plugin)) return;
+            const adapter = plugin.app.vault.adapter;
+            const before = await configRead(normalizedPath, () => adapter.stat(normalizedPath));
+            if (!before || !current()) return;
+            const content = await configRead(normalizedPath, () => adapter.readBinary(normalizedPath));
+            const after = await configRead(normalizedPath, () => adapter.stat(normalizedPath));
+            if (!current() || writing() || !configShouldSyncFile(normalizedPath, plugin)) return;
+            if (!after || after.size !== before.size || after.mtime !== before.mtime ||
+                (after.size > 0 && after.size !== content.byteLength) || plugin.configConflictManager?.has(normalizedPath)) {
+                plugin.smartSync?.configChanged?.(normalizedPath);
+                return;
+            }
+            acquireIgnoredConfigFile(plugin, normalizedPath);
+            ignored = true;
             await plugin.app.vault.adapter.writeBinary(normalizedPath, content, { ...(data.ctime > 0 && { ctime: data.ctime }), ...(data.mtime > 0 && { mtime: data.mtime }) });
 
             const stat = await configRead(normalizedPath, () => plugin.app.vault.adapter.stat(normalizedPath));
-            if (!current()) return;
+            if (!current() || writing()) return;
             const effectiveMtime = stat?.mtime || data.mtime || 0;
             const effectiveSize = stat?.size || content.byteLength;
+            if (stat) writeBaseline = { mtime: effectiveMtime, size: effectiveSize };
 
             plugin.configManager?.updateFileState(normalizedPath, effectiveMtime);
             plugin.lastSyncMtime.set(normalizedPath, effectiveMtime);
 
             if (plugin.configHashManager && plugin.configHashManager.isReady()) {
-                const pendingHash = plugin.pendingConfigModifies.get(normalizedPath);
-                const hashToStore = pendingHash ?? plugin.configHashManager.getPathHash(normalizedPath);
+                const hashToStore = plugin.configHashManager.getPathHash(normalizedPath);
                 if (hashToStore !== null) {
                     plugin.configHashManager.setFileHash(normalizedPath, hashToStore, effectiveMtime, effectiveSize);
-                }
-                if (pendingHash !== undefined) {
-                    plugin.pendingConfigModifies.delete(normalizedPath);
-                    plugin.localStorageManager.savePending('pendingConfigModifies', plugin.pendingConfigModifies);
                 }
             }
         }
@@ -905,23 +1464,15 @@ export const receiveConfigSyncMtime = orderedConfigChange(async function (data: 
         plugin.smartSync?.retryTransfer(normalizedPath, true);
         plugin.configSyncTasks.failed++;
     } finally {
-        releaseIgnoredConfigFileDelayed(plugin, normalizedPath, 800);
-        if (current()) {
-            plugin.concurrencyLimiter.releaseSlot(normalizedPath);
-            const wasSyncPush =
-                plugin.syncState.pendingConfigPushPaths.delete(normalizedPath) ||
-                plugin.syncState.pendingConfigPushPageIndex.has(normalizedPath);
-            const pushPageIndex = data.pageIndex ?? plugin.syncState.pendingConfigPushPageIndex.get(normalizedPath);
-            plugin.syncState.pendingConfigPushPageIndex.delete(normalizedPath);
-
-            const isSyncRoundMtime =
-                data.pageIndex !== undefined ||
-                wasSyncPush ||
-                (plugin.syncState.activeSyncContext !== null && typeof data.context === "string" && data.context === plugin.syncState.activeSyncContext);
-            if (isSyncRoundMtime) {
-                plugin.recordSyncCompleted('setting', pushPageIndex);
-            }
+        if (ignored) {
+            releaseIgnoredConfigFileDelayed(
+                plugin,
+                normalizedPath,
+                800,
+                writeBaseline ? () => recheckConfigAfterIgnore(plugin, normalizedPath, writeBaseline!) : undefined
+            );
         }
+        complete();
     }
 });
 
@@ -930,6 +1481,7 @@ export const receiveConfigSyncDelete = orderedConfigChange(async function (data:
 
     const isVirtual = data.path.startsWith(plugin.localStorageManager.syncPathPrefix);
     const normalizedPath = isVirtual ? data.path : normalizePath(data.path);
+    plugin.syncState?.pendingSampledConfigChanges?.delete(normalizedPath);
 
     if (!isPathInConfigSyncDirs(normalizedPath, plugin)) {
         plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
@@ -942,57 +1494,63 @@ export const receiveConfigSyncDelete = orderedConfigChange(async function (data:
     }
 
     pendingConfigUpdates.delete(normalizedPath);
-    acquireIgnoredConfigFile(plugin, normalizedPath);
+    let ignored = false;
+    let deletedDisk = false;
     try {
         if (plugin.configConflictManager?.has(normalizedPath)) {
             const existingConflict = plugin.configConflictManager.getLoaded(normalizedPath);
-            if (existingConflict) {
-                const snapshot = await configRead(normalizedPath, () => readFileSnapshot(plugin.app, normalizedPath, { includeContent: true }), 30000);
-                if (!current()) return;
-                await plugin.configConflictManager.recordConflict({
-                    path: normalizedPath,
-                    localContent: snapshot?.text ?? existingConflict.localContent,
-                    remoteContent: "",
-                    remoteHash: "",
-                    remoteDeleted: true,
-                    reason: "delete",
-                });
-            }
+            if (!existingConflict) throw Error("配置冲突备份暂时不可读，已保留：" + normalizedPath);
+            const key = isVirtual ? plugin.localStorageManager.pathToKey(normalizedPath) : null;
+            const local = key !== null ? plugin.localStorageManager.getItemValue(key)
+                : (await configRead(normalizedPath, () => readFileSnapshot(plugin.app, normalizedPath, { includeContent: true }), 30000))?.text;
+            if (!current()) return;
+            await plugin.configConflictManager.recordConflict({
+                path: normalizedPath,
+                localContent: local ?? existingConflict.localContent,
+                remoteContent: "",
+                remoteHash: "",
+                remoteDeleted: true,
+                reason: "delete",
+            });
             return;
         }
         if (isVirtual) {
             const key = plugin.localStorageManager.pathToKey(normalizedPath);
             const value = key === null ? null : plugin.localStorageManager.getItemValue(key);
             if (value !== null) {
-                if (plugin.smartSync?.protectLocal?.()) {
-                    const localHash = hashContent(value);
-                    if (!isConfigBaselineConfirmed(plugin, normalizedPath, localHash) || plugin.pendingConfigModifies.has(normalizedPath)) {
-                        if (plugin.configConflictManager) {
-                            await plugin.configConflictManager.recordConflict({
-                                path: normalizedPath,
-                                localContent: value,
-                                remoteContent: "",
-                                remoteHash: "",
-                                remoteDeleted: true,
-                                reason: "delete",
-                            });
-                            return;
-                        }
-                        throw Error("此设备的设置有未同步的变化，已保留：" + normalizedPath);
+                if (hasActiveConfigWrite(plugin, normalizedPath) || plugin.pendingConfigModifies.has(normalizedPath) ||
+                    !isConfigBaselineConfirmed(plugin, normalizedPath, hashContent(value))) {
+                    if (plugin.configConflictManager) {
+                        await plugin.configConflictManager.recordConflict({
+                            path: normalizedPath,
+                            localContent: value,
+                            remoteContent: "",
+                            remoteHash: "",
+                            remoteDeleted: true,
+                            reason: "delete",
+                        });
+                        return;
                     }
+                    throw Error("此设备的设置有未同步的变化，已保留：" + normalizedPath);
                 }
+                acquireIgnoredConfigFile(plugin, normalizedPath);
+                ignored = true;
                 const deleted = plugin.localStorageManager.handleReceivedDelete?.(normalizedPath);
-                if (deleted && data.context && current() && plugin.syncState.appliedConfig) {
+                if (!current()) return;
+                if (!deleted) throw Error("虚拟配置删除本地存储失败，已保留并等待重试：" + normalizedPath);
+                if (data.context && plugin.syncState.appliedConfig) {
                     plugin.syncState.appliedConfig.delete++;
                 }
             }
-        } else if (await configRead(normalizedPath, () => plugin.app.vault.adapter.exists(normalizedPath))) {
+        } else {
+            const existing = await configRead(normalizedPath, () => plugin.app.vault.adapter.stat(normalizedPath));
             if (!current() || !configShouldSyncFile(normalizedPath, plugin)) return;
-            if (plugin.smartSync?.protectLocal?.()) {
-                const base = plugin.configHashManager.getPathHash(normalizedPath);
-                const snapshot = await configRead(normalizedPath, () => readFileSnapshot(plugin.app, normalizedPath, { includeContent: true }), 30000);
+            if (existing) {
+                const base = confirmedConfigHash(plugin, normalizedPath);
+                const snapshot = await configBeforeApply(plugin.app, normalizedPath, existing);
                 if (!current()) return;
-                if (!base || snapshot?.hash !== base || !isConfigBaselineConfirmed(plugin, normalizedPath, base) || plugin.pendingConfigModifies.has(normalizedPath)) {
+                if (!base || snapshot.hash !== base || snapshot.size > 10 * 1024 * 1024 ||
+                    plugin.pendingConfigModifies.has(normalizedPath)) {
                     if (plugin.configConflictManager) {
                         await plugin.configConflictManager.recordConflict({
                             path: normalizedPath,
@@ -1006,15 +1564,22 @@ export const receiveConfigSyncDelete = orderedConfigChange(async function (data:
                     }
                     throw Error("配置文件有未核实的变化，已保留：" + normalizedPath);
                 }
-            }
-            plugin.lastSyncPathDeleted.add(normalizedPath);
-            try {
-                await plugin.app.vault.adapter.remove(normalizedPath);
-                if (data.context && current() && plugin.syncState.appliedConfig) plugin.syncState.appliedConfig.delete++;
-            } finally {
-                window.setTimeout(() => {
-                    plugin.lastSyncPathDeleted.delete(normalizedPath);
-                }, 500);
+                if (!configShouldSyncFile(normalizedPath, plugin) || plugin.configConflictManager?.has(normalizedPath) ||
+                    hasActiveConfigWrite(plugin, normalizedPath) || confirmedConfigHash(plugin, normalizedPath) !== base) {
+                    throw Error("配置同步状态已变化，已保留并等待重试：" + normalizedPath);
+                }
+                acquireIgnoredConfigFile(plugin, normalizedPath);
+                ignored = true;
+                plugin.lastSyncPathDeleted.add(normalizedPath);
+                try {
+                    await plugin.app.vault.adapter.remove(normalizedPath);
+                    deletedDisk = true;
+                    if (data.context && current() && plugin.syncState.appliedConfig) plugin.syncState.appliedConfig.delete++;
+                } finally {
+                    window.setTimeout(() => {
+                        plugin.lastSyncPathDeleted.delete(normalizedPath);
+                    }, 500);
+                }
             }
         }
         if (!current()) return;
@@ -1024,8 +1589,10 @@ export const receiveConfigSyncDelete = orderedConfigChange(async function (data:
         if (plugin.configHashManager && plugin.configHashManager.isReady()) {
             plugin.configHashManager.removeFileHash(normalizedPath);
         }
-        plugin.pendingConfigModifies.delete(normalizedPath);
-        plugin.localStorageManager.savePending('pendingConfigModifies', plugin.pendingConfigModifies);
+        if (!hasActiveConfigWrite(plugin, normalizedPath)) {
+            plugin.pendingConfigModifies.delete(normalizedPath);
+            plugin.localStorageManager.savePending('pendingConfigModifies', plugin.pendingConfigModifies);
+        }
     } catch (e) {
         if (!current()) return;
         dumpError("[receiveConfigSyncDelete] error:", e);
@@ -1033,9 +1600,18 @@ export const receiveConfigSyncDelete = orderedConfigChange(async function (data:
         plugin.smartSync?.retryTransfer(normalizedPath, true);
         plugin.configSyncTasks.failed++;
     } finally {
-        releaseIgnoredConfigFileDelayed(plugin, normalizedPath, 800);
+        if (ignored) {
+            releaseIgnoredConfigFileDelayed(
+                plugin,
+                normalizedPath,
+                800,
+                deletedDisk ? () => recheckConfigAfterIgnore(plugin, normalizedPath, null) : undefined
+            );
+        }
         if (current()) {
-            plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+            if (!configWriteOwnsSlot(plugin, normalizedPath) && !configDeleteOwnsSlot(plugin, normalizedPath)) {
+                plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+            }
             plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
         }
     }
@@ -1075,81 +1651,166 @@ export const receiveConfigSyncClear = async function (_data: unknown, plugin: Fa
  * 收到 SettingModifyAck，将 pending hash 转移到正式 configHashManager
  * Receive SettingModifyAck, move pending hash to formal configHashManager
  */
-export const receiveConfigModifyAck = async function (data: { lastTime?: number; path?: string }, plugin: FastSync) {
+export const receiveConfigModifyAck = async function (data: { lastTime?: number; path?: string; clientOpId?: string }, plugin: FastSync) {
     const isVirtual = !!data.path && data.path.startsWith(plugin.localStorageManager.syncPathPrefix);
-    const normalizedPath = data.path ? (isVirtual ? data.path : normalizePath(data.path)) : "";
+    let normalizedPath = data.path ? (isVirtual ? data.path : normalizePath(data.path)) : "";
+    const clientOpId = hasConfigClientOpId(data.clientOpId) ? data.clientOpId : "";
 
-    if (normalizedPath) {
-        clearConfigAckWatchdog(plugin, `modify:${normalizedPath}`);
-        const contentHash = plugin.pendingConfigModifies.get(normalizedPath);
-        if (contentHash !== undefined) {
-            if (plugin.configHashManager && plugin.configHashManager.isReady()) {
-                let mtime = 0;
-                let size = 0;
-                if (isVirtual) {
-                    mtime = Date.now();
-                    size = plugin.localStorageManager.getItemValue(plugin.localStorageManager.pathToKey(normalizedPath) || "")?.length || 0;
-                } else {
-                    const {api, apiToken, vault} = plugin.settings;
-                    const socket = plugin.websocket?.ws;
-                    // ACKs must release their slot even if the adapter stalls.
-                    const stat = await configRead(normalizedPath, () => plugin.app.vault.adapter.stat(normalizedPath))
-                        .catch(() => null);
-                    if (plugin.unloaded || plugin.websocket?.ws !== socket || plugin.settings.api !== api ||
-                        plugin.settings.apiToken !== apiToken || plugin.settings.vault !== vault ||
-                        plugin.pendingConfigModifies.get(normalizedPath) !== contentHash) return;
-                    mtime = stat?.mtime || 0;
-                    size = stat?.size || 0;
+    if (clientOpId) {
+        // 带 opId 时只接受与当前 ConfigWrite 匹配的 ACK；其余安全忽略，绝不触碰新写入/槽位/基线。
+        const writes = configWrites.get(plugin);
+        let write = normalizedPath ? writes?.get(normalizedPath) : undefined;
+        if (!write || write.clientOpId !== clientOpId) {
+            let matchedPath = "";
+            if (writes) {
+                for (const [candidatePath, candidate] of writes) {
+                    if (candidate.clientOpId === clientOpId) {
+                        matchedPath = candidatePath;
+                        write = candidate;
+                        break;
+                    }
                 }
-                plugin.configHashManager.setFileHash(normalizedPath, contentHash, mtime, size);
-                plugin.configHashManager.confirm?.(normalizedPath, contentHash);
+            }
+            if (!write) {
+                dump(`SettingModifyAck ignored (unknown/stale clientOpId): ${clientOpId}`);
+                return;
+            }
+            normalizedPath = matchedPath;
+        }
+    }
+    if (!normalizedPath) return;
+    const socket = plugin.websocket?.ws;
+    if (socket && expiredConfigWrites.get(socket)?.delete(normalizedPath)) return;
+    const write = activeConfigWrite(plugin, normalizedPath);
+    if (!write?.snapshot) return;
+    if (clientOpId && write.clientOpId !== clientOpId) {
+        dump(`SettingModifyAck ignored (opId no longer active): ${clientOpId}`);
+        return;
+    }
+    const { hash, mtime, size } = write.snapshot;
+    try {
+        // The disk may already contain a successor. Never pair its stat with
+        // the acknowledged bytes, or a scan can classify it as synchronized.
+        if (plugin.pendingConfigModifies.get(normalizedPath) === hash) {
+            if (plugin.configHashManager?.isReady()) {
+                plugin.configHashManager.setFileHash(normalizedPath, hash, mtime, size);
+                plugin.configHashManager.confirm?.(normalizedPath, hash, write.snapshot.digest);
             }
             plugin.pendingConfigModifies.delete(normalizedPath);
             plugin.localStorageManager.savePending('pendingConfigModifies', plugin.pendingConfigModifies);
-            plugin.configConflictManager?.handleModifyAck(normalizedPath, contentHash);
+            if (write.manual) plugin.configConflictManager?.handleModifyAck(normalizedPath, hash);
         }
-    }
-
-
-    if (normalizedPath) {
+        completeConfigPush(plugin, normalizedPath, write, true);
+    } finally {
+        write.slotHeld = false;
         plugin.concurrencyLimiter.releaseSlot(normalizedPath);
-    }
-
-    // P2-3: 仅当本次 ACK 对应同步轮次 NeedPush 上传时才推进同步进度
-    const wasSyncPush = normalizedPath !== "" && (
-        plugin.syncState.pendingConfigPushPaths.delete(normalizedPath) ||
-        plugin.syncState.pendingConfigPushPageIndex.has(normalizedPath)
-    );
-    const pushPageIndex = normalizedPath ? plugin.syncState.pendingConfigPushPageIndex.get(normalizedPath) : undefined;
-    if (normalizedPath) {
-        plugin.syncState.pendingConfigPushPageIndex.delete(normalizedPath);
-    }
-    if (wasSyncPush) {
-        if (plugin.syncState.appliedConfig) plugin.syncState.appliedConfig.upload++;
-        plugin.recordSyncCompleted('setting', pushPageIndex);
+        finishConfigWrite(plugin, normalizedPath, write);
     }
 };
 
 /**
  * 收到 SettingDeleteAck，仅当路径仍在 pending set 中时才从 configHashManager 移除
  */
-export const receiveConfigDeleteAck = function (data: { lastTime?: number; path?: string }, plugin: FastSync) {
+export const receiveConfigDeleteAck = function (data: { lastTime?: number; path?: string; clientOpId?: string }, plugin: FastSync) {
     const isVirtual = !!data.path && data.path.startsWith(plugin.localStorageManager.syncPathPrefix);
-    const normalizedPath = data.path ? (isVirtual ? data.path : normalizePath(data.path)) : "";
+    let normalizedPath = data.path ? (isVirtual ? data.path : normalizePath(data.path)) : "";
+    const clientOpId = hasConfigClientOpId(data.clientOpId) ? data.clientOpId : "";
 
+    if (clientOpId) {
+        const opIds = configDeleteOpIds.get(plugin);
+        const pending = plugin.pendingConfigDeleteAcks;
+        let matchedPath = "";
+        if (normalizedPath && pending?.has?.(normalizedPath) && opIds?.get(normalizedPath) === clientOpId) {
+            matchedPath = normalizedPath;
+        }
+        if (!matchedPath && opIds) {
+            for (const [candidatePath, candidateOpId] of opIds) {
+                if (candidateOpId === clientOpId && pending?.has?.(candidatePath)) {
+                    matchedPath = candidatePath;
+                    break;
+                }
+            }
+        }
+        if (!matchedPath) {
+            dump(`SettingDeleteAck ignored (unknown/stale clientOpId): ${clientOpId}`);
+            return;
+        }
+        normalizedPath = matchedPath;
+    }
     if (normalizedPath) {
         clearConfigAckWatchdog(plugin, `delete:${normalizedPath}`);
+        configDeleteAckOwners.get(plugin)?.delete(normalizedPath);
     }
     if (normalizedPath && plugin.pendingConfigDeleteAcks.has(normalizedPath)) {
         if (plugin.configHashManager && plugin.configHashManager.isReady()) {
             plugin.configHashManager.removeFileHash(normalizedPath);
         }
-        plugin.pendingConfigDeleteAcks.delete(normalizedPath);
-    }
-    if (normalizedPath) {
-        plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+        dropPendingConfigDeleteAck(plugin, normalizedPath);
+        if (!configWriteOwnsSlot(plugin, normalizedPath)) plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+    } else if (normalizedPath) {
+        clearConfigDeleteAck(plugin, normalizedPath);
     }
 };
+
+/**
+ * 判断带 clientOpId 的错误 ACK 是否属于当前待确认配置操作。
+ * Legacy errors (no clientOpId) pass through; stale/unknown opIds must not
+ * cancel or release newer config writes/deletes.
+ */
+export function acceptConfigClientOpError(plugin: FastSync, action: string, path: string, clientOpId?: string | null): boolean {
+    if (!clientOpId) return true;
+    if (action.includes("Delete")) {
+        const opIds = configDeleteOpIds.get(plugin);
+        const pending = plugin.pendingConfigDeleteAcks;
+        if (!opIds || !pending) return false;
+        let matchedPath = "";
+        if (path && pending.has(path) && opIds.get(path) === clientOpId) matchedPath = path;
+        if (!matchedPath) {
+            for (const [candidatePath, candidateOpId] of opIds) {
+                if (candidateOpId === clientOpId && pending.has(candidatePath)) {
+                    matchedPath = candidatePath;
+                    break;
+                }
+            }
+        }
+        if (!matchedPath) return false;
+        if (matchedPath !== path) {
+            clearConfigDeleteAck(plugin, matchedPath);
+            pending.delete(matchedPath);
+            if (!configWriteOwnsSlot(plugin, matchedPath)) plugin.concurrencyLimiter?.releaseSlot?.(matchedPath);
+        }
+        return true;
+    }
+    const writes = configWrites.get(plugin);
+    if (!writes) return false;
+    let matchedPath = "";
+    let matched: ConfigWrite | undefined;
+    if (path) {
+        const candidate = writes.get(path);
+        if (candidate?.clientOpId === clientOpId) {
+            matchedPath = path;
+            matched = candidate;
+        }
+    }
+    if (!matched) {
+        for (const [candidatePath, candidate] of writes) {
+            if (candidate.clientOpId === clientOpId) {
+                matchedPath = candidatePath;
+                matched = candidate;
+                break;
+            }
+        }
+    }
+    if (!matched) return false;
+    if (matchedPath !== path) {
+        cancelConfigWrite(plugin, matchedPath);
+        if (matched.slotHeld) {
+            matched.slotHeld = false;
+            plugin.concurrencyLimiter?.releaseSlot?.(matchedPath);
+        }
+    }
+    return true;
+}
 
 /**
  * 辅助逻辑提取
@@ -1245,6 +1906,7 @@ export async function readStableConfigSnapshot(
         cached?: { hash: string; mtime: number; size: number } | null;
         stat?: { type?: string; mtime: number; ctime?: number; size: number } | null;
         includeContent?: boolean;
+        includeDigest?: boolean;
         verifyConsistency?: boolean;
         maxRetries?: number;
         ms?: number;
@@ -1269,7 +1931,7 @@ export async function readStableConfigSnapshot(
         try {
             snapshot = await configRead(
                 path,
-                () => readFileSnapshot(app, path, { cached, stat: before as { type: "file"; mtime: number; ctime: number; size: number }, includeContent: options.includeContent }),
+                () => readFileSnapshot(app, path, { cached, stat: before as { type: "file"; mtime: number; ctime: number; size: number }, includeContent: options.includeContent, includeDigest: options.includeDigest }),
                 ms
             );
         } catch (error) {
@@ -1400,11 +2062,11 @@ export const configEmptyFoldersClean = async function (configDir: string, plugin
     }
 };
 
-export const configReload = async function (path: string, plugin: FastSync, _eventEnter: boolean = false, data: string = "") {
+export const configReload = async function (path: string, plugin: FastSync, _eventEnter: boolean = false, data: string = "", baseline?: {mtime: number; size: number}) {
     const { api, apiToken, vault } = plugin.settings;
     const current = () => !plugin.unloaded && plugin.settings.configSyncEnabled &&
         api === plugin.settings.api && apiToken === plugin.settings.apiToken && vault === plugin.settings.vault;
-    pendingConfigUpdates.set(normalizePath(path), { data, current });
+    pendingConfigUpdates.set(normalizePath(path), { data, current, baseline });
 
     if (reloadTimer) {
         window.clearTimeout(reloadTimer);
@@ -1455,10 +2117,8 @@ export const configReload = async function (path: string, plugin: FastSync, _eve
         if (!updates.length) return;
 
         // 重载前重新忽略所有本次更新的配置路径，防止 Obsidian 或第三方插件重载时回写/格式化配置引发多端回声
-        const reloadedPaths: string[] = [];
         for (const [p] of updates) {
-            acquireIgnoredConfigFile(plugin, p);
-            reloadedPaths.push(p);
+            plugin.addIgnoredConfigFile(p);
         }
 
         try {
@@ -1476,6 +2136,21 @@ export const configReload = async function (path: string, plugin: FastSync, _eve
                 pendingConfigUpdates.delete(p);
                 if (!update.current()) continue;
                 const d = update.data;
+                if (p === configDir + "/app.json" || p === configDir + "/appearance.json" || p === configDir + "/community-plugins.json") {
+                    // Never replay an old JSON snapshot into Obsidian after a local save.
+                    try {
+                        const latest = await configRead(p, () => app.vault.adapter.read(p));
+                        if (!update.current() || pendingConfigUpdates.has(p)) continue;
+                        if (latest !== d) {
+                            plugin.smartSync?.configChanged?.(p);
+                            continue;
+                        }
+                    } catch (error) {
+                        if (update.current()) plugin.smartSync?.retryTransfer(p, true);
+                        dumpError("[Sync] Failed to verify pending configuration", error);
+                        continue;
+                    }
+                }
                 if (p === `${configDir}/app.json` || p === `${configDir}/appearance.json`) {
                     try {
                         const config = JSON.parse(d) as Record<string, unknown>;
@@ -1599,8 +2274,11 @@ export const configReload = async function (path: string, plugin: FastSync, _eve
             }
             if (app.setting?.activeTab) app.setting.activeTab.display();
         } finally {
-            for (const p of reloadedPaths) {
-                releaseIgnoredConfigFileDelayed(plugin, p, 1200);
+            for (const [p, update] of updates) {
+                const expected = update.baseline;
+                releaseIgnoredConfigFileDelayed(plugin, p, 1200, expected ? () => {
+                    if (update.current()) recheckConfigAfterIgnore(plugin, p, expected);
+                } : undefined);
             }
         }
     };
