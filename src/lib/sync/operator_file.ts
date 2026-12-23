@@ -754,7 +754,8 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
         notifyLargeFileSkipped(plugin, normalizedPath, size, `Fast Note Sync skipped large file: ${normalizedPath}`);
         return;
       }
-      const cachedEntry = plugin.fileHashManager.getValidHashEntry(normalizedPath, mtime, size);
+      // A real modify event invalidates metadata-only hits (same size and timestamp).
+      const cachedEntry = eventEnter ? null : plugin.fileHashManager.getValidHashEntry(normalizedPath, mtime, size);
       let contentHash: string;
       let actualSize = size;
       if (cachedEntry) {

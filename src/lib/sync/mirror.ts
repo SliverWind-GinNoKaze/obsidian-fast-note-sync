@@ -1,6 +1,6 @@
 import { TFile, TFolder, normalizePath } from "obsidian";
 import type FastSync from "../../main";
-import { hashContentAsync, hashFileAsync, isFolderSyncPathExcluded, isLargeBinarySyncRisk, isPathExcluded } from "../utils/helpers";
+import { hashContentAsync, hashFileAsync, hashQueue, readFileSnapshot, isFolderSyncPathExcluded, isLargeBinarySyncRisk, isPathExcluded } from "../utils/helpers";
 import type { SnapFile, SnapFolder } from "../utils/types";
 import { FileCloudPreview } from "../storage/file_cloud_preview";
 import { SyncLogManager } from "./sync_log_manager";
@@ -56,17 +56,27 @@ export function mirrorExtras(source: Snapshot, target: Snapshot) {
     .sort((a,b) => Number(a.kind === "folder") - Number(b.kind === "folder") || b.path.length - a.path.length);
 }
 
+function sameItem(item: MirrorItem, now?: MirrorItem) {
+  return !!now && item.kind === now.kind && item.revision === now.revision &&
+    item.size === now.size && item.contentHash === now.contentHash;
+}
+
 function unchanged(before: Snapshot, after: Snapshot) {
   if (before.size !== after.size) return false;
   for (const [path, item] of before) {
-    const now = after.get(path);
-    if (!now || item.kind !== now.kind || item.revision !== now.revision || item.size !== now.size || item.contentHash !== now.contentHash) return false;
+    if (!sameItem(item, after.get(path))) return false;
   }
   return true;
 }
 
+interface MirrorScan {
+  missed?: ReadonlySet<string>;
+  report?: (path: string, reason: string) => void;
+  verifiedZero?: ReadonlyMap<string, { revision: number; digest?: string }>;
+}
+
 export async function prepareMirror(p: FastSync, ctx: string, direction: "push"|"pull",
-    scanned: (SnapFile | SnapFolder)[]) {
+    scanned: (SnapFile | SnapFolder)[], { missed, report, verifiedZero }: MirrorScan = {}) {
   const vault = p.settings.vault, api = p.runApi, token = p.settings.apiToken;
   const push = direction === "push";
   function guard() {
@@ -75,6 +85,20 @@ export async function prepareMirror(p: FastSync, ctx: string, direction: "push"|
   }
   const excluded = new Set<string>();
   const left = local(p);
+  // 仅拉取可以隔离不确定路径。推送必须证明本地清单完整才能删除远端内容。
+  // Keep the full remote snapshot for source verification, even for deferred paths.
+  const deferred = new Set<string>();
+  const protectedParents = new Set<string>();
+  function defer(path: string, reason: string, reportFailure = true) {
+    if (push) throw Error(reason + ": " + path);
+    if (deferred.has(path)) return;
+    deferred.add(path);
+    for (let i = path.indexOf("/"); i !== -1; i = path.indexOf("/", i + 1)) {
+      protectedParents.add(path.slice(0, i));
+    }
+    if (reportFailure) report?.(path, reason);
+  }
+  for (const path of missed ?? []) defer(path, "Incomplete scan");
   // 扫描结束后发生的编辑不能沿用旧哈希。 / Bind hashes to the exact versions that were scanned.
   const hashes = new Map<string, string>();
   const folders = new Set<string>();
@@ -84,10 +108,23 @@ export async function prepareMirror(p: FastSync, ctx: string, direction: "push"|
       continue;
     }
     const item = left.get(row.path);
-    if (!item || item.kind === "folder" || row.mtime !== item.revision ||
-        (row.size !== item.size && !(item.kind === "file" && item.size === 0 &&
-          await hashFileAsync(p.app, row.path) === row.contentHash))) {
-      throw Error("Local file changed after scan: " + row.path);
+    const cacheRevision = !push && item?.kind === "file" && item.size === 0 ? verifiedZero?.get(row.path)?.revision : undefined;
+    if (!item || item.kind === "folder" || (cacheRevision ?? row.mtime) !== item.revision) {
+      defer(row.path, "Local file changed after scan");
+      continue;
+    }
+    if (row.size !== item.size && cacheRevision === undefined) {
+      try {
+        if (item.kind !== "file" || item.size !== 0 ||
+            await hashFileAsync(p.app, row.path, row.contentHash) !== row.contentHash) {
+          defer(row.path, "Local file changed after scan");
+          continue;
+        }
+      } catch (error) {
+        if (push) throw error;
+        defer(row.path, "Local file could not be verified");
+        continue;
+      }
     }
     hashes.set(row.path, row.contentHash);
   }
@@ -97,47 +134,158 @@ export async function prepareMirror(p: FastSync, ctx: string, direction: "push"|
     if (excluded.has(path)) throw Error("Remote path outside sync scope: " + path);
   }
   for (const path of right.keys()) {
-    if (!left.has(path) && await p.app.vault.adapter.exists(path)) throw Error("Local path outside sync scope: " + path);
+    if (!left.has(path) && !deferred.has(path) && await p.app.vault.adapter.exists(path)) {
+      defer(path, "Local path outside sync scope");
+    }
   }
   guard();
   const source = push ? left : right, target = push ? right : left;
   for (const [path, item] of left) {
-    if (item.kind === "folder" ? !folders.has(path) : !hashes.get(path)) throw Error("Incomplete scan: " + path);
+    if (item.kind === "folder" ? !folders.has(path) : !hashes.get(path)) defer(path, "Incomplete scan");
     if (right.has(path) && right.get(path)?.kind !== item.kind) throw Error("Path type conflict: " + path);
   }
+  const planned = local(p);
+  if (push) {
+    if (!unchanged(left, planned)) throw Error("Local files changed during mirror planning");
+  } else {
+    for (const [path,item] of left) {
+      if (!sameItem(item, planned.get(path))) defer(path, "Local file changed during mirror planning");
+    }
+    for (const path of planned.keys()) {
+      if (!left.has(path)) defer(path, "Local file created during mirror planning");
+    }
+    // A deferred folder or file cannot safely serve as a parent for a remote write.
+    if (deferred.size) {
+      for (const path of right.keys()) {
+        for (let i = path.indexOf("/"); i !== -1; i = path.indexOf("/", i + 1)) {
+          if (deferred.has(path.slice(0, i))) {
+            defer(path, "Parent path not verified");
+            break;
+          }
+        }
+      }
+    }
+  }
   const extras = mirrorExtras(source,target);
-  if (!unchanged(left, local(p))) throw Error("Local files changed during mirror planning");
   guard();
+  const allowed = new Set<string>();
   const changes = new Map<string, MirrorKind>();
   for (const [path,item] of source) {
+    if (deferred.has(path)) continue;
+    allowed.add(path);
     if (!target.has(path) || (item.kind !== "folder" && hashes.get(path) !== right.get(path)?.contentHash))
       changes.set(path,item.kind);
   }
   const revisions = {note:1, file:1, folder:1};
   for (const item of right.values()) revisions[item.kind] = Math.max(revisions[item.kind], item.revision);
-  return { revisions, changes, allowed: new Set(source.keys()), async finish() {
+  return { revisions, changes, allowed, deferred, async finish() {
     guard();
     const skipped = new Set<string>();
     const latest = await remote(p, skipped);
     if (extras.some(item => skipped.has(item.path))) throw Error("Mirror scope changed");
     const current = local(p);
     guard();
-    if (!unchanged(source, push ? current : latest)) throw Error("Source changed during mirror");
-    const dest = push ? latest : current;
-    for (const [path,item] of source) {
-      const copy = dest.get(path);
-      if (!copy || copy.kind !== item.kind) throw Error("Missing mirror item: " + path);
-      if (item.kind === "folder") continue;
+    if (push) {
+      if (!unchanged(source, current)) throw Error("Source changed during mirror");
+    } else {
+      // A remote edit during a pull is a concurrent change, not a reason to
+      // abort the whole mirror. Protect those paths and hand them to the
+      // ordinary sync/conflict flow after this round finishes.
+      const changedRemote = new Set<string>();
+      for (const [path, item] of source) {
+        if (!sameItem(item, latest.get(path))) changedRemote.add(path);
+      }
+      for (const path of latest.keys()) {
+        if (!source.has(path)) changedRemote.add(path);
+      }
+      for (const path of changedRemote) {
+        defer(path, "Remote changed during mirror", false);
+        p.syncState.pullChanges?.add(path);
+      }
+    }
+    // Use the scan's mobile concurrency and byte limits. Drain all workers before any cleanup.
+    const queue = !push && typeof hashQueue === "function" ? hashQueue(p) : undefined;
+    let failure: Error | undefined;
+    const verify = async (item: MirrorItem) => {
+      const {path} = item;
+      guard();
       const file = p.app.vault.getFileByPath(path);
       if (!file) throw Error("Missing file: " + path);
       const hash = push ? hashes.get(path) : item.kind === "note" ?
         await hashContentAsync(await p.app.vault.read(file)) :
         await hashFileAsync(p.app, path, file.stat.size === item.size ? item.contentHash : undefined);
       if (!hash || hash !== latest.get(path)?.contentHash) throw Error("Mirror hash mismatch: " + path);
+    };
+    const skippedVerify = new Set<string>();
+    for (const [path,item] of source) {
+      if (failure) break;
+      if (!allowed.has(path) || deferred.has(path)) continue;
+      const copy = (push ? latest : current).get(path);
+      if (!copy || copy.kind !== item.kind) {
+        failure = Error("Missing mirror item: " + path);
+        break;
+      }
+      if (item.kind === "folder") continue;
+      if (!push) {
+        const localBefore = left.get(path);
+        const localNow = current.get(path);
+        const remoteHash = latest.get(path)?.contentHash;
+        const scannedHash = hashes.get(path);
+        // Unchanged pull files were already hashed during the scan; reuse that
+        // result instead of reading the whole vault a second time. Local edits
+        // are tracked by the event hint set and still force a fresh verification.
+        if (localBefore && localNow && sameItem(localBefore, localNow) &&
+            localBefore.size === item.size && !changes.has(path) &&
+            scannedHash !== undefined && scannedHash === remoteHash &&
+            latest.get(path)?.kind === item.kind &&
+            !p.syncState.pullChanges?.has(path)) {
+          skippedVerify.add(path);
+          continue;
+        }
+      }
+      if (!queue) await verify(item);
+      else await queue.schedule(Math.max(copy.size ?? 0, item.size ?? 0), async () => {
+        if (failure) return;
+        try { await verify(item); }
+        catch (error) { failure ??= error instanceof Error ? error : Error(String(error)); }
+      });
+    }
+    await queue?.drain();
+    guard();
+    if (failure) throw failure;
+    if (!push && skippedVerify.size && p.syncState.pullChanges?.size) {
+      for (const path of skippedVerify) {
+        if (!p.syncState.pullChanges.has(path)) continue;
+        const item = latest.get(path);
+        if (!item) throw Error("Missing mirror item: " + path);
+        await verify(item);
+      }
+    }
+    // Include local changes made while the verification queue was reading files.
+    const dest = push ? latest : local(p);
+    if (!push) {
+      for (const path of allowed) {
+        if (deferred.has(path)) continue;
+        const before = current.get(path);
+        if (before && !sameItem(before, dest.get(path))) throw Error("Target changed during verification: " + path);
+      }
     }
     const pending = mirrorExtras(source,dest);
-    if (!unchanged(new Map(extras.map(x => [x.path,x])),new Map(pending.map(x => [x.path,x]))))
-      throw Error("Target changed during mirror");
+    const original = new Map(extras.map(x => [x.path,x]));
+    if (push) {
+      if (!unchanged(original, new Map(pending.map(x => [x.path,x])))) throw Error("Target changed during mirror");
+    } else {
+      // Never promote a new or edited local file into a deletion candidate.
+      for (const item of pending) {
+        const before = original.get(item.path);
+        if (!before || !sameItem(before, item)) defer(item.path, "Target changed during mirror");
+        if (deferred.has(item.path) && item.kind !== "folder" && !right.has(item.path) &&
+            !excluded.has(item.path) && !skipped.has(item.path)) p.syncState.pullChanges?.add(item.path);
+      }
+      for (const item of extras) {
+        if (!dest.has(item.path)) defer(item.path, "Target removed during mirror");
+      }
+    }
     const removed = { note:0, file:0, folder:0 };
     // 不删除仍包含排除项或保留项的远端目录。 / Preserve parents of skipped or retained remote entries.
     const protectedFolders = new Set<string>();
@@ -152,6 +300,7 @@ export async function prepareMirror(p: FastSync, ctx: string, direction: "push"|
     for (const item of pending) {
       guard();
       const {path,kind} = item;
+      if (deferred.has(path) || protectedParents.has(path)) continue;
       if (!inScope(p,item)) throw Error("Scope changed");
       if (push) {
         if (kind === "folder" && protectedFolders.has(path)) continue;
@@ -166,7 +315,22 @@ export async function prepareMirror(p: FastSync, ctx: string, direction: "push"|
           if (children.files.length || children.folders.length) continue;
           guard();
         } else if (!(f instanceof TFile) || kind === "folder" || f.stat.mtime !== item.revision || f.stat.size !== item.size) {
-          throw Error("Target modified: " + path);
+          defer(path, "Target modified");
+          continue;
+        } else if (kind === "file" && item.size === 0) {
+          // A zero size cannot establish that the same bytes are still safe to trash.
+          try {
+            const digest = verifiedZero?.get(path)?.digest;
+            const copy = await readFileSnapshot(p.app, path, {expectedHash: hashes.get(path), includeDigest: !!digest});
+            if (!copy || copy.hash !== hashes.get(path) || (digest && copy.digest !== digest)) {
+              defer(path, "Target modified");
+              continue;
+            }
+          } catch {
+            defer(path, "Target could not be verified");
+            continue;
+          }
+          guard();
         }
         // Keep mirror removals recoverable even on systems without a desktop trash service.
         // Suppress asynchronous watcher delete events so One-Way Pull never emits server deletes after direction clears.
@@ -193,6 +357,7 @@ export async function prepareMirror(p: FastSync, ctx: string, direction: "push"|
     guard();
     if (push && !unchanged(source, local(p))) throw Error("Source changed during mirror cleanup");
     for (const path of [...p.syncState.conflictedPaths]) {
+      if (deferred.has(path) || protectedParents.has(path)) continue;
       if (source.get(path)?.kind === "note" || target.get(path)?.kind === "note") {
         p.syncState.dropConflict(path, () => p.localStorageManager.setConflictedPaths(p.syncState.conflictedPaths),
           () => p.statusBarManager.updateConflictBadge());

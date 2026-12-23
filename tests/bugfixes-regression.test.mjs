@@ -740,7 +740,14 @@ const helpers = loadModule("src/lib/utils/helpers.ts", helpersRequireStub, {
     p.api.mirrorInventory = async kind => kind === "file" ? null : [];
     await assert.rejects(plan(),/Missing or inconsistent/);
     p.api.mirrorInventory = existing;
-    await assert.rejects(prepareMirror(p,"c",direction,[]),/Incomplete scan/);
+    if (push) await assert.rejects(prepareMirror(p,"c",direction,[]),/Incomplete scan/);
+    else {
+      const partial = await prepareMirror(p,"c",direction,[]);
+      assert.equal(partial.allowed.size,0);
+      assert.equal(partial.deferred.size,2);
+      assert.equal((await partial.finish()).note,0);
+      assert.ok(local.has("old.md"));
+    }
     let op = await plan();
     assert.equal(op.changes.size,0);
     p.syncState.activeSyncContext = null;
@@ -748,12 +755,21 @@ const helpers = loadModule("src/lib/utils/helpers.ts", helpersRequireStub, {
     p.syncState.activeSyncContext = "c";
     op = await plan();
     remote.get("keep.md").contentHash = "bad";
-    await assert.rejects(op.finish(),/changed|mismatch/);
+    if (push) await assert.rejects(op.finish(),/changed|mismatch/);
+    else {
+      assert.equal((await op.finish()).note,1);
+      assert.ok(op.deferred.has("keep.md"));
+      if (!local.has("old.md")) local.set("old.md", new TFile("old.md"));
+    }
     remote.get("keep.md").contentHash = "good";
     op = await plan();
     if (push) remote.get("old.md").revision++;
     else local.get("old.md").stat.mtime++;
-    await assert.rejects(op.finish(),/Target changed/);
+    if (push) await assert.rejects(op.finish(),/Target changed/);
+    else {
+      assert.equal((await op.finish()).note,0);
+      assert.ok(op.deferred.has("old.md"));
+    }
     assert.ok((push ? remote : local).has("old.md"));
     assert.equal((await (await plan()).finish()).note,1);
     assert.deepEqual([...local.keys()],["keep.md","private/hidden.md"]);

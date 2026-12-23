@@ -1,6 +1,6 @@
 [简体中文](README.zh-CN.md) / [English](../README.md) / [日本語](README.ja.md) / [한국어](README.ko.md) / [繁體中文](README.zh-TW.md)
 
-<h1 align="center">Fast Note Sync Altered（v3.2.15）</h1>
+<h1 align="center">Fast Note Sync Altered（v3.2.16）</h1>
 
 <p align="center">
   <strong>快速、无感、稳妥的 Obsidian 多端实时同步插件——为桌面端、平板和手机的日常写作打磨。</strong>

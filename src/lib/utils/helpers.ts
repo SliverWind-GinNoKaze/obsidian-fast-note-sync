@@ -1840,7 +1840,7 @@ export function hashQueue(plugin: FastSync) {
   let bytes = 0, slowUntil = 0;
   const nav: (Navigator & { deviceMemory?: number }) | undefined =
     typeof window !== "undefined" ? window.navigator : undefined;
-  const small = Platform.isMobile || (nav?.hardwareConcurrency ?? 8) <= 2 || (nav?.deviceMemory ?? 8) <= 4;
+  const small = (typeof Platform !== "undefined" && Platform.isMobile) || (nav?.hardwareConcurrency ?? 8) <= 2 || (nav?.deviceMemory ?? 8) <= 4;
   const budget = (small ? 6 : 16) * 1024 * 1024;
   async function schedule(size: number, work: () => Promise<void>) {
     const cost = Math.max(1, size);

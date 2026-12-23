@@ -544,6 +544,12 @@ export class EventManager {
     }
     this.clearAuthRetryTimer(file.path)
 
+    // A live write cannot be sent in a pull. Re-read the path in normal sync instead.
+    if (this.plugin.syncState?.direction === "pull" && file instanceof TFile) {
+      if (!isPathExcluded(file.path, this.plugin)) this.plugin.syncState.pullChanges?.add(file.path)
+      return
+    }
+
     // 重命名会同时触发 rename 和 modify 事件，但只需要发送 rename 消息即可完成处理，因此跳过 modify 事件
     if (this.pendingRenamePaths.has(file.path)) {
       dump(`Modify skipped due to pending rename: ${file.path}`)
@@ -596,6 +602,12 @@ export class EventManager {
       return
     }
     this.clearAuthRetryTimer(file.path)
+
+    if (this.plugin.syncState?.direction === "pull") {
+      const changes = this.plugin.syncState.pullChanges
+      if (changes && file instanceof TFile && !isPathExcluded(file.path, this.plugin)) changes.add(file.path)
+      return
+    }
 
     if (this.shouldDeferVaultEvent()) {
       this.deferDelete(file, ctx)
@@ -680,6 +692,17 @@ export class EventManager {
         this.pendingRenameOrigin.delete(file.path)
         this.watchRename(file, origin, ctx)
       })
+      return
+    }
+
+    if (this.plugin.syncState?.direction === "pull") {
+      const changes = this.plugin.syncState.pullChanges
+      if (changes && file instanceof TFile) {
+        if (!isPathExcluded(file.path, this.plugin)) changes.add(file.path)
+        if (effectiveOldPath && !isPathExcluded(effectiveOldPath, this.plugin)) changes.add(effectiveOldPath)
+      }
+      this.clearAuthRetryTimer(oldFile)
+      this.clearAuthRetryTimer(file.path)
       return
     }
 

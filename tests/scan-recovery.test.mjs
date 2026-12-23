@@ -368,19 +368,26 @@ test("settings upload slots cannot block incoming metadata acknowledgements",asy
     syncState:{pendingConfigPushPaths:new Set(),pendingConfigPushPageIndex:new Map()}};
   const api={};
   runInNewContext(js,{exports:api,window:{setTimeout,clearTimeout},require:()=>stubs});
-  const blocked=[];
-  const delayed = path => path.endsWith("m.json") ? null : new Promise(resolve => blocked.push(resolve));
-  p.app.vault.adapter.exists = async path => path.endsWith("m.json") ? false : new Promise(resolve => blocked.push(resolve));
-  p.app.vault.adapter.stat = delayed;
+  // Once disk access resumes, later retries and the fifth queued upload must also proceed.
+  const blocked = new Set();
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  p.app.vault.adapter.stat = async path => {
+    if (!path.endsWith("m.json")) {
+      blocked.add(path);
+      await gate;
+    }
+    return null;
+  };
   p.configSyncTasks={failed:0};
   const sends=Array.from({length:5},(_,i)=>api.receiveConfigUpload({path:".obsidian/"+i+".json"},p));
   await new Promise(resolve=>setImmediate(resolve));
-  assert.equal(blocked.length,4);
+  assert.equal(blocked.size,4);
   await api.receiveConfigSyncMtime({path:".obsidian/m.json"},p);
-  blocked.splice(0).forEach(fn=>fn(false));
-  await new Promise(resolve=>setImmediate(resolve));
-  blocked.splice(0).forEach(fn=>fn(false));
+  assert.equal(blocked.size,4);
+  release();
   await Promise.all(sends);
+  assert.equal(blocked.size,5);
 });
 
 test("a queued configuration delete rechecks exclusions and the target before sending", async () => {

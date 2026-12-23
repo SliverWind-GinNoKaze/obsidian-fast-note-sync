@@ -128,6 +128,8 @@ export class SyncState {
   /** 当前活跃的同步上下文 UUID / Current active sync context UUID */
   private context: string | null = null;
   direction: "pull" | "push" | undefined;
+  // Paths only. Never replay a stale broadcast, deletion or upload after a mirror.
+  pullChanges?: Set<string>;
   mirror?: Awaited<ReturnType<typeof import("./mirror").prepareMirror>>;
   singlePull?: { path: string; type: "note" | "file" | "setting" };
   // 手动模式超时后只恢复一次原请求，不持久化。 / One-shot timeout recovery, scoped to this connection.
@@ -143,6 +145,7 @@ export class SyncState {
   set activeSyncContext(value: string | null) {
     if (value !== this.context || !value) {
       this.direction = undefined;
+      this.pullChanges = undefined;
       this.singlePull = undefined;
       this.receivedSyncEnds.clear();
       this.currentManualSync = undefined;

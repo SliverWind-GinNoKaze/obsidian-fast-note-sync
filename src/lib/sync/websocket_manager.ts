@@ -546,12 +546,25 @@ export class WebSocketManager {
     const incomingContext = typeof data.context === "string" ? data.context : "";
     if (msgAction !== WSAction.ClientReceiveAuth && msgAction !== WSAction.ClientReceiveInfo) {
       if (this.temporary && !this.plugin.syncState.activeSyncContext) return;
-      // A live broadcast must not overwrite the authoritative source or race the snapshot.
-      if (this.plugin.syncState.direction && !data.context && /^(Note|File|Folder|Setting)Sync(Modify|Delete|Rename|Update|Mtime|Clear)$/.test(msgAction)) return;
 
       // 校验 Vault 归属（错误与成功分支均需先校验，防止跨库消息污染本库计数与状态）
       if (typeof data === "object" && "vault" in data && data.vault != null && data.vault !== "" && data.vault !== this.plugin.settings.vault) {
         dump("Service vault " + data.vault + " not match " + this.plugin.settings.vault);
+        return;
+      }
+      // Keep only a hint for same-vault live changes, never apply them inside a mirror.
+      if (this.plugin.syncState.direction && !data.context && /^(Note|File|Folder|Setting)Sync(Modify|Delete|Rename|Update|Mtime|Clear)$/.test(msgAction)) {
+        const pullChanges = this.plugin.syncState.pullChanges;
+        if (pullChanges && data.code === 200 && data.data && typeof data.data === "object" &&
+            /^(Note|File|Folder)Sync(Modify|Delete|Rename|Update|Mtime)$/.test(msgAction)) {
+          const payload = data.data as { path?: unknown; oldPath?: unknown };
+          const folder = msgAction.startsWith("Folder");
+          for (const raw of [payload.path, payload.oldPath]) {
+            if (typeof raw !== "string" || !raw || normalizePath(raw) !== raw) continue;
+            if (folder ? isFolderSyncPathExcluded(raw, this.plugin) : isPathExcluded(raw, this.plugin)) continue;
+            pullChanges.add(raw);
+          }
+        }
         return;
       }
 
@@ -718,7 +731,7 @@ export class WebSocketManager {
         }
       }
       const outsideMirror = direction && path && (!this.plugin.syncState.mirror?.allowed.has(path)) &&
-        /^(NoteSyncModify|NoteSyncMtime|FileSyncUpdate|FileSyncMtime|FolderSyncModify|NoteSyncNeedPush|FileUpload)$/.test(msgAction) &&
+        /^(NoteSyncModify|NoteSyncMtime|FileSyncUpdate|FileSyncMtime|FileSyncChunkDownload|FolderSyncModify|NoteSyncNeedPush|FileUpload)$/.test(msgAction) &&
         this.plugin.syncState.activeSyncContext?.startsWith("mirror-v1-");
       if (direction === "push" && path && !outsideMirror && /^(Note|File)SyncMtime$/.test(msgAction)) {
         // 单向推送中，服务端对我们 NeedPush 上传的回复是 *SyncMtime：这是上传确认而非下行改动，
@@ -771,6 +784,12 @@ export class WebSocketManager {
         }
       }
       if (direction && (outsideMirror || skipDirectionalAction(direction, msgAction))) {
+        // A refused chunk session is not another page item. Its FileSyncUpdate was already counted.
+        if (outsideMirror && msgAction === "FileSyncChunkDownload") {
+          const chunk = data.data as { window?: boolean; sessionId?: string };
+          if (chunk.window && chunk.sessionId) this.requestChunk(chunk.sessionId, -1);
+          return;
+        }
         // Skipped page entries still count towards the ACK watermark. Live broadcasts do not.
         if (incomingContext || pageIndex !== undefined) {
           this.plugin.recordSyncCompleted(kind, pageIndex);

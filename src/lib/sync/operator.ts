@@ -2,7 +2,7 @@ import { prepareMirror } from "./mirror";
 import { TFolder, TFile, normalizePath } from "obsidian";
 
 import { fileModify, receiveFileUpload, receiveFileSyncUpdate, receiveFileSyncDelete, receiveFileSyncMtime, receiveFileSyncChunkDownload, receiveFileSyncEnd, checkAndUploadAttachments, receiveFileSyncRename, receiveFileRenameAck, receiveFileUploadAck, receiveFileDeleteAck, isPluginUnloading, resetFileDownloadSessions, failStalledFileDownloadSessions, clearUploadQueue, releasePendingFileOpSlots } from "./operator_file";
-import { attachmentVersionHash, COMPLETE_SAMPLE_LIMIT, hashQueue, hashContent, hashContentAsync, dump, dumpError, isPathExcluded, isFolderSyncPathExcluded, configIsPathExcluded, isPathInConfigSyncDirs, getConfigSyncCustomDirs, generateUUID, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, hashFileWithSize, formatFileSize, yieldToMain, conflictDirectory, conflictBackupStem, sleep } from "../utils/helpers";
+import { attachmentVersionHash, COMPLETE_SAMPLE_LIMIT, hashQueue, hashContent, hashContentAsync, dump, dumpError, isPathExcluded, isFolderSyncPathExcluded, configIsPathExcluded, isPathInConfigSyncDirs, getConfigSyncCustomDirs, generateUUID, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, hashFileWithSize, readFileSnapshot, formatFileSize, yieldToMain, conflictDirectory, conflictBackupStem, sleep } from "../utils/helpers";
 import { configModify, receiveConfigSyncModify, receiveConfigUpload, receiveConfigSyncMtime, receiveConfigSyncDelete, receiveConfigSyncEnd, configRead, readStableConfigSnapshot, configAllPaths, configShouldSyncFile, receiveConfigSyncClear, receiveConfigModifyAck, receiveConfigDeleteAck, releasePendingConfigDeleteAckSlots, hasPendingConfigUploadWait, isConfigUploadRefused, hasRefusedConfigUpload, clearConfigUploadRefusals, liveConfigWriteSlotPaths, releaseRoundConfigWrites } from "./operator_config";
 import { noteModify, receiveNoteSyncModify, receiveNoteUpload, receiveNoteSyncMtime, receiveNoteSyncDelete, receiveNoteSyncEnd, receiveNoteSyncRename, receiveNoteModifyAck, receiveNoteRenameAck, receiveNoteDeleteAck, releasePendingNoteOpSlots, isPendingRenameConflictSource } from "./operator_note";
 import { SyncMode, SnapFile, SnapFolder, SyncEndData, PathHashFile, NoteSyncData, FileSyncData, ConfigSyncData, FolderSyncData } from "../utils/types";
@@ -733,6 +733,7 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
     // 收集本轮同步的统计数据并生成小结日志
     // Collect stats of the current sync round and generate summary log
     const direction = plugin.syncState.direction;
+    const pullChanges = direction === "pull" ? plugin.syncState.pullChanges : undefined;
     const syncType = plugin.syncState.currentSyncType;
     // 仅统计本轮实际落盘/上传/删除的文件数（不包含协议侧已跳过、同哈希、仅改 mtime 或排除项）
     const noteStats = plugin.syncState.appliedNote
@@ -779,6 +780,9 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
     // Total write failures this round: completed still means "processed count" (success+failure)
     // and keeps driving completion detection unchanged; failed is a separate failure subset used
     // only to honestly surface "completed with N failures" instead of falsely reporting full success
+    // Deferred pull paths never entered the transfer queue. Keep them as a
+    // separate informational count; they are retried/handed off, not failures.
+    const deferred = direction === "pull" ? plugin.syncState.mirror?.deferred?.size ?? 0 : 0;
     const vaultFailed = plugin.noteSyncTasks.failed + plugin.fileSyncTasks.failed + plugin.folderSyncTasks.failed;
     const configFailed = plugin.configSyncTasks.failed;
     const totalFailed = vaultFailed + configFailed;
@@ -790,7 +794,7 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
       note: noteStats,
       file: fileStats,
       config: configStats,
-      failed: totalFailed
+      failed: totalFailed, deferred
     });
 
     SyncLogManager.getInstance().addOrUpdateLog({
@@ -865,6 +869,8 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
     plugin.syncTypeCompleteCount = 0;
     plugin.resetSyncTasks();
     plugin.syncPageStateMap.clear(); // 同步完成，清空残留的页状态 / Sync completed, clear page state map
+    // Hand only path hints to the ordinary idle reconciler, after releasing mirror ownership.
+    queuePullChangeHints(plugin, pullChanges);
     plugin.totalFilesToDownload = 0;
     plugin.downloadedFilesCount = 0;
     plugin.totalChunksToDownload = 0;
@@ -1207,6 +1213,7 @@ async function receiveSyncEndWrapper(data: unknown, plugin: FastSync, type: "not
 type ScanKind = "note" | "file" | "config" | "folder";
 
 function scanRecovery(plugin: FastSync, context: string, mirror: boolean) {
+  const pull = mirror && plugin.syncState.direction === "pull";
   const { api, apiToken, vault } = plugin.settings;
   const key = "fns-scan-retry-v1-" + hashContent(JSON.stringify([api, apiToken, vault]));
   const current = () => plugin.syncState.activeSyncContext === context && !isPluginUnloading;
@@ -1234,8 +1241,15 @@ function scanRecovery(plugin: FastSync, context: string, mirror: boolean) {
     }
   }
   const retry = (path: string) => pending.has(path);
+  function defer(path: string, reason: string) {
+    if (!current() || failed.has(path)) return;
+    failed.add(path);
+    failureIds.push(log(path, "本轮拉取已跳过，保留本地文件 · " + path + " · " + reason));
+  }
   function miss(kind: ScanKind, path: string, error: unknown, overBudget = false) {
     if (!current() || failed.has(path)) return;
+    const reason = error instanceof Error ? error.message : String(error);
+    if (pull) return defer(path, reason);
     failed.add(path);
     pending.set(path, kind);
     tasks[kind].failed++;
@@ -1243,8 +1257,8 @@ function scanRecovery(plugin: FastSync, context: string, mirror: boolean) {
       deferred.push(path);
       return;
     }
-    const reason = error instanceof Error ? error.message : String(error);
-    failureIds.push(log(path, (mirror ? "单向同步已中止" : "未完成检索，下次同步重试") + " · " + path + " · " + reason));
+    const message = mirror ? "单向同步已中止" : "未完成检索，下次同步重试";
+    failureIds.push(log(path, message + " · " + path + " · " + reason));
   }
   function finish(notes: boolean, configs: boolean) {
     if (!current() || mirror || (!pending.size && !failed.size)) return;
@@ -1271,7 +1285,7 @@ function scanRecovery(plugin: FastSync, context: string, mirror: boolean) {
     if (kind === "config") hasConfigPending = true;
     else hasVaultPending = true;
   }
-  return { retry, miss, finish, failed, failureIds, excluded, hasPending: pending.size > 0, hasVaultPending, hasConfigPending };
+  return { retry, miss, defer, finish, failed, failureIds, excluded, hasPending: pending.size > 0, hasVaultPending, hasConfigPending };
 }
 
 /** 启动全量/增量同步 */
@@ -1326,6 +1340,8 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
   try {
     plugin.syncState.activeSyncContext = context;
     plugin.syncState.direction = direction;
+    if (direction === "pull" && !plugin.websocket.oneWayPending && !plugin.settings.manualSyncEnabled &&
+        !plugin.settings.readonlySyncEnabled) plugin.syncState.pullChanges = new Set();
     clearConfigUploadRefusals?.(plugin);
     dump(`Sync context generated: ${context}`);
 
@@ -1612,6 +1628,8 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     };
 
     const notes: SnapFile[] = [], files: SnapFile[] = [], configs: SnapFile[] = [], folders: SnapFolder[] = [];
+    // Only locally verified zero-size reports need a separate cache revision for mirror planning.
+    const verifiedZero = new Map<string, { revision: number; digest?: string }>();
     const delNotes: PathHashFile[] = [], delFiles: PathHashFile[] = [], delConfigs: PathHashFile[] = [], delFolders: PathHashFile[] = [];
     const missingNotes: PathHashFile[] = [], missingFiles: PathHashFile[] = [], missingConfigs: PathHashFile[] = [], missingFolders: PathHashFile[] = [];
 
@@ -1639,6 +1657,16 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
       let hashComputeCount = 0;
 
       const hashes = hashQueue(plugin);
+      // 单向拉取不进入双向重试队列。在同一个超时预算内只补读一次。
+      // Retry a transient pull read once, without scheduling a two-way sync.
+      async function readForScan<T>(read: () => Promise<T>): Promise<T> {
+        try {
+          return await read();
+        } catch (error) {
+          if (direction !== "pull" || !current()) throw error;
+          return read();
+        }
+      }
 
       const vaultStage = indexedFiles ? "笔记和附件变更" : "本地文件清单";
       if (totalFiles) stage(vaultStage, 0, totalFiles);
@@ -1716,10 +1744,10 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
                   try {
                     // PR #281 / P2-8: 将 vault.read 与 hashContentAsync 一并纳入超时竞速，并在 finally 释放定时器
                     const contentHash = await Promise.race([
-                      (async () => {
+                      readForScan(async () => {
                         const content = await plugin.app.vault.read(file);
                         return await hashContentAsync(content);
-                      })(),
+                      }),
                       new Promise<never>((_, reject) => {
                         timeoutId = window.setTimeout(() => reject(new Error("Hash timeout")), 15000);
                       })
@@ -1728,7 +1756,8 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
                     // 读后复检 mtime/size：若扫描期间用户或插件改写了该笔记，不写入错配的 (newHash, oldMtime) 缓存
                     const latestNote = plugin.app.vault.getFileByPath?.(notePath) ?? file;
                     if (latestNote instanceof TFile && (latestNote.stat.mtime !== noteMtime || latestNote.stat.size !== noteSize)) {
-                      plugin.smartSync?.retryTransfer(notePath);
+                      if (direction === "pull") recovery.defer(notePath, "读取期间笔记发生变化");
+                      else plugin.smartSync?.retryTransfer(notePath);
                       return;
                     }
                     SyncLogManager.getInstance().resolveFailures?.(["ScanRetry"],notePath);
@@ -1759,7 +1788,9 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
               const skipSync = plugin.settings.cloudPreviewEnabled && (!plugin.settings.cloudPreviewTypeRestricted || FileCloudPreview.isRestrictedType("." + file.extension));
               if (skipSync) continue;
 
-              const cachedFileEntry = deepScan || plugin.smartSync?.dirty(context, file.path) || recovery.retry(file.path) || (direction && !incrementalMirror) ? null : plugin.fileHashManager.getValidHashEntry(file.path, file.stat.mtime, file.stat.size);
+              const cachedFileEntry = deepScan || plugin.smartSync?.dirty(context, file.path) || recovery.retry(file.path) ||
+                (direction && (!incrementalMirror || file.stat.size === 0)) ? null :
+                plugin.fileHashManager.getValidHashEntry(file.path, file.stat.mtime, file.stat.size);
               const cachedFileHash = cachedFileEntry?.hash ?? null;
               // P0-1: 增量跳过要求本地有效缓存哈希与云端同步基准表（syncHashMap）一致
               if (isLoadLastTime
@@ -1785,19 +1816,27 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
                   continue;
                 }
                 hashComputeCount++;
-                const attPath = file.path, attMtime = file.stat.mtime, attCtime = file.stat.ctime;
+                const attPath = file.path, attMtime = file.stat.mtime, attCtime = file.stat.ctime, attSize = file.stat.size;
                 await hashes.schedule(file.stat.size, async () => {
                   if (!current()) return;
                   let timeoutId: number | null = null;
                   try {
-                    const hashed = await Promise.race([
-                      hashFileWithSize(plugin.app, attPath),
-                      new Promise<never>((_, reject) => {
-                        timeoutId = window.setTimeout(() => reject(new Error("Hash timeout")), 15000);
-                      })
-                    ]);
+                    const deadline = new Promise<never>((_, reject) => {
+                      timeoutId = window.setTimeout(() => reject(new Error("Hash timeout")), 15000);
+                    });
+                    const read = async (): Promise<{ hash: string; size: number; mtime?: number; digest?: string }> => {
+                      if (attSize !== 0 || direction === "push") return hashFileWithSize(plugin.app, attPath);
+                      const snapshot = await readFileSnapshot(plugin.app, attPath, { includeDigest: true });
+                      if (!snapshot) throw Error("Attachment missing during scan");
+                      return snapshot;
+                    };
+                    const hashed = await Promise.race([readForScan(read), deadline]);
                     if (plugin.syncState.activeSyncContext !== context || isPluginUnloading) return;
                     const actualSize = hashed.size;
+                    if (actualSize !== attSize && isLargeBinarySyncRisk(actualSize, plugin)) {
+                      recovery.excluded("file", attPath, describeBinarySyncLimit(plugin));
+                      return;
+                    }
                     let contentHash = hashed.hash;
                     if (actualSize > COMPLETE_SAMPLE_LIMIT && plugin.fileHashManager.getPathHash(attPath) &&
                         (contentHash === plugin.fileHashManager.getPathHash(attPath) || plugin.fileHashManager.getConfirmedDigest?.(attPath))) {
@@ -1806,20 +1845,43 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
                       contentHash = await attachmentVersionHash(plugin, attPath, bytes, contentHash);
                     }
                     // 文件在读取期间被改写时不要把旧快照发给服务端，否则会话大小与实际分片不一致
-                    const after = await plugin.app.vault.adapter.stat(attPath);
+                    const adapter = plugin.app.vault.adapter;
+                    const after = await Promise.race([adapter.stat(attPath), deadline]);
                     if (!current()) return;
-                    if (!after || after.type !== "file" || after.mtime !== attMtime || (after.size !== 0 && after.size !== actualSize)) {
-                      plugin.smartSync?.retryTransfer(attPath);
+                    // Android 可报告零字节和滞后的 TFile 时间。仅在两次读取一致且磁盘版本稳定时接受。
+                    // Never infer stability from a time tolerance or cache a hash under a stale timestamp.
+                    const staleZero = direction !== "push" && attSize === 0 && actualSize > 0 &&
+                      after?.type === "file" && after.size === 0 && after.mtime !== attMtime;
+                    let stable = after?.type === "file" && after.mtime === attMtime &&
+                      (after.size === 0 || after.size === actualSize);
+                    if (staleZero) {
+                      const again = await Promise.race([read(), deadline]);
+                      const latest = await Promise.race([adapter.stat(attPath), deadline]);
+                      if (!current()) return;
+                      stable = latest?.type === "file" && latest.mtime === after.mtime && latest.size === after.size &&
+                        hashed.mtime === after.mtime && again.mtime === after.mtime &&
+                        again.size === actualSize && again.hash === hashed.hash &&
+                        (actualSize <= COMPLETE_SAMPLE_LIMIT || (!!hashed.digest && again.digest === hashed.digest)) &&
+                        plugin.app.vault.getFileByPath(attPath) === file && file.path === attPath &&
+                        file.stat.mtime === attMtime && file.stat.size === attSize;
+                    }
+                    if (!stable) {
+                      if (direction === "pull") recovery.defer(attPath, "读取期间附件发生变化");
+                      else {
+                        plugin.smartSync?.retryTransfer(attPath);
+                        if (staleZero) recovery.miss("file", attPath, "两次读取的附件版本不一致");
+                      }
                       return;
                     }
                     SyncLogManager.getInstance().resolveFailures?.(["ScanRetry"],attPath);
-                    plugin.scannedFileHashes.set(attPath, { hash: contentHash, mtime: attMtime, size: actualSize });
+                    if (staleZero && direction === "pull") verifiedZero.set(attPath, {revision: attMtime, digest: hashed.digest});
+                    if (!staleZero) plugin.scannedFileHashes.set(attPath, { hash: contentHash, mtime: attMtime, size: actualSize });
                     const baseHash = plugin.fileHashManager.getPathHash(attPath);
                     files.push({
                       path: attPath,
                       pathHash: hashContent(attPath),
                       contentHash: contentHash,
-                      mtime: attMtime,
+                      mtime: staleZero ? after.mtime : attMtime,
                       ctime: attCtime,
                       size: actualSize,
                       ...(baseHash !== null ? { baseHash } : { baseHashMissing: true }),
@@ -2195,12 +2257,10 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
 
     if (plugin.syncState.activeSyncContext !== context || isPluginUnloading) return;
     recovery.finish(syncNotesActive, syncConfigsActive && !configScanFailed);
-    const scanErrors = recovery.failed.size + Number(configScanFailed);
-    const failureIds = scanErrors && recovery.failureIds.length === scanErrors ? recovery.failureIds : undefined;
-    if (direction && scanErrors) {
+    if (direction === "push" && recovery.failed.size) {
       SyncLogManager.getInstance().addOrUpdateLog({
         id: hashingLogId, type: "info", action: "VaultScanning_" + plugin.currentSyncType,
-        status: "error", failureIds, message: "清单不完整，已停止单向同步"
+        status: "error", failureIds: recovery.failureIds, message: "清单不完整，已停止单向同步"
       });
       throw new Error("清单不完整，已停止单向同步");
     }
@@ -2295,7 +2355,9 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     dump(`[Sync] Arrays ready: notes=${notes.length}, files=${files.length}, folders=${folders.length}, configs=${configs.length}`);
 
     if (direction) {
-      const plan = await prepareMirror(plugin, context, direction, [...notes, ...files, ...folders]);
+      const plan = await prepareMirror(plugin, context, direction, [...notes, ...files, ...folders], {
+        missed: recovery.failed, report: recovery.defer, verifiedZero,
+      });
       if (plugin.syncState.activeSyncContext !== context) return;
       plugin.syncState.mirror = plan;
       if (incrementalMirror && direction === "pull") {
@@ -2339,13 +2401,16 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
 
     // --- 结束哈希扫描日志 ---
     if (plugin.settings.syncEnabled || plugin.settings.configSyncEnabled) {
+      const scanDeferred = direction === "pull" ? recovery.failed.size : 0;
+      const scanErrors = (direction === "pull" ? 0 : recovery.failed.size) + Number(configScanFailed);
+      const failureIds = scanErrors && recovery.failureIds.length === scanErrors ? [...recovery.failureIds] : undefined;
       SyncLogManager.getInstance().addOrUpdateLog({
         id: hashingLogId,
         type: 'info',
         action: `VaultScanning_${plugin.currentSyncType}`,
         status: scanErrors ? 'error' : 'success', failureIds,
         progress: 100,
-        message: (scanErrors ? "未完成检索 " + scanErrors + " 项，请查看失败日志 · " : "") + `${plugin.currentSyncType === 'full' ? '全量' : '增量'}扫描完成 | 笔记: ${notes.length} | 附件: ${files.length} | 配置: ${configs.length} | 文件夹: ${folders.length}`
+        message: (scanErrors ? "未完成检索 " + scanErrors + " 项，请查看失败日志 · " : scanDeferred ? "部分路径延后处理 " + scanDeferred + " 项 · " : "") + `${plugin.currentSyncType === 'full' ? '全量' : '增量'}扫描完成 | 笔记: ${notes.length} | 附件: ${files.length} | 配置: ${configs.length} | 文件夹: ${folders.length}`
       });
     }
 
@@ -2379,6 +2444,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     dump("Sync failed with error: " + (error instanceof Error ? error.message : String(error)));
     // 归属判断：只有当前活跃上下文仍是本次会话时才清空/重置，防止旧会话的迟到异常把新会话清掉
     if (plugin.syncState.activeSyncContext === context) {
+      const pullChanges = direction === "pull" ? plugin.syncState.pullChanges : undefined;
       release();
       plugin.isSyncing = false;
       plugin.isSyncRequesting = false;
@@ -2401,6 +2467,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
       clearRoundSendSnapshots(plugin);
       plugin.syncState.pendingSyncEndTimestamps = {};
       plugin.smartSync?.abortRound?.(context);
+      queuePullChangeHints(plugin, pullChanges);
       SyncLogManager.getInstance().addLog("info", "SyncFailed",
         "同步未完成 · " + (error instanceof Error ? error.message : String(error)), "error");
       plugin.progressTracker.forceComplete(false);
@@ -2436,6 +2503,16 @@ function flushAfterInterruptedRound(plugin: FastSync) {
   void plugin.configManager?.flushPendingChanges?.().catch(error => dumpError("Deferred configuration sync failed", error));
 }
 
+// Queue local paths touched during a one-way pull for the next normal idle
+// reconciliation. Never initiate an upload from manual/readonly/paused modes.
+function queuePullChangeHints(plugin: FastSync, hints?: Set<string>): void {
+  if (!hints?.size || plugin.unloaded) return;
+  const s = plugin.settings;
+  if (!s.syncEnabled || s.manualSyncEnabled || s.readonlySyncEnabled) return;
+  if (plugin.websocket?.oneWayPending || plugin.syncState.direction) return;
+  for (const path of hints) if (path) plugin.smartSync?.retryTransfer(path, false, undefined, true);
+}
+
 export function cancelSync(plugin: FastSync, silent = false, preservePending = false, reason: "cancel" | "failure" | "scope" = "cancel"): void {
   if (reason === "cancel") {
     plugin.syncState.queuedManualSync = undefined;
@@ -2448,6 +2525,7 @@ export function cancelSync(plugin: FastSync, silent = false, preservePending = f
   }
 
   const direction = plugin.syncState.direction;
+  const pullChanges = direction === "pull" ? plugin.syncState.pullChanges : undefined;
   const singlePull = plugin.syncState.singlePull;
   if (singlePull) preservePending = true;
   if (plugin.websocket?.oneWayPending && !plugin.syncState.activeSyncContext) plugin.websocket.unRegister(true);
@@ -2497,6 +2575,7 @@ export function cancelSync(plugin: FastSync, silent = false, preservePending = f
 
   plugin.progressTracker.forceComplete();
   plugin.isSyncing = false;
+  if (reason !== "scope") queuePullChangeHints(plugin, pullChanges);
   if (reason !== "scope" && (!silent || reason === "failure")) flushAfterInterruptedRound(plugin);
 
   if (reason !== "cancel") {

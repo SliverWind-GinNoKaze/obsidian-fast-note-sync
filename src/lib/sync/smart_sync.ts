@@ -171,6 +171,7 @@ export class SmartSync {
   private applied?: Head;
   private observedKinds?: { epoch: string; seq: number; from: number; kinds: Set<Kind>; known: boolean; complete: boolean };
   private configDeferred = false;
+  private idleKick: number | null = null;
   private checkRemote?: () => void;
   private reconcile: (full: boolean) => void;
 
@@ -368,7 +369,7 @@ export class SmartSync {
       this.configRetries.has(path) ? s.configSyncEnabled : s.syncEnabled));
   }
 
-  retryTransfer(path: string, config = false, errorCode?: number) {
+  retryTransfer(path: string, config = false, errorCode?: number, immediate = false) {
     const p = this.plugin;
     if (!path || p.syncState.direction || p.websocket?.oneWayPending || (this.scope && this.scope !== this.scopeKey())) return;
     this.ensureScope();
@@ -403,12 +404,20 @@ export class SmartSync {
       this.save();
       return;
     }
-    if (!this.budgets.has(key)) this.budgets.set(key, { attempts: 0, next: Date.now() + 30000 });
+    const budget = this.budgets.get(key);
+    if (!budget) this.budgets.set(key, { attempts: 0, next: Date.now() + (immediate ? 0 : 30000) });
+    else if (immediate && budget.attempts === 0) budget.next = Date.now();
     this.retries.set(key, ++this.version);
     if (config) this.configRetries.add(key);
     interrupt();
     if (this.retries.size === 1 || !this.started) this.save();
     else if (this.timer === undefined) this.timer = window.setTimeout(() => this.save(), 300);
+    if (immediate && this.started && !this.round && this.idleKick === null) {
+      this.idleKick = window.setTimeout(() => {
+        this.idleKick = null;
+        void this.idle();
+      }, 0);
+    }
   }
 
   /** Apply a global cooldown for an error such as HTTP 303 without a path. */
