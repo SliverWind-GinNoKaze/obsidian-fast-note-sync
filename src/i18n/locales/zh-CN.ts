@@ -574,6 +574,7 @@ export default {
   "ui.log.filter_all": "全部",
   "ui.log.resolved": "已解决",
   "ui.log.filter_only_failed": "仅看失败",
+  "ui.log.filter_only_abnormal": "仅看非正常",
   "ui.log.category_note": "笔记",
   "ui.log.category_attachment": "附件",
   "ui.log.category_folder": "目录",

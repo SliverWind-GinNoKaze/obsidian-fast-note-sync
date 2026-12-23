@@ -502,6 +502,7 @@ export default {
   "ui.log.filter_all": "All",
   "ui.log.resolved": "Resolved",
   "ui.log.filter_only_failed": "Show failures only",
+  "ui.log.filter_only_abnormal": "Show abnormal only",
   "ui.log.category_note": "Note",
   "ui.log.category_attachment": "Attachment",
   "ui.log.category_folder": "Folder",

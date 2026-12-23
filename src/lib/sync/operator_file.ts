@@ -1546,7 +1546,10 @@ async function verifyAttachmentTarget(plugin: FastSync, file: TFile, incoming?: 
   } else {
     // Do not accept the legacy head + tail fallback as proof of the middle bytes.
     const local = await hashFileWithSize(plugin.app, path);
-    if (local.size === size && size <= COMPLETE_SAMPLE_LIMIT) {
+    // Android may report stat.size=0 while the real file has bytes. Use the
+    // actual read size for hash comparison while keeping the metadata guard.
+    const zeroStat = size === 0 && local.size > 0;
+    if ((local.size === size || zeroStat) && size <= COMPLETE_SAMPLE_LIMIT) {
       sameIncoming = local.hash === incoming;
       sameBase = local.hash === base;
     }
@@ -1729,8 +1732,10 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
         }
 
         const currentFile = plugin.app.vault.getFileByPath(normalizedPath);
-        const statStable = currentFile === existingFile && local.size === size &&
+        const metadataStable = currentFile === existingFile &&
           currentFile.stat.mtime === mtime && currentFile.stat.size === size;
+        const zeroStatStable = metadataStable && size === 0 && local.size > 0;
+        const statStable = metadataStable && (local.size === size || zeroStatStable);
 
         const matchesIncoming = statStable &&
           Boolean(data.contentHash) &&
@@ -1771,7 +1776,7 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
         if (localDiverged && !(statStable && attachmentLatest(plugin, normalizedPath, mtime, data.mtime))) {
           dump(`[FastSync] Skip attachment download, local unsynced edit detected: ${normalizedPath}`);
           SyncLogManager.getInstance().addLog("receive", "FileDownloadConflict",
-            `本地附件有未核实的变化，跳过下载并保留本地文件：${normalizedPath}`, "cancelled", normalizedPath);
+            `本地附件有未核实的变化，跳过下载并保留本地文件：${normalizedPath}`, "error", normalizedPath);
           plugin.fileSyncTasks.failed++;
           plugin.smartSync?.retryTransfer(normalizedPath);
           plugin.concurrencyLimiter.releaseSlot(slotKey);
@@ -2719,7 +2724,7 @@ const assembleDownload = async function (session: FileDownloadSession, plugin: F
           : (file !== null);
         if (localChangedDuringDownload) {
           dump(`[FastSync] Abort download commit, local file changed during download: ${normalizedPath}`);
-          SyncLogManager.getInstance().addLog('receive', 'FileDownloadConflict', `本地文件在下载期间发生变更，跳过覆盖: ${normalizedPath}`, 'cancelled', normalizedPath);
+          SyncLogManager.getInstance().addLog('receive', 'FileDownloadConflict', `本地文件在下载期间发生变更，跳过覆盖: ${normalizedPath}`, 'error', normalizedPath);
           commitAborted = true;
           return;
         }

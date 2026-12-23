@@ -69,6 +69,7 @@ export interface LogFilterRequest {
     behavior?: string;
     type?: string;
     onlyFailed?: boolean;
+    onlyAbnormal?: boolean;
 }
 
 interface SyncSummaryStats {

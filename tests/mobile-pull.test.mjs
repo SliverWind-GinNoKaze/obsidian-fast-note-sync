@@ -331,3 +331,40 @@ test("remote change during pull is deferred to normal sync instead of aborting t
   assert.ok(p.syncState.pullChanges.has("ordinary.md"), "remote-changed path must be handed to follow-up sync/conflict flow");
   assert.ok(vault.getFileByPath("ordinary.md"), "local file must be preserved");
 });
+
+test("zero-stat Android attachment is not misclassified as local divergence on remote update", async t => {
+  const { receiveFileSyncUpdate, resetFileDownloadSessions } = loadModule("src/lib/sync/operator_file.ts", id => moduleStubs[id] ?? {});
+  for (const mode of ["same", "newer"]) {
+    const f = new TFile("zero.json", "1234", 10);
+    f.stat.size = 0;
+    const p = makePlugin([f]);
+    const retries = [];
+    p.websocket.isConnected = () => true;
+    p.websocket.ws = { readyState: 1 };
+    p.websocket.confirmApplied = noop;
+    p.smartSync = { holdRepair: () => false, retryTransfer: path => retries.push(path), checkpointDownloads: noop };
+    p.recordSyncCompleted = noop;
+    p.concurrencyLimiter.waitForDownload = async () => true;
+    p.app.vault.adapter.stat = async () => ({ type: "file", size: 0, mtime: 10, ctime: 1 });
+    p.app.vault.adapter.readBinary = async () => bytes("1234");
+    const base = await helpers.hashArrayBuffer(bytes("1234"));
+    const incoming = mode === "same" ? base : await helpers.hashArrayBuffer(bytes("5678"));
+    const setHashes = [];
+    p.fileHashManager.getPathHash = () => base;
+    p.fileHashManager.setFileHash = (...args) => setHashes.push(args);
+    await receiveFileSyncUpdate({
+      path: "zero.json", pathHash: helpers.hashContent("zero.json"),
+      size: 4, contentHash: incoming, mtime: 20, ctime: 1,
+    }, p);
+    assert.equal(p.fileSyncTasks.failed, 0, mode);
+    assert.equal(retries.length, 0, mode);
+    if (mode === "same") {
+      assert.ok(setHashes.length > 0, "matching zero-stat file should confirm its existing hash");
+      assert.equal(p.sent.some(m => m.action === "FileChunkDownload"), false);
+    } else {
+      assert.equal(p.sent.some(m => m.action === "FileChunkDownload"), true, "unaltered zero-stat file should download the newer server bytes");
+    }
+    resetFileDownloadSessions(p);
+    p.progressTracker.dispose();
+  }
+});

@@ -426,6 +426,7 @@ export default {
   "ui.log.filter_all": "전체",
   "ui.log.resolved": "해결됨",
   "ui.log.filter_only_failed": "실패 항목만 보기",
+  "ui.log.filter_only_abnormal": "비정상 항목만 보기",
   "ui.log.category_note": "노트",
   "ui.log.category_attachment": "첨부 파일",
   "ui.log.category_folder": "폴더",

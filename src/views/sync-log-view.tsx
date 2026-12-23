@@ -572,6 +572,7 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
     const [behaviorFilter, setBehaviorFilter] = React.useState<string>(initialFilter?.behavior ?? 'all');
     const [typeFilter, setTypeFilter] = React.useState<string>(initialFilter?.type ?? 'all');
     const [onlyFailed, setOnlyFailed] = React.useState(!!initialFilter?.onlyFailed);
+    const [onlyAbnormal, setOnlyAbnormal] = React.useState(!!initialFilter?.onlyAbnormal);
     const [showMobileFilters, setShowMobileFilters] = React.useState<boolean>(false);
     const [filterMenuOpen, setFilterMenuOpen] = React.useState<boolean>(false);
     const filterMenuToggleRef = React.useRef<MenuToggleController | null>(null);
@@ -734,6 +735,7 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
             setBehaviorFilter(request.behavior ?? 'all');
             setTypeFilter(request.type ?? 'all');
             setOnlyFailed(!!request.onlyFailed);
+            setOnlyAbnormal(!!request.onlyAbnormal);
         };
         const pending = embedded ? null : SyncLogManager.getInstance().consumePendingLogFilterRequest();
         if (pending) applyFilterRequest(pending);
@@ -812,7 +814,7 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
         if (scrollRef.current) {
             scrollRef.current.scrollTop = 0; // 切换筛选/分页时回到顶部
         }
-    }, [currentPage, categoryFilter, behaviorFilter, typeFilter, onlyFailed]);
+    }, [currentPage, categoryFilter, behaviorFilter, typeFilter, onlyFailed, onlyAbnormal]);
 
     // 筛选逻辑
     const developer = plugin.settings.developerLogOutput;
@@ -823,9 +825,11 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
             const matchVault = !log.vault || log.vault === plugin.settings.vault;
             if (!matchVault) return false;
 
-            // "仅看失败"独立于类别/方向筛选：只看失败项，跳过小结/扫描等非失败卡片
-            // "Failed only" is independent of category/direction filters: only failed items,
-            // skipping non-failure cards like summaries/scans
+            // "仅看非正常"/"仅看失败"独立于类别/方向筛选：直接按状态过滤，跳过正常成功项
+            // "Abnormal/Failed only" is independent of category/direction filters.
+            if (onlyAbnormal) {
+                return log.status !== 'success';
+            }
             if (onlyFailed) {
                 return log.status === 'error';
             }
@@ -853,14 +857,14 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
             if (diff !== 0) return diff;
             return b.timestamp - a.timestamp;
         });
-    }, [logs, developer, categoryFilter, behaviorFilter, typeFilter, onlyFailed, plugin.settings.vault]);
+    }, [logs, developer, categoryFilter, behaviorFilter, typeFilter, onlyFailed, onlyAbnormal, plugin.settings.vault]);
 
     const [query, setQuery] = React.useState("");
     const [target, setTarget] = React.useState<string>();
     const needle = query.trim().toLocaleLowerCase();
     const filteredLogs = React.useMemo<LogGroup[]>(() =>
-        developer || onlyFailed || needle ? matchingLogs : groupAutomatic(matchingLogs),
-        [matchingLogs, developer, onlyFailed, needle]);
+        developer || onlyFailed || onlyAbnormal || needle ? matchingLogs : groupAutomatic(matchingLogs),
+        [matchingLogs, developer, onlyFailed, onlyAbnormal, needle]);
     const [expanded, setExpanded] = React.useState<Record<string, number>>({});
     const groups = React.useMemo(() => filteredLogs.filter(log => log.entries), [filteredLogs]);
     const allOpen = groups.length > 0 && groups.every(log => expanded[log.id] > 0);
@@ -903,16 +907,16 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
 
     const realtimeOnline = automatic && isConnected && plugin.websocket.isRegister;
     const displayLogs = React.useMemo(() => {
-        const showPinnedRealtime = realtimeOnline && currentPage === 1 && !developer && !onlyFailed && !needle;
+        const showPinnedRealtime = realtimeOnline && currentPage === 1 && !developer && !onlyFailed && !onlyAbnormal && !needle;
         return pinRealtimeGroup(paginatedLogs, showPinnedRealtime);
-    }, [paginatedLogs, realtimeOnline, currentPage, developer, onlyFailed, needle]);
+    }, [paginatedLogs, realtimeOnline, currentPage, developer, onlyFailed, onlyAbnormal, needle]);
 
     const totalPages = Math.ceil(filteredLogs.length / pageSize) || 1;
 
     // 当筛选条件改变时重置页码
     React.useEffect(() => {
         setCurrentPage(1);
-    }, [categoryFilter, behaviorFilter, typeFilter, onlyFailed, developer]);
+    }, [categoryFilter, behaviorFilter, typeFilter, onlyFailed, onlyAbnormal, developer]);
 
     React.useEffect(() => {
         if (hitIndex === undefined || !hitId) return;
@@ -970,7 +974,18 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
         (categoryFilter !== 'all' ? 1 : 0) +
         (behaviorFilter !== 'all' ? 1 : 0) +
         (typeFilter !== 'all' ? 1 : 0) +
-        (onlyFailed ? 1 : 0);
+        (onlyFailed ? 1 : 0) +
+        (onlyAbnormal ? 1 : 0);
+    const toggleOnlyFailed = () => setOnlyFailed(prev => {
+        const next = !prev;
+        if (next) setOnlyAbnormal(false);
+        return next;
+    });
+    const toggleOnlyAbnormal = () => setOnlyAbnormal(prev => {
+        const next = !prev;
+        if (next) setOnlyFailed(false);
+        return next;
+    });
     const filterLabel = activeFilterCount > 0
         ? $("ui.log.filter_active", { count: activeFilterCount })
         : $("ui.log.filter");
@@ -1059,14 +1074,20 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
             });
         });
 
-        // "仅看失败"独立开关
-        // "Failed only" standalone toggle
+        // "仅看失败"/"仅看非正常"独立开关（互斥）
+        // "Failed only" / "Abnormal only" standalone toggles (mutually exclusive)
         menu.addSeparator();
         menu.addItem((item: MenuItem) => {
             item.setTitle($("ui.log.filter_only_failed"))
                 .setIcon("octagon-alert")
                 .setChecked(onlyFailed)
-                .onClick(() => setOnlyFailed(prev => !prev));
+                .onClick(toggleOnlyFailed);
+        });
+        menu.addItem((item: MenuItem) => {
+            item.setTitle($("ui.log.filter_only_abnormal"))
+                .setIcon("circle-alert")
+                .setChecked(onlyAbnormal)
+                .onClick(toggleOnlyAbnormal);
         });
 
         menu.addSeparator();
@@ -1078,6 +1099,7 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
                     setBehaviorFilter('all');
                     setTypeFilter('all');
                     setOnlyFailed(false);
+                    setOnlyAbnormal(false);
                 });
         });
 
@@ -1228,9 +1250,17 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
                                 type="button"
                                 className={`fns-log-filter-chip ${onlyFailed ? 'is-active' : ''}`}
                                 aria-pressed={onlyFailed}
-                                onClick={() => setOnlyFailed(prev => !prev)}
+                                onClick={toggleOnlyFailed}
                             >
                                 {$("ui.log.filter_only_failed")}
+                            </button>
+                            <button
+                                type="button"
+                                className={`fns-log-filter-chip ${onlyAbnormal ? 'is-active' : ''}`}
+                                aria-pressed={onlyAbnormal}
+                                onClick={toggleOnlyAbnormal}
+                            >
+                                {$("ui.log.filter_only_abnormal")}
                             </button>
                         </div>
                     </div>
@@ -1243,6 +1273,7 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
                                 setBehaviorFilter('all');
                                 setTypeFilter('all');
                                 setOnlyFailed(false);
+                                setOnlyAbnormal(false);
                             }}
                         >
                             {$("ui.button.reset")}

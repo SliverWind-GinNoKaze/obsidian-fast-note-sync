@@ -459,6 +459,7 @@ export default {
   "ui.log.filter_all": "全部",
   "ui.log.resolved": "已解決",
   "ui.log.filter_only_failed": "僅看失敗",
+  "ui.log.filter_only_abnormal": "僅看非正常",
   "ui.log.category_note": "筆記",
   "ui.log.category_attachment": "附件",
   "ui.log.category_folder": "目錄",
