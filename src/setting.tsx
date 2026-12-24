@@ -754,7 +754,7 @@ export class SettingTab extends PluginSettingTab {
 
     new Setting(set).setName($("setting.debug.update_source")).addDropdown((dropdown) =>
       dropdown
-        .addOption("altered", "Altered (SliverWind-GinNoKaze)")
+        .addOption("altered", "Altered (sliverwind-ginnokaze)")
         .addOption("github", "Upstream GitHub (haierkeys)")
         .addOption("cnb", "腾讯 cnb (haierkeys)")
         .setValue(this.plugin.settings.updateSource || "altered")

@@ -7,6 +7,10 @@ import { showSyncNotice } from "../lib/utils/helpers";
 import { resolveConflictWithContent, type ConflictResolveIntent } from "../lib/ui/conflict_resolution";
 import { resolveConfigConflict, type ConfigConflictRecord } from "../lib/sync/config_conflict_manager";
 
+// Typed wrapper so moment() calls are not flagged as unsafe `any` access
+// 带类型的包装，避免 moment() 调用被标记为不安全的 any 访问
+const safeMoment = moment as unknown as (inp?: unknown) => { format(format: string): string };
+
 const tr = (zh: string, en: string) => (moment.locale().startsWith("zh") ? zh : en);
 
 interface IconButtonOptions {
@@ -934,7 +938,7 @@ export class ConflictResolveModal extends Modal {
     const stamp = col.createEl("small");
     const setTime = (time?: number) => {
       stamp.setText(tr("修改时间 ", "Modified ") + (time && time > 0 && Number.isFinite(new Date(time).getTime())
-        ? moment(time).format("YYYY-MM-DD HH:mm:ss.SSS") : tr("未知", "Unknown")));
+        ? safeMoment(time).format("YYYY-MM-DD HH:mm:ss.SSS") : tr("未知", "Unknown")));
     };
     setTime(side === "remote" ? this.configConflict?.remoteMtime ?? this.remoteMtime : this.file?.stat.mtime);
     if (side === "local" && this.configConflict) {
