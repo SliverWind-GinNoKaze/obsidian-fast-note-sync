@@ -3308,7 +3308,7 @@ button.conflict-mode-btn.is-active {
 .fns-sync-log-container .fns-sync-summary-card .fns-summary-header {
   display: flex;
   gap: 8px;
-  align-items: center;
+  align-items: flex-start;
 }
 .fns-sync-log-container .fns-sync-summary-card .fns-summary-header.has-border {
   margin-bottom: 4px;
@@ -4318,6 +4318,34 @@ body .suggestion-container {
   font-size: 0.9em;
 }
 
+.fns-update-check {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.fns-update-check .fns-version-info {
+  margin-bottom: 0;
+}
+.fns-update-check .fns-upgrade-actions {
+  margin-top: 0;
+  padding-top: 4px;
+  border-top: none;
+}
+
+.fns-update-check-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  height: 40px;
+  min-height: 40px;
+  padding: 0 14px;
+  border-radius: var(--radius-m);
+  font-size: var(--font-ui-small);
+  font-weight: 500;
+}
+
 @media (width <= 640px) {
   body.is-mobile .fns-about-modal-container .modal {
     width: calc(100vw - 12px);
@@ -4396,10 +4424,9 @@ body .suggestion-container {
     border-radius: 12px;
     font-size: 1em;
   }
-  .fns-about-modal-container .fns-update-check > .fns-upgrade-actions:first-child {
-    margin-top: 0;
-    padding-top: 0;
-    border-top: none;
+  .fns-about-modal-container .fns-update-check .fns-update-check-btn {
+    height: 40px;
+    border-radius: 12px;
   }
   .fns-about-modal-container .fns-update-check .fns-upgrade-actions button {
     width: 100%;
@@ -7648,8 +7675,6 @@ button.fns-floating-status[data-tone=error] {
 
 .fns-floating-popup .fns-popup-actions button.fns-ball-action.is-primary,
 .fns-dashboard .fns-popup-actions button.fns-ball-action.is-primary {
-  background: transparent;
-  transition: none;
   color: var(--text-accent);
   font-weight: 600;
 }
@@ -7658,9 +7683,7 @@ button.fns-floating-status[data-tone=error] {
 .fns-floating-popup .fns-popup-actions button.fns-ball-action.is-primary:active,
 .fns-dashboard .fns-popup-actions button.fns-ball-action.is-primary:hover,
 .fns-dashboard .fns-popup-actions button.fns-ball-action.is-primary:active {
-  background: transparent;
   color: var(--interactive-accent);
-  opacity: 0.82;
 }
 
 .fns-ball-action-icon {

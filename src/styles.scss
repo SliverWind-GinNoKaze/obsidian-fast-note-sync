@@ -3691,7 +3691,9 @@ button.conflict-mode-btn {
     .fns-summary-header {
       display: flex;
       gap: 8px;
-      align-items: center;
+      // 与标题首行对齐，避免标题换行时时间被居中到两行之间
+      // Align to the title's first line so the time stays level when the title wraps
+      align-items: flex-start;
 
       &.has-border {
         margin-bottom: 4px;
@@ -4762,6 +4764,33 @@ body .suggestion-container {
   font-size: 0.9em;
 }
 
+.fns-update-check {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+
+  .fns-version-info { margin-bottom: 0; }
+  .fns-upgrade-actions {
+    margin-top: 0;
+    padding-top: 4px;
+    border-top: none;
+  }
+}
+
+.fns-update-check-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  height: 40px;
+  min-height: 40px;
+  padding: 0 14px;
+  border-radius: var(--radius-m);
+  font-size: var(--font-ui-small);
+  font-weight: 500;
+}
+
 // 手机端版本弹窗：减少层层内边距，避免更新日志被压成窄列
 // Phone version modal: trim nested padding so changelogs don't collapse into a narrow column
 @media (width <= 640px) {
@@ -4819,12 +4848,7 @@ body .suggestion-container {
     .fns-upgrade-btn { width: 100%; height: 38px; border-radius: 12px; font-size: 1em; }
 
     .fns-update-check {
-      > .fns-upgrade-actions:first-child {
-        margin-top: 0;
-        padding-top: 0;
-        border-top: none;
-      }
-
+      .fns-update-check-btn { height: 40px; border-radius: 12px; }
       .fns-upgrade-actions button { width: 100%; height: 36px; border-radius: 12px; }
       .fns-version-info { margin-bottom: 0; gap: 6px; }
       .fns-version-row { display: block; font-size: 12.5px; line-height: 1.55; overflow-wrap: anywhere; }
@@ -8021,8 +8045,7 @@ button.fns-floating-status[data-tone="error"] { --fns-ball-tone: var(--color-red
 
 .fns-floating-popup .fns-popup-actions button.fns-ball-action.is-primary,
 .fns-dashboard .fns-popup-actions button.fns-ball-action.is-primary {
-  background: transparent;
-  transition: none;
+  // 保留按钮原有底色，仅用强调色高亮图标与文字 / Keep the normal button surface; highlight only icon and label
   color: var(--text-accent);
   font-weight: 600;
 }
@@ -8031,9 +8054,7 @@ button.fns-floating-status[data-tone="error"] { --fns-ball-tone: var(--color-red
 .fns-floating-popup .fns-popup-actions button.fns-ball-action.is-primary:active,
 .fns-dashboard .fns-popup-actions button.fns-ball-action.is-primary:hover,
 .fns-dashboard .fns-popup-actions button.fns-ball-action.is-primary:active {
-  background: transparent;
   color: var(--interactive-accent);
-  opacity: 0.82;
 }
 
 .fns-ball-action-icon {

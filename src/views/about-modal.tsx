@@ -224,13 +224,16 @@ const UpdateCheckPanel = ({ isChecking, isUpgrading, onCheck, onRepair, result, 
         ? "refresh-cw"
         : hasUpdate ? "circle-arrow-up" : "check-circle";
     return (
-        <div className="fns-version-item fns-update-check">
-            <div className="fns-upgrade-actions">
-                <button disabled={isChecking || isUpgrading} onClick={onCheck}>
-                    <LucideIcon icon={buttonIcon} size={16} className={isChecking ? "is-spinning" : ""} />
-                    {buttonLabel}
-                </button>
-            </div>
+        <div className="fns-update-check">
+            <button
+                type="button"
+                className="fns-update-check-btn"
+                disabled={isChecking || isUpgrading}
+                onClick={onCheck}
+            >
+                <LucideIcon icon={buttonIcon} size={16} className={isChecking ? "is-spinning" : ""} />
+                <span>{buttonLabel}</span>
+            </button>
             {error && <div className="fns-version-uptodate">{$("ui.version.check_failed")}: {error}</div>}
             {result && (missing || (assets && !assets.installable)) && (
                 <div className="fns-version-info">
