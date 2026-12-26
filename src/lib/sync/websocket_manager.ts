@@ -82,9 +82,23 @@ export class WebSocketManager {
 
   // Only rewind an existing watermark. Never advance it on a server hint.
   // 服务端提示只允许回退时间水位，不能替代已落盘的确认。
-  public prepareReplay() {
-    this.roundHead = this.head?.scope === this.cursorKey() ? this.head : undefined;
-    return this.roundHead?.floors;
+  public prepareReplay(activeTypes?: readonly string[]) {
+    const head = this.head?.scope === this.cursorKey() ? this.head : undefined;
+    this.roundHead = head;
+    if (head && activeTypes) {
+      // A global checkpoint may only cover domains actually included in this round.
+      // 部分同步仍需回退本轮水位，但不能确认未扫描的已启用域。
+      const settings = this.plugin.settings;
+      for (const kind of head.floors.keys()) {
+        const enabled = kind === "setting" ? settings.configSyncEnabled : settings.syncEnabled &&
+          (kind !== "file" || !settings.cloudPreviewEnabled || settings.cloudPreviewTypeRestricted);
+        if (enabled && !activeTypes.includes(kind)) {
+          this.roundHead = undefined;
+          break;
+        }
+      }
+    }
+    return head?.floors;
   }
 
   public finishReplay(success: boolean) {
@@ -336,6 +350,7 @@ export class WebSocketManager {
    * @param setUnregistered Whether to disable auto-reconnect / 是否禁用自动重连
    */
   public unRegister(setUnregistered = false) {
+    this.head = this.roundHead = undefined;
     this.client.unRegister(setUnregistered);
   }
   /**

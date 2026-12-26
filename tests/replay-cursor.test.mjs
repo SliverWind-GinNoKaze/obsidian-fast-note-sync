@@ -20,3 +20,21 @@ manager.observeHead({epoch:"b",seq:7});
 assert.equal(manager.prepareReplay().size,4);
 manager.finishReplay(true);
 assert.deepEqual(cursor,{epoch:"b",seq:7});
+
+// A partial run can only settle changes covered by its own manifest.
+manager.plugin.settings.syncEnabled = true;
+manager.plugin.settings.configSyncEnabled = true;
+manager.observeHead({epoch:"b",seq:8,changes:[{seq:8,kind:"note",stamp:85}]});
+manager.prepareReplay(["setting"]);
+manager.finishReplay(true);
+assert.equal(cursor.seq, 7, "config-only run acknowledged an unscanned note");
+assert.equal(manager.prepareReplay(["note","file","folder"]).get("note"), 84);
+manager.finishReplay(true);
+assert.equal(cursor.seq, 8);
+manager.observeHead({epoch:"c",seq:1,inventory:true});
+manager.prepareReplay(["note","file","folder"]);
+manager.finishReplay(true);
+assert.equal(cursor.epoch, "b", "inventory also needs the enabled config domain");
+manager.prepareReplay(["note","file","folder","setting"]);
+manager.finishReplay(true);
+assert.deepEqual(cursor, {epoch:"c",seq:1});

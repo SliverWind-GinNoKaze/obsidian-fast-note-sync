@@ -1217,6 +1217,10 @@ export const checkAndUploadAttachments = async function (plugin: FastSync) {
   dump(`Cloud Preview: Check complete. Total attachment files: ${checkedCount}, Uploaded: ${uploadCount}`);
 };
 
+// Reserve only the current index. Separate files and distinct credits remain parallel.
+// 只保留正在写入的分片索引，不阻塞其他文件和不同分片。
+const writingChunks = new WeakMap<FileDownloadSession, Set<number>>();
+
 /**
  * Handle an incoming binary attachment chunk frame.
  * 处理接收到的二进制文件分片。
@@ -1237,7 +1241,6 @@ export const handleFileChunkDownload = async function (buf: ArrayBuffer | Blob, 
   const chunkIndexBytes = new Uint8Array(binaryData, 36, 4);
   const view = new DataView(chunkIndexBytes.buffer, chunkIndexBytes.byteOffset, 4);
   const chunkIndex = view.getUint32(0, false);
-  let chunkData = binaryData.slice(40);
 
   const session = plugin.fileDownloadSessions.get(sessionId);
   if (!session) {
@@ -1253,8 +1256,14 @@ export const handleFileChunkDownload = async function (buf: ArrayBuffer | Blob, 
     });
     return;
   }
+  const writing = writingChunks.get(session) ?? new Set<number>();
+  if (session.isCompleting || writing.has(chunkIndex) || session.downloadedChunks?.has(chunkIndex) ||
+      session.chunks?.has(chunkIndex)) return;
+  const stillOwned = () => plugin.fileDownloadSessions.get(sessionId) === session;
   const runtime = getSyncRuntime(plugin);
   const releaseOwner = (s: FileDownloadSession) => runtime.downloadGuard.release(s);
+  writing.add(chunkIndex);
+  writingChunks.set(session, writing);
   session.lastActivityAt = Date.now();
 
   try {
@@ -1263,6 +1272,7 @@ export const handleFileChunkDownload = async function (buf: ArrayBuffer | Blob, 
       return;
     }
 
+    let chunkData = binaryData.slice(40);
     const startedAt = performance.now();
     if (session.credits) chunkData = session.credits.resolve(chunkIndex, chunkData);
     let isNewChunk = false;
@@ -1281,11 +1291,13 @@ export const handleFileChunkDownload = async function (buf: ArrayBuffer | Blob, 
             }
           }
         }
+        if (!stillOwned()) return;
         const chunkPath = normalizePath(`${session.tempDir}/${chunkIndex}.bin`);
         isNewChunk = !session.downloadedChunks?.has(chunkIndex);
         await plugin.app.vault.adapter.writeBinary(chunkPath, chunkData);
         session.downloadedChunks?.add(chunkIndex);
       } catch (e) {
+        if (!stillOwned()) return;
         if (session.size <= MAX_DOWNLOAD_BUFFER_BYTES) {
           dumpError(`File chunk temp write failed, fallback to memory: ${session.path} chunk ${chunkIndex}`, e);
           isNewChunk = await runtime.downloadStorage.fallbackToMemory(plugin, session, chunkIndex, chunkData);
@@ -1298,6 +1310,7 @@ export const handleFileChunkDownload = async function (buf: ArrayBuffer | Blob, 
       isNewChunk = runtime.downloadStorage.storeMemoryChunk(session, chunkIndex, chunkData);
     }
 
+    if (!stillOwned()) return;
     if (isNewChunk) plugin.downloadedChunksCount++;
     session.credits?.committed(chunkIndex, performance.now() - startedAt);
 
@@ -1315,7 +1328,10 @@ export const handleFileChunkDownload = async function (buf: ArrayBuffer | Blob, 
       await handleFileChunkDownloadComplete(session, plugin);
     }
   } catch (e) {
+    if (!stillOwned()) return;
     await runtime.downloadStorage.failSession(plugin, session, `Failed to receive chunk ${chunkIndex}: ${formatDownloadError(e)}`, releaseOwner);
+  } finally {
+    writing.delete(chunkIndex);
   }
 };
 
