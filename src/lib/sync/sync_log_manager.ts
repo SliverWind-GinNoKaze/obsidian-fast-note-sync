@@ -3,7 +3,8 @@ import { moment } from "obsidian";
 const safeMoment = moment as unknown as (inp?: unknown) => { format(format: string): string };
 
 import FastSync from "../../main";
-import { dumpError } from "../utils/helpers";
+import { dumpError, getPluginDir, showSyncNotice } from "../utils/helpers";
+import { redactDiagnosticText } from "../utils/redact_log";
 import { $, logMessageLabel } from "../../i18n/lang";
 import { mirrorSyncLog } from "./sync_diagnostics";
 
@@ -83,33 +84,6 @@ interface SyncSummaryStats {
     config?: { upload: number; modify: number; delete: number };
 }
 
-// 高频数据流消息：大库同步时每同步一个笔记/文件/配置/文件夹就会触发一次，量级与库大小成正比。
-// notify() 已有 100ms 节流兜底（doNotify 内 getLogs() 的 O(n) 拷贝已被限流到最多 10 次/秒），
-// 但 persistToFile() 是无节流的异步磁盘 append——每条新日志只要不是 pending 状态就立即写一次盘，
-// 大库全量同步时会变成成千上万次磁盘 I/O。这些高频消息在"成功"路径下跳过磁盘持久化，
-// 仍然写入内存 Map（日志面板打开时能看到），错误/冲突/pending 状态不受影响、照常持久化。
-// High-frequency data-stream messages: fired once per synced note/file/config/folder during a
-// large-vault sync, scaling with vault size. notify() already has a 100ms throttle (doNotify's
-// O(n) getLogs() copy is capped to ~10 calls/sec), but persistToFile() is unthrottled async disk
-// I/O — every new non-pending log writes to disk immediately, which becomes thousands of writes
-// on a large full sync. These high-frequency messages skip disk persistence on the success path,
-// but are still recorded into the in-memory Map (visible if the log panel is open); error/conflict/
-// pending states are unaffected and still persist as before.
-const HIGH_FREQUENCY_RECEIVE_ACTIONS = new Set([
-    "NoteSyncModify", "NoteSyncMtime", "NoteSyncDelete", "NoteSyncRename",
-    "NoteModifyAck", "NoteRenameAck", "NoteDeleteAck",
-    "NoteCommitAck", "NoteCommitRenameAck", "NoteCommitDeleteAck",
-    "FileSyncDelete", "FileSyncMtime", "FileSyncRename",
-    "FileUploadAck", "FileRenameAck", "FileDeleteAck",
-    "FileCommitAck", "FileCommitRenameAck", "FileCommitDeleteAck",
-    "SettingSyncModify", "SettingSyncMtime", "SettingSyncDelete",
-    "SettingModifyAck", "SettingDeleteAck",
-    "SettingCommitAck", "SettingCommitDeleteAck",
-    "FolderSyncModify", "FolderSyncDelete", "FolderSyncRename",
-    "FolderModifyAck", "FolderRenameAck", "FolderDeleteAck",
-    "FolderCommitAck", "FolderCommitRenameAck", "FolderCommitDeleteAck",
-]);
-
 export class SyncLogManager {
     private static instance: SyncLogManager;
     // 底层改为 Map<id, SyncLog>，保序用 Map 天然的插入序，upsert 变为 O(1)（原 findIndex 为 O(n)）
@@ -133,7 +107,10 @@ export class SyncLogManager {
     private pendingLogFilterRequest: LogFilterRequest | null = null;
     private listeners: Set<(logs: SyncLog[]) => void> = new Set();
     private plugin: FastSync | null = null;
-    private logFilePath: string = "";
+    private fileTail = Promise.resolve();
+    private fileTimer: number | null = null;
+    private readonly fileLines: string[] = [];
+    private fileError = false;
 
     // notify() 节流合并：高频同步消息每条都触发会导致大量 UI/工作区事件重渲染
     private readonly NOTIFY_THROTTLE_MS = 100;
@@ -200,6 +177,7 @@ export class SyncLogManager {
     }
 
     public dispose(): void {
+        void this.flushLogFile();
         if (this.originTimer !== null) window.clearTimeout(this.originTimer);
         this.originTimer = null;
         this.pendingOrigins.clear();
@@ -293,7 +271,7 @@ export class SyncLogManager {
 
             // 仅在状态从 pending 变为 success/error 时记录到文件，避免进度更新刷屏
             if (statusChanged && targetStatus !== 'pending' && !opts?.skipPersist) {
-                void this.persistToFile(updatedLog);
+                this.persistToFile(updatedLog);
             }
         } else {
             // Add new log
@@ -331,7 +309,7 @@ export class SyncLogManager {
 
             // 新增记录时持久化到文件（除非是 pending 状态的进度条开头，这种通常之后会有 success）
             if (newLog.status !== 'pending' && !opts?.skipPersist) {
-                void this.persistToFile(newLog);
+                this.persistToFile(newLog);
             }
         }
         const event = this.logs.get(log.id);
@@ -604,7 +582,7 @@ export class SyncLogManager {
                     const row = this.logs.get(id);
                     if (row) rows.push(row);
                 }
-                if (rows.length) void this.persistToFile(rows);
+                if (rows.length) this.persistToFile(rows);
             }
         } finally {
             this.addingPathFailures = false;
@@ -691,10 +669,6 @@ export class SyncLogManager {
             const streaming = ["FileUpload", "FileDownload", "ConfigUpload"].includes(action);
             const targetStatus: LogStatus = code === undefined || streaming ? "pending" : "success";
 
-            // 高频数据流消息的成功路径跳过磁盘持久化；错误/pending 状态不受影响，仍照常持久化
-            // Success path of high-frequency data-stream messages skips disk persistence;
-            // error/pending states are unaffected and still persist as before
-            const skipPersist = !this.isUnlimitedLogs() && HIGH_FREQUENCY_RECEIVE_ACTIONS.has(action) && targetStatus === 'success';
             this.addOrUpdateLog({
                 id: sessionId,
                 type: 'receive',
@@ -703,10 +677,9 @@ export class SyncLogManager {
                 path: logPath,
                 vault: logVault, clientName,
                 message: msgData.message
-            }, { skipPersist });
+            });
         } else {
-            const skipPersist = !this.isUnlimitedLogs() && HIGH_FREQUENCY_RECEIVE_ACTIONS.has(action);
-            this.addLog("receive", logAction, msgData.message, "success", logPath, logVault, { skipPersist, clientName });
+            this.addLog("receive", logAction, msgData.message, "success", logPath, logVault, { clientName });
         }
     }
 
@@ -774,14 +747,21 @@ export class SyncLogManager {
         this.notifyFailedCountListeners();
         this.notify();
 
-        // 同时清空日志文件
-        if (this.plugin && this.logFilePath) {
+        void this.flushLogFile();
+        const plugin = this.plugin;
+        if (!plugin) return;
+        const path = this.filePath(plugin);
+        const adapter = plugin.app.vault.adapter;
+        await this.queueFileTask(async () => {
             try {
-                await this.plugin.app.vault.adapter.write(this.logFilePath, "");
-            } catch (e) {
-                dumpError("Failed to clear sync log file:", e);
+                for (const name of [path + ".1", path]) {
+                    if (await adapter.exists(name)) await adapter.remove(name);
+                }
+            } catch (error) {
+                dumpError("Failed to clear sync log", error);
+                showSyncNotice($("ui.log.file_write_error"), 5000, { tone: "error" });
             }
-        }
+        });
     }
 
     public getLogs(): SyncLog[] {
@@ -859,15 +839,71 @@ export class SyncLogManager {
         }
     }
 
-    private async persistToFile(logs: SyncLog | SyncLog[]) {
-        if (!this.plugin || !this.logFilePath) return;
+    public filePath(plugin: FastSync): string {
+        return getPluginDir(plugin) + "/sync.log";
+    }
 
-        try {
-            const lines = Array.isArray(logs) ? logs.map(log => this.formatLine(log)).join("") : this.formatLine(logs);
-            await this.plugin.app.vault.adapter.append(this.logFilePath, lines);
-        } catch (e) {
-            dumpError("Failed to write sync log to file:", e);
+    // Serialize append, rotation, reads and clears so a delayed write cannot revive a cleared log.
+    private queueFileTask<T>(task: () => Promise<T>): Promise<T> {
+        const result = this.fileTail.then(task);
+        this.fileTail = result.then(() => undefined, () => undefined);
+        return result;
+    }
+
+    public readLogFile(plugin: FastSync): Promise<string> {
+        void this.flushLogFile();
+        const path = this.filePath(plugin);
+        const adapter = plugin.app.vault.adapter;
+        return this.queueFileTask(async () => {
+            const parts: string[] = [];
+            for (const name of [path + ".1", path]) {
+                if (await adapter.exists(name)) parts.push(redactDiagnosticText(await adapter.read(name)));
+            }
+            return parts.join("");
+        });
+    }
+
+    private persistToFile(logs: SyncLog | SyncLog[]) {
+        const plugin = this.plugin;
+        if (plugin?.settings.syncLogFileEnabled !== true) return;
+        for (const row of Array.isArray(logs) ? logs : [logs]) {
+            const token = plugin.settings.apiToken;
+            const raw = this.formatLine(row).trimEnd().replace(/[\r\n]+/g, " ");
+            const filtered = redactDiagnosticText(token ? raw.split(token).join("[redacted]") : raw);
+            this.fileLines.push(filtered.slice(0, 4096) + "\n");
+            if (this.fileLines.length >= 50) void this.flushLogFile();
         }
+        if (this.fileLines.length && this.fileTimer === null) {
+            this.fileTimer = window.setTimeout(() => { void this.flushLogFile(); }, 250);
+        }
+    }
+
+    public flushLogFile(): Promise<void> {
+        if (this.fileTimer !== null) window.clearTimeout(this.fileTimer);
+        this.fileTimer = null;
+        const plugin = this.plugin;
+        if (!plugin || !this.fileLines.length) return this.fileTail;
+        const lines = this.fileLines.join("");
+        this.fileLines.length = 0;
+        const path = this.filePath(plugin);
+        const adapter = plugin.app.vault.adapter;
+        return this.queueFileTask(async () => {
+            try {
+                const size = (await adapter.stat(path))?.size ?? 0;
+                if (size + new TextEncoder().encode(lines).byteLength > 1024 * 1024) {
+                    if (await adapter.exists(path + ".1")) await adapter.remove(path + ".1");
+                    await adapter.rename(path, path + ".1");
+                }
+                await adapter.append(path, lines);
+                this.fileError = false;
+            } catch (error) {
+                if (!this.fileError) {
+                    this.fileError = true;
+                    dumpError("Failed to save sync log", error);
+                    showSyncNotice($("ui.log.file_write_error"), 5000, { tone: "error" });
+                }
+            }
+        });
     }
 
     private formatLine(log: SyncLog) {
@@ -878,7 +914,7 @@ export class SyncLogManager {
         const actionStr = log.action.padEnd(25);
         const pathStr = log.path ? ` [Path: ${log.path}]` : "";
 
-        let msgStr = log.message ? ` [Msg: ${log.message.replace(/\n/g, ' ')}]` : "";
+        let msgStr = typeof log.message === "string" && log.message ? ` [Msg: ${log.message.replace(/\n/g, ' ')}]` : "";
         // 如果是同步小结，将 JSON 格式化为易读的文本字符串写入文件
         // If it is a sync summary, format the JSON into an easy-to-read text string for the log file
         if (log.category === 'summary' && log.message) {
@@ -898,7 +934,7 @@ export class SyncLogManager {
             }
         }
 
-        const device = log.clientName ? ` [Device: ${log.clientName.replace(/[\r\n]/g, " ")}]` : "";
+        const device = typeof log.clientName === "string" && log.clientName ? ` [Device: ${log.clientName.replace(/[\r\n]/g, " ")}]` : "";
         return `[${timeStr}] [${typeStr}] [${categoryStr}] [${statusStr}] ${actionStr}${pathStr}${msgStr}${device}\n`;
     }
 }

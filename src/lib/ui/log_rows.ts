@@ -1,4 +1,13 @@
-import type { SyncLog } from "../sync/sync_log_manager";
+import type { LogFilterRequest, SyncLog } from "../sync/sync_log_manager";
+
+export function logFilterCounts(filters: LogFilterRequest) {
+    const selected = (value = 'all') => Number(value !== 'all');
+    const category = selected(filters.category);
+    const behavior = selected(filters.behavior);
+    const type = selected(filters.type);
+    const total = category + behavior + type + Number(!!filters.onlyFailed) + Number(!!filters.onlyAbnormal);
+    return { category, behavior, type, total };
+}
 
 // Manager order is newest first. Acks without session IDs refer to the
 // preceding local operation, never to a remote edit or another vault.

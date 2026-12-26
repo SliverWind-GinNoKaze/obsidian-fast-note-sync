@@ -17,6 +17,7 @@ function load(name) {
   runInNewContext(outputText,{exports,require:load,window:{setTimeout,clearTimeout}});
   return modules[name] = exports;
 }
+modules["../utils/redact_log"] = load("src/lib/utils/redact_log");
 const lang = modules["../../i18n/lang"] = load("src/i18n/lang");
 
 test("scan, retry, protocol and unknown actions never expose translation keys", () => {
@@ -60,6 +61,17 @@ test("composite wire messages retain status, filenames and structured payloads",
     assert.match(msg,/987/);
     for (const body of ['file: ui.log.demo.md','notes/ui.log.demo.md','{"message": "ui.service.unknown"}']) {
       assert.equal(lang.logMessageLabel(body),body);
+    }
+  }
+});
+
+test("device origins and diagnostic log controls are localized in each supported language", () => {
+  const labels = { en: "From", "zh-cn": "来自", "zh-tw": "來自", ja: "送信元", ko: "보낸 기기" };
+  for (const [code, expected] of Object.entries(labels)) {
+    const strings = lang.localeMap[code];
+    assert.equal(strings["ui.log.device_from"], expected);
+    for (const field of ["setting", "desc", "open", "write_error", "read_error"]) {
+      assert.ok(strings["ui.log.file_" + field]?.trim(), code + " " + field);
     }
   }
 });

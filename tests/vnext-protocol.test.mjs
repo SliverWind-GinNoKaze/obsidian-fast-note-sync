@@ -11,6 +11,16 @@ import { vnextProtocol } from "./vnext-protocol-loader.mjs";
 
 const noop = () => {};
 
+test("vNext extracts a client only from the authoritative conflict snapshot", () => {
+  const parse = clientName => vnextProtocol.parseConflictPayload({
+    clientName: "requester", conflict: { path: "x.md", clientName },
+  }).conflict.clientName;
+  assert.equal(parse(" Tablet "), "Tablet");
+  assert.equal(parse(), undefined);
+  assert.equal(parse(" "), undefined);
+  assert.equal(parse(42), undefined);
+});
+
 function nodeSha256Hex(input) {
   return createHash("sha256").update(input).digest("hex");
 }
@@ -3094,6 +3104,7 @@ test("retrySingleFile sends strict pull for missing configs, invalidates single-
     switch (id) {
       case "obsidian":
         return { moment: Object.assign(() => ({ format: () => "2026-12-25 00:00:00" }), { locale: () => "en" }) };
+      case "../utils/redact_log": return { redactDiagnosticText: text => text };
       case "../utils/helpers":
         return { dumpError: noop };
       case "../../i18n/lang":

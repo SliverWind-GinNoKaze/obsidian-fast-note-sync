@@ -16,7 +16,7 @@ export const HistoryDetail: React.FC<HistoryDetailProps> = ({ content, diffs, sh
     // 处理差异数据，将其转换为行
     const renderLines = () => {
         const safeContent = content || "";
-        const safeDiffs = diffs || [];
+        const safeDiffs = diffs?.length ? diffs : [{ Type: 0, Text: safeContent }];
 
         if (showOriginal) {
             // 只显示内容，不显示差异

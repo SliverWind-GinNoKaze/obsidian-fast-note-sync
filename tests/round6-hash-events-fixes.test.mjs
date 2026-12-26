@@ -242,8 +242,8 @@ test("clearAll clears quarantine/lost-membership/repair state and rewrites clean
   assert.equal(parseShard(ls.get(keyFor(targetId))).rows.length, 0);
   assert.equal(parseShard(ls.get(keyFor(otherId))).rows.length, 0);
   assert.equal(JSON.parse(ls.get("fns-fileHashMap")).constructor, Object);
-  assert.deepEqual(JSON.parse(ls.get("fns-fileHashMap")), {});
-  assert.deepEqual(JSON.parse(ls.get("fns-syncHashMap")), {});
+  assert.deepEqual(JSON.parse(JSON.parse(ls.get("fns-fileHashMap")).rows), {});
+  assert.deepEqual(JSON.parse(JSON.parse(ls.get("fns-syncHashMap")).rows), {});
 
   await sleep(30);
   for (const id of [targetId, otherId]) {

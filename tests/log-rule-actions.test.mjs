@@ -66,6 +66,7 @@ const realSyncLogMod = loadTs("lib/sync/sync_log_manager.ts", (id) => {
   switch (id) {
     case "obsidian":
       return { moment: Object.assign(() => ({ format: () => "2026-12-25 00:00:00" }), { locale: () => "en" }) };
+    case "../utils/redact_log": return { redactDiagnosticText: text => text };
     case "../utils/helpers":
       return { dumpError: noop };
     case "../../i18n/lang":
@@ -324,6 +325,13 @@ test("2. Generated rules match accurately in real helpers.ts matchers with zero 
   assert.equal(realHelpers.isInWhitelist(".obsidian/plugins/better-plugins-manager/data.json", wlPlugin), true);
   assert.equal(realHelpers.configIsPathExcluded(".obsidian/plugins/better-plugins-manager/data.json", wlPlugin), false, "whitelist overrides folder exclude");
   assert.equal(realHelpers.configIsPathExcluded(".obsidian/plugins/better-plugins-manager/other.json", wlPlugin), true, "non-whitelisted sibling stays excluded");
+
+  for (const file of ["sync.log", "sync.log.1"]) {
+    const path = ".obsidian/plugins/fast-note-sync-rev/" + file;
+    const explicit = createMatcherPlugin({ syncListMode: "whitelist", syncExcludeWhitelist: path });
+    assert.equal(realHelpers.configIsPathExcluded(path, explicit), true);
+    assert.equal(realHelpers.configIsPathExcluded(path, createMatcherPlugin()), true);
+  }
 
   // 2d. Extension rule in both isPathExcluded & configIsPathExcluded
   const extTarget = logRuleActions.inspectLogRuleTarget("drawings/sketch.MINK", { category: "attachment" });

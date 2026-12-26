@@ -27,6 +27,7 @@ export interface ConfigConflictRecord {
   remoteContent: string;
   remoteHash: string;
   remoteMtime: number;
+  remoteClientName?: string;
   remoteCtime: number;
   remoteDeleted: boolean;
   reason: ConfigConflictReason;
@@ -40,6 +41,7 @@ export interface ConfigConflictInput {
   remoteContent: string;
   remoteHash?: string;
   remoteMtime?: number;
+  remoteClientName?: string;
   remoteCtime?: number;
   remoteDeleted?: boolean;
   reason?: ConfigConflictReason;
@@ -77,6 +79,10 @@ function conflictScopeDir(plugin: FastSync): string {
 
 function conflictRecordPath(plugin: FastSync, path: string): string {
   return `${conflictScopeDir(plugin)}/${conflictBackupStem(path)}.json`;
+}
+
+function clientName(value: unknown): string | undefined {
+  return typeof value === "string" ? value.trim() || undefined : undefined;
 }
 
 function isConfigConflictRecord(value: unknown): value is ConfigConflictRecord {
@@ -287,6 +293,7 @@ export class ConfigConflictManager {
       remoteContent,
       remoteHash: input.remoteHash || "",
       remoteMtime: input.remoteMtime ?? 0,
+      remoteClientName: clientName(input.remoteClientName),
       remoteCtime: input.remoteCtime ?? 0,
       remoteDeleted: input.remoteDeleted === true,
       reason: input.reason ?? "modify",
@@ -298,6 +305,7 @@ export class ConfigConflictManager {
         existing.localContent === record.localContent &&
         existing.remoteContent === record.remoteContent &&
         existing.remoteDeleted === record.remoteDeleted &&
+        existing.remoteClientName === record.remoteClientName &&
         (!record.remoteMtime || existing.remoteMtime === record.remoteMtime) &&
         (!record.remoteHash || existing.remoteHash === record.remoteHash)) {
       return false;
@@ -620,6 +628,7 @@ export class ConfigConflictManager {
       return {
         ...parsed,
         remoteDeleted: parsed.remoteDeleted === true,
+        remoteClientName: clientName(parsed.remoteClientName),
         detectedAt: typeof parsed.detectedAt === "number" ? parsed.detectedAt : Date.now(),
         updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : Date.now(),
       };

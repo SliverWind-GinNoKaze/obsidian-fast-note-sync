@@ -1858,6 +1858,7 @@ export class WebSocketManager {
               serverContent: conflict.content,
               serverHash,
               serverMtime: conflict.mtime || 0,
+              serverClientName: conflict.clientName,
               serverRevision: conflict.revision,
             },
           });
@@ -1922,6 +1923,7 @@ export class WebSocketManager {
             remoteContent: conflict.content,
             remoteHash: conflict.contentHash || "",
             remoteMtime: conflict.mtime || 0,
+            remoteClientName: conflict.clientName,
             remoteCtime: conflict.ctime || 0,
             reason: "modify",
           });
@@ -2075,6 +2077,7 @@ export class WebSocketManager {
     let serverHash = "";
     let serverRevision = "";
     let remoteMtime = 0;
+    let remoteClientName: string | undefined;
 
     if (payloadData && typeof payloadData === "object") {
       const rawPath = payloadData.path ?? payloadData.Path;
@@ -2083,6 +2086,8 @@ export class WebSocketManager {
       }
       const time = Number(payloadData.serverMtime ?? payloadData.ServerMtime ?? payloadData.remoteMtime ?? payloadData.RemoteMtime);
       if (Number.isSafeInteger(time) && time > 0) remoteMtime = time;
+      const name = payloadData.serverClientName ?? payloadData.remoteClientName ?? payloadData.clientName;
+      if (typeof name === "string") remoteClientName = name.trim() || undefined;
       const rawServerContent = payloadData.serverContent ?? payloadData.ServerContent;
       if (typeof rawServerContent === "string") {
         serverContent = rawServerContent;
@@ -2146,6 +2151,7 @@ export class WebSocketManager {
         scope: conflictScope(this.plugin),
         serverContent,
         remoteMtime,
+        remoteClientName,
         baseContent: baseContent || "",
         serverHash,
         ...(serverRevision ? { serverRevision } : {}),
@@ -2179,6 +2185,7 @@ export class WebSocketManager {
           serverHash,
           ...(serverRevision ? { serverRevision } : {}),
           remoteMtime,
+          remoteClientName,
           updatedAt: Date.now(),
         }));
       } catch (e) {

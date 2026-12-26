@@ -568,6 +568,8 @@ export const configIsPathExcluded = function (relativePath: string, plugin: Fast
     normalizedPath.startsWith(`${pluginSelfDir}/temp-chunks/`) ||
     normalizedPath === `${pluginSelfDir}/data.json` ||
     normalizedPath.startsWith(`${pluginSelfDir}/data.json.bak`) ||
+    normalizedPath === `${pluginSelfDir}/sync.log` ||
+    normalizedPath === `${pluginSelfDir}/sync.log.1` ||
     normalizedPath === `${pluginSelfDir}/configHashMap.json` ||
     normalizedPath.startsWith(`${pluginSelfDir}/hash-part-`) ||
     normalizedPath === `${pluginSelfDir}/fileHashMap.json` ||

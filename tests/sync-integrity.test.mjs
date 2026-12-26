@@ -143,7 +143,18 @@ test("same vault name on a different account cannot reuse old conflict logs or b
   t.after(()=>{log.getLogs=()=>[];});
   await assert.rejects(loadConflictData(p,"x.md"),/Missing/);
   payload.scope=1234;
-  assert.equal((await loadConflictData(p,"x.md")).serverContent,"old");
+  payload.remoteClientName="Laptop";
+  const data=await loadConflictData(p,"x.md");
+  assert.equal(data.serverContent,"old");
+  assert.equal(data.remoteClientName,"Laptop");
+
+  // A stale log for this path must not label an independent snapshot.
+  const prefix=newDir+"/"+helpers.conflictBackupStem("x.md");
+  const files=new Map([[prefix+".remote.md","current"],[prefix+".meta.json",JSON.stringify({
+    serverHash:helpers.hashContent("current"), path:"x.md",
+  })]]);
+  p.app.vault.adapter={exists:async path=>files.has(path),read:async path=>files.get(path)};
+  assert.equal((await loadConflictData(p,"x.md")).remoteClientName,undefined);
 });
 
 test("a manual resolution is guarded and stays recoverable until the server acknowledges it", async t => {

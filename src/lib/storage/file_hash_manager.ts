@@ -589,7 +589,7 @@ export class FileHashManager {
   constructor(plugin: FastSync) {
     this.plugin = plugin;
     // 与 vault 名无关的稳定存储键：iCloud 手机端会把库文件夹改名，绑定 vault 名的旧 key 会失效
-    // (与 local_storage_manager.ts getInternalKey 的修复同理)，历史键迁移见 loadFromStorage
+    // (与 local_storage_manager.ts getInternalKey 的修复同理)，历史键迁移见 loadLegacyMap
     this.storageKey = `fns-fileHashMap`;
     this.syncStorageKey = `fns-syncHashMap`;
     this.debouncedFlush = debounce(() => this.flush(), 500);
@@ -639,42 +639,12 @@ export class FileHashManager {
     }
 
     // 1. 先恢复云端确认同步基准表 (syncHashMap)，防止后续保存 hashMap 时把空的 syncHashMap 写覆盖掉
-    const loadedSync = this.loadSyncFromStorage();
-    let hasRestoredSync = loadedSync;
-
-    if (loadedSync) {
-      dump(`FileHashManager: 从 localStorage 加载同步基准成功,共 ${this.syncHashMap.size} 个文件`);
-    } else {
-      const mirroredSync = await this.syncMirror.read();
-      if (mirroredSync) {
-        const parsedMirrorSync = this.parseSyncData(mirroredSync);
-        if (parsedMirrorSync) {
-          this.syncHashMap = parsedMirrorSync;
-          dump(`FileHashManager: 从文件镜像恢复同步基准成功,共 ${this.syncHashMap.size} 个文件`);
-          this.saveSyncToStorage();
-          hasRestoredSync = true;
-        }
-      }
-    }
-
-    // 2. 尝试加载本地最新计算哈希缓存表 (hashMap)
-    const loaded = this.loadFromStorage();
-    let hasRestoredMap = loaded;
-
-    if (loaded) {
-      dump(`FileHashManager: 从 localStorage 加载本地哈希缓存成功,共 ${this.hashMap.size} 个文件`);
-    } else {
-      const mirrored = await this.mirror.read();
-      if (mirrored) {
-        const parsedMirror = this.parseHashMapData(mirrored);
-        if (parsedMirror) {
-          this.hashMap = parsedMirror.map;
-          dump(`FileHashManager: 从文件镜像恢复本地哈希缓存成功,共 ${this.hashMap.size} 个文件`);
-          this.saveHashMapOnlyToStorage();
-          hasRestoredMap = true;
-        }
-      }
-    }
+    const hasRestoredSync = await this.restoreSnapshot(
+      this.syncStorageKey, this.syncMirror, raw => this.parseAndLoadSync(raw)
+    );
+    const hasRestoredMap = await this.restoreSnapshot(
+      this.storageKey, this.mirror, raw => this.parseAndLoad(raw)
+    ) || this.loadLegacyMap();
 
     if (!hasRestoredMap) {
       dump("FileHashManager: localStorage 与文件镜像均无本地缓存,开始构建哈希映射");
@@ -698,15 +668,51 @@ export class FileHashManager {
     this.isInitialized = true;
   }
 
-  private loadSyncFromStorage(): boolean {
+  // For single-map stores a quota failure may leave a valid but stale local copy.
+  // 单表写入遇到配额时，按校验后的版本选取更新副本。分片仍由 restoreBuckets 仲裁。
+  private generation = 0;
+
+  private encodeSnapshot(key: string, rows: string): string {
+    this.generation = Math.max(this.generation + 1, Date.now());
+    const generation = this.generation;
+    return JSON.stringify({ format: "fns-map-1", generation, rows,
+      checksum: this.checksum(key + ":" + generation + ":" + rows) });
+  }
+
+  private decodeSnapshot(key: string, data: unknown) {
+    if (typeof data !== "string" || !data) return null;
     try {
-      const data = this.plugin.app.loadLocalStorage(this.syncStorageKey) as string | null;
-      if (!data) return false;
-      return this.parseAndLoadSync(data);
-    } catch (error) {
-      dump("FileHashManager: 从 localStorage 加载同步基准失败", error);
-      return false;
+      const parsed: unknown = JSON.parse(data);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+      const obj = parsed as Record<string, unknown>;
+      if (obj.format !== "fns-map-1") return { generation: 0, rows: data };
+      const { generation, rows, checksum } = obj;
+      if (typeof generation !== "number" || !Number.isSafeInteger(generation) ||
+          generation <= 0 || generation >= Number.MAX_SAFE_INTEGER || typeof rows !== "string" ||
+          this.checksum(key + ":" + generation + ":" + rows) !== checksum) return null;
+      return { generation, rows };
+    } catch { return null; }
+  }
+
+  private async restoreSnapshot(key: string, mirror: LocalStateFileMirror, accept: (rows: string) => boolean) {
+    let local: unknown;
+    try { local = this.plugin.app.loadLocalStorage(key); }
+    catch (error) { dump("Cannot read local hash snapshot", error); }
+    const disk = await mirror.read().catch(() => null);
+    const copies = [local, disk].map(raw => ({ raw, snapshot: this.decodeSnapshot(key, raw) }));
+    copies.sort((a, b) => (b.snapshot?.generation ?? -1) - (a.snapshot?.generation ?? -1));
+    for (const { raw, snapshot } of copies) {
+      if (!snapshot) continue;
+      this.generation = Math.max(this.generation, snapshot.generation);
+      const previousGeneration = this.generation;
+      if (!accept(snapshot.rows)) continue;
+      if (raw !== local && typeof raw === "string" && this.generation === previousGeneration) {
+        try { this.plugin.app.saveLocalStorage(key, raw); }
+        catch (error) { dump("Unable to refresh local hash snapshot", error); }
+      }
+      return true;
     }
+    return false;
   }
 
   private parseSyncData(data: string): Map<string, string> | null {
@@ -954,35 +960,24 @@ export class FileHashManager {
   /**
    * 从 localStorage 加载哈希映射
    */
-  private loadFromStorage(): boolean {
+  private loadLegacyMap(): boolean {
     try {
-      let data = this.plugin.app.loadLocalStorage(this.storageKey) as string | null;
-      let migratedFromLegacy = false;
-
-      // 迁移逻辑：如果新键无数据，按由新到旧依次回溯历史键格式
-      if (!data) {
-        const vaultName = this.plugin.app.vault.getName();
-        const legacyKeys = [
-          `fns-${vaultName}-fileHashMap`,                      // 上一版：绑定本地库名的稳定前缀
-          `fast-note-sync-${vaultName}-fileHashMap`,           // 更早版
-          `fast-note-sync-${vaultName}-file-hash-map`,         // 更更早版
-          `fast-note-sync-file-hash-map-${vaultName}`,         // 最原始格式
-        ];
-        for (const legacyKey of legacyKeys) {
-          data = this.plugin.app.loadLocalStorage(legacyKey) as string | null;
-          if (data) break;
-        }
-
-        if (data) {
-          dump("FileHashManager: 发现旧版哈希表数据，执行迁移");
-          migratedFromLegacy = true;
-        } else {
-          return false;
-        }
+      let data: string | null = null;
+      const vaultName = this.plugin.app.vault.getName();
+      const legacyKeys = [
+        `fns-${vaultName}-fileHashMap`,                      // 上一版：绑定本地库名的稳定前缀
+        `fast-note-sync-${vaultName}-fileHashMap`,           // 更早版
+        `fast-note-sync-${vaultName}-file-hash-map`,         // 更更早版
+        `fast-note-sync-file-hash-map-${vaultName}`,         // 最原始格式
+      ];
+      for (const legacyKey of legacyKeys) {
+        data = this.plugin.app.loadLocalStorage(legacyKey) as string | null;
+        if (data) break;
       }
 
+      if (!data) return false;
       const ok = this.parseAndLoad(data);
-      if (ok && migratedFromLegacy) {
+      if (ok) {
         this.migratedLegacy = true;
         this.saveHashMapOnlyToStorage();
       }
@@ -1058,7 +1053,7 @@ export class FileHashManager {
     let data: string;
     try {
       const obj = Object.fromEntries(this.hashMap);
-      data = JSON.stringify(obj);
+      data = this.encodeSnapshot(this.storageKey, JSON.stringify(obj));
     } catch (error) {
       dump("FileHashManager: 序列化哈希表失败", error);
       return;
@@ -1106,7 +1101,7 @@ export class FileHashManager {
     let data: string;
     try {
       const obj = Object.fromEntries(this.syncHashMap);
-      data = JSON.stringify(obj);
+      data = this.encodeSnapshot(this.syncStorageKey, JSON.stringify(obj));
     } catch (error) {
       dump("FileHashManager: 序列化同步基准哈希表失败", error);
       return;

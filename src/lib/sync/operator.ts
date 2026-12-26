@@ -281,7 +281,7 @@ export const retrySingleFile = async (
             sent = await noteModify(abstractFile, plugin, false) === true;
           } else {
             invalidateFileRevision?.(plugin, normalizedPath);
-            sent = await fileModify(abstractFile, plugin, false) === true;
+            sent = await fileModify(abstractFile, plugin, false, "force") === true;
           }
         } else {
           return await requestSinglePull(plugin, normalizedPath, isNote ? "note" : "file");

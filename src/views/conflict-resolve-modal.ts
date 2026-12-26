@@ -1,6 +1,11 @@
 import { App, Component, MarkdownRenderer, Modal, moment, Platform, setIcon, TFile } from "obsidian";
 import { EditorState, RangeSetBuilder, StateEffect, StateField } from "@codemirror/state";
 import { Decoration, type DecorationSet, drawSelection, EditorView, highlightActiveLine, highlightActiveLineGutter, lineNumbers } from "@codemirror/view";
+import { ConfirmModal } from "./confirm-modal";
+import { verifiedConflictOrigin } from "../lib/ui/conflict_origin";
+import { planMerge } from "../lib/ui/merge_draft";
+import { installMergeControls } from "./merge-controls";
+import { createComparisonFind, findDecoration } from "./comparison-find";
 import type FastSync from "../main";
 import { $ } from "../i18n/lang";
 import { showSyncNotice } from "../lib/utils/helpers";
@@ -28,6 +33,29 @@ function createIconButton(parent: HTMLElement, opts: IconButtonOptions): { btn: 
   setIcon(iconEl, opts.icon);
   const labelEl = btn.createSpan({ cls: "fns-btn-label", text: opts.text });
   return { btn, labelEl };
+}
+
+export interface HistorySide {
+  label: string;
+  clientName?: string;
+  mtime?: number;
+  restore?: (close: () => void) => void;
+}
+
+interface HistoryComparison {
+  path: string;
+  local: HistorySide;
+  remote: HistorySide;
+}
+
+export function formatComparisonTime(time?: number, now = Date.now()): string {
+  if (!time || time < 0 || !Number.isFinite(new Date(time).getTime())) return $("ui.compare.unknown");
+  const minutes = Math.max(0, Math.floor((now - time) / 60000));
+  const unit = minutes < 60 ? "minute" : minutes < 1440 ? "hour" : minutes < 43200 ? "day" : "month";
+  const scale = { minute: 1, hour: 60, day: 1440, month: 43200 };
+  const relative = minutes === 0 ? $("ui.compare.now")
+    : new Intl.RelativeTimeFormat(moment.locale().replace(/_/g, "-"), { numeric: "always" }).format(-Math.floor(minutes / scale[unit]), unit);
+  return relative + " [" + safeMoment(time).format("YYYY-MM-DD HH:mm:ss") + "]";
 }
 
 type PreviewMode = "diff" | "rendered";
@@ -164,6 +192,11 @@ export class ConflictResolveModal extends Modal {
   private activeTabIdx: number = 0;
   private resolved: boolean = false;
   private resolveIntent: ConflictResolveIntent = "local";
+  private find?: ReturnType<typeof createComparisonFind>;
+  private intentEl?: HTMLElement;
+  private mergeWarning?: HTMLElement;
+  private editedDraft = false;
+  private selective = false;
   private programmaticEditorUpdate = false;
 
   private localDiffScrollEl: HTMLDivElement | null = null;
@@ -181,6 +214,10 @@ export class ConflictResolveModal extends Modal {
 
   public static activePaths: Set<string> = new Set();
 
+  static openHistory(plugin: FastSync, before: string, after: string, history: HistoryComparison) {
+    new ConflictResolveModal(plugin.app, plugin, null, before, after, "", "", 0, null, 0, false, undefined, undefined, history).open();
+  }
+
   constructor(
     app: App,
     plugin: FastSync,
@@ -193,12 +230,14 @@ export class ConflictResolveModal extends Modal {
     configConflict: ConfigConflictRecord | null = null,
     private readonly remoteMtime = 0,
     private readonly remoteDeleted = false,
-    private readonly oldPath?: string
+    private readonly oldPath?: string,
+    private readonly remoteClientName?: string,
+    private readonly history?: HistoryComparison
   ) {
     super(app);
     this.plugin = plugin;
     this.file = file;
-    this.path = configConflict?.path ?? file?.path ?? "";
+    this.path = history?.path ?? configConflict?.path ?? file?.path ?? "";
     this.configConflict = configConflict;
     this.localContent = localContent;
     this.serverContent = serverContent;
@@ -211,7 +250,7 @@ export class ConflictResolveModal extends Modal {
   private readonly loading = new AbortController();
 
   async onOpen() {
-    ConflictResolveModal.activePaths.add(this.path);
+    if (!this.history) ConflictResolveModal.activePaths.add(this.path);
     this.renderComponent = new Component();
     this.renderComponent.load();
 
@@ -220,9 +259,10 @@ export class ConflictResolveModal extends Modal {
 
     const { contentEl, titleEl } = this;
     titleEl.empty();
+    setIcon(titleEl.createSpan({ cls: "title-prefix", attr: { "aria-hidden": "true" } }), this.history ? "history" : "git-merge");
     titleEl.createSpan({
       cls: "conflict-title-main",
-      text: this.configConflict
+      text: this.history ? $("ui.history.compare") : this.configConflict
         ? ($("ui.conflict.config_modal_title") || tr("解决配置冲突", "Resolve Config Conflict"))
         : ($("ui.conflict.modal_title") || tr("冲突解决", "Resolve Conflicts")),
     });
@@ -254,6 +294,11 @@ export class ConflictResolveModal extends Modal {
       this.hunks = this.blocks.changes.map(i => ({
         localLine: i + 1, remoteLine: i + 1, localDiffIdx: 0, remoteDiffIdx: 0,
       }));
+    } else if (this.history) {
+      const { left, right, hunks } = historyRows(this.localContent, this.serverContent);
+      this.localDiffLines = left;
+      this.remoteDiffLines = right;
+      this.hunks = hunks;
     } else if (this.configConflict) {
       this.localDiffLines = computeDiffLines(this.serverContent, this.localContent);
       this.remoteDiffLines = computeDiffLines(this.localContent, this.serverContent);
@@ -291,11 +336,31 @@ export class ConflictResolveModal extends Modal {
       nextBtn.disabled = true;
     }
 
+    if (!Platform.isMobile) {
+      this.find = createComparisonFind(toolbar, () => {
+        const panes = this.previewMode === "diff"
+          ? [this.localDiffScrollEl, this.remoteDiffScrollEl]
+          : [this.localCodeView ?? this.localPreviewEl, this.remoteCodeView ?? this.remotePreviewEl];
+        return [...panes, this.mergedEditorView];
+      }, {
+        find: this.blocks ? $("ui.compare.section") : $("ui.compare.find"),
+        previous: $("ui.compare.prev"), next: $("ui.compare.next"),
+      });
+      this.scope.register(["Mod"], "f", () => {
+        if (toolbar.querySelector<HTMLElement>(".conflict-find")?.offsetWidth) {
+          this.find?.focus();
+          return false;
+        }
+      });
+    }
+
+    const mergeGroup = !this.history && !Platform.isMobile ? toolbar.createDiv({ cls: "conflict-merge-tools" }) : null;
+    let activateDiff = () => {};
     let setActiveTab: (idx: number) => void = () => {};
     if (this.configConflict) {
       this.previewMode = "rendered";
     } else if (this.blocks) {
-      toolbar.createSpan({ text: tr("分段对比与编辑", "Compare and edit by section") });
+      toolbar.createSpan({ text: this.history ? $("ui.compare.sections") : tr("分段对比与编辑", "Compare and edit by section") });
     } else {
       const modeGroup = toolbar.createDiv({ cls: "conflict-mode-switch" });
       const diffModeBtn = createIconButton(modeGroup, {
@@ -311,12 +376,16 @@ export class ConflictResolveModal extends Modal {
         attr: { type: "button" },
       }).btn;
 
+      diffModeBtn.setAttribute("aria-pressed", "true");
+      renderModeBtn.setAttribute("aria-pressed", "false");
       const setPreviewMode = (mode: PreviewMode) => {
         if (this.previewMode === mode) {
           this.jumpToActiveHunk();
           return;
         }
         this.previewMode = mode;
+        diffModeBtn.setAttribute("aria-pressed", String(mode === "diff"));
+        renderModeBtn.setAttribute("aria-pressed", String(mode === "rendered"));
         diffModeBtn.toggleClass("is-active", mode === "diff");
         renderModeBtn.toggleClass("is-active", mode === "rendered");
         // On narrow screens, if user is on the Merged tab and toggles Diff/Preview, switch to Local tab so preview is visible
@@ -325,7 +394,8 @@ export class ConflictResolveModal extends Modal {
         }
         this.applyPreviewMode();
       };
-      diffModeBtn.addEventListener("click", () => setPreviewMode("diff"));
+      activateDiff = () => setPreviewMode("diff");
+      diffModeBtn.addEventListener("click", activateDiff);
       renderModeBtn.addEventListener("click", () => setPreviewMode("rendered"));
     }
 
@@ -343,7 +413,7 @@ export class ConflictResolveModal extends Modal {
       $("ui.conflict.local_title") || "本地版本",
       this.localDiffLines,
       $("ui.conflict.use_local") || "使用本地→",
-      () => this.setMergedContent(this.localContent, true, "local")
+      () => this.replaceDraft(this.localContent, "local")
     );
     this.localDiffScrollEl = localCol.diffScrollEl;
     this.localPreviewEl = localCol.previewEl;
@@ -358,14 +428,15 @@ export class ConflictResolveModal extends Modal {
         : ($("ui.conflict.server_title") || "远端版本"),
       this.remoteDiffLines,
       $("ui.conflict.use_remote") || "使用远端→",
-      () => this.setMergedContent(this.serverContent, true, "remote"),
+      () => this.replaceDraft(this.serverContent, "remote"),
       !remoteDeleted
     );
     this.remoteDiffScrollEl = remoteCol.diffScrollEl;
     this.remotePreviewEl = remoteCol.previewEl;
 
     // Column 3: Merged Content Editor (CodeMirror 6)
-    this.createEditorColumn(diffWrap);
+    if (!this.history) this.createEditorColumn(diffWrap);
+    if (mergeGroup) this.setupMergeTools(mergeGroup, activateDiff);
     if (this.configConflict && !this.blocks) this.applyPreviewMode();
     this.renderBlock();
 
@@ -374,7 +445,7 @@ export class ConflictResolveModal extends Modal {
     colEls.forEach((col) => col.setAttribute("role", "tabpanel"));
     // 英文标签较长，窄屏标签栏使用短标签避免截断 / Short English labels prevent truncation in the narrow tab bar
     const isEnglish = moment.locale().startsWith("en");
-    const tabLabels = [
+    const tabLabels = this.history ? [this.history.local.label, this.history.remote.label] : [
       isEnglish ? "Local" : ($("ui.conflict.local_title") || tr("本地版本", "Local")),
       isEnglish ? "Remote" : ($("ui.conflict.server_title") || tr("远端版本", "Remote")),
       isEnglish ? "Merged" : ($("ui.conflict.final_title") || tr("解决冲突内容", "Merged")),
@@ -406,6 +477,9 @@ export class ConflictResolveModal extends Modal {
 
     // Synchronized scrolling between Local & Remote diff columns
     this.bindDiffScrollSync();
+
+    this.updateHunkLabel();
+    if (this.history) return;
 
     // Bottom Actions Bar
     const actionEl = container.createDiv({ cls: "conflict-resolve-actions" });
@@ -549,7 +623,6 @@ export class ConflictResolveModal extends Modal {
       void handleAcceptRemoteDelete();
     });
 
-    this.updateHunkLabel();
     // Immediately jump to the first problem line once DOM layout settles
     window.requestAnimationFrame(() => {
       window.requestAnimationFrame(() => {
@@ -564,8 +637,60 @@ export class ConflictResolveModal extends Modal {
     return this.mergedContent;
   }
 
-  private setMergedContent(content: string, flash = false, intent: ConflictResolveIntent = "merged"): void {
+  private setupMergeTools(group: HTMLElement, activateDiff: () => void) {
+    if (this.blocks || this.configConflict || this.remoteDeleted || !this.isMarkdown ||
+        [this.localContent, this.serverContent, this.baseContent].some(text => text.split(/\r\n|\r|\n/).length > 1000)) {
+      group.createSpan({ text: this.blocks ? $("ui.compare.section_only") : $("ui.compare.manual_only") });
+      return;
+    }
+    const plan = planMerge(this.baseContent, this.localContent, this.serverContent);
+    const hint = group.parentElement?.createDiv({ cls: "conflict-pick-hint", text: $("ui.compare.pick_hint") });
+    installMergeControls(group, plan, (side, line, deletion) => {
+      const lines = side === "local" ? this.localDiffLines : this.remoteDiffLines;
+      const pane = side === "local" ? this.localDiffScrollEl : this.remoteDiffScrollEl;
+      let idx = lines.findIndex(row => row.lineNumber === line);
+      if (idx < 0) idx = lines.length;
+      if (deletion) while (idx && lines[idx - 1].type === "delete") idx--;
+      return pane?.children[Math.min(idx, lines.length - 1)] as HTMLElement | undefined;
+    }, enabled => {
+      this.selective = enabled;
+      if (hint) hint.hidden = !enabled;
+      this.modalEl.toggleClass("is-selective", enabled);
+      if (enabled) activateDiff();
+    }, ({ content }, reviewLines) => {
+      this.replaceDraft(content, "merged", reviewLines);
+    });
+  }
+
+  private replaceDraft(content: string, intent: ConflictResolveIntent, reviewLines: string[] = []) {
+    const apply = () => {
+      if (this.loading.signal.aborted || this.resolved) return;
+      this.editedDraft = false;
+      this.setMergedContent(content, true, intent);
+      const warnings: string[] = [];
+      if (intent === "merged" && !this.baseContent) warnings.push($("ui.compare.no_base"));
+      if (reviewLines.length) warnings.push($("ui.compare.review", { count: reviewLines.length }) + " " + reviewLines.join(", "));
+      this.mergeWarning?.setText(warnings.join(" · "));
+    };
+    if (this.editedDraft && (this.blocks || content !== this.mergedContent)) {
+      new ConfirmModal(this.app, $("ui.compare.replace_title"), $("ui.compare.replace_desc"), apply).open();
+    } else apply();
+  }
+
+  private setIntent(intent: ConflictResolveIntent) {
     this.resolveIntent = intent;
+    this.intentEl?.setText(intent === "local" ? $("ui.compare.local") :
+      intent === "remote" ? $("ui.compare.remote") : $("ui.compare.merged"));
+    for (const side of ["local", "remote"]) {
+      const btn = this.contentEl.querySelector(".conflict-col-" + side + " .conflict-use-btn");
+      btn?.setAttribute("aria-pressed", String(intent === side));
+    }
+    // CodeMirror disallows dispatching decorations inside its update callback.
+    queueMicrotask(() => this.find?.refresh());
+  }
+
+  private setMergedContent(content: string, flash = false, intent: ConflictResolveIntent = "merged"): void {
+    this.setIntent(intent);
     if (this.blocks) {
       this.blocks.reset(intent === "remote");
       this.renderBlock();
@@ -665,6 +790,7 @@ export class ConflictResolveModal extends Modal {
     this.activeHunkIdx = (this.activeHunkIdx + delta + this.hunks.length) % this.hunks.length;
     this.updateHunkLabel();
     this.renderBlock();
+    this.find?.refresh();
     this.jumpToActiveHunk();
   }
 
@@ -675,13 +801,13 @@ export class ConflictResolveModal extends Modal {
     this.localPreviewEl?.toggleClass("fns-is-hidden", !showRendered);
     this.remotePreviewEl?.toggleClass("fns-is-hidden", !showRendered);
 
-    if (showRendered) {
-      void this.ensureRenderedPreviews().then(() => {
-        window.requestAnimationFrame(() => this.jumpToActiveHunk());
-      });
-    } else {
-      window.requestAnimationFrame(() => this.jumpToActiveHunk());
-    }
+    const update = () => window.requestAnimationFrame(() => {
+      if (this.loading.signal.aborted) return;
+      this.jumpToActiveHunk();
+      this.find?.refresh();
+    });
+    if (showRendered) void this.ensureRenderedPreviews().then(update);
+    else update();
   }
 
   private async ensureRenderedPreviews(): Promise<void> {
@@ -733,6 +859,7 @@ export class ConflictResolveModal extends Modal {
       EditorView.lineWrapping,
       createCodeMirrorTheme(readOnly),
       createLineHighlightExtension(diffLines),
+      findDecoration,
     ];
     if (highlight && highlight.to > highlight.from) {
       extensions.push(EditorView.decorations.of(Decoration.set([
@@ -895,9 +1022,10 @@ export class ConflictResolveModal extends Modal {
 
     const header = col.createDiv({ cls: "conflict-col-header" });
     const titleEl = header.createDiv({ cls: "col-title" });
-    titleEl.createSpan({ text: title });
-    if (!this.configConflict) titleEl.createSpan({ cls: "tag-add", text: $("ui.history.added") || "+新增" });
-    if (!this.configConflict) titleEl.createSpan({ cls: "tag-delete", text: $("ui.history.deleted") || "-删除" });
+    const version = this.history?.[side];
+    titleEl.createSpan({ text: version?.label ?? title });
+    if (!this.configConflict && !version) titleEl.createSpan({ cls: "tag-add", text: $("ui.history.added") || "+新增" });
+    if (!this.configConflict && !version) titleEl.createSpan({ cls: "tag-delete", text: $("ui.history.deleted") || "-删除" });
 
     const btnGroup = header.createDiv({ cls: "col-btn-group" });
     const rawSideText = side === "local" ? this.localContent : this.serverContent;
@@ -913,34 +1041,57 @@ export class ConflictResolveModal extends Modal {
       }).catch((err) => console.error("Failed to copy diff content:", err));
     });
 
-    if (showAction) {
-      const actionLabel = actionText.replace(/\s*(?:->|→)\s*$/, "");
+    if (version ? version.restore : showAction) {
+      const actionLabel = version ? $("ui.compare.use", { version: version.label }) : actionText.replace(/\s*(?:->|→)\s*$/, "");
       const actionBtn = createIconButton(btnGroup, {
         cls: "conflict-use-btn",
         text: actionLabel,
-        icon: side === "local" ? "arrow-left" : "arrow-right",
+        icon: version ? "rotate-ccw" : side === "local" ? "arrow-left" : "arrow-right",
         attr: { type: "button" },
       }).btn;
-      actionBtn.addEventListener("click", () => actionCallback());
+      actionBtn.addEventListener("click", () => {
+        if (version) version.restore?.(() => this.close());
+        else actionCallback();
+      });
     }
 
-    if (this.blocks && showAction) {
+    if (!version && this.blocks && showAction) {
       const apply = createIconButton(col, {
         text: tr("用此段", "Use section"), icon: "arrow-right", attr: { type: "button" },
       });
       apply.btn.addEventListener("click", () => {
         if (!this.blocks) return;
+        this.editedDraft = true;
         this.blocks.value = this.blocks.parts[this.blocks.index][side];
-        this.resolveIntent = "merged";
+        this.setIntent("merged");
         this.loadBlock();
       });
     }
-    const stamp = col.createEl("small");
+    const info = col.createEl("small", { cls: "conflict-modified" });
+    const clock = info.createSpan({ cls: "conflict-time" });
+    setIcon(clock.createSpan({ cls: "fns-btn-icon", attr: { "aria-hidden": "true" } }), "clock-4");
+    const stamp = clock.createSpan();
     const setTime = (time?: number) => {
-      stamp.setText(tr("修改时间 ", "Modified ") + (time && time > 0 && Number.isFinite(new Date(time).getTime())
-        ? safeMoment(time).format("YYYY-MM-DD HH:mm:ss.SSS") : tr("未知", "Unknown")));
+      const text = $("ui.compare.modified", { time: formatComparisonTime(time) });
+      stamp.setText(text);
+      stamp.setAttribute("title", text);
     };
-    setTime(side === "remote" ? this.configConflict?.remoteMtime ?? this.remoteMtime : this.file?.stat.mtime);
+    const origin = version ? version.clientName : side === "local" ? this.plugin.getClientName()
+      : this.configConflict?.remoteClientName ?? this.remoteClientName;
+    const name = typeof origin === "string" ? origin.trim() : "";
+    const displayDevice = (name: string) => {
+      const device = info.createSpan({ cls: "conflict-origin", attr: { title: name } });
+      device.createSpan({ text: $("ui.log.device_from") });
+      device.createEl("bdi", { text: name });
+    };
+    if (name) displayDevice(name);
+    else if (!version && side === "remote" && !this.remoteDeleted && !this.configConflict?.remoteDeleted &&
+        !this.blocks && this.configConflict?.reason !== "localStorage" && !this.oldPath) {
+      void verifiedConflictOrigin(this.plugin, this.path, this.configConflict ? "setting" : "note",
+        this.serverContent, this.configConflict?.remoteMtime ?? this.remoteMtime, this.loading.signal)
+        .then(found => { if (found && !this.loading.signal.aborted) displayDevice(found); });
+    }
+    setTime(version ? version.mtime : side === "remote" ? this.configConflict?.remoteMtime ?? this.remoteMtime : this.file?.stat.mtime);
     if (side === "local" && this.configConflict) {
       if (this.configConflict.reason === "localStorage") {
         const storage = this.plugin.localStorageManager;
@@ -967,7 +1118,7 @@ export class ConflictResolveModal extends Modal {
         lineEl.createDiv({ cls: "line-number", text: line.lineNumber !== undefined ? String(line.lineNumber) : "" });
         lineEl.createDiv({ cls: "line-content", text: line.text });
 
-        if (line.type === "add") {
+        if (!version && line.type === "add") {
           const applyBtn = lineEl.createDiv({
             cls: "line-apply-btn",
             attr: {
@@ -991,13 +1142,72 @@ export class ConflictResolveModal extends Modal {
       previewEl.removeClass("fns-is-hidden");
       previewEl.addClass("conflict-code-preview");
     }
+    if (!version && !Platform.isMobile && showAction) {
+      this.addSelectionAction(btnGroup, side, diffScrollEl, previewEl);
+    }
     return { diffScrollEl, previewEl };
+  }
+
+  private addSelectionAction(group: HTMLElement, side: "local" | "remote", diff: HTMLElement, preview: HTMLElement) {
+    const label = $("ui.compare.merge");
+    const hint = $("ui.compare.merge_hint");
+    const { btn } = createIconButton(group, {
+      cls: "conflict-merge-selection", text: label, icon: "git-merge",
+      attr: { type: "button", title: hint, "aria-label": label, "aria-description": hint },
+    });
+    btn.disabled = true;
+    const doc = group.ownerDocument;
+    const selected = () => {
+      if (!this.selective || !doc.defaultView || doc.defaultView.innerWidth <= 960) return "";
+      const selection = doc.getSelection();
+      if (!selection || !selection.rangeCount || selection.isCollapsed) return "";
+      const range = selection.getRangeAt(0);
+      if (preview.contains(range.commonAncestorContainer)) {
+        const view = side === "local" ? this.localCodeView : this.remoteCodeView;
+        return view ? view.state.sliceDoc(view.state.selection.main.from, view.state.selection.main.to) : selection.toString();
+      }
+      if (!diff.contains(range.commonAncestorContainer)) return "";
+      // Only copy source text. Line numbers, action icons and visual EOL markers must stay out.
+      const parts: string[] = [];
+      for (const el of Array.from(diff.querySelectorAll(".line-content"))) {
+        if (!range.intersectsNode(el)) continue;
+        const clipped = doc.createRange();
+        clipped.selectNodeContents(el);
+        if (el.contains(range.startContainer)) clipped.setStart(range.startContainer, range.startOffset);
+        if (el.contains(range.endContainer)) clipped.setEnd(range.endContainer, range.endOffset);
+        if (this.blocks) {
+          const prefix = doc.createRange();
+          prefix.selectNodeContents(el);
+          prefix.setEnd(clipped.startContainer, clipped.startOffset);
+          const start = prefix.toString().length;
+          const block = this.blocks.parts[this.blocks.index];
+          return selectedBlockText(block[side], block[side === "local" ? "remote" : "local"], start, start + clipped.toString().length);
+        }
+        parts.push(clipped.toString());
+      }
+      return parts.join("\n");
+    };
+    this.renderComponent?.registerDomEvent(doc, "selectionchange", () => {
+      btn.disabled = !selected();
+      btn.setAttribute("title", btn.disabled ? hint : label);
+    });
+    btn.addEventListener("mousedown", event => event.preventDefault());
+    btn.addEventListener("click", () => {
+      const value = selected();
+      const view = this.mergedEditorView;
+      if (!view || !value) return;
+      view.dispatch({ ...view.state.replaceSelection(value), scrollIntoView: true });
+      this.setIntent("merged");
+      view.focus();
+      this.triggerFlashEffect();
+    });
   }
 
   private applyLineToEditor(line: DiffLine, side: "local" | "remote"): void {
     const next = applyDiffLineToContent(this.getMergedContent(), line, side, this.localDiffLines, {
       configConflict: !!this.configConflict,
     });
+    this.editedDraft = true;
     this.setMergedContent(next, true);
     if (Platform.isMobile || this.contentEl.ownerDocument.body.classList.contains("is-mobile")) {
       showSyncNotice($("ui.conflict.applied_line_notice") || "已插入该行到合并结果", 3000, { tone: "success" });
@@ -1024,6 +1234,9 @@ export class ConflictResolveModal extends Modal {
       }).catch((err) => console.error("Failed to copy editor content:", err));
     });
 
+    this.intentEl = titleEl.createSpan({ cls: "conflict-intent", attr: { role: "status" } });
+    this.setIntent(this.resolveIntent);
+    this.mergeWarning = col.createDiv({ cls: "conflict-merge-warning", attr: { role: "status" } });
     const editorContainer = col.createDiv({ cls: "conflict-editor-container conflict-cm-host" });
     this.editorContainerEl = editorContainer;
     this.mergedEditorView = this.mountCodeMirror(
@@ -1033,13 +1246,14 @@ export class ConflictResolveModal extends Modal {
       this.localChangedLineSet,
       (val) => {
         if (this.programmaticEditorUpdate) return;
+        this.editedDraft = true;
         if (this.blocks) {
           this.blocks.applyEditorValue(val);
-          this.resolveIntent = "merged";
+          this.setIntent("merged");
           return;
         }
         this.mergedContent = restoreLineEndings(this.mergedContent, val);
-        this.resolveIntent = "merged";
+        this.setIntent("merged");
       }
     );
   }
@@ -1054,6 +1268,8 @@ export class ConflictResolveModal extends Modal {
 
   onClose() {
     this.loading.abort();
+    this.find?.destroy();
+    this.find = undefined;
     this.mergedEditorView?.destroy();
     this.mergedEditorView = null;
     this.localCodeView?.destroy();
@@ -1064,7 +1280,7 @@ export class ConflictResolveModal extends Modal {
       this.renderComponent.unload();
       this.renderComponent = null;
     }
-    ConflictResolveModal.activePaths.delete(this.path);
+    if (!this.history) ConflictResolveModal.activePaths.delete(this.path);
     this.contentEl.empty();
   }
 }
@@ -1074,6 +1290,41 @@ interface DiffLine {
   text: string;
   lineNumber?: number;
   baseLineNumber?: number;
+}
+
+// Align both panes to the same row IDs, including one-sided insertions.
+export function historyRows(before: string, after: string) {
+  const rows = computeDiffLines(before, after);
+  const left: DiffLine[] = [], right: DiffLine[] = [], hunks: ConflictHunk[] = [];
+  const append = (lines: DiffLine[], line?: DiffLine) => {
+    lines.push({
+      baseLineNumber: lines.length + 1,
+      lineNumber: lines === left ? line?.baseLineNumber : line?.lineNumber,
+      type: line?.type ?? "normal", text: line?.text ?? "",
+    });
+  };
+  for (let i = 0; i < rows.length;) {
+    if (rows[i].type === "normal") {
+      append(left, rows[i]);
+      append(right, rows[i++]);
+      continue;
+    }
+    const removed: DiffLine[] = [], added: DiffLine[] = [];
+    while (i < rows.length && rows[i].type !== "normal") {
+      const row = rows[i++];
+      (row.type === "delete" ? removed : added).push(row);
+    }
+    hunks.push({
+      localLine: removed[0]?.baseLineNumber ?? Math.max(1, added[0].baseLineNumber ?? 1),
+      remoteLine: added[0]?.lineNumber ?? Math.max(1, (rows[i]?.lineNumber ?? after.split(/\r\n|\r|\n/).length + 1) - 1),
+      localDiffIdx: left.length, remoteDiffIdx: right.length,
+    });
+    for (let n = 0; n < Math.max(removed.length, added.length); n++) {
+      append(left, removed[n]);
+      append(right, added[n]);
+    }
+  }
+  return { left, right, hunks };
 }
 
 function collectChangedLines(diffLines: DiffLine[], fallbackLines: number[]): Set<number> {
@@ -1323,6 +1574,23 @@ function changedRange(value: string, other: string) {
   while (tail < limit - start && value.charCodeAt(value.length - 1 - tail) === other.charCodeAt(other.length - 1 - tail)) tail++;
   if (splitPair(value, value.length - tail) || splitPair(other, other.length - tail)) tail--;
   return { start, end: value.length - tail };
+}
+
+// In section mode the diff pane shows ↵ before each changed LF and ∅ for
+// a missing span. Map the displayed positions back to the unmodified source.
+export function selectedBlockText(value: string, other: string, from: number, to: number): string {
+  const { start, end } = changedRange(value, other);
+  const rawOffset = (target: number) => {
+    if (target <= start) return target;
+    let shown = start;
+    if (start === end && value !== other) shown++;
+    for (let i = start; i < end; i++) {
+      shown += value[i] === "\n" ? 2 : 1;
+      if (target <= shown) return i + 1;
+    }
+    return end + Math.max(0, target - shown);
+  };
+  return value.slice(rawOffset(from), rawOffset(to));
 }
 
 interface LineWithEol {

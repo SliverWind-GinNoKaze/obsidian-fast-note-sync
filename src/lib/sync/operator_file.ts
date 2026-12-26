@@ -91,6 +91,11 @@ const readDownloadCommit = (plugin: FastSync, path: string): DownloadCommitMeta 
   }
 };
 
+function sameDownloadVersion(previous: DownloadCommitMeta, next: Pick<DownloadCommitMeta, "size" | "mtime" | "contentHash">) {
+  return previous.size === next.size && previous.mtime === next.mtime &&
+    (previous.contentHash || "") === (next.contentHash || "");
+}
+
 const markDownloadCommit = (plugin: FastSync, path: string, meta: DownloadCommitMeta): void => {
   const commits = getDownloadCommits(plugin);
   commits.set(normalizePath(path), JSON.stringify(meta));
@@ -114,7 +119,12 @@ const moveDownloadCommit = (
   if (!meta) return false;
   const commits = getDownloadCommits(plugin);
   commits.delete(normalizedOld);
-  commits.set(normalizedNew, JSON.stringify({ ...meta, ...patch }));
+  const moved = { ...meta, ...patch };
+  if (!sameDownloadVersion(meta, moved)) {
+    delete moved.attempts;
+    delete moved.lastAttemptAt;
+  }
+  commits.set(normalizedNew, JSON.stringify(moved));
   persistDownloadCommits(plugin, commits);
   return true;
 };
@@ -978,7 +988,8 @@ export async function retryAttachment(file: TFile, plugin: FastSync, confirm: (b
 /**
  * 文件（非笔记）修改事件处理
  */
-export const fileModify = async function (file: TAbstractFile, plugin: FastSync, eventEnter: boolean = false, retry?: AttachmentRetry) {
+export const fileModify = async function (file: TAbstractFile, plugin: FastSync, eventEnter: boolean = false, request?: AttachmentRetry | "force") {
+  const retry = request === "force" ? undefined : request;
   if (!retry && plugin.smartSync?.holdRepair?.(normalizePath(file.path))) return;
   if (plugin.settings.syncEnabled == false || plugin.settings.readonlySyncEnabled) return;
   if (!(file instanceof TFile)) return;
@@ -1023,7 +1034,7 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
         return;
       }
       // A real modify event invalidates metadata-only hits (same size and timestamp).
-      const cachedEntry = eventEnter || retry ? null : plugin.fileHashManager.getValidHashEntry(normalizedPath, mtime, size);
+      const cachedEntry = eventEnter || request ? null : plugin.fileHashManager.getValidHashEntry(normalizedPath, mtime, size);
       let contentHash: string;
       let sampleHash: string;
       let actualSize = size;
@@ -1057,7 +1068,21 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
       return;
     }
     const {mtime, size, contentHash, sampleHash} = snapshot;
-    if (!retry && contentHash === baseHash && lastSyncMtime === mtime) return;
+    // An unchanged attachment needs no upload slot. Keep remote baselines and
+    // explicit repairs independent from this local metadata refresh.
+    // 仅刷新本机时间缓存，不改变服务端基准，也不拦截强制修复。
+    if (!request && contentHash === baseHash && !attachmentPending(plugin, normalizedPath) &&
+        !plugin.fileHashManager.requiresVerification?.(normalizedPath) &&
+        !plugin.fileHashManager.hasRepairBypass?.(normalizedPath) &&
+        plugin.fileHashManager.getPathHash(normalizedPath) === baseHash &&
+        plugin.app.vault.getFileByPath(normalizedPath) === latestFile) {
+      if (lastSyncMtime === mtime) return;
+      if (size <= COMPLETE_SAMPLE_LIMIT || plugin.fileHashManager.getConfirmedDigest?.(normalizedPath)) {
+        plugin.fileHashManager.setLocalHashCache(normalizedPath, contentHash, mtime, size);
+        plugin.lastSyncMtime.set(normalizedPath, mtime);
+        return;
+      }
+    }
 
     const data = {
       vault: plugin.settings.vault,
@@ -2292,32 +2317,40 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
 
 // 编码变体删除前的服务端规范路径查询超时时间（毫秒） / Timeout (ms) for canonical path lookup before a variant delete
 const VARIANT_DELETE_LOOKUP_TIMEOUT_MS = 5000;
-const HTTP_FILE_NOT_FOUND_CODES = new Set([450, 451, 460, 461, 462]);
-
 type VariantDeleteVerdict = "delete" | "keep" | "fail_closed";
 
-/**
- * PR #316 (Altered vNext layered variant-delete guard):
- * When a remote FileSyncDelete arrives with an NFD/NFC encoding variant path (rawPath !== normalizedPath
- * and rawPath.normalize("NFC") !== rawPath), verify outside the path lock whether the canonical NFC path
- * still exists on the server:
- * - vNext 3.10.0+ (supportsResourceHeads): query [canonicalPath, variantPath] over WS ResourceHeads
- *   (works with p:ws restricted tokens, zero revision-cache pollution). Fail-closed on empty/timeout.
- * - Legacy 3.9.0 servers: fallback to HTTP GET /api/file/info with 5s AbortController timeout,
- *   checking action !== "delete" and !isRecycle, failing closed on 315/401/403/5xx/timeout.
- */
-const hasExplicitNotFoundDetail = (details: unknown, message?: string): boolean => {
-  const isNotFoundText = (value: unknown): boolean => {
-    if (typeof value !== "string") return false;
-    const lower = value.toLowerCase();
-    return lower.includes("record not found") || lower.includes("file not found");
-  };
-  if (isNotFoundText(details) || isNotFoundText(message)) return true;
-  if (Array.isArray(details)) {
-    return details.some(isNotFoundText);
+// /file/info includes tombstones without a deletion flag. Only an exhaustive
+// search of the non-recycled list can establish absence on legacy servers.
+// 旧版详情接口不区分墓碑。仅在完整核对非回收站列表后才允许删除。
+async function legacyVariantDelete(plugin: FastSync, path: string, signal?: AbortSignal): Promise<VariantDeleteVerdict> {
+  const api = plugin.api ?? new HttpApiService(plugin);
+  const current = fileDeliveryGuard(plugin);
+  const seen = new Set<string>();
+  let expected: number | undefined;
+  let pageSize = 50;
+  for (let page = 1; page <= 100; page++) {
+    if (signal?.aborted || !current()) return "fail_closed";
+    const { list, pager } = await api.getFileList(page, pageSize, false, path, signal);
+    if (signal?.aborted || !current() || !pager || pager.page !== page ||
+        !Number.isSafeInteger(pager.pageSize) || pager.pageSize < 1 || pager.pageSize > pageSize ||
+        (page > 1 && pager.pageSize !== pageSize) ||
+        !Number.isSafeInteger(pager.totalRows) || pager.totalRows < 0 ||
+        (expected !== undefined && pager.totalRows !== expected)) return "fail_closed";
+    expected = pager.totalRows;
+    pageSize = pager.pageSize;
+    if (pager.totalPages !== undefined && pager.totalPages !== Math.ceil(expected / pageSize)) return "fail_closed";
+    // Go may encode its empty slice as null. A missing list is never proof of absence.
+    if (list === null && expected === 0) return "delete";
+    if (!Array.isArray(list) || list.length !== Math.min(pageSize, expected - seen.size)) return "fail_closed";
+    for (const item of list) {
+      if (!item || typeof item.path !== "string" || !item.path || seen.has(item.path)) return "fail_closed";
+      if (item.path === path) return "keep";
+      seen.add(item.path);
+    }
+    if (seen.size === expected) return "delete";
   }
-  return false;
-};
+  return "fail_closed";
+}
 
 const verifyVariantDelete = async (
   plugin: FastSync,
@@ -2357,25 +2390,9 @@ const verifyVariantDelete = async (
     ? window.setTimeout(() => controller.abort(), VARIANT_DELETE_LOOKUP_TIMEOUT_MS)
     : undefined;
   try {
-    const apiService = plugin.api ?? new HttpApiService(plugin);
-    const info = await apiService.getFileInfo(normalizedPath, controller?.signal);
-    if (info && info.path && !info.isRecycle && info.action !== "delete") {
-      return "keep";
-    }
-    return "delete";
+    return await legacyVariantDelete(plugin, normalizedPath, controller?.signal);
   } catch (e) {
-    const err = e as { status?: number; code?: number; details?: unknown; message?: string; name?: string };
-    const status = typeof err?.status === "number" ? err.status : undefined;
-    const code = typeof err?.code === "number" ? err.code : undefined;
-    const aborted = controller?.signal?.aborted === true || err?.name === "AbortError";
-    const explicitNotFound =
-      status === 404 ||
-      (status === 200 && code !== undefined && HTTP_FILE_NOT_FOUND_CODES.has(code)) ||
-      (status === 200 && code === 0 && hasExplicitNotFoundDetail(err?.details, err?.message));
-    if (!aborted && explicitNotFound) {
-      return "delete";
-    }
-    dump(`[VariantDelete] HTTP lookup inconclusive (status=${status}, code=${code}, aborted=${aborted}); preserving local file: ${normalizedPath}`, e);
+    dump("[VariantDelete] Incomplete live file list, preserving local file: " + normalizedPath, e);
     return "fail_closed";
   } finally {
     if (timeoutId !== undefined) window.clearTimeout(timeoutId);
@@ -2417,7 +2434,7 @@ export const receiveFileSyncDelete = async function (data: ReceivePathMessage, p
         normalizedPath,
         plugin.settings.vault,
       );
-      if (!data.context && data.lastTime && data.lastTime > Number(plugin.localStorageManager.getMetadata("lastFileSyncTime"))) {
+      if (!data.context && !plugin.syncState.activeSyncContext && data.lastTime && data.lastTime > Number(plugin.localStorageManager.getMetadata("lastFileSyncTime"))) {
         plugin.localStorageManager.setMetadata("lastFileSyncTime", data.lastTime);
       }
       plugin.recordSyncCompleted("file", data.pageIndex, data.context ?? "");
@@ -2706,7 +2723,7 @@ export const receiveFileSyncChunkDownload = async function (data: FileSyncChunkD
   sessionRuntimeMap.set(session, {
     lastActivityAt: Date.now(),
     completing: false,
-    localSnapshot: prevRt?.localSnapshot ?? captureLocalFileSnapshot(plugin, normalizedPath),
+    localSnapshot: prevRt?.localSnapshot ?? captureLocalFileSnapshot(plugin, targetPath),
   });
   plugin.progressTracker.touchActivity();
 
@@ -2828,8 +2845,7 @@ export const checkAndUploadAttachments = async function (plugin: FastSync) {
 
       if (!res) {
         dump(`Cloud Preview: File missing on server, starting upload: ${file.path}`);
-        await fileModify(file, plugin, false);
-        uploadCount++;
+        if (await fileModify(file, plugin, false, "force")) uploadCount++;
       }
     } catch (e) {
       dump(`Cloud Preview: Failed to check file status for ${file.path}`, e);
@@ -3471,7 +3487,10 @@ const assembleDownload = async function (session: FileDownloadSession, plugin: F
         if (shouldTrackCommit) {
           // PR #315 + vNext crash-recovery contract: persist pending marker AND invalidate
           // cached vNext Revision + fileHashManager BEFORE writing chunk 0.
+          const previous = readDownloadCommit(plugin, normalizedPath);
           markDownloadCommit(plugin, normalizedPath, {
+            ...(previous && sameDownloadVersion(previous, session) &&
+              { attempts: previous.attempts, lastAttemptAt: previous.lastAttemptAt }),
             size: session.size,
             mtime: session.mtime,
             ctime: session.ctime,
@@ -3574,7 +3593,7 @@ const assembleDownload = async function (session: FileDownloadSession, plugin: F
       // Release the download lock before entering the upload queue for the same path.
       plugin.concurrencyLimiter.releaseSlot(slotKey);
       slotReleased = true;
-      if (current() && !await fileModify(uploadWinner, plugin)) {
+      if (current() && !await fileModify(uploadWinner, plugin, false, "force")) {
         plugin.smartSync?.retryTransfer(normalizedPath);
         if (session.context) plugin.fileSyncTasks.failed++;
       }

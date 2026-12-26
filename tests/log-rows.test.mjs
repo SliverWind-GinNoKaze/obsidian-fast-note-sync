@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
-import { logRows, groupAutomatic, pinRealtimeGroup, REALTIME_ONLINE_GROUP_ID, countSyncedFiles, computeCumulativeFileStats } from "../src/lib/ui/log_rows.ts";
+import { logRows, logFilterCounts, groupAutomatic, pinRealtimeGroup, REALTIME_ONLINE_GROUP_ID, countSyncedFiles, computeCumulativeFileStats } from "../src/lib/ui/log_rows.ts";
+
+assert.deepEqual(logFilterCounts({}), { category: 0, behavior: 0, type: 0, total: 0 });
+assert.deepEqual(logFilterCounts({ category: "file", behavior: "upload", onlyFailed: true }),
+    { category: 1, behavior: 1, type: 0, total: 3 });
+assert.deepEqual(logFilterCounts({ category: "all", behavior: "upload", type: "info" }),
+    { category: 0, behavior: 1, type: 1, total: 2 });
+assert.deepEqual(logFilterCounts({ category: "note", behavior: "all", type: "all", onlyAbnormal: true }),
+    { category: 1, behavior: 0, type: 0, total: 2 });
 
 const start = { id:"1", timestamp:1, vault:"A", path:"doc.json", clientName:"Debian Linux",
     type:"send", action:"FileUpload", status:"success", progress:100 };

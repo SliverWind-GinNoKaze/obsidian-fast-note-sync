@@ -1,8 +1,8 @@
-
+import { historyText } from "../../lib/ui/history_text";
 import * as React from "react";
 
 import { NoteHistoryItem, HttpApiService, NoteHistoryDetail as NoteHistoryDetailData } from "../../lib/api/http_api_service";
-import { HistoryCompare } from "./history-compare";
+import { ConflictResolveModal, type HistorySide } from "../conflict-resolve-modal";
 import { HistoryDetail } from "./history-detail";
 import { LucideIcon } from "./lucide-icon";
 import type FastSync from "../../main";
@@ -78,6 +78,10 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath, kind
 
     const [base, setBase] = React.useState<NoteHistoryItem | null>(null);
     const [comparing, setComparing] = React.useState(false);
+    const restoringRef = React.useRef(false);
+    const { api, vault: vaultName, apiToken } = React.useRef({ api: plugin.settings.api, vault: plugin.settings.vault, apiToken: plugin.settings.apiToken }).current;
+    const inScope = () => isMountedRef.current && api === plugin.settings.api &&
+        vaultName === plugin.settings.vault && apiToken === plugin.settings.apiToken;
     const detailFor = (id: number) => kind === "setting"
         ? service.getSettingHistoryDetail(id) : service.getNoteHistoryDetail(id);
 
@@ -86,7 +90,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath, kind
         try {
             const detail = await detailFor(id);
             if (!isMountedRef.current || reqSeq !== detailReqSeqRef.current) return;
-            setSelectedHistory(detail);
+            setSelectedHistory({ ...detail, content: historyText(detail, kind, "before") });
         } catch {
             if (isMountedRef.current) showSyncNotice($("ui.history.load_failed"), 4000, {tone:"error"});
         }
@@ -98,15 +102,28 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath, kind
         try {
             const vault = plugin.app.vault;
             const file = vault.getFileByPath(filePath);
+            const versionText = async (id: number) => historyText(await detailFor(id), kind, "after");
             const [first, second] = await Promise.all([
-                detailFor(base.id),
-                other ? detailFor(other.id).then(d => d.content)
+                versionText(base.id),
+                other ? versionText(other.id)
                     : file ? vault.read(file) : vault.adapter.read(filePath)
             ]);
             if (!isMountedRef.current) return;
-            if (typeof first.content !== "string" || typeof second !== "string") throw Error();
-            new HistoryCompare(plugin.app, filePath, "v" + base.version,
-                other ? "v" + other.version : $("ui.history.current"), first.content, second).open();
+            if (typeof second !== "string") throw Error();
+            if (!inScope()) throw Error();
+            const version = (item: NoteHistoryItem): HistorySide => ({
+                label: "v" + item.version,
+                mtime: Date.parse(item.createdAt),
+                clientName: item.clientName,
+                restore: close => handleRestore(item, close),
+            });
+            const currentTime = other ? undefined : file?.stat.mtime ?? (await vault.adapter.stat(filePath))?.mtime;
+            if (!inScope()) return;
+            ConflictResolveModal.openHistory(plugin, first, second, {
+                path: filePath,
+                local: version(base),
+                remote: other ? version(other) : { label: $("ui.history.current"), mtime: currentTime, clientName: plugin.getClientName() },
+            });
         } catch {
             if (isMountedRef.current) showSyncNotice($("ui.history.load_failed"), 4000, {tone:"error"});
         } finally {
@@ -114,11 +131,14 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath, kind
         }
     };
 
-    const handleRestore = (id: number) => {
+    const handleRestore = (item: NoteHistoryItem, onRestored?: () => void) => {
+        const { id, version } = item;
         const confirmText = kind === "setting"
             ? $("ui.history.setting_restore_confirm")
             : $("ui.history.restore_confirm");
-        new ConfirmModal(plugin.app, $("ui.history.restore"), confirmText, () => {
+        new ConfirmModal(plugin.app, $("ui.history.restore") + " v" + version, filePath + "\n\n" + confirmText, () => {
+            if (restoringRef.current || !inScope()) return;
+            restoringRef.current = true;
             void (async () => {
                 try {
                     if (isMountedRef.current) setLoading(true);
@@ -127,12 +147,16 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath, kind
                         : await service.restoreNoteVersion(id);
                     if (!isMountedRef.current) return;
                     if (success) {
+                        onRestored?.();
+                        setSelectedHistory(null);
+                        setBase(null);
                         showSyncNotice($("ui.history.restore_success"), 2500, { tone: "success" });
                         await loadHistory(page);
                     }
                 } catch (e) {
                     dumpError("handleRestore error:", e);
                 } finally {
+                    restoringRef.current = false;
                     if (isMountedRef.current) setLoading(false);
                 }
             })();
@@ -221,7 +245,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath, kind
                                                     <LucideIcon icon="git-compare" size={14} />
                                                     {$("ui.history.compare")}
                                                 </button>
-                                                <button className="restore-btn" onClick={() => { handleRestore(item.id); }}>
+                                                <button className="restore-btn" onClick={() => { handleRestore(item); }}>
                                                     <LucideIcon icon="rotate-ccw" size={14} />
                                                     {$("ui.history.restore")}
                                                 </button>

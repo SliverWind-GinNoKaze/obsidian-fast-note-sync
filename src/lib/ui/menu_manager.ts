@@ -997,7 +997,8 @@ export class MenuManager {
           null,
           data.remoteMtime,
           data.remoteDeleted,
-          data.oldPath
+          data.oldPath,
+          data.remoteClientName
         ).open();
         opened = true;
       } catch (e) {

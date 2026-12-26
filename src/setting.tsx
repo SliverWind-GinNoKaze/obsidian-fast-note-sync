@@ -23,6 +23,7 @@ import { resetSettingSyncTime, rebuildAllHashes, clearAllHashes } from "./lib/sy
 import { SettingsView, SupportView } from "./views/settings-view";
 import { RuleEditorModal } from "./views/rule-editor-modal";
 import { PathSuggestOptions } from "./views/path-suggest";
+import { SyncLogManager } from "./lib/sync/sync_log_manager";
 import { DebugLogModal } from "./views/debug-log-modal";
 import { ConfirmModal } from "./views/confirm-modal";
 import { ShareManageModal } from "./views/share-manage-modal";
@@ -140,6 +141,7 @@ export interface PluginSettings {
   floatingShowStats: boolean
   floatingShowSummary: boolean
   floatingShowCumulative: boolean
+  syncLogFileEnabled: boolean
   syncLogUnlimited: boolean
   showSyncIndicator: boolean
   /** 是否自动检测 API 跳转 (301/302) */
@@ -235,6 +237,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   floatingShowStats: true,
   floatingShowSummary: true,
   floatingShowCumulative: true,
+  syncLogFileEnabled: false,
   syncLogUnlimited: false,
   showSyncIndicator: false,
   autoRedirectEnabled: true,
@@ -1594,6 +1597,29 @@ export class SettingTab extends PluginSettingTab {
             .addToggle((toggle) =>
               toggle.setValue(this.plugin.settings.developerLogOutput).onChange((value) => this.plugin.setDeveloperLogOutput(value)),
             )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "DEBUG", {
+        id: "debug-sync-log-file",
+        name: $("ui.log.file_setting"),
+        rawDesc: $("ui.log.file_desc"),
+        useMarkdownDesc: false,
+        configure: (setting) => {
+          const logs = SyncLogManager.getInstance()
+          setting.setDesc($("ui.log.file_desc"))
+            .addButton(button => button.setButtonText($("ui.log.file_open")).onClick(() => {
+              const viewer = new DebugLogModal(this.app, {
+                path: logs.filePath(this.plugin),
+                read: () => logs.readLogFile(this.plugin),
+              })
+              viewer.open()
+              if (viewer.containerEl.win !== button.buttonEl.win) viewer.containerEl.win.focus()
+            }))
+            .addToggle(toggle => toggle.setValue(this.plugin.settings.syncLogFileEnabled).onChange(async value => {
+              this.plugin.settings.syncLogFileEnabled = value
+              if (!value) await logs.flushLogFile()
+              await this.plugin.saveSettings()
+            }))
         },
       }),
       buildRenderedSettingDef(ctx, "DEBUG", {

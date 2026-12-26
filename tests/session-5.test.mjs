@@ -14,7 +14,7 @@ const mocks = {
   "../../i18n/lang": { $: k => k },
   ...waveModules,
   "../utils/helpers": {
-    dump: noop, dumpError: console.error, hashContent: String, hashContentAsync: String,
+    dump: noop, dumpError: console.error, hashContent: String, hashContentAsync: String, hashFileWithSize: async () => ({ hash: "a", size: 1 }),
     getSafeCtime: s => s.ctime, isPathExcluded: () => false, isLargeBinarySyncRisk: () => false,
     isPathInConfigSyncDirs: p => p.startsWith(".obsidian/"),
     configIsPathExcluded: () => false, isInWhitelist: () => true,

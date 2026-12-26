@@ -256,6 +256,20 @@ test("ConfigConflictManager records, persists, restores and drops config conflic
   assert.ok(calls.logs.some(args => args[3] === "success"));
 });
 
+test("config origins survive restart and belong to the current snapshot only", async () => {
+  const env = loadManager();
+  const { manager, plugin } = env;
+  const input = { path: ".obsidian/app.json", localContent: "mine", remoteContent: "theirs", remoteMtime: 200 };
+  await manager.recordConflict(input);
+  assert.equal(manager.getLoaded(input.path).remoteClientName, undefined);
+  await manager.recordConflict({ ...input, remoteClientName: " Tablet " });
+  const restored = new env.exports.ConfigConflictManager(plugin);
+  await restored.initialize();
+  assert.equal(restored.getLoaded(input.path).remoteClientName, "Tablet");
+  await restored.recordConflict({ ...input, remoteContent: "later", remoteMtime: 300 });
+  assert.equal(restored.getLoaded(input.path).remoteClientName, undefined);
+});
+
 test("ConfigConflictManager resolves content upload and waits for ACK before dropping", async () => {
   const env = loadManager();
   const { manager, plugin, calls, hash } = env;

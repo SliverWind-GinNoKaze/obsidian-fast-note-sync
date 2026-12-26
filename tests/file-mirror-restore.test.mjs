@@ -140,7 +140,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   assert.equal(ls.has("fns-fileHashMap"), true, "localStorage 应有稳定 key 数据");
   assert.equal(filesA.has(MIRROR_PATH), true, "镜像文件应已写入");
-  const mirrored = JSON.parse(filesA.get(MIRROR_PATH));
+  const mirrored = JSON.parse(JSON.parse(filesA.get(MIRROR_PATH)).rows);
   assert.equal(mirrored["notes/a.md"].hash, "hash-a");
   assert.equal(mirrored["img/b.png"].hash, "hash-b");
 

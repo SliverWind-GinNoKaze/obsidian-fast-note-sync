@@ -18,6 +18,7 @@ main.js
 # obsidian
 data.json
 sync.log
+sync.log.1
 # Exclude macOS Finder (System Explorer) View States
 .DS_Store
 /src/dist

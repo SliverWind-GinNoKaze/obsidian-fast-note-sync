@@ -25,6 +25,7 @@ import { VersionManager } from "./lib/utils/version_manager";
 import { ConfigManager } from "./lib/sync/config_manager";
 import { EventManager } from "./lib/utils/events_manager";
 import { WebSocketManager } from "./lib/sync/websocket_manager";
+import { registerPaletteCommands } from "./lib/ui/commands";
 import { MenuManager } from "./lib/ui/menu_manager";
 import { LockManager } from "./lib/sync/lock_manager";
 import { SmartSync } from "./lib/sync/smart_sync";
@@ -803,6 +804,7 @@ export default class FastSync extends Plugin {
       // UI manager: ribbon was already created before onLayoutReady; finish the rest here
       this.menuManager.init()
       installDashboard(this)
+      registerPaletteCommands(this)
 
       // 注册 WebSocket 状态监听 (Register WebSocket status listener)
       this.websocket.addStatusListener((status: boolean) => {

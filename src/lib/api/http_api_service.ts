@@ -639,7 +639,7 @@ export class HttpApiService {
     /**
      * 获取笔记历史列表
      */
-    async getNoteHistoryList(path: string, page = 1, pageSize = 20): Promise<{ list: NoteHistoryItem[], totalRows: number }> {
+    async getNoteHistoryList(path: string, page = 1, pageSize = 20, signal?: AbortSignal): Promise<{ list: NoteHistoryItem[], totalRows: number }> {
         const params = new URLSearchParams({
             vault: this.plugin.settings.vault,
             path: path,
@@ -652,7 +652,7 @@ export class HttpApiService {
 
         try {
             const { status, json } = await this.request(endpoint, {
-                method: "GET"
+                method: "GET", signal
             });
 
             if (status !== 200) {
@@ -679,7 +679,7 @@ export class HttpApiService {
     /**
      * 获取配置历史列表
      */
-    async getSettingHistoryList(path: string, page = 1, pageSize = 20): Promise<{ list: NoteHistoryItem[], totalRows: number }> {
+    async getSettingHistoryList(path: string, page = 1, pageSize = 20, signal?: AbortSignal): Promise<{ list: NoteHistoryItem[], totalRows: number }> {
         const params = new URLSearchParams({
             vault: this.plugin.settings.vault,
             path: path,
@@ -692,7 +692,7 @@ export class HttpApiService {
 
         try {
             const { status, json } = await this.request(endpoint, {
-                method: "GET"
+                method: "GET", signal
             });
 
             if (status !== 200) {
@@ -719,17 +719,17 @@ export class HttpApiService {
     /**
      * 获取配置历史详情
      */
-    async getSettingHistoryDetail(id: number): Promise<NoteHistoryDetail> {
+    async getSettingHistoryDetail(id: number, options?: { signal?: AbortSignal; silent?: boolean }): Promise<NoteHistoryDetail> {
         const endpoint = `/api/setting/history?id=${id}`;
 
         const { status, json } = await this.request(endpoint, {
-            method: "GET"
+            method: "GET", signal: options?.signal
         });
 
         if (status !== 200 || !this.isSuccess(json)) {
             const res = json as ApiResponse<unknown>;
             const msg = res?.message || "Failed to fetch setting history detail";
-            showSyncNotice(msg, 2500, { tone: "error" });
+            if (!options?.silent) showSyncNotice(msg, 2500, { tone: "error" });
             throw new Error(msg);
         }
 
@@ -770,17 +770,17 @@ export class HttpApiService {
     /**
      * 获取笔记历史详情
      */
-    async getNoteHistoryDetail(id: number): Promise<NoteHistoryDetail> {
+    async getNoteHistoryDetail(id: number, options?: { signal?: AbortSignal; silent?: boolean }): Promise<NoteHistoryDetail> {
         const endpoint = `/api/note/history?id=${id}`;
 
         const { status, json } = await this.request(endpoint, {
-            method: "GET"
+            method: "GET", signal: options?.signal
         });
 
         if (status !== 200 || !this.isSuccess(json)) {
             const res = json as ApiResponse<unknown>;
             const msg = res?.message || "Failed to fetch history detail";
-            showSyncNotice(msg, 2500, { tone: "error" });
+            if (!options?.silent) showSyncNotice(msg, 2500, { tone: "error" });
             throw new Error(msg);
         }
 
@@ -1048,7 +1048,8 @@ export class HttpApiService {
             throw new Error(res?.message || "Failed to fetch file list");
         }
 
-        return res.data || { list: [], pager: { page, pageSize, totalRows: 0, totalPages: 0 } };
+        if (!res.data) throw new Error("Missing file list response");
+        return res.data;
     }
 
     /**

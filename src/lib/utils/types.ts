@@ -30,6 +30,7 @@ export interface PathHashFile {
 }
 
 export interface ReceiveMessage {
+    clientName?: string;
     receipt?: string;
     vault: string;
     path: string;

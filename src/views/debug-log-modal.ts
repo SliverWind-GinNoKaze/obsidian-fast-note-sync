@@ -5,7 +5,7 @@ import { $ } from "../i18n/lang";
 export class DebugLogModal extends Modal {
     private unsubscribe: (() => void) | null = null;
 
-    constructor(app: App) {
+    constructor(app: App, private readonly file?: { path: string; read: () => Promise<string> }) {
         super(app);
     }
 
@@ -15,6 +15,31 @@ export class DebugLogModal extends Modal {
         titleEl.setText($("ui.log.debug_title"));
 
         const container = contentEl.createDiv({ cls: "fns-debug-log-container" });
+
+        const file = this.file;
+        if (file) {
+            titleEl.setText($("ui.log.file_setting"));
+            const location = contentEl.createEl("small", { text: file.path });
+            container.before(location);
+            let contents = "";
+            const refresh = () => {
+                void file.read().then(text => {
+                    contents = text;
+                    container.setText(text || $("ui.log.empty"));
+                    container.scrollTop = container.scrollHeight;
+                }).catch(() => {
+                    contents = "";
+                    container.setText($("ui.log.file_read_error"));
+                });
+            };
+            refresh();
+            new Setting(contentEl)
+                .addButton(btn => btn.setButtonText($("ui.common.refresh")).onClick(refresh))
+                .addButton(btn => btn.setButtonText($("ui.log.copy_all")).onClick(() => {
+                    if (contents) void navigator.clipboard.writeText(contents).catch(err => console.error("Copy failed", err));
+                }));
+            return;
+        }
 
         const refreshLogs = () => {
             container.empty();

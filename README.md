@@ -55,6 +55,10 @@ Fast Note Sync Altered focuses on four everyday goals: **fast startup, smooth ty
 
 ---
 
+## Local sync logs
+
+In the plugin’s debug settings, turn on **Save sync logs to a file** to record new sync events. **Open log** reads both files on desktop and mobile, even after recording is turned off. The plugin keeps `sync.log` and one previous file, `sync.log.1`, in its own directory, up to 1 MiB each. Both are excluded from configuration sync. Credentials are redacted, but relative file paths, device names and error messages can still be sensitive. Review before sharing. Clearing the sync log removes both files.
+
 ## Upgrading from `2.4.0` or `3.0.255`
 
 - **Your settings carry over automatically**: Server URL, token, vault name, and exclusion rules migrate into `fns-sync-rules.json` on startup without wiping your config or re-opening the wizard.

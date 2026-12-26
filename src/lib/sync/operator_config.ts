@@ -1063,7 +1063,7 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
                     if (!conflicts) throw Error("此设备的设置有未同步的变化，已保留：" + normalizedPath);
                     await conflicts.recordConflict({
                         path: normalizedPath, localContent: value ?? prior?.localContent ?? "",
-                        remoteContent: remote, remoteHash, remoteMtime: data.mtime || 0,
+                        remoteContent: remote, remoteHash, remoteMtime: data.mtime || 0, remoteClientName: data.clientName,
                         remoteCtime: data.ctime || 0, reason: "localStorage",
                     });
                     return;
@@ -1220,7 +1220,7 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
             }
             await conflicts.recordConflict({
                 path, localContent: local ?? prior?.localContent ?? "", remoteContent: remote,
-                remoteHash, remoteMtime: data.mtime || 0,
+                remoteHash, remoteMtime: data.mtime || 0, remoteClientName: data.clientName,
                 remoteCtime: data.ctime || 0, reason: "modify",
             });
             return;
@@ -1598,7 +1598,7 @@ export const receiveConfigSyncMtime = orderedConfigChange(async function (data: 
     }
 });
 
-export const receiveConfigSyncDelete = orderedConfigChange(async function (data: { path: string, lastTime?: number, pageIndex?: number; context?: string }, plugin: FastSync, current: () => boolean) {
+export const receiveConfigSyncDelete = orderedConfigChange(async function (data: { path: string, clientName?: string, lastTime?: number, pageIndex?: number; context?: string }, plugin: FastSync, current: () => boolean) {
     if (plugin.settings.configSyncEnabled == false) return;
 
     const isVirtual = data.path.startsWith(plugin.localStorageManager.syncPathPrefix);
@@ -1632,7 +1632,7 @@ export const receiveConfigSyncDelete = orderedConfigChange(async function (data:
                 localContent: local ?? existingConflict.localContent,
                 remoteContent: "",
                 remoteHash: "",
-                remoteDeleted: true,
+                remoteDeleted: true, remoteClientName: data.clientName,
                 reason: "delete",
             });
             return;
@@ -1650,7 +1650,7 @@ export const receiveConfigSyncDelete = orderedConfigChange(async function (data:
                             localContent: value,
                             remoteContent: "",
                             remoteHash: "",
-                            remoteDeleted: true,
+                            remoteDeleted: true, remoteClientName: data.clientName,
                             reason: "delete",
                         });
                         return;
@@ -1682,7 +1682,7 @@ export const receiveConfigSyncDelete = orderedConfigChange(async function (data:
                             localContent: snapshot?.text ?? "",
                             remoteContent: "",
                             remoteHash: "",
-                            remoteDeleted: true,
+                            remoteDeleted: true, remoteClientName: data.clientName,
                             reason: "delete",
                         });
                         return;

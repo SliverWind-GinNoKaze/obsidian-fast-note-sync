@@ -246,6 +246,7 @@ function loadSettingsUnderLocale(localeCode, { isMobile = false, isTablet = fals
       SupportView: () => null,
     },
     "src/views/share-manage-modal": { ShareManageModal: class { open() {} } },
+    "src/lib/sync/sync_log_manager": { SyncLogManager: { getInstance: () => ({}) } },
     "src/views/debug-log-modal": { DebugLogModal: class { open() {} } },
     "src/views/confirm-modal": { ConfirmModal: class { open() {} } },
     "src/views/rule-editor-modal": { RuleEditorModal: class { open() {} } },
@@ -590,6 +591,7 @@ test("Chinese locale setting definitions cover all 7 tabs, unique IDs, Altered s
     "sync-ignore-guide",
     "sync-conflict-window",
     "debug-developer-log",
+    "debug-sync-log-file",
     "debug-unlimited-logs",
   ];
   for (const id of expectedAlteredIds) {

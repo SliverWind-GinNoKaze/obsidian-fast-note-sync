@@ -57,6 +57,7 @@ export type ConflictCause =
   | "unknown";
 
 export interface ConflictSnapshot {
+  clientName?: string;
   cause: ConflictCause;
   kind: string;
   path: string;
@@ -562,6 +563,7 @@ export function parseConflictPayload(data: unknown, details?: string): ConflictE
       ...(typeof c.size === "number" ? { size: c.size } : {}),
       ...(typeof c.contentHash === "string" ? { contentHash: c.contentHash } : {}),
       ...(typeof c.content === "string" ? { content: c.content } : {}),
+      ...(typeof c.clientName === "string" && c.clientName.trim() ? { clientName: c.clientName.trim() } : {}),
       ...(typeof c.contentOmitted === "boolean" ? { contentOmitted: c.contentOmitted } : {}),
     };
   }

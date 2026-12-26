@@ -20,6 +20,7 @@ export interface ConflictData {
   serverHash: string;
   serverRevision?: string;
   remoteMtime?: number;
+  remoteClientName?: string;
   remoteDeleted?: boolean;
   oldPath?: string;
   /** True when only a hash is known for the renamed remote note; serverContent is not real content. */
@@ -66,6 +67,7 @@ export async function loadConflictData(plugin: FastSync, path: string): Promise<
   let serverHash = "";
   let serverRevision = "";
   let remoteMtime = 0;
+  let remoteClientName: string | undefined;
   let remoteDeleted = false;
   let oldPath = "";
   let remoteUnavailable = false;
@@ -92,6 +94,9 @@ export async function loadConflictData(plugin: FastSync, path: string): Promise<
       } else if (typeof meta.serverHash === "number") {
         serverHash = String(meta.serverHash);
       }
+      if (serverHash && meta.path === normalizedPath && typeof meta.remoteClientName === "string") {
+        remoteClientName = meta.remoteClientName.trim() || undefined;
+      }
       if (typeof meta.serverRevision === "string" && meta.serverRevision) {
         serverRevision = meta.serverRevision;
       }
@@ -110,6 +115,11 @@ export async function loadConflictData(plugin: FastSync, path: string): Promise<
     try {
       const conflictData = JSON.parse(targetLog.message) as Record<string, unknown>;
       if ((conflictData.scope ?? 0) !== scope) throw new Error("Different remote");
+      // Only use a log origin when recovering the snapshot itself from that same log.
+      if (!serverHash && serverContent === undefined && typeof conflictData.serverContent === "string" &&
+          typeof conflictData.remoteClientName === "string") {
+        remoteClientName = conflictData.remoteClientName.trim() || undefined;
+      }
       if (!serverHash) {
         if (typeof conflictData.serverHash === "string") {
           serverHash = conflictData.serverHash;
@@ -149,6 +159,7 @@ export async function loadConflictData(plugin: FastSync, path: string): Promise<
   return {
     scope, path: normalizedPath, file, localContent, serverContent, baseContent: baseContent ?? "",
     serverHash, ...(serverRevision ? { serverRevision } : {}), remoteMtime, remoteDeleted, oldPath: oldPath || undefined,
+    remoteClientName: remoteUnavailable ? undefined : remoteClientName,
     remoteUnavailable: remoteUnavailable || undefined,
     localSourceContent,
   };

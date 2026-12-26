@@ -9,7 +9,7 @@ import { SyncLogManager, SyncLog, type LogFilterRequest } from "../lib/sync/sync
 import { retrySingleFile } from "../lib/sync/operator";
 import { MenuItemWithDom, MenuItemWithInternal } from "../lib/utils/types";
 import { MenuToggleController } from "../lib/ui/menu_toggle";
-import { countSyncedFiles, groupAutomatic, LogGroup, logRows, pinRealtimeGroup } from "../lib/ui/log_rows";
+import { countSyncedFiles, groupAutomatic, LogGroup, logFilterCounts, logRows, pinRealtimeGroup } from "../lib/ui/log_rows";
 import { $, logActionLabel, logMessageLabel } from "../i18n/lang";
 import { LucideIcon } from "./note-history/lucide-icon";
 import { NoteHistoryModal, SettingHistoryModal } from "./note-history/history-modal";
@@ -60,6 +60,21 @@ export class SyncLogView extends ItemView {
             this.root = null;
         }
     }
+}
+
+function filterMenuTitle(doc: Document, label: string, count: number) {
+    if (!count) return label;
+    const title = doc.createDocumentFragment();
+    title.append(label);
+    title.createSpan({ cls: "fns-sync-log-filter-count", text: String(count) });
+    return title;
+}
+
+function FilterGroupLabel({ label, count }: { label: string; count: number }) {
+    return <div className="fns-log-filter-label">
+        {label}
+        {count > 0 && <span className="fns-sync-log-filter-count">{count}</span>}
+    </div>;
 }
 
 interface SyncSummaryStats {
@@ -117,7 +132,23 @@ function LogDevice({ log }: { log: SyncLog }) {
     if (!name) return null;
     const remote = localName && name !== localName;
     return <div className={remote ? "fns-log-device is-remote" : "fns-log-device"} title={name}>
+        <span className="fns-log-from">{$("ui.log.device_from")}</span>
         <LucideIcon icon="monitor-smartphone" size={12} /><bdi>{name}</bdi>
+    </div>;
+}
+
+function LogTime({ timestamp }: { timestamp: number }) {
+    return <time className="fns-sync-log-time">{safeMoment(timestamp).format("HH:mm:ss")}</time>;
+}
+
+type SummaryCategory = "note" | "attachment" | "config" | "folder";
+
+function SummaryLabel({ category }: { category: SummaryCategory }) {
+    return <div className="fns-summary-label">
+        <span aria-hidden="true" className={`fns-summary-icon is-${category}`}>
+            <LucideIcon icon={CATEGORY_ICONS[category]} size={14} />
+        </span>
+        <span>{$(`ui.log.category_${category}`)}</span>
     </div>;
 }
 
@@ -276,16 +307,13 @@ const SyncSummaryCard = ({ log }: { log: SyncLog }) => {
 
     // 辅助渲染每一行，如果该类别没有任何变更，则不显示它（符合“只展示有变化的行”）
     // Helper to render each row. If there are no changes in the category, do not display it (matching "only show changed rows")
-    const renderRow = (iconClass: string, title: string, counts: { upload: number; modify: number; delete: number }) => {
+    const renderRow = (category: SummaryCategory, counts: { upload: number; modify: number; delete: number }) => {
         const total = counts.upload + counts.modify + counts.delete;
         if (total === 0) return null;
 
         return (
             <div className="fns-summary-row">
-                <div className="fns-summary-label">
-                    <span className={`fns-summary-dot ${iconClass}`} />
-                    <span>{title}</span>
-                </div>
+                <SummaryLabel category={category} />
                 <div className="fns-summary-badges">
                     {counts.upload > 0 && (
                         <span 
@@ -316,7 +344,6 @@ const SyncSummaryCard = ({ log }: { log: SyncLog }) => {
         );
     };
 
-    const timeStr = safeMoment(log.timestamp).format("HH:mm:ss");
     const isStalled = stalled === true;
     const isCancelled = log.status === 'cancelled' || isStalled;
     const isFailed = !isStalled && (log.status === "error" || !!stats.failed);
@@ -337,6 +364,7 @@ const SyncSummaryCard = ({ log }: { log: SyncLog }) => {
         <div data-log-id={log.id} className={`fns-sync-summary-card ${isFailed ? 'is-failed-card' : ''} ${isCancelled ? 'is-cancelled-card' : ''} ${(!hasChanges || isCancelled) ? 'no-changes-card' : ''}`}>
             <div className={`fns-summary-header ${(hasChanges && !isCancelled) ? 'has-border' : ''}`}>
                 <TimelineMarker log={log} />
+                <LogTime timestamp={log.timestamp} />
                 <div className="fns-summary-title">
                     <span>{isFailed ? failureText : stats.direction ? oneWayLabel(stats.direction, syncType === "incremental") + " · " + $(isCancelled ? "ui.status.cancelled" : "ui.status.completed") : titleText}</span>
                     {!hasChanges && !isCancelled && !isFailed && (
@@ -347,15 +375,14 @@ const SyncSummaryCard = ({ log }: { log: SyncLog }) => {
                 </div>
                 <div className="fns-summary-meta">
                     {log.resolvedAt ? <ResolvedTag log={log} /> : <span className="fns-summary-type-tag">{isFailed ? $("ui.log.type_error") : $(`ui.log.type_${log.type}`)}</span>}
-                    <span>{timeStr}</span>
                 </div>
             </div>
             {hasChanges && !isCancelled && (
                 <div className="fns-summary-rows">
-                    {!!stats.foldersDeleted && renderRow("dot-folder", $("ui.log.category_folder"), {upload:0, modify:0, delete:stats.foldersDeleted})}
-                    {renderRow("dot-note", $("ui.log.category_note") || "笔记", note)}
-                    {renderRow("dot-attachment", $("ui.log.category_attachment") || "附件", file)}
-                    {renderRow("dot-config", $("ui.log.category_config") || "配置", config)}
+                    {!!stats.foldersDeleted && renderRow("folder", {upload:0, modify:0, delete:stats.foldersDeleted})}
+                    {renderRow("note", note)}
+                    {renderRow("attachment", file)}
+                    {renderRow("config", config)}
                 </div>
             )}
             <LogDevice log={log} />
@@ -372,8 +399,6 @@ const VaultScanningSummaryCard = ({ log }: { log: SyncLog }) => {
     const fileCount = fileMatch ? parseInt(fileMatch[1]) : 0;
     const configCount = configMatch ? parseInt(configMatch[1]) : 0;
 
-    const timeStr = safeMoment(log.timestamp).format("HH:mm:ss");
-    
     // 根据 action 区分全量和增量并调用新增的翻译键
     // Distinguish between full and incremental action and load new translation keys
     const actionKey = log.action === "VaultScanning_full"
@@ -385,36 +410,21 @@ const VaultScanningSummaryCard = ({ log }: { log: SyncLog }) => {
         <div data-log-id={log.id} className="fns-sync-summary-card">
             <div className="fns-summary-header has-border">
                 <TimelineMarker log={log} />
+                <LogTime timestamp={log.timestamp} />
                 <div className="fns-summary-title">
                     <span>{titleText}</span>
                 </div>
                 <div className="fns-summary-meta">
                     <span className="fns-summary-type-tag">{$(`ui.log.type_${log.type}`)}</span>
-                    <span>{timeStr}</span>
                 </div>
             </div>
             <div className="fns-summary-rows">
-                <div className="fns-summary-row">
-                    <div className="fns-summary-label">
-                        <span className="fns-summary-dot dot-note" />
-                        <span>{$("ui.log.category_note") || "笔记"}</span>
+                {([["note", noteCount], ["attachment", fileCount], ["config", configCount]] as const).map(([category, count]) => (
+                    <div className="fns-summary-row" key={category}>
+                        <SummaryLabel category={category} />
+                        <span className="fns-summary-count">{count}</span>
                     </div>
-                    <span style={{ fontSize: '11px', color: 'var(--text-muted)', fontWeight: 'bold', marginLeft: '4px' }}>{noteCount}</span>
-                </div>
-                <div className="fns-summary-row">
-                    <div className="fns-summary-label">
-                        <span className="fns-summary-dot dot-attachment" />
-                        <span>{$("ui.log.category_attachment") || "附件"}</span>
-                    </div>
-                    <span style={{ fontSize: '11px', color: 'var(--text-muted)', fontWeight: 'bold', marginLeft: '4px' }}>{fileCount}</span>
-                </div>
-                <div className="fns-summary-row">
-                    <div className="fns-summary-label">
-                        <span className="fns-summary-dot dot-config" />
-                        <span>{$("ui.log.category_config") || "配置"}</span>
-                    </div>
-                    <span style={{ fontSize: '11px', color: 'var(--text-muted)', fontWeight: 'bold', marginLeft: '4px' }}>{configCount}</span>
-                </div>
+                ))}
             </div>
             <LogDevice log={log} />
         </div>
@@ -993,12 +1003,10 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
         { id: 'conflict', label: $("ui.log.behavior_conflict"), icon: 'git-merge' },
     ];
 
-    const activeFilterCount =
-        (categoryFilter !== 'all' ? 1 : 0) +
-        (behaviorFilter !== 'all' ? 1 : 0) +
-        (typeFilter !== 'all' ? 1 : 0) +
-        (onlyFailed ? 1 : 0) +
-        (onlyAbnormal ? 1 : 0);
+    const counts = logFilterCounts({
+        category: categoryFilter, behavior: behaviorFilter, type: typeFilter, onlyFailed, onlyAbnormal,
+    });
+    const activeFilterCount = counts.total;
     const toggleOnlyFailed = () => setOnlyFailed(prev => {
         const next = !prev;
         if (next) setOnlyAbnormal(false);
@@ -1033,7 +1041,7 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
         // 类别筛选子菜单
         menu.addItem((item: MenuItem) => {
             const internalItem = item as MenuItemWithInternal;
-            internalItem.setTitle($("ui.log.filter_category"))
+            internalItem.setTitle(filterMenuTitle(trigger.ownerDocument, $("ui.log.filter_category"), counts.category))
                 .setIcon("layers")
                 .setSection("category");
             
@@ -1056,7 +1064,7 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
         // 行为筛选子菜单（上传 / 下载 / 删除 / 重命名 / 冲突）
         menu.addItem((item: MenuItem) => {
             const internalItem = item as MenuItemWithInternal;
-            internalItem.setTitle($("ui.log.filter_behavior"))
+            internalItem.setTitle(filterMenuTitle(trigger.ownerDocument, $("ui.log.filter_behavior"), counts.behavior))
                 .setIcon("activity")
                 .setSection("behavior");
 
@@ -1077,7 +1085,7 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
             .setChecked(!!plugin.settings.syncLogUnlimited).onClick(() => { void toggleUnlimitedLogs(); }));
         if (developer) menu.addItem((item: MenuItem) => {
             const internalItem = item as MenuItemWithInternal;
-            internalItem.setTitle($("ui.log.filter_type"))
+            internalItem.setTitle(filterMenuTitle(trigger.ownerDocument, $("ui.log.filter_type"), counts.type))
                 .setIcon("arrow-up-down")
                 .setSection("type");
             
@@ -1127,7 +1135,7 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
         });
 
         const rect = trigger.getBoundingClientRect();
-        menu.showAtPosition({ x: rect.left, y: rect.bottom + 4 });
+        menu.showAtPosition({ x: rect.left, y: rect.bottom + 4 }, trigger.ownerDocument);
     };
 
     return (
@@ -1199,7 +1207,7 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
             {Platform.isMobile && showMobileFilters && (
                 <div className="fns-sync-log-filter-panel" role="group" aria-label={$("ui.log.filter")}>
                     <div className="fns-log-filter-group">
-                        <div className="fns-log-filter-label">{$("ui.log.filter_category")}</div>
+                        <FilterGroupLabel label={$("ui.log.filter_category")} count={counts.category} />
                         <div className="fns-log-filter-chips">
                             {categories.map(cat => (
                                 <button
@@ -1216,7 +1224,7 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
                         </div>
                     </div>
                     <div className="fns-log-filter-group">
-                        <div className="fns-log-filter-label">{$("ui.log.filter_behavior")}</div>
+                        <FilterGroupLabel label={$("ui.log.filter_behavior")} count={counts.behavior} />
                         <div className="fns-log-filter-chips">
                             {behaviors.map(behavior => (
                                 <button
@@ -1235,7 +1243,7 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
                         </div>
                     </div>
                     {developer && <div className="fns-log-filter-group">
-                        <div className="fns-log-filter-label">{$("ui.log.filter_type")}</div>
+                        <FilterGroupLabel label={$("ui.log.filter_type")} count={counts.type} />
                         <div className="fns-log-filter-chips">
                             {types.map(t => (
                                 <button
@@ -1363,6 +1371,7 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
                                                 setExpanded(prev => ({ ...prev, [log.id]: open ? 0 : pageSize }))
                                             }
                                         >
+                                            {log.timestamp > 0 && <LogTime timestamp={log.timestamp} />}
                                             <LucideIcon
                                                 icon={open ? "chevron-down" : "chevron-right"}
                                                 size={16}
@@ -1376,11 +1385,6 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
                                             </span>
                                             {isRealtimePinned && fileCount > 0 && (
                                                 <span className="fns-log-auto-count">{fileCount}</span>
-                                            )}
-                                            {log.timestamp > 0 && (
-                                                <time className="fns-log-auto-time">
-                                                    {safeMoment(log.timestamp).format("HH:mm:ss")}
-                                                </time>
                                             )}
                                         </button>
                                     </div>
@@ -1462,7 +1466,7 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
                                 <div key={log.id} data-log-id={log.id} className="fns-sync-log-item fns-sync-log-category-note fns-sync-log-status-error fns-sync-log-type-receive">
                                     <div className="fns-sync-log-item-header">
                                         <TimelineMarker log={log} />
-                                        <span className="fns-sync-log-time">{safeMoment(log.timestamp).format("HH:mm:ss")}</span>
+                                        <LogTime timestamp={log.timestamp} />
                                         <span className="fns-sync-log-action" style={{ color: 'var(--text-error)', fontWeight: 'bold' }}>
                                             <LogActionIcon log={log} />
                                             <span className="fns-sync-log-action-text">{rowTitle(log, developer) || "手动合并冲突"}</span>
@@ -1523,7 +1527,7 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
                             <div key={log.id} data-log-id={log.id} className={`fns-sync-log-item fns-sync-log-category-${log.category} fns-sync-log-status-${log.status} fns-sync-log-type-${log.type}`}>
                                 <div className="fns-sync-log-item-header">
                                     <TimelineMarker log={log} />
-                                    <span className="fns-sync-log-time">{safeMoment(log.timestamp).format("HH:mm:ss")}</span>
+                                    <LogTime timestamp={log.timestamp} />
                                     <span className="fns-sync-log-action">
                                         <LogActionIcon log={log} />
                                         <span className="fns-sync-log-action-text">{rowTitle(log, developer)}</span>

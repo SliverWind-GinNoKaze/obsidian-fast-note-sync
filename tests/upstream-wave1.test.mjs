@@ -408,7 +408,7 @@ test("Wave1 #316: vNext ResourceHeads variant delete preserves alive, deletes ab
   assert.equal(fx.plugin.fileSyncTasks.failed, 0);
 });
 
-test("Wave1 #316: legacy HTTP fallback distinguishes action==='delete', 315 restricted, 401/5xx/timeout (fail-closed)", async () => {
+test("Wave1 #316: legacy #345 checks the complete live listing and preserves local files on ambiguity", async () => {
   const rec = createLogRecorder();
   const nfc = "資料/ガイド.pdf";
   const nfd = nfc.normalize("NFD");
@@ -441,7 +441,7 @@ test("Wave1 #316: legacy HTTP fallback distinguishes action==='delete', 315 rest
     return {};
   });
 
-  async function runHttpCase(getFileInfoImpl) {
+  async function runHttpCase(getFileList, active = false) {
     const file = new FakeTFile(nfc, "pdf-bytes");
     const files = new Map([[nfc, file]]);
     const trashed = [];
@@ -450,7 +450,7 @@ test("Wave1 #316: legacy HTTP fallback distinguishes action==='delete', 315 rest
     const plugin = {
       settings: { syncEnabled: true, vault: "v1", cloudPreviewEnabled: false },
       syncState,
-      api: { getFileInfo: getFileInfoImpl },
+      api: { getFileList, getFileInfo: () => assert.fail("info includes tombstones") },
       app: {
         vault: {
           getFileByPath: (p) => files.get(p) ?? null,
@@ -470,82 +470,49 @@ test("Wave1 #316: legacy HTTP fallback distinguishes action==='delete', 315 rest
       removeIgnoredFile: noop,
       recordSyncCompleted: noop,
     };
+    let advanced = false;
+    plugin.localStorageManager.setMetadata = () => { advanced = true; };
+    if (active) plugin.syncState.activeSyncContext = "unfinished";
     await opFile.receiveFileSyncDelete({ path: nfd, lastTime: 200 }, plugin);
+    if (active || plugin.fileSyncTasks.failed) assert.equal(advanced, false, "#350 preserves unfinished round cursor");
     return { trashed, retried, failed: plugin.fileSyncTasks.failed };
   }
 
-  // Alive record (action !== "delete", !isRecycle) -> keep
-  let res = await runHttpCase(async () => ({ path: nfc, isRecycle: false, action: "modify" }));
-  assert.deepEqual(res.trashed, []);
-  assert.equal(res.failed, 0);
-
-  // Soft-deleted tombstone (code===1, action === "delete") -> allow delete
-  res = await runHttpCase(async () => ({ path: nfc, isRecycle: false, action: "delete" }));
-  assert.deepEqual(res.trashed, [nfc]);
-  assert.equal(res.failed, 0);
-
-  // Code 315 (WS-only token restricted) -> fail-closed preserve!
-  res = await runHttpCase(async () => {
-    const err = new Error("Scope restricted");
-    err.status = 200;
-    err.code = 315;
-    throw err;
+  const result = (page, paths, totalRows = paths.length) => ({
+    list: paths.map(path => ({ path })), pager: { page, pageSize: 2, totalRows },
   });
-  assert.deepEqual(res.trashed, [], "code 315 must NOT delete local file");
-  assert.equal(res.failed, 1);
-  assert.deepEqual(res.retried, [nfc]);
-
-  // HTTP 500 -> fail-closed preserve!
-  res = await runHttpCase(async () => {
-    const err = new Error("Internal error");
-    err.status = 500;
-    throw err;
-  });
-  assert.deepEqual(res.trashed, [], "HTTP 500 must NOT delete local file");
-  assert.equal(res.failed, 1);
-
-  // HTTP 404 -> explicit not found -> allow delete
-  res = await runHttpCase(async () => {
-    const err = new Error("Not found");
-    err.status = 404;
-    throw err;
-  });
-  assert.deepEqual(res.trashed, [nfc]);
-  assert.equal(res.failed, 0);
-
-  // HTTP 200 + code 0 + details="record not found" (real 3.9.0/3.10.0 server response) -> allow delete
-  res = await runHttpCase(async () => {
-    const err = new Error("Request failed");
-    err.status = 200;
-    err.code = 0;
-    err.details = "record not found";
-    throw err;
-  });
-  assert.deepEqual(res.trashed, [nfc], "code 0 with string 'record not found' allows delete");
-  assert.equal(res.failed, 0);
-
-  // HTTP 200 + code 0 + details=["Record Not Found"] (array form) -> allow delete
-  res = await runHttpCase(async () => {
-    const err = new Error("Request failed");
-    err.status = 200;
-    err.code = 0;
-    err.details = ["Record Not Found"];
-    throw err;
-  });
-  assert.deepEqual(res.trashed, [nfc], "code 0 with array 'record not found' allows delete");
-  assert.equal(res.failed, 0);
-
-  // HTTP 200 + code 0 + generic DB error -> MUST stay fail-closed!
-  res = await runHttpCase(async () => {
-    const err = new Error("Request failed");
-    err.status = 200;
-    err.code = 0;
-    err.details = "database is locked";
-    throw err;
-  });
-  assert.deepEqual(res.trashed, [], "generic code 0 error MUST remain fail-closed");
-  assert.equal(res.failed, 1);
-  assert.deepEqual(res.retried, [nfc]);
+  const partial = result(1, [nfc + ".bak", nfd], 3);
+  const calls = [];
+  const found = await runHttpCase(async (page, size, recycle, keyword) => {
+    calls.push([page, size, recycle, keyword]);
+    return page === 1 ? partial : result(2, [nfc], 3);
+  }, true);
+  assert.deepEqual(calls, [[1, 50, false, nfc], [2, 2, false, nfc]]);
+  assert.deepEqual(found, { trashed: [], retried: [], failed: 0 });
+  for (const read of [
+    async page => page === 1 ? partial : result(2, ["unrelated.pdf"], 3),
+    async () => result(1, []),
+    async () => ({ list: null, pager: { page: 1, pageSize: 50, totalRows: 0 } }),
+  ]) {
+    assert.deepEqual(await runHttpCase(read), { trashed: [nfc], retried: [], failed: 0 });
+  }
+  for (const read of [
+    async () => undefined,
+    async () => ({}),
+    async () => ({ pager: { page: 1, pageSize: 50, totalRows: 0 } }),
+    async () => result(1, [], 1),
+    async () => result(1, [""]),
+    async () => result(2, []),
+    async () => partial,
+    async page => page === 1 ? partial : result(2, [nfd], 3),
+    async page => page === 1 ? partial : result(2, [], 2),
+    async page => { if (page === 1) return partial; throw new Error("timeout"); },
+    ...[315, 401, 403, 404, 500].map(status => async () => {
+      throw Object.assign(new Error("record not found"), { status, code: 0 });
+    }),
+  ]) {
+    assert.deepEqual(await runHttpCase(read), { trashed: [], retried: [nfc], failed: 1 });
+  }
 });
 
 // ─── 4. PR #286: trashVaultItem + .trash hard exclusion + watchRename oldPath echo guard ───

@@ -1384,7 +1384,7 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
 
               await persistNoteConflictSnapshot(plugin, normalizedPath, localContent, data.content || "",
                 data.contentHash || await hashContentAsync(data.content || ""),
-                { remoteMtime: data.mtime || 0, ...(data.revision ? { serverRevision: data.revision } : {}) }, current);
+                { remoteMtime: data.mtime || 0, remoteClientName: data.clientName, ...(data.revision ? { serverRevision: data.revision } : {}) }, current);
               if (!current()) return;
               // 保持在冲突列表中并刷新状态栏
               const wasConflicted = plugin.syncState.conflictedPaths.has(normalizedPath);
@@ -1748,7 +1748,7 @@ export const receiveNoteSyncDelete = async function (data: ReceiveMessage, plugi
             localContent,
             "",
             emptyHash,
-            { remoteMtime: data.mtime || 0, remoteDeleted: true, reason: "delete", ...(tombRev ? { serverRevision: tombRev } : {}) },
+            { remoteMtime: data.mtime || 0, remoteClientName: data.clientName, remoteDeleted: true, reason: "delete", ...(tombRev ? { serverRevision: tombRev } : {}) },
             current
           );
           if (!current()) return;
@@ -1829,7 +1829,7 @@ export const receiveNoteSyncEnd = async function (data: unknown, plugin: FastSyn
 /**
  * 接收服务端笔记重命名通知
  */
-export const receiveNoteSyncRename = async function (data: { path: string, oldPath: string, contentHash: string, mtime?: number, ctime?: number, lastTime?: number, revision?: string, pathHash?: string, pageIndex?: number; context?: string }, plugin: FastSync) {
+export const receiveNoteSyncRename = async function (data: { path: string, oldPath: string, contentHash: string, clientName?: string, mtime?: number, ctime?: number, lastTime?: number, revision?: string, pathHash?: string, pageIndex?: number; context?: string }, plugin: FastSync) {
   if (plugin.settings.syncEnabled == false) return;
   const current = noteDeliveryGuard(plugin, data);
   if (!current()) return;
@@ -1920,6 +1920,7 @@ export const receiveNoteSyncRename = async function (data: { path: string, oldPa
                 let incomingHash = data.contentHash || "";
                 const extraMeta: Record<string, unknown> = {
                   remoteMtime: data.mtime || 0,
+                  remoteClientName: data.clientName,
                   reason: "rename",
                   oldPath: normalizedOldPath,
                 };

@@ -866,6 +866,8 @@ function loadSettingModule() {
           renderDefinitionsLegacy: noop,
           renderDescWithBreaks: noop,
         };
+      case "./lib/sync/sync_log_manager":
+        return { SyncLogManager: { getInstance: () => ({}) } };
       case "./lib/sync/sync_diagnostics":
         return { copySyncDiagnostics: async () => true };
       case "./lib/ui/menu_toggle":

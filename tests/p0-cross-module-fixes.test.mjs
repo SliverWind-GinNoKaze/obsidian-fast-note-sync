@@ -125,10 +125,11 @@ test("P0-3: receiveNoteSyncDelete and receiveNoteSyncRename persist loadable con
   };
 
   // 1) Delete conflict writes empty remote snapshot + valid hash
-  await opNote.receiveNoteSyncDelete({ path: "del.md", pathHash: helpers.hashContent("del.md"), mtime: 50 }, p);
+  await opNote.receiveNoteSyncDelete({ path: "del.md", pathHash: helpers.hashContent("del.md"), mtime: 50, clientName: " Tablet " }, p);
   assert.equal(p.syncState.conflictedPaths.has("del.md"), true);
   const delConflict = await conflictRes.loadConflictData(p, "del.md");
   assert.ok(delConflict, "delete conflict must be loadable by ConflictResolveModal");
+  assert.equal(delConflict.remoteClientName, "Tablet");
   assert.equal(delConflict.localContent, "local unsynced delete content");
   assert.equal(delConflict.serverContent, "");
   assert.equal(delConflict.serverHash, await helpers.hashContentAsync(""));
@@ -139,6 +140,7 @@ test("P0-3: receiveNoteSyncDelete and receiveNoteSyncRename persist loadable con
   const renConflict = await conflictRes.loadConflictData(p, "dst.md");
   assert.ok(renConflict, "rename conflict must be loadable by ConflictResolveModal");
   assert.equal(renConflict.localContent, "local unsynced target content");
+  assert.equal(renConflict.remoteClientName, undefined);
   assert.equal(renConflict.serverContent, "incoming renamed content");
   assert.equal(renConflict.serverHash, await helpers.hashContentAsync("incoming renamed content"));
 });
