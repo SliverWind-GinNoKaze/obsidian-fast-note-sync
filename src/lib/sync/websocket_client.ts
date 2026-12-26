@@ -310,7 +310,7 @@ export class WebSocketClient {
           // Serialize binary/Blob conversion via FIFO chain so binary frames can never reorder
           this.incomingBinaryChain = this.incomingBinaryChain.then(async () => {
             if (this.ws !== ws) return;
-            await this.handleBinaryFrame(rawData);
+            await this.handleBinaryFrame(ws, rawData);
           }).catch((err) => {
             dumpError("Failed to process incoming binary WebSocket message:", err);
           });
@@ -342,9 +342,10 @@ export class WebSocketClient {
     }
   }
 
-  private async handleBinaryFrame(rawData: ArrayBuffer | Blob): Promise<void> {
+  private async handleBinaryFrame(ws: WebSocket, rawData: ArrayBuffer | Blob): Promise<void> {
     const buf = rawData instanceof Blob ? await rawData.arrayBuffer() : rawData;
-    if (buf.byteLength < 2) return;
+    // Recheck ownership after Blob conversion. A reconnect can replace the socket mid-await.
+    if (this.ws !== ws || ws.readyState !== WebSocket.OPEN || buf.byteLength < 2) return;
 
     const prefixBytes = new Uint8Array(buf.slice(0, 2));
     const prefixStr = new TextDecoder().decode(prefixBytes);
