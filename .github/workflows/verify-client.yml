@@ -17,7 +17,7 @@ jobs:
         run: |
           git config user.name "Integration checks"
           git config user.email "checks@localhost"
-          git merge --no-edit --no-ff b0b1c7a7d4112ca622e396911e953da1e78e7d60
+          git merge --no-edit --no-ff caf0caa5439d84c90e1bdd51d0487768e6ceb054
           git merge --no-edit --no-ff 950aeffea7729a9aa84a4811d32728271f406843
           git merge --no-edit --no-ff 213d494358db30df66770a8a552d499a44cc2db0
           git diff --check HEAD~3 HEAD
