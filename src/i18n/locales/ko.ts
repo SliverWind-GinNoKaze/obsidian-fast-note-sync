@@ -58,8 +58,6 @@ export default {
   "setting.tab.display": "UI 표시",
   "setting.tab.shortcut": "단축키",
   "setting.search.placeholder": "패널 설정 검색...",
-  "setting.debug.show_version": "동기화 메뉴에 버전 정보 표시",
-  "setting.debug.show_version_desc": "활성화하면 버전 정보가 동기화 메뉴에 항상 표시됩니다. 비활성화하면 업데이트가 있을 때만 표시됩니다.",
   "setting.debug.update_source": "플러그인 업데이트 소스",
   "setting.debug.update_source_desc": "플러그인 수동 업그레이드 시 다운로드 소스를 선택하세요. 더 빠른 다운로드 속도를 위해 CNB를 우선적으로 선택하는 것이 좋습니다.",
   "setting.debug.protobuf": "Protobuf 프로토콜 활성화",
@@ -356,6 +354,11 @@ export default {
   "ui.history.restore": "복원",
   "ui.history.restore_success": "복원 성공",
   "ui.history.loading": "로딩 중...",
+  "ui.history.mode_diff": "차이 비교",
+  "ui.history.mode_markdown": "Markdown 미리보기",
+  "ui.history.mode_code": "코드 보기",
+  "ui.history.back": "뒤로",
+  "ui.history.pick_target": "비교 대상 선택",
   "ui.history.load_failed": "로딩 실패, 다시 시도하세요",
 
   // --- ui.menu ---
@@ -445,6 +448,14 @@ export default {
   "ui.version.intermediate_versions": "중간 버전",
   "ui.version.click_to_expand": "업데이트 기록을 보려면 클릭하세요",
   "ui.version.has_intermediate_versions_below": "이번 업그레이드에는 중간 버전이 자동으로 포함되며, 아래로 스크롤하여 확인할 수 있습니다",
+  "ui.version.check_update": "업데이트 확인",
+  "ui.version.checking": "확인 중...",
+  "ui.version.check_failed": "업데이트 확인 실패",
+  "ui.version.check_new": "새 버전 ${version} 사용 가능",
+  "ui.version.local_files": "로컬 파일",
+  "ui.version.release_assets": "릴리스 자산",
+  "ui.version.assets_incomplete": "불완전하여 설치할 수 없음",
+  "ui.version.repair_files": "플러그인 파일 다시 설치",
 
   // --- ui.log ---
   "ui.log.title": "동기화 로그",

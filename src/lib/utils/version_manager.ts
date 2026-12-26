@@ -121,6 +121,29 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 
+export interface PluginFileStatus {
+    name: "main.js" | "manifest.json" | "styles.css";
+    exists: boolean;
+    size: number;
+}
+
+export interface ReleaseAssetStatus {
+    zip: boolean;
+    main: boolean;
+    manifest: boolean;
+    styles: boolean;
+    /** 压缩包或三件套任一完整即可升级 / Upgradable via the zip or the complete trio */
+    installable: boolean;
+}
+
+export interface PluginUpdateCheckResult {
+    current: string;
+    latest: string;
+    isNew: boolean;
+    assets: ReleaseAssetStatus | null;
+    files: PluginFileStatus[];
+}
+
 /**
  * 版本提示与自动升级管理器
  */
@@ -425,6 +448,83 @@ export class VersionManager {
             throw lastError;
         }
         throw new Error("Latest plugin release version could not be determined.");
+    }
+
+    /**
+     * 检查本地插件三件套 (main.js / manifest.json / styles.css) 是否存在。
+     * Inspect the installed plugin trio on disk.
+     */
+    public async inspectInstalledFiles(): Promise<PluginFileStatus[]> {
+        const adapter = this.plugin.app.vault.adapter;
+        const dir = getPluginDir(this.plugin);
+        const names = ["main.js", "manifest.json", "styles.css"] as const;
+        return Promise.all(names.map(async (name) => {
+            try {
+                const stat = await adapter.stat(`${dir}/${name}`);
+                return { name, exists: !!stat && stat.type === "file", size: stat?.size ?? 0 };
+            } catch {
+                return { name, exists: false, size: 0 };
+            }
+        }));
+    }
+
+    /**
+     * 查询发布附件：压缩包或三件套任一完整即可安装；接口不可用时返回 null（未知）。
+     * Probe release assets (zip or the complete trio); null when the lookup is unavailable.
+     */
+    public async probeReleaseAssets(tag: string, preferAltered = false): Promise<ReleaseAssetStatus | null> {
+        const source = this.plugin.settings?.updateSource || "altered";
+        const useAlteredFirst = preferAltered || source === "altered" || this.isAlteredPlugin();
+        const repos = useAlteredFirst
+            ? [ALTERED_PLUGIN_REPO]
+            : source === "github" ? [UPSTREAM_PLUGIN_REPO, ALTERED_PLUGIN_REPO] : [ALTERED_PLUGIN_REPO];
+        const clean = tag.replace(/^v/i, "").split("-")[0];
+        const tags = /^v/i.test(tag) ? [tag, tag.replace(/^v/i, "")] : [tag, `v${tag}`];
+        for (const repo of repos) {
+            for (const candidate of tags) {
+                try {
+                    const res = await requestUrl({
+                        url: `https://api.github.com/repos/${repo}/releases/tags/${encodeURIComponent(candidate)}`,
+                        method: "GET",
+                        headers: { Accept: "application/vnd.github+json" },
+                        throw: false,
+                    });
+                    const assets = (res.json as { assets?: Array<{ name?: unknown }> } | undefined)?.assets;
+                    if (res.status !== 200 || !Array.isArray(assets)) continue;
+                    const names = new Set(assets.map(a => (typeof a?.name === "string" ? a.name : "")));
+                    const result = {
+                        zip: names.has(`fast-note-sync-v${clean}.zip`),
+                        main: names.has("main.js"),
+                        manifest: names.has("manifest.json"),
+                        styles: names.has("styles.css"),
+                        installable: false,
+                    };
+                    result.installable = result.zip || (result.main && result.manifest && result.styles);
+                    return result;
+                } catch (e) {
+                    dump("Release asset probe failed:", e);
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 手动检查插件更新：直接查询发布源，写回新版本标记，并检测发布附件与本地三件套。
+     * Manual update check: query the release source, refresh version flags, and inspect assets and local files.
+     */
+    public async checkPluginUpdate(): Promise<PluginUpdateCheckResult> {
+        const current = this.plugin.manifest.version;
+        const [latest, files] = await Promise.all([this.resolveLatestPluginTag(), this.inspectInstalledFiles()]);
+        const isNew = isVersionNew(current, latest);
+        const store = this.plugin.localStorageManager;
+        store.setMetadata("pluginVersionIsNew", isNew);
+        if (isNew) {
+            store.setMetadata("pluginVersionNewName", latest);
+        }
+        this.plugin.menuManager?.refreshUpgradeBadge();
+        const assets = await this.probeReleaseAssets(latest);
+        return { current, latest, isNew, assets, files };
     }
 
     public getPluginReleasesUrl(preferAltered = false): string {

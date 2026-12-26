@@ -259,6 +259,16 @@ export class ConflictResolveModal extends Modal {
 
     const { contentEl, titleEl } = this;
     titleEl.empty();
+    if (this.history) {
+      // 返回上一层历史记录视图（本窗口叠在历史窗口之上，关闭即返回）
+      // Back to the history view underneath; this modal is stacked above it.
+      const back = titleEl.createEl("button", {
+        cls: "history-compare-back clickable-icon",
+        attr: { type: "button", "aria-label": $("ui.history.back"), title: $("ui.history.back") },
+      });
+      setIcon(back, "arrow-left");
+      back.addEventListener("click", () => this.close());
+    }
     setIcon(titleEl.createSpan({ cls: "title-prefix", attr: { "aria-hidden": "true" } }), this.history ? "history" : "git-merge");
     titleEl.createSpan({
       cls: "conflict-title-main",

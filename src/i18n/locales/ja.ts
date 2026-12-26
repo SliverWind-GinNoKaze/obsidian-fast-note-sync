@@ -58,8 +58,6 @@ export default {
   "setting.tab.display": "UIの表示",
   "setting.tab.shortcut": "ショートカット",
   "setting.search.placeholder": "パネル設定を検索...",
-  "setting.debug.show_version": "同期メニューにバージョン情報を表示",
-  "setting.debug.show_version_desc": "有効にすると、バージョン情報は同期メニューに常に表示されます。無効にすると、更新がある場合のみ表示されます。",
   "setting.debug.update_source": "プラグイン更新元",
   "setting.debug.update_source_desc": "プラグインを手動でアップグレードする際のダウンロード元を選択してください。より高速なダウンロード速度を得るため、CNB を優先して選択することを推奨します。",
   "setting.debug.protobuf": "Protobuf プロトコルを有効にする",
@@ -356,6 +354,11 @@ export default {
   "ui.history.restore": "復元",
   "ui.history.restore_success": "復元に成功しました",
   "ui.history.loading": "読み込み中...",
+  "ui.history.mode_diff": "差分比較",
+  "ui.history.mode_markdown": "Markdown プレビュー",
+  "ui.history.mode_code": "コード表示",
+  "ui.history.back": "戻る",
+  "ui.history.pick_target": "比較対象を選択",
   "ui.history.load_failed": "読み込みに失敗しました。再試行してください。",
 
   // --- ui.menu ---
@@ -445,6 +448,14 @@ export default {
   "ui.version.intermediate_versions": "中間バージョン",
   "ui.version.click_to_expand": "クリックして更新履歴を展開",
   "ui.version.has_intermediate_versions_below": "今回のアップグレードには中間バージョンが自動的に含まれます。スクロールして確認できます",
+  "ui.version.check_update": "更新を確認",
+  "ui.version.checking": "確認中...",
+  "ui.version.check_failed": "更新の確認に失敗しました",
+  "ui.version.check_new": "新しいバージョン ${version} があります",
+  "ui.version.local_files": "ローカルファイル",
+  "ui.version.release_assets": "リリース資産",
+  "ui.version.assets_incomplete": "不完全なためインストールできません",
+  "ui.version.repair_files": "プラグインファイルを再インストール",
 
   // --- ui.log ---
   "ui.log.title": "同期ログ",

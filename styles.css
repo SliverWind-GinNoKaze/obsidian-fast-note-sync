@@ -1206,6 +1206,22 @@ button.fns-status-bar-icon-toggle:focus-visible {
   width: 100%;
 }
 
+.history-compare-back {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  padding: 4px;
+  margin-inline-end: 6px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-muted);
+}
+.history-compare-back:hover {
+  color: var(--text-normal);
+  background: var(--background-modifier-hover);
+}
+
 .note-history-modal .modal {
   width: 900px;
   max-width: 90vw;
@@ -2022,12 +2038,82 @@ button.conflict-mode-btn.is-active {
 .note-history-view.no-selection .history-list-section {
   max-height: 100%;
 }
-.note-history-view.has-selection .history-list-section {
-  max-height: 30vh;
-  flex-shrink: 0;
-}
-.note-history-view.has-selection .history-detail-section {
+.note-history-view.is-detail .history-detail-section {
   min-height: 200px;
+}
+.note-history-view.is-detail .detail-back-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-muted);
+}
+.note-history-view.is-detail .detail-back-btn:hover {
+  color: var(--text-normal);
+  background: var(--background-modifier-hover);
+}
+.note-history-view.is-detail .detail-controls {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.note-history-view.is-detail .detail-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.note-history-view .history-table th.history-sortable {
+  padding: 0;
+}
+.note-history-view .history-sort-btn,
+.note-history-view .history-sort-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: transparent;
+  box-shadow: none;
+  border: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  padding: 8px 12px;
+  height: auto;
+}
+.note-history-view .history-sort-btn:hover,
+.note-history-view .history-sort-chip:hover {
+  color: var(--text-normal);
+}
+.note-history-view .is-sorted > .history-sort-btn,
+.note-history-view .history-sort-chip.is-sorted {
+  color: var(--text-accent);
+}
+.note-history-view .history-preview-markdown,
+.note-history-view .history-preview-code {
+  flex: 1;
+  overflow: auto;
+  margin: 0;
+  padding: 12px 16px;
+  user-select: text;
+}
+.note-history-view .history-preview-code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-small);
+}
+.note-history-view .history-sort-bar {
+  display: none;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+.note-history-view .history-sort-bar .history-sort-chip {
+  padding: 2px 8px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-s);
+  font-size: var(--font-ui-smaller);
 }
 .note-history-view .history-list-section {
   display: flex;
@@ -9127,6 +9213,9 @@ button.fns-tool-row-action:hover {
   white-space: nowrap;
 }
 @container (max-width: 760px) {
+  .note-history-modal .history-sort-bar {
+    display: flex;
+  }
   .note-history-modal .fns-compare-tools {
     flex-direction: column;
     align-items: stretch;
@@ -9640,5 +9729,3 @@ input.fns-cleanup-search {
   margin: 0;
   padding: 0;
 }
-
-/*# sourceMappingURL=styles.css.map */

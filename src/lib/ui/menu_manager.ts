@@ -817,13 +817,13 @@ export class MenuManager {
       (item as unknown as MenuItemWithDom).dom.setAttribute("aria-label", $("ui.menu.settings"));
     });
 
-    const showVersion = this.plugin.settings.showVersionInfo;
     const pluginNew = this.plugin.versionManager.isPluginNew();
     const serverVersion = this.plugin.versionManager.getVersionData().server.current;
     const serverNew = this.plugin.versionManager.isServerNew();
 
-    const showPlugin = showVersion || pluginNew;
-    const showServer = serverVersion && (showVersion || serverNew);
+    // 版本信息常驻显示 / Version info is always shown
+    const showPlugin = true;
+    const showServer = !!serverVersion;
 
     if (showPlugin || showServer) {
       menu.addSeparator();

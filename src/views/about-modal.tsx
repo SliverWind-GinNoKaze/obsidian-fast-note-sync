@@ -7,6 +7,7 @@ import { dumpError } from "../lib/utils/helpers";
 import { showSyncNotice } from "../lib/utils/helpers";
 import { $ } from "../i18n/lang";
 import { LucideIcon } from "./note-history/lucide-icon";
+import type { PluginUpdateCheckResult } from "../lib/utils/version_manager";
 
 
 /**
@@ -44,7 +45,11 @@ const AboutView = ({ plugin, type, closeModal }: { plugin: FastSync; type: 'plug
     const [isUpgrading, setIsUpgrading] = React.useState(false);
     const [upgradeStatus, setUpgradeStatus] = React.useState("");
 
-    const versionData = React.useMemo(() => plugin.versionManager.getVersionData(), [plugin]);
+    const [checkTick, setCheckTick] = React.useState(0);
+    const [isChecking, setIsChecking] = React.useState(false);
+    const [checkResult, setCheckResult] = React.useState<PluginUpdateCheckResult | null>(null);
+    const [checkError, setCheckError] = React.useState("");
+    const versionData = React.useMemo(() => plugin.versionManager.getVersionData(), [plugin, checkTick]);
     const { plugin: pluginInfo, server: serverInfo } = versionData;
 
     const pluginCurrent = pluginInfo.current;
@@ -101,6 +106,30 @@ const AboutView = ({ plugin, type, closeModal }: { plugin: FastSync; type: 'plug
         }
     };
 
+    const handleCheck = async () => {
+        setIsChecking(true);
+        setCheckError("");
+        try {
+            const result = await plugin.versionManager.checkPluginUpdate();
+            if (!isMounted.current) return;
+            setCheckResult(result);
+            setCheckTick(t => t + 1);
+        } catch (e) {
+            dumpError("Check plugin update error:", e);
+            if (isMounted.current) setCheckError(e instanceof Error ? e.message : String(e));
+        } finally {
+            if (isMounted.current) setIsChecking(false);
+        }
+    };
+
+    React.useEffect(() => {
+        if (type === 'plugin') {
+            void plugin.versionManager.inspectInstalledFiles().then(files => {
+                if (isMounted.current) setCheckResult(prev => prev ?? { current: pluginCurrent, latest: pluginNew || pluginCurrent, isNew: pluginIsNew, assets: null, files });
+            });
+        }
+    }, [type, plugin]);
+
     const handlePluginUpgrade = async () => {
         setIsUpgrading(true);
         try {
@@ -139,6 +168,17 @@ const AboutView = ({ plugin, type, closeModal }: { plugin: FastSync; type: 'plug
                     />
                 )}
 
+                {type === 'plugin' && (
+                    <UpdateCheckPanel
+                        isChecking={isChecking}
+                        isUpgrading={isUpgrading}
+                        onCheck={() => { void handleCheck(); }}
+                        onRepair={() => { void handlePluginUpgrade(); }}
+                        result={checkResult}
+                        error={checkError}
+                    />
+                )}
+
                 {type === 'server' && (
                     <VersionItem
                         title="Fast Note Sync Service"
@@ -156,6 +196,56 @@ const AboutView = ({ plugin, type, closeModal }: { plugin: FastSync; type: 'plug
                     />
                 )}
             </div>
+        </div>
+    );
+};
+
+/**
+ * 检查更新与三件套检测面板 (Update check and plugin trio inspection)
+ */
+const UpdateCheckPanel = ({ isChecking, isUpgrading, onCheck, onRepair, result, error }: {
+    isChecking: boolean; isUpgrading: boolean; onCheck: () => void; onRepair: () => void;
+    result: PluginUpdateCheckResult | null; error: string;
+}) => {
+    const mark = (ok: boolean) => (ok ? "✓" : "✗");
+    const missing = result?.files.some(f => !f.exists) ?? false;
+    const assets = result?.assets;
+    return (
+        <div className="fns-version-item fns-update-check">
+            <div className="fns-upgrade-actions">
+                <button disabled={isChecking || isUpgrading} onClick={onCheck}>
+                    <LucideIcon icon="refresh-cw" size={16} className={isChecking ? "is-spinning" : ""} />
+                    {isChecking ? $("ui.version.checking") : $("ui.version.check_update")}
+                </button>
+            </div>
+            {error && <div className="fns-version-uptodate">{$("ui.version.check_failed")}: {error}</div>}
+            {result && (
+                <div className="fns-version-info">
+                    {result.latest && (
+                        <div className="fns-version-row">
+                            {result.isNew
+                                ? $("ui.version.check_new", { version: result.latest })
+                                : $("ui.version.up_to_date")}
+                        </div>
+                    )}
+                    <div className="fns-version-row">
+                        {$("ui.version.local_files")}: {result.files.map(f => `${mark(f.exists)} ${f.name}`).join("  ")}
+                    </div>
+                    {assets && (
+                        <div className="fns-version-row">
+                            {$("ui.version.release_assets")}: {mark(assets.zip)} zip  {mark(assets.main)} main.js  {mark(assets.manifest)} manifest.json  {mark(assets.styles)} styles.css
+                            {!assets.installable && <> — {$("ui.version.assets_incomplete")}</>}
+                        </div>
+                    )}
+                    {missing && (
+                        <div className="fns-upgrade-actions">
+                            <button className="mod-warning" disabled={isUpgrading} onClick={onRepair}>
+                                {$("ui.version.repair_files")}
+                            </button>
+                        </div>
+                    )}
+                </div>
+            )}
         </div>
     );
 };

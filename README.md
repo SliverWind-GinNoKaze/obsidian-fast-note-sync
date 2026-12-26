@@ -55,6 +55,12 @@ Fast Note Sync Altered focuses on four everyday goals: **fast startup, smooth ty
 
 ---
 
+## What's new in 3.3.4
+
+- **History view upgrades**: Sort the version table by version, client, device, or time; preview Markdown or code inside history details; jump between detail and table with the back button, and pick a compare target or restore directly from the detail view. The history comparison modal also gets a back arrow to return to the version table.
+- **Check for updates in About**: The plugin tab can now query the release source on demand, show the latest version, verify the installed `main.js` / `manifest.json` / `styles.css`, and check that the release assets are complete before reinstalling files.
+- **Version info always visible**: The sync menu now always shows plugin and server versions; the debug toggle to hide them has been removed.
+
 ## What's new in 3.3.3
 
 - **Smarter conflict comparison**: Find text in either version, compare by section, and build a merge draft with *Merge selection*, *Merge all*, or *Selective merge* (overlapping changes are flagged for review). Nothing is saved until you click Resolve Conflict.

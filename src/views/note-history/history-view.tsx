@@ -4,12 +4,24 @@ import * as React from "react";
 import { NoteHistoryItem, HttpApiService, NoteHistoryDetail as NoteHistoryDetailData } from "../../lib/api/http_api_service";
 import { ConflictResolveModal, type HistorySide } from "../conflict-resolve-modal";
 import { HistoryDetail } from "./history-detail";
+import { HistoryPreview } from "./history-preview";
 import { LucideIcon } from "./lucide-icon";
 import type FastSync from "../../main";
 import { $ } from "../../i18n/lang";
 import { showSyncNotice, dumpError } from "../../lib/utils/helpers";
 import { ConfirmModal } from "../confirm-modal";
 
+
+type SortKey = "version" | "client" | "device" | "time";
+
+const sortValue = (item: NoteHistoryItem, key: SortKey): number | string => {
+    switch (key) {
+        case "version": return item.version;
+        case "client": return (item.clientType || item.clientName || "").toLowerCase();
+        case "device": return (item.clientName || "").toLowerCase();
+        case "time": return Date.parse(item.createdAt) || 0;
+    }
+};
 
 interface HistoryViewProps {
     plugin: FastSync;
@@ -24,8 +36,16 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath, kind
     const [error, setError] = React.useState<string | null>(null);
     const [showOnlyDiff, setShowOnlyDiff] = React.useState(false);
     const [showOriginal, setShowOriginal] = React.useState(false);
+    const [viewMode, setViewMode] = React.useState<"diff" | "preview">("diff");
+    const isMarkdown = /\.(md|markdown)$/i.test(filePath);
     const [page, setPage] = React.useState(1);
     const [totalRows, setTotalRows] = React.useState(0);
+    const [selectedItem, setSelectedItem] = React.useState<NoteHistoryItem | null>(null);
+    // 排序：点击列头在升/降序间切换；排序时一次性载入全部记录并在本地分页
+    // Sorting: clicking a header toggles asc/desc; all rows are loaded once and paged locally
+    const [sort, setSort] = React.useState<{ key: SortKey; dir: "asc" | "desc" } | null>(null);
+    const sortRef = React.useRef(sort);
+    sortRef.current = sort;
     const pageSize = 5;
     const service = React.useMemo(() => new HttpApiService(plugin), [plugin]);
     const isMountedRef = React.useRef(true);
@@ -42,7 +62,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath, kind
         };
     }, []);
 
-    const loadHistory = React.useCallback(async (targetPage = 1) => {
+    const loadHistory = React.useCallback(async (targetPage = 1, sorting = sortRef.current !== null) => {
         listAbortRef.current?.abort();
         const controller = new AbortController();
         listAbortRef.current = controller;
@@ -51,12 +71,29 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath, kind
         try {
             setLoading(true);
             setError(null);
-            const data = kind === "setting"
-                ? await service.getSettingHistoryList(filePath, targetPage, pageSize)
-                : await service.getNoteHistoryList(filePath, targetPage, pageSize);
+            const fetchPage = (p: number, size: number) => kind === "setting"
+                ? service.getSettingHistoryList(filePath, p, size, controller.signal)
+                : service.getNoteHistoryList(filePath, p, size, controller.signal);
+            let list: NoteHistoryItem[];
+            let total: number;
+            if (sorting) {
+                const bulk = 100;
+                const first = await fetchPage(1, bulk);
+                list = first?.list || [];
+                total = first?.totalRows || list.length;
+                for (let p = 2; list.length < total && p <= Math.ceil(total / bulk); p++) {
+                    const more = await fetchPage(p, bulk);
+                    if (!more?.list?.length) break;
+                    list = list.concat(more.list);
+                }
+            } else {
+                const data = await fetchPage(targetPage, pageSize);
+                list = data?.list || [];
+                total = data?.totalRows || 0;
+            }
             if (!isMountedRef.current || controller.signal.aborted || reqSeq !== listReqSeqRef.current) return;
-            setHistoryList(data?.list || []);
-            setTotalRows(data?.totalRows || 0);
+            setHistoryList(list);
+            setTotalRows(sorting ? list.length : total);
             setPage(targetPage);
         } catch (e) {
             if (!isMountedRef.current || controller.signal.aborted || reqSeq !== listReqSeqRef.current) return;
@@ -76,6 +113,42 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath, kind
 
     const totalPages = Math.ceil(totalRows / pageSize) || 1;
 
+    const pageRows = (): NoteHistoryItem[] => {
+        if (!sort) return historyList;
+        const factor = sort.dir === "asc" ? 1 : -1;
+        const sorted = [...historyList].sort((a, b) => {
+            const x = sortValue(a, sort.key), y = sortValue(b, sort.key);
+            const order = typeof x === "number" && typeof y === "number" ? x - y : String(x).localeCompare(String(y));
+            return (order || a.version - b.version) * factor;
+        });
+        return sorted.slice((page - 1) * pageSize, page * pageSize);
+    };
+    const rows = pageRows();
+
+    const goPage = (target: number) => {
+        if (sort) setPage(target);
+        else void loadHistory(target);
+    };
+
+    const toggleSort = (key: SortKey) => {
+        const next = { key, dir: sort?.key === key && sort.dir === "asc" ? "desc" as const : "asc" as const };
+        const wasSorting = sort !== null;
+        setSort(next);
+        sortRef.current = next;
+        setPage(1);
+        if (!wasSorting) void loadHistory(1, true);
+    };
+
+    const sortColumns: Array<{ key: SortKey; label: string }> = [
+        { key: "version", label: $("ui.history.version") },
+        { key: "client", label: $("ui.history.client") },
+        { key: "device", label: $("ui.history.device_name") },
+        { key: "time", label: $("ui.history.time") },
+    ];
+    const sortIcon = (key: SortKey) => sort?.key !== key ? "arrow-up-down" : sort.dir === "asc" ? "arrow-up" : "arrow-down";
+    const ariaSort = (key: SortKey): "none" | "ascending" | "descending" =>
+        sort?.key !== key ? "none" : sort.dir === "asc" ? "ascending" : "descending";
+
     const [base, setBase] = React.useState<NoteHistoryItem | null>(null);
     const [comparing, setComparing] = React.useState(false);
     const restoringRef = React.useRef(false);
@@ -85,11 +158,12 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath, kind
     const detailFor = (id: number) => kind === "setting"
         ? service.getSettingHistoryDetail(id) : service.getNoteHistoryDetail(id);
 
-    const handleView = async (id: number) => {
+    const handleView = async (item: NoteHistoryItem) => {
         const reqSeq = ++detailReqSeqRef.current;
         try {
-            const detail = await detailFor(id);
+            const detail = await detailFor(item.id);
             if (!isMountedRef.current || reqSeq !== detailReqSeqRef.current) return;
+            setSelectedItem(item);
             setSelectedHistory({ ...detail, content: historyText(detail, kind, "before") });
         } catch {
             if (isMountedRef.current) showSyncNotice($("ui.history.load_failed"), 4000, {tone:"error"});
@@ -149,9 +223,10 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath, kind
                     if (success) {
                         onRestored?.();
                         setSelectedHistory(null);
+                        setSelectedItem(null);
                         setBase(null);
                         showSyncNotice($("ui.history.restore_success"), 2500, { tone: "success" });
-                        await loadHistory(page);
+                        await loadHistory(page, sortRef.current !== null);
                     }
                 } catch (e) {
                     dumpError("handleRestore error:", e);
@@ -174,8 +249,8 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath, kind
     };
 
     return (
-        <div className={`note-history-view ${selectedHistory ? "has-selection" : "no-selection"}`}>
-            {base && <div className="fns-compare-tools">
+        <div className={`note-history-view ${selectedHistory ? "is-detail" : "no-selection"}`}>
+            {!selectedHistory && base && <div className="fns-compare-tools">
                 <div className="fns-compare-tools-info">
                     <strong className="fns-compare-badge">v{base.version}</strong>
                     <span className="fns-compare-hint">{$("ui.history.choose")}</span>
@@ -185,15 +260,27 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath, kind
                     <button className="fns-compare-cancel-btn" disabled={comparing} onClick={() => setBase(null)}>{$("ui.button.cancel")}</button>
                 </div>
             </div>}
-            <div className="history-list-section">
+            {!selectedHistory && <div className="history-list-section">
+                <div className="history-sort-bar">
+                    {sortColumns.map(col => (
+                        <button key={col.key} type="button" className={`history-sort-chip ${sort?.key === col.key ? "is-sorted" : ""}`} onClick={() => toggleSort(col.key)}>
+                            {col.label}
+                            <LucideIcon icon={sortIcon(col.key)} size={12} />
+                        </button>
+                    ))}
+                </div>
                 <div className="history-table-container">
                     <table className="history-table">
                         <thead>
                             <tr>
-                                <th>{$("ui.history.version")}</th>
-                                <th>{$("ui.history.client")}</th>
-                                <th>{$("ui.history.device_name")}</th>
-                                <th>{$("ui.history.time")}</th>
+                                {sortColumns.map(col => (
+                                    <th key={col.key} aria-sort={ariaSort(col.key)} className={`history-sortable ${sort?.key === col.key ? "is-sorted" : ""}`}>
+                                        <button type="button" className="history-sort-btn" onClick={() => toggleSort(col.key)}>
+                                            {col.label}
+                                            <LucideIcon icon={sortIcon(col.key)} size={13} />
+                                        </button>
+                                    </th>
+                                ))}
                                 <th>{$("ui.history.action")}</th>
                             </tr>
                         </thead>
@@ -208,9 +295,9 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath, kind
                                 <tr>
                                     <td colSpan={5} className="state">{$("ui.history.loading")}</td>
                                 </tr>
-                            ) : historyList.length > 0 ? (
-                                historyList.map(item => (
-                                    <tr key={item.id} className={selectedHistory?.id === item.id ? "is-selected" : ""}>
+                            ) : rows.length > 0 ? (
+                                rows.map(item => (
+                                    <tr key={item.id} className={selectedItem?.id === item.id ? "is-selected" : ""}>
                                         <td>v{item.version}</td>
                                         <td>
                                             <div className="fns-tooltip-container" style={{ cursor: 'help' }}>
@@ -236,7 +323,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath, kind
                                         <td>{item.createdAt}</td>
                                         <td>
                                             <div className="history-actions">
-                                                <button className="view-btn" onClick={() => { void handleView(item.id); }}>
+                                                <button className="view-btn" onClick={() => { void handleView(item); }}>
                                                     <LucideIcon icon="eye" size={14} />
                                                     {$("ui.history.view")}
                                                 </button>
@@ -266,7 +353,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath, kind
                     <button
                         className="pagination-btn"
                         disabled={page <= 1 || loading}
-                        onClick={() => { void loadHistory(page - 1); }}
+                        onClick={() => goPage(page - 1)}
                         title={$("ui.history.page_prev")}
                     >
                         <LucideIcon icon="chevron-left" size={14} />
@@ -279,24 +366,43 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath, kind
                     <button
                         className="pagination-btn"
                         disabled={page >= totalPages || loading}
-                        onClick={() => { void loadHistory(page + 1); }}
+                        onClick={() => goPage(page + 1)}
                         title={$("ui.history.page_next")}
                     >
                         <LucideIcon icon="chevron-right" size={14} />
                     </button>
                 </div>
-            </div>
+            </div>}
 
             {selectedHistory && (
                 <div className="history-detail-section">
                     <div className="detail-controls">
                         <div className="detail-title">
+                            <button className="detail-back-btn clickable-icon" aria-label={$("ui.history.back")} title={$("ui.history.back")}
+                                onClick={() => { setSelectedHistory(null); setSelectedItem(null); }}>
+                                <LucideIcon icon="arrow-left" size={18} />
+                            </button>
                             <LucideIcon icon="file-diff" size={16} className="title-icon" />
-                            {$("ui.history.version")} v{selectedHistory.version} {$("ui.history.diff")}
-                            <span className="type-badge badge-add">{$("ui.history.added")}</span>
-                            <span className="type-badge badge-delete">{$("ui.history.deleted")}</span>
+                            {$("ui.history.version")} v{selectedHistory.version}{viewMode === "diff" ? " " + $("ui.history.diff") : ""}
+                            {viewMode === "diff" && <>
+                                <span className="type-badge badge-add">{$("ui.history.added")}</span>
+                                <span className="type-badge badge-delete">{$("ui.history.deleted")}</span>
+                            </>}
+                            <div className="conflict-mode-switch">
+                                <button type="button" className={`conflict-mode-btn ${viewMode === "diff" ? "is-active" : ""}`}
+                                    aria-pressed={viewMode === "diff"} onClick={() => setViewMode("diff")}>
+                                    <LucideIcon icon="git-compare" size={14} />
+                                    {$("ui.history.mode_diff")}
+                                </button>
+                                <button type="button" className={`conflict-mode-btn ${viewMode === "preview" ? "is-active" : ""}`}
+                                    aria-pressed={viewMode === "preview"} onClick={() => setViewMode("preview")}>
+                                    <LucideIcon icon={isMarkdown ? "file-text" : "code"} size={14} />
+                                    {isMarkdown ? $("ui.history.mode_markdown") : $("ui.history.mode_code")}
+                                </button>
+                            </div>
                         </div>
                         <div className="detail-toggles">
+                            {viewMode === "diff" && <>
                             <label className="detail-toggle-item">
                                 <input
                                     type="checkbox"
@@ -319,16 +425,38 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath, kind
                                 />
                                 {$("ui.history.content_pre")}
                             </label>
+                            </>}
+                            {selectedItem && (
+                                <>
+                                    <button className="view-btn detail-action-btn" onClick={() => { setBase(selectedItem); setSelectedHistory(null); setSelectedItem(null); }}>
+                                        <LucideIcon icon="git-compare" size={14} />
+                                        {$("ui.history.pick_target")}
+                                    </button>
+                                    <button className="restore-btn detail-action-btn" onClick={() => { handleRestore(selectedItem); }}>
+                                        <LucideIcon icon="rotate-ccw" size={14} />
+                                        {$("ui.history.restore")}
+                                    </button>
+                                </>
+                            )}
                         </div>
                     </div>
                     <div className="history-detail-container">
-                        <HistoryDetail
-                            content={selectedHistory.content}
-                            diffs={selectedHistory.diffs}
-                            showOnlyDiff={showOnlyDiff}
-                            showOriginal={showOriginal}
-                            path={selectedHistory.path}
-                        />
+                        {viewMode === "preview" ? (
+                            <HistoryPreview
+                                plugin={plugin}
+                                content={selectedHistory.content}
+                                path={selectedHistory.path || filePath}
+                                markdown={isMarkdown}
+                            />
+                        ) : (
+                            <HistoryDetail
+                                content={selectedHistory.content}
+                                diffs={selectedHistory.diffs}
+                                showOnlyDiff={showOnlyDiff}
+                                showOriginal={showOriginal}
+                                path={selectedHistory.path}
+                            />
+                        )}
                     </div>
                 </div>
             )}

@@ -103,7 +103,6 @@ export interface PluginSettings {
   /** 远程服务调试地址（多行） */
   debugRemoteUrls: string
   /** 是否在菜单中显示版本信息 */
-  showVersionInfo: boolean
   /** 配置同步 - 增加目录同步（多行） */
   configSyncOtherDirs: string
   /** 网络请求库类型 */
@@ -215,7 +214,6 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   manualSyncEnabled: false,
   readonlySyncEnabled: false,
   debugRemoteUrls: "",
-  showVersionInfo: false,
   configSyncOtherDirs: "",
   networkLibrary: "requestUrl",
   autoPauseMinimized: false,
@@ -2172,19 +2170,6 @@ export class SettingTab extends PluginSettingTab {
           const previewSpinner = previewContainer.createDiv("fns-sync-spinner")
           previewSpinner.classList.add("fns-sync-preview")
           setIcon(previewSpinner, "refresh-cw")
-        },
-      }),
-      buildRenderedSettingDef(ctx, "DISPLAY", {
-        id: "display-show-version",
-        name: $("setting.debug.show_version"),
-        rawDesc: $("setting.debug.show_version_desc"),
-        configure: (setting) => {
-          setting.setClass("fns-setting-item-checkbox").addToggle((toggle) =>
-            toggle.setValue(this.plugin.settings.showVersionInfo).onChange(async (value) => {
-              this.plugin.settings.showVersionInfo = value
-              await this.plugin.saveAndReloadServices()
-            }),
-          )
         },
       }),
       buildRenderedSettingDef(ctx, "DISPLAY", {

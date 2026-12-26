@@ -90,8 +90,6 @@ export default {
   "setting.tab.display": "顯示UI",
   "setting.tab.shortcut": "快捷鍵",
   "setting.search.placeholder": "搜尋面板設定...",
-  "setting.debug.show_version": "在同步選單中顯示版本資訊",
-  "setting.debug.show_version_desc": "開啟後，版本資訊將常駐顯示在同步選單中；關閉後，僅在有更新時顯示。",
   "setting.debug.update_source": "外掛更新來源",
   "setting.debug.update_source_desc": "選擇外掛手動升級時的下載來源，建議優先選擇 CNB 以獲得更快的下載速度。",
   "setting.debug.protobuf": "啟用 Protobuf 協議",
@@ -388,6 +386,11 @@ export default {
   "ui.history.restore": "恢復",
   "ui.history.restore_success": "恢復成功",
   "ui.history.loading": "載入中...",
+  "ui.history.mode_diff": "差異對比",
+  "ui.history.mode_markdown": "Markdown 預覽",
+  "ui.history.mode_code": "程式碼檢視",
+  "ui.history.back": "返回",
+  "ui.history.pick_target": "選擇對比目標",
   "ui.history.load_failed": "載入失敗，請重試",
 
   // --- ui.menu ---
@@ -477,6 +480,14 @@ export default {
   "ui.version.intermediate_versions": "中間版本",
   "ui.version.click_to_expand": "點擊展開更新日誌",
   "ui.version.has_intermediate_versions_below": "本次升級將自動包含中間版本，可滾動查看",
+  "ui.version.check_update": "檢查更新",
+  "ui.version.checking": "檢查中...",
+  "ui.version.check_failed": "檢查更新失敗",
+  "ui.version.check_new": "發現新版本 ${version}",
+  "ui.version.local_files": "本機檔案",
+  "ui.version.release_assets": "發佈附件",
+  "ui.version.assets_incomplete": "不完整，無法安裝",
+  "ui.version.repair_files": "重新安裝外掛檔案",
 
   // --- ui.log ---
   "ui.log.title": "同步日誌",

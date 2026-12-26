@@ -102,8 +102,6 @@ export default {
   "setting.search.placeholder": "搜索面板设置...",
   "setting.debug.unlimited_logs": "不限制同步日志记录",
   "setting.debug.unlimited_logs_desc": "在内存中保留全部同步日志，可能增加内存占用。日志文件仍按大小轮换。",
-  "setting.debug.show_version": "在同步菜单中显示版本信息",
-  "setting.debug.show_version_desc": "开启后，版本信息将常驻显示在同步菜单中；关闭后，仅在有更新时显示。",
   "setting.debug.update_source": "插件更新源",
   "setting.debug.update_source_desc": "选择插件手动升级时的下载源，建议优先选择 CNB 以获得更快的下载速度。",
   "setting.debug.protobuf": "启用 Protobuf 协议",
@@ -415,6 +413,11 @@ export default {
   "ui.history.restore": "恢复",
   "ui.history.restore_success": "恢复成功",
   "ui.history.loading": "加载中...",
+  "ui.history.mode_diff": "差异对比",
+  "ui.history.mode_markdown": "Markdown 预览",
+  "ui.history.mode_code": "代码视图",
+  "ui.history.back": "返回",
+  "ui.history.pick_target": "选择对比目标",
   "ui.history.load_failed": "加载失败，请重试",
 
   // --- ui.menu ---
@@ -509,6 +512,14 @@ export default {
   "ui.version.intermediate_versions": "中间版本",
   "ui.version.click_to_expand": "点击展开更新日志",
   "ui.version.has_intermediate_versions_below": "本次升级将自动包含中间版本，可滚动查看",
+  "ui.version.check_update": "检查更新",
+  "ui.version.checking": "检查中...",
+  "ui.version.check_failed": "检查更新失败",
+  "ui.version.check_new": "发现新版本 ${version}",
+  "ui.version.local_files": "本地文件",
+  "ui.version.release_assets": "发布附件",
+  "ui.version.assets_incomplete": "不完整，无法安装",
+  "ui.version.repair_files": "重新安装插件文件",
 
   // --- ui.log ---
   "ui.log.title": "同步日志",

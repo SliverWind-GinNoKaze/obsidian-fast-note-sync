@@ -102,8 +102,6 @@ export default {
   "setting.search.placeholder": "Search panel settings...",
   "setting.debug.unlimited_logs": "Unlimited sync log records",
   "setting.debug.unlimited_logs_desc": "Keep all sync log entries in memory. This can increase memory use. File rotation is unchanged.",
-  "setting.debug.show_version": "Show version info in sync menu",
-  "setting.debug.show_version_desc": "When enabled, version info will be permanently displayed in the sync menu; when disabled, it will only appear when an update is available.",
   "setting.debug.update_source": "Plugin Update Source",
   "setting.debug.update_source_desc": "Select the download source for manual plugin upgrades. It is recommended to choose CNB first for faster download speeds.",
   "setting.debug.protobuf": "Enable Protobuf Protocol",
@@ -415,6 +413,11 @@ export default {
   "ui.history.restore": "Restore",
   "ui.history.restore_success": "Restore successful",
   "ui.history.loading": "Loading...",
+  "ui.history.mode_diff": "Diff",
+  "ui.history.mode_markdown": "Markdown preview",
+  "ui.history.mode_code": "Code view",
+  "ui.history.back": "Back",
+  "ui.history.pick_target": "Select compare target",
   "ui.history.load_failed": "Load failed, please retry",
 
   // --- ui.menu ---
@@ -509,6 +512,14 @@ export default {
   "ui.version.intermediate_versions": "Intermediate Versions",
   "ui.version.click_to_expand": "Click to expand release notes",
   "ui.version.has_intermediate_versions_below": "This upgrade will automatically include intermediate versions. Scroll down to view",
+  "ui.version.check_update": "Check for updates",
+  "ui.version.checking": "Checking...",
+  "ui.version.check_failed": "Update check failed",
+  "ui.version.check_new": "Version ${version} is available",
+  "ui.version.local_files": "Local files",
+  "ui.version.release_assets": "Release assets",
+  "ui.version.assets_incomplete": "incomplete: cannot install",
+  "ui.version.repair_files": "Reinstall plugin files",
 
   // --- ui.log ---
   "ui.log.title": "Sync Log",
