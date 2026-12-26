@@ -308,21 +308,14 @@ const ConflictListView = ({ plugin, titleEl }: { plugin: FastSync; titleEl: HTML
                                                 }}
                                             >
                                                 <LucideIcon icon="x" size={14} />
+                                                <span>{$("ui.conflict.remove_from_list")}</span>
                                             </button>
                                             <button
                                                 type="button"
-                                                className="fns-ws-clients-item-type-tag"
+                                                className="fns-ws-clients-item-type-tag fns-conflict-resolve-btn"
                                                 onClick={(e) => {
                                                     e.stopPropagation();
                                                     void handleResolve(path);
-                                                }}
-                                                style={{
-                                                    background: 'var(--interactive-accent)',
-                                                    color: 'var(--text-on-accent)',
-                                                    border: 'none',
-                                                    borderRadius: '4px',
-                                                    padding: '4px 8px',
-                                                    cursor: 'pointer'
                                                 }}
                                             >
                                                 {$("ui.conflict.resolve_btn")}
@@ -377,18 +370,11 @@ const ConflictListView = ({ plugin, titleEl }: { plugin: FastSync; titleEl: HTML
                                             </div>
                                         </div>
                                         <button
-                                            className="fns-ws-clients-item-type-tag"
+                                            type="button"
+                                            className="fns-ws-clients-item-type-tag fns-conflict-resolve-btn"
                                             onClick={(e) => {
                                                 e.stopPropagation();
                                                 void handleConfigResolve(path);
-                                            }}
-                                            style={{
-                                                background: 'var(--interactive-accent)',
-                                                color: 'var(--text-on-accent)',
-                                                border: 'none',
-                                                borderRadius: '4px',
-                                                padding: '4px 8px',
-                                                cursor: 'pointer'
                                             }}
                                         >
                                             {$("ui.conflict.resolve_btn")}

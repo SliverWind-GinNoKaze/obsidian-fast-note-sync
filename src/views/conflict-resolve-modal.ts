@@ -256,6 +256,7 @@ export class ConflictResolveModal extends Modal {
 
     this.containerEl.addClass("note-history-modal");
     this.modalEl.addClass("conflict-resolve-modal");
+    if (this.history) this.modalEl.addClass("is-history-compare");
 
     const { contentEl, titleEl } = this;
     titleEl.empty();
@@ -268,6 +269,21 @@ export class ConflictResolveModal extends Modal {
       });
       setIcon(back, "arrow-left");
       back.addEventListener("click", () => this.close());
+
+      // 移动端原生风格返回按钮：与弹窗关闭按钮同款圆形悬浮按钮，由 CSS 只在移动端显示
+      // Native-style mobile back button: mirrors the modal close button; CSS shows it on mobile only
+      const nativeBack = this.modalEl.createDiv({
+        cls: "modal-header-button mod-raised clickable-icon mod-start history-compare-native-back",
+        attr: { role: "button", tabindex: "0", "aria-label": $("ui.history.back"), title: $("ui.history.back") },
+      });
+      setIcon(nativeBack, "arrow-left");
+      nativeBack.addEventListener("click", () => this.close());
+      nativeBack.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          this.close();
+        }
+      });
     }
     setIcon(titleEl.createSpan({ cls: "title-prefix", attr: { "aria-hidden": "true" } }), this.history ? "history" : "git-merge");
     titleEl.createSpan({
@@ -287,6 +303,12 @@ export class ConflictResolveModal extends Modal {
       text: this.path,
       attr: { title: this.path },
     });
+    if (this.path) {
+      // 移动端标题只展示文件名 / Mobile header shows the file name only
+      titleEl.addClass("has-file-title");
+      const fileName = this.path.split(/[\\/]/).pop() || this.path;
+      titleEl.createSpan({ cls: "title-path title-file-mobile", text: fileName, attr: { title: this.path } });
+    }
 
     const container = contentEl.createDiv({ cls: "conflict-resolve-container" });
 
@@ -458,7 +480,7 @@ export class ConflictResolveModal extends Modal {
     const tabLabels = this.history ? [this.history.local.label, this.history.remote.label] : [
       isEnglish ? "Local" : ($("ui.conflict.local_title") || tr("本地版本", "Local")),
       isEnglish ? "Remote" : ($("ui.conflict.server_title") || tr("远端版本", "Remote")),
-      isEnglish ? "Merged" : ($("ui.conflict.final_title") || tr("解决冲突内容", "Merged")),
+      isEnglish ? "Merged" : ($("ui.conflict.tab_merged") || tr("解决后预览", "Merged")),
     ];
     const tabBtns: HTMLElement[] = [];
 

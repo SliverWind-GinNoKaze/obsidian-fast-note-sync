@@ -1671,7 +1671,14 @@ export default class FastSync extends Plugin {
       leaf = workspace.getLeaf("tab");
       await leaf.setViewState({ type: DASHBOARD, active: true });
     }
+    // 移动端从侧栏日志视图切回时先收起侧栏，确保主视图可见 / Collapse mobile sidebars so the main dashboard view is visible
+    const isMobile = (this.app as unknown as { isMobile?: boolean }).isMobile ?? Platform.isMobile;
+    if (isMobile) workspace.rightSplit?.collapse();
     await workspace.revealLeaf(leaf);
+    if (isMobile) {
+      workspace.leftSplit?.collapse();
+      workspace.rightSplit?.collapse();
+    }
     for (const old of workspace.getLeavesOfType(DASHBOARD)) {
       if (old.getRoot() === workspace.leftSplit || old.getRoot() === workspace.rightSplit) old.detach();
     }

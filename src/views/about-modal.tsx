@@ -47,6 +47,7 @@ const AboutView = ({ plugin, type, closeModal }: { plugin: FastSync; type: 'plug
 
     const [checkTick, setCheckTick] = React.useState(0);
     const [isChecking, setIsChecking] = React.useState(false);
+    const [checkCompleted, setCheckCompleted] = React.useState(false);
     const [checkResult, setCheckResult] = React.useState<PluginUpdateCheckResult | null>(null);
     const [checkError, setCheckError] = React.useState("");
     const versionData = React.useMemo(() => plugin.versionManager.getVersionData(), [plugin, checkTick]);
@@ -113,6 +114,7 @@ const AboutView = ({ plugin, type, closeModal }: { plugin: FastSync; type: 'plug
             const result = await plugin.versionManager.checkPluginUpdate();
             if (!isMounted.current) return;
             setCheckResult(result);
+            setCheckCompleted(true);
             setCheckTick(t => t + 1);
         } catch (e) {
             dumpError("Check plugin update error:", e);
@@ -175,6 +177,7 @@ const AboutView = ({ plugin, type, closeModal }: { plugin: FastSync; type: 'plug
                         onCheck={() => { void handleCheck(); }}
                         onRepair={() => { void handlePluginUpgrade(); }}
                         result={checkResult}
+                        checked={checkCompleted}
                         error={checkError}
                     />
                 )}
@@ -203,38 +206,42 @@ const AboutView = ({ plugin, type, closeModal }: { plugin: FastSync; type: 'plug
 /**
  * 检查更新与三件套检测面板 (Update check and plugin trio inspection)
  */
-const UpdateCheckPanel = ({ isChecking, isUpgrading, onCheck, onRepair, result, error }: {
+const UpdateCheckPanel = ({ isChecking, isUpgrading, onCheck, onRepair, result, checked, error }: {
     isChecking: boolean; isUpgrading: boolean; onCheck: () => void; onRepair: () => void;
-    result: PluginUpdateCheckResult | null; error: string;
+    result: PluginUpdateCheckResult | null; checked: boolean; error: string;
 }) => {
     const mark = (ok: boolean) => (ok ? "✓" : "✗");
     const missing = result?.files.some(f => !f.exists) ?? false;
     const assets = result?.assets;
+    const hasUpdate = checked && !!result?.isNew;
+    const upToDate = checked && !!result && !result.isNew;
+    const buttonLabel = isChecking
+        ? $("ui.version.checking")
+        : hasUpdate
+            ? $("ui.version.check_new", { version: result?.latest || "" })
+            : upToDate ? $("ui.version.up_to_date") : $("ui.version.check_update");
+    const buttonIcon = isChecking || !checked
+        ? "refresh-cw"
+        : hasUpdate ? "circle-arrow-up" : "check-circle";
     return (
         <div className="fns-version-item fns-update-check">
             <div className="fns-upgrade-actions">
                 <button disabled={isChecking || isUpgrading} onClick={onCheck}>
-                    <LucideIcon icon="refresh-cw" size={16} className={isChecking ? "is-spinning" : ""} />
-                    {isChecking ? $("ui.version.checking") : $("ui.version.check_update")}
+                    <LucideIcon icon={buttonIcon} size={16} className={isChecking ? "is-spinning" : ""} />
+                    {buttonLabel}
                 </button>
             </div>
             {error && <div className="fns-version-uptodate">{$("ui.version.check_failed")}: {error}</div>}
-            {result && (
+            {result && (missing || (assets && !assets.installable)) && (
                 <div className="fns-version-info">
-                    {result.latest && (
+                    {missing && (
                         <div className="fns-version-row">
-                            {result.isNew
-                                ? $("ui.version.check_new", { version: result.latest })
-                                : $("ui.version.up_to_date")}
+                            {$("ui.version.local_files")}: {result.files.map(f => `${mark(f.exists)} ${f.name}`).join("  ")}
                         </div>
                     )}
-                    <div className="fns-version-row">
-                        {$("ui.version.local_files")}: {result.files.map(f => `${mark(f.exists)} ${f.name}`).join("  ")}
-                    </div>
-                    {assets && (
+                    {assets && !assets.installable && (
                         <div className="fns-version-row">
-                            {$("ui.version.release_assets")}: {mark(assets.zip)} zip  {mark(assets.main)} main.js  {mark(assets.manifest)} manifest.json  {mark(assets.styles)} styles.css
-                            {!assets.installable && <> — {$("ui.version.assets_incomplete")}</>}
+                            {$("ui.version.release_assets")}: {mark(assets.zip)} zip  {mark(assets.main)} main.js  {mark(assets.manifest)} manifest.json  {mark(assets.styles)} styles.css — {$("ui.version.assets_incomplete")}
                         </div>
                     )}
                     {missing && (

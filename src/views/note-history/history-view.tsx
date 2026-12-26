@@ -39,6 +39,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath, kind
     const [viewMode, setViewMode] = React.useState<"diff" | "preview">("diff");
     const isMarkdown = /\.(md|markdown)$/i.test(filePath);
     const [page, setPage] = React.useState(1);
+    const [pageInput, setPageInput] = React.useState("1");
     const [totalRows, setTotalRows] = React.useState(0);
     const [selectedItem, setSelectedItem] = React.useState<NoteHistoryItem | null>(null);
     // 排序：点击列头在升/降序间切换；排序时一次性载入全部记录并在本地分页
@@ -148,6 +149,24 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath, kind
     const sortIcon = (key: SortKey) => sort?.key !== key ? "arrow-up-down" : sort.dir === "asc" ? "arrow-up" : "arrow-down";
     const ariaSort = (key: SortKey): "none" | "ascending" | "descending" =>
         sort?.key !== key ? "none" : sort.dir === "asc" ? "ascending" : "descending";
+
+    React.useEffect(() => {
+        setPageInput(String(page));
+    }, [page]);
+
+    const pageInfoTemplate = $("ui.history.page_info");
+    const [pagePrefix = "", pageSuffixTemplate = ""] = pageInfoTemplate.split("{page}");
+    const pageSuffix = pageSuffixTemplate.replace("{total}", String(totalPages));
+    const commitPageInput = () => {
+        const parsed = Number.parseInt(pageInput, 10);
+        if (!Number.isFinite(parsed)) {
+            setPageInput(String(page));
+            return;
+        }
+        const target = Math.min(Math.max(parsed, 1), totalPages);
+        setPageInput(String(target));
+        if (target !== page && !loading) goPage(target);
+    };
 
     const [base, setBase] = React.useState<NoteHistoryItem | null>(null);
     const [comparing, setComparing] = React.useState(false);
@@ -359,9 +378,31 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath, kind
                         <LucideIcon icon="chevron-left" size={14} />
                     </button>
                     <span className="pagination-info">
-                        {$("ui.history.page_info")
-                            .replace("{page}", page.toString())
-                            .replace("{total}", totalPages.toString())}
+                        {pagePrefix.trim() && <span>{pagePrefix.trim()}</span>}
+                        <input
+                            type="number"
+                            className="pagination-input"
+                            min={1}
+                            max={totalPages}
+                            step={1}
+                            inputMode="numeric"
+                            value={pageInput}
+                            disabled={loading || totalPages <= 1}
+                            aria-label={pageInfoTemplate
+                                .replace("{page}", page.toString())
+                                .replace("{total}", totalPages.toString())}
+                            onChange={(e) => setPageInput(e.target.value)}
+                            onBlur={commitPageInput}
+                            onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                    e.currentTarget.blur();
+                                } else if (e.key === "Escape") {
+                                    setPageInput(String(page));
+                                    e.currentTarget.blur();
+                                }
+                            }}
+                        />
+                        {pageSuffix.trim() && <span>{pageSuffix.trim()}</span>}
                     </span>
                     <button
                         className="pagination-btn"
@@ -382,8 +423,10 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath, kind
                                 onClick={() => { setSelectedHistory(null); setSelectedItem(null); }}>
                                 <LucideIcon icon="arrow-left" size={18} />
                             </button>
-                            <LucideIcon icon="file-diff" size={16} className="title-icon" />
-                            {$("ui.history.version")} v{selectedHistory.version}{viewMode === "diff" ? " " + $("ui.history.diff") : ""}
+                            <span className="title-icon-wrap"><LucideIcon icon="file-diff" size={16} className="title-icon" /></span>
+                            <span className="detail-title-text">
+                                {$("ui.history.version")} v{selectedHistory.version}{viewMode === "diff" ? " " + $("ui.history.diff") : ""}
+                            </span>
                             {viewMode === "diff" && <>
                                 <span className="type-badge badge-add">{$("ui.history.added")}</span>
                                 <span className="type-badge badge-delete">{$("ui.history.deleted")}</span>

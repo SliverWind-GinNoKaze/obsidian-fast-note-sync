@@ -1,7 +1,7 @@
 import { addIcon, setIcon, type App } from "obsidian";
 import { $ } from "../../i18n/lang";
 
-export type SyncDisplay = { icon: string; label: string; tone: "idle" | "active" | "success" | "warning" | "error" };
+export type SyncDisplay = { icon: string; label: string; tone: "idle" | "active" | "success" | "warning" | "error"; progress?: number };
 const POSITION_KEY = "fast-note-sync-floating-position";
 const EDGE_GAP = 8;
 const LONG_PRESS_MS = 450;
@@ -26,6 +26,9 @@ export function mountStatusControls(app: App, options: {
   const ball = document.body.createEl("button", { cls: "clickable-icon fns-floating-status", attr: { type: "button" } });
   ball.hidden = true;
   const ballIcon = ball.createSpan({ cls: "fns-floating-icon", attr: { "aria-hidden": "true" } });
+  // 同步进行中显示圆环进度，替代旋转的 rotate-cw 图标 / Show a progress ring while syncing instead of a spinning rotate-cw icon
+  const ballRing = ball.createSpan({ cls: "fns-floating-ring", attr: { "aria-hidden": "true" } });
+  ballRing.createSpan({ cls: "fns-floating-ring-sheen" });
   const ballLabel = ball.createSpan({ cls: "fns-floating-label", attr: { "aria-hidden": "true" } });
   const live = document.body.createDiv({ cls: "fns-visually-hidden", attr: { "aria-live": "polite", "aria-atomic": "true" } });
   const popup = document.body.createDiv({ cls: "fns-floating-popup", attr: {
@@ -270,6 +273,8 @@ export function mountStatusControls(app: App, options: {
         applyStatusIcon(display);
         ballLabel.setText(display.label);
         ballIcon.toggleClass("fns-ball-spinner", display.tone === "active");
+        const progress = Math.max(0, Math.min(100, Number(display.progress) || 0));
+        ball.setCssProps({ "--fns-ball-progress": String(progress) });
         ball.dataset.tone = display.tone;
         ball.toggleClass("is-idle", display.tone === "success" || display.tone === "idle");
         ball.title = display.label + " · " + floatingLabel;

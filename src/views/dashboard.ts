@@ -27,7 +27,7 @@ function display(plugin: FastSync): SyncDisplay {
       ? $(plugin.currentSyncType === "incremental" ? "ui.status.stage_quick_search" : "ui.status.stage_full_search")
       : $("ui.status.stage_syncing");
     const pct = Math.floor(plugin.progressTracker.getOverallPct());
-    return { icon: "refresh-cw", tone: "active", label: `${pct}% ${stage}` };
+    return { icon: "refresh-cw", tone: "active", label: `${pct}% ${stage}`, progress: pct };
   }
   if (!plugin.websocket.isRegister) return { icon: "pause", tone: "idle", label: $("ui.menu.enable_sync") };
   if (!plugin.websocket.isAuth) return { icon: "wifi-off", tone: "error", label: $("setting.remote.disconnected") };
@@ -260,9 +260,19 @@ function renderPanel(el: HTMLElement, plugin: FastSync, close?: () => void, prev
     setIcon(heading.createSpan(), "activity");
     heading.createSpan({ text: $("ui.tools.panel") });
   }
+  // 悬浮弹窗顶部：左侧标题，右侧面板与关闭图标按钮（不带文字标签）
+  // Floating popup header: title on the left, dashboard and close icon-only buttons on the right
+  const popupHeader = close && !previewSection ? el.createDiv({ cls: "fns-popup-header" }) : null;
+  let popupHeaderActions: HTMLElement | null = null;
+  if (popupHeader) {
+    const title = popupHeader.createDiv({ cls: "fns-popup-title" });
+    setIcon(title.createSpan({ cls: "fns-popup-title-icon", attr: { "aria-hidden": "true" } }), "activity");
+    title.createSpan({ text: $("ui.tools.popup") });
+    popupHeaderActions = popupHeader.createDiv({ cls: "fns-popup-header-actions" });
+  }
   const bar = el.createDiv("fns-popup-actions");
-  const button = (name: string, icon: string, run: (event?: MouseEvent) => void, target = bar, opts?: {
-    shortLabel?: string; chevron?: boolean; primary?: boolean; showPopupText?: boolean;
+  const button = (name: string, icon: string, run: (event?: MouseEvent) => void, target: HTMLElement = bar, opts?: {
+    shortLabel?: string; chevron?: boolean; primary?: boolean; showPopupText?: boolean; iconOnly?: boolean;
   }) => {
     const b = target.createEl("button", { cls: "fns-ball-action", attr: { type: "button", "aria-label": name, title: name } });
     if (opts?.primary) b.addClass("is-primary");
@@ -272,7 +282,7 @@ function renderPanel(el: HTMLElement, plugin: FastSync, close?: () => void, prev
       const chevron = iconEl.createSpan({ cls: "fns-ball-action-chevron" });
       setIcon(chevron, "chevron-down");
     }
-    const showText = !close || target !== bar || opts?.showPopupText;
+    const showText = !opts?.iconOnly && (!close || target !== bar || opts?.showPopupText);
     if (showText) b.createSpan({ cls: "fns-ball-action-text", text: close && target === bar && opts?.shortLabel ? opts.shortLabel : name });
     b.onclick = event => run(event);
     return b;
@@ -325,6 +335,10 @@ function renderPanel(el: HTMLElement, plugin: FastSync, close?: () => void, prev
   };
 
   const open = (fn: () => void) => () => { close?.(); fn(); };
+  if (close && popupHeaderActions) {
+    button($("ui.tools.openPanel"), "panel-top", open(() => { void plugin.openDashboard(); }), popupHeaderActions, { iconOnly: true });
+    button($("ui.tools.closePopup"), "x", close, popupHeaderActions, { iconOnly: true }).addClass("fns-popup-close");
+  }
   const settings = (tab?: "SYNC" | "DEBUG") => {
     const setting = (plugin.app as AppWithInternal).setting;
     if (tab) plugin.settingTab.prepareTab(tab);
@@ -565,11 +579,6 @@ function renderPanel(el: HTMLElement, plugin: FastSync, close?: () => void, prev
     plugin.menuManager?.showOneWayMenu(oneWayBannerBtn);
   };
   riskButton($("ui.integrity.later"), () => { plugin.healthManager?.markAllRead(); refreshPanel(); });
-  if (close && !previewSection) {
-    const footer = el.createDiv("fns-popup-footer");
-    button($("ui.tools.openPanel"), "panel-top", open(() => { void plugin.openDashboard(); }), footer);
-    button($("ui.tools.closePopup"), "x", close, footer).addClass("fns-popup-close");
-  }
   const text = (node: HTMLElement, value: string) => { if (node.textContent !== value) node.setText(value); };
   const refresh = () => {
     const status = display(plugin);

@@ -295,10 +295,20 @@ export class RecycleBinModal extends Modal {
         const infoDiv = leftDiv.createDiv("fns-item-info");
         infoDiv.addClass("fns-flex", "fns-flex-col", "fns-overflow-hidden", "fns-flex-1");
 
+        const pathParts = item.path.split(/[\\/]/).filter(Boolean);
+        const fileName = pathParts.pop() || item.path;
+        const dirPath = pathParts.join("/");
+
         const nameEl = infoDiv.createDiv("fns-item-name");
-        nameEl.innerText = item.path;
+        nameEl.innerText = fileName;
         nameEl.addClass("fns-font-bold", "fns-no-wrap", "fns-overflow-hidden", "fns-text-ellipsis");
         nameEl.title = item.path;
+
+        if (dirPath) {
+            const dirEl = infoDiv.createDiv("fns-item-path");
+            dirEl.innerText = dirPath;
+            dirEl.title = item.path;
+        }
 
         const dateEl = infoDiv.createDiv("fns-item-date");
         let metaText = "";
