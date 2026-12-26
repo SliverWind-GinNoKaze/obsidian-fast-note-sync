@@ -214,7 +214,7 @@ test("deferred full-pull paths reject unsolicited updates and chunks without dou
 
 test("full pull reuses scanned hashes instead of reading unchanged files twice", async t => {
   const stable = new TFile("stable.json", "same", 10);
-  const { p, start, remote, vault } = setup(t, [stable]);
+  const { start, remote, vault } = setup(t, [stable]);
   remote.push({ kind: "file", path: stable.path, revision: 10, size: stable.stat.size, contentHash: await helpers.hashArrayBuffer(bytes(stable.content)) });
   let reads = 0;
   vault.adapter.stat = async key => {

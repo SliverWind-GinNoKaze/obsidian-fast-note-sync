@@ -9,9 +9,6 @@ const opFile = loadModule("src/lib/sync/operator_file.ts", id => moduleStubs[id]
 const CONFIG_PATH = ".obsidian/app.json";
 
 const tick = (ms = 0) => new Promise(resolve => setTimeout(resolve, ms));
-const microtasks = async (times = 4) => {
-  for (let i = 0; i < times; i++) await new Promise(resolve => setImmediate(resolve));
-};
 async function until(predicate, timeoutMs = 200) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {

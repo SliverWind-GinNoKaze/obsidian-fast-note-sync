@@ -40,6 +40,7 @@ function harness(store = new Map(), verified = true, overrides = {}) {
     exports,
     window,
     document,
+    activeDocument: document,
     Date: { now: () => clock },
     require: () => ({
       TFile,

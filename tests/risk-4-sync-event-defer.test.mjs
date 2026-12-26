@@ -10,6 +10,7 @@ import vm from "node:vm";
 import ts from "typescript";
 
 const noop = () => {};
+const testDocument = { addEventListener: noop, removeEventListener: noop, visibilityState: "visible" };
 
 class TFile {
   constructor(filePath, content = "", mtime = 100) {
@@ -85,7 +86,7 @@ function loadTsModule(relPath, customStubs = {}) {
       require: customRequire,
       console,
       window: windowObj,
-      document: { addEventListener: noop, removeEventListener: noop, visibilityState: "visible" },
+      document: testDocument, activeDocument: testDocument,
       WebSocket: { OPEN: 1 },
       performance,
       TextEncoder,

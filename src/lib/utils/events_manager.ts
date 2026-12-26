@@ -55,7 +55,7 @@ export class EventManager {
   private registerRetryCount: number = 0
   private isRegistered: boolean = false
   private cleanupRegistered: boolean = false
-  private windowListenersAttached: boolean = false
+  private visibilityDocument: Document | null = null
 
   constructor(plugin: FastSync) {
     this.plugin = plugin
@@ -69,13 +69,13 @@ export class EventManager {
       this.plugin.register(() => {
         dump("EventManager: cleaning up")
         this.stop()
-        if (this.windowListenersAttached) {
+        if (this.visibilityDocument) {
           window.removeEventListener("focus", this.onWindowFocus)
           window.removeEventListener("blur", this.onWindowBlur)
-          document.removeEventListener("visibilitychange", this.onVisibilityChange)
+          this.visibilityDocument.removeEventListener("visibilitychange", this.onVisibilityChange)
           window.removeEventListener("online", this.onOnline)
           window.removeEventListener("offline", this.onOffline)
-          this.windowListenersAttached = false
+          this.visibilityDocument = null
         }
       })
     }
@@ -119,10 +119,12 @@ export class EventManager {
     // --- Window / Document Events ---
     window.addEventListener("focus", this.onWindowFocus)
     window.addEventListener("blur", this.onWindowBlur)
-    document.addEventListener("visibilitychange", this.onVisibilityChange)
+    // Keep the registration target for cleanup even if focus changes.
+    // 焦点切换后仍须从原文档移除监听器。
+    this.visibilityDocument = activeDocument
+    this.visibilityDocument.addEventListener("visibilitychange", this.onVisibilityChange)
     window.addEventListener("online", this.onOnline)
     window.addEventListener("offline", this.onOffline)
-    this.windowListenersAttached = true
     this.startWakeDetector()
 
     // --- Custom Hidden Config Sync Dirs (Issue #288) ---
@@ -318,7 +320,7 @@ export class EventManager {
   }
 
   private onVisibilityChange = () => {
-    if (document.visibilityState === "hidden") {
+    if (this.visibilityDocument?.visibilityState === "hidden") {
       if (this.hiddenAt === null) {
         this.hiddenAt = Date.now()
       }

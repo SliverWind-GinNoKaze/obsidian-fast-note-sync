@@ -1,3 +1,4 @@
+import { runInNewContext } from "node:vm";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
@@ -338,7 +339,7 @@ const { outputText: modalOutput } = ts.transpileModule(
   modalSource.slice(modalSource.indexOf("export function needsBlocks")),
   { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
 );
-const { ConflictBlocks, restoreLineEndings } = new Function("window", "exports", modalOutput + "\nreturn exports;")(globalThis, {});
+const { ConflictBlocks, restoreLineEndings } = runInNewContext(modalOutput + "\nexports;", { window: { setTimeout }, performance, exports: {} });
 
 test("3: block editor preserves mixed CRLF/LF endings in untouched lines", async () => {
   // Direct mapping checks: untouched lines keep exact EOL while edited lines inherit their original EOL.

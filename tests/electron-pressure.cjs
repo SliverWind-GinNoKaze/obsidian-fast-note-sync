@@ -53,7 +53,7 @@ async function measure({ DownloadWindow, ConcurrencyLimiter }, { peers, diskMs, 
             windowState.resolve(index, bytes);
             if (diskMs) await new Promise(r => setTimeout(r, diskMs));
             // Deliberate synchronous work to model CPU contention in the renderer.
-            while (performance.now() - t < cpuMs) {}
+            while (performance.now() - t < cpuMs) { /* Busy wait to model CPU pressure. */ }
             queued--;
             windowState.committed(index, performance.now() - t);
             if (++done === count) resolve();

@@ -999,7 +999,7 @@ export class ConflictResolveModal extends Modal {
       configConflict: !!this.configConflict,
     });
     this.setMergedContent(next, true);
-    if (Platform.isMobile || document.body.classList.contains("is-mobile")) {
+    if (Platform.isMobile || this.contentEl.ownerDocument.body.classList.contains("is-mobile")) {
       showSyncNotice($("ui.conflict.applied_line_notice") || "已插入该行到合并结果", 3000, { tone: "success" });
     }
   }

@@ -29,7 +29,7 @@ let sharp;
 if (options.compress || options.width || options.height) {
     try {
         sharp = (await import('sharp')).default;
-    } catch (e) {
+    } catch {
         console.error('Error: "sharp" library is required for compression/resizing. Please run "pnpm install sharp".');
         process.exit(1);
     }

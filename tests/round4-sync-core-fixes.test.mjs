@@ -27,7 +27,7 @@ function smartHarness(store = new Map(), overrides = {}) {
   const exports = {}, events = {}, calls = [], document = { hidden: false };
   let clock = 0;
   const window = { setTimeout: (fn, ms) => { if (ms === 16) queueMicrotask(fn); return 1; }, clearTimeout: noop, setInterval: () => 2 };
-  runInNewContext(smartCode, { exports, window, document, Date: { now: () => clock },
+  runInNewContext(smartCode, { exports, window, document, activeDocument: document, Date: { now: () => clock },
     require: () => ({ TFile: TFileStub, dumpError: noop, hashContent: String, hashContentAsync: async text => text,
       isPathExcluded: () => false, isLargeBinarySyncRisk: () => false }) });
   const file = new TFileStub("x.md");

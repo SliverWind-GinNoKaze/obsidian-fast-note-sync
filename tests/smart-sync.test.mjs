@@ -21,7 +21,7 @@ function harness(store = new Map(), verified = false, overrides = {}) {
   const exports = {}, events = {}, calls = [], document = { hidden: false };
   let clock = 0;
   const window = { setTimeout: (fn,ms) => { if(ms===16) queueMicrotask(fn); return 1; }, clearTimeout: noop, setInterval: () => 2 };
-  runInNewContext(code, { exports, window, document, Date: { now: () => clock },
+  runInNewContext(code, { exports, window, document, activeDocument: document, Date: { now: () => clock },
     require: () => ({ TFile, dumpError: noop, hashContent: String, hashContentAsync: async text => text,
       isPathExcluded: () => false, isLargeBinarySyncRisk: () => false }) });
   const file = new TFile("x.md");
@@ -380,7 +380,7 @@ test("config inventory expires and retains edits during a successful scan", asyn
 });
 
 test("audit resumes after input instead of starving the tail",async()=>{
-  const {s,plugin,document,idle,calls}=harness();
+  const {plugin,document,idle,calls}=harness();
   const files=Array.from({length:240},(_,i)=>new TFile(i+".md"));
   plugin.app.vault.getAllLoadedFiles=()=>files;
   plugin.fileHashManager.getAllPaths=()=>[];

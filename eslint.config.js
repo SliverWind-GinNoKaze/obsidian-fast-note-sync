@@ -2,35 +2,17 @@ import obsidianmd from "eslint-plugin-obsidianmd";
 import tsparser from "@typescript-eslint/parser";
 import { defineConfig } from "eslint/config";
 
-
 export default defineConfig([
-  {
-    ignores: [
-      "src/pb/**",
-      "main.js",
-      "styles.css",
-      "dist/**",
-      "src/lib/helpers_obsidian_bypass.js"
-    ],
-  },
+  // Generated protobuf bindings and the esbuild bundle only.
+  // 仅排除生成的协议绑定和打包产物。
+  { ignores: ["src/pb/v1/sync.js", "src/pb/v1/sync.d.ts", "main.js"] },
   ...obsidianmd.configs.recommended,
   {
     files: ["**/*.ts", "**/*.tsx"],
-    ignores: ["src/pb/**"],
     languageOptions: {
       parser: tsparser,
       parserOptions: { project: "./tsconfig.json" },
-      globals: {
-        process: "readonly",
-      },
     },
-
-    // You can add your own configuration to override or add rules
-    rules: {
-      // example: turn off a rule from the recommended set
-      "obsidianmd/sample-names": "off",
-      // example: add a rule not in the recommended set and set its severity
-      "obsidianmd/prefer-file-manager-trash-file": "error",
-    },
+    rules: { "obsidianmd/prefer-file-manager-trash-file": "error" },
   },
 ]);

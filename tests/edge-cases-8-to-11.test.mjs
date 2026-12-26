@@ -7,7 +7,6 @@ import { createHash } from "node:crypto";
 import ts from "typescript";
 
 const noop = () => {};
-const tick = () => new Promise((resolve) => setImmediate(resolve));
 const sha = (s) => createHash("sha256").update(String(s)).digest("hex");
 
 function transpile(relPath) {
@@ -781,7 +780,6 @@ test("#10A/#10B manual sync while isSyncing queues follow-up sync, and note scan
 // =========================================================================
 
 test("#11 ConfigManager.clearPendingChanges clears pending timer and main.ts onunload invokes all cleanup hooks", async () => {
-  let flushed = 0;
   let nextTimerId = 1;
   const activeTimeouts = new Map();
   const windowObj = {
@@ -831,8 +829,8 @@ test("#11 ConfigManager.clearPendingChanges clears pending timer and main.ts onu
           configRead: async () => ({ content: "{}", mtime: 1 }),
           configRootFor: () => ".obsidian",
           verifyConfigRoot: async () => true,
-          configModify: async () => { flushed++; },
-          configDelete: async () => { flushed++; },
+          configModify: async () => {},
+          configDelete: async () => {},
           configAllPaths: async () => [],
           configShouldSyncFile: () => true,
         };

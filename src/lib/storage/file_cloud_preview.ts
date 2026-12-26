@@ -498,9 +498,6 @@ export class FileCloudPreview {
           const context2d = canvas.getContext("2d");
           canvas.height = viewport.height;
           canvas.width = viewport.width;
-          // Use setCssProps instead of direct style assignment for theme compatibility
-          // 使用 setCssProps 替代直接内联样式赋值，以提升主题兼容性
-          canvas.setCssProps({ width: "100%", height: "100%" });
 
           const renderTask = page.render({
             canvasContext: context2d,

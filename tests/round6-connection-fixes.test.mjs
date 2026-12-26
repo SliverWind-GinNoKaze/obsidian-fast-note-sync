@@ -906,6 +906,7 @@ test("VaultNameModal catches updateVaultName rejection and keeps the modal open 
   const confirm = findFirst(modal.contentEl, el => el.tag === "button" && el.options?.text === "ui.button.confirm");
   assert.ok(input && confirm, "modal controls rendered");
   await modal.submit();
+  assert.equal(closed, 0, "failed submit must not fire onClose");
   assert.equal(modal.closed, false, "failed submit keeps the modal open");
   assert.equal(settingModule.notices.length, 1);
   assert.equal(settingModule.notices[0].tone, "error");

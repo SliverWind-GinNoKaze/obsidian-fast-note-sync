@@ -205,13 +205,6 @@ export class RecycleBinModal extends Modal {
         if (!this.plugin.websocket || !this.plugin.websocket.isAuth) {
             const emptyState = listContainer.createDiv({ cls: "fns-empty-state fns-offline-state" });
             emptyState.addClass("fns-text-center", "fns-muted-text");
-            emptyState.setCssProps({
-                display: "flex",
-                flexDirection: "column",
-                justifyContent: "center",
-                alignItems: "center",
-                minHeight: "250px"
-            });
 
             const emptyIcon = emptyState.createDiv();
             emptyIcon.addClass("fns-margin-b-15", "fns-opacity-6");
@@ -233,13 +226,6 @@ export class RecycleBinModal extends Modal {
         if (!this.items || this.items.length === 0) {
             const emptyState = listContainer.createDiv({ cls: "fns-empty-state" });
             emptyState.addClass("fns-text-center", "fns-muted-text");
-            emptyState.setCssProps({
-                display: "flex",
-                flexDirection: "column",
-                justifyContent: "center",
-                alignItems: "center",
-                minHeight: "250px"
-            });
 
             const emptyIcon = emptyState.createDiv();
             emptyIcon.addClass("fns-margin-b-15", "fns-opacity-6");

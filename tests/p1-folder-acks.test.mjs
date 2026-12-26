@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {moduleStubs, loadModule, makePlugin, noop, TFolder} from "./simulation-fixture.mjs";
+import {moduleStubs, loadModule, makePlugin, TFolder} from "./simulation-fixture.mjs";
 
 const folder = loadModule("src/lib/sync/operator_folder.ts", id => moduleStubs[id] ?? {}, {});
 

@@ -117,6 +117,7 @@ function loadModules(overrides = {}) {
       exports,
       window: windowObj,
       document,
+      activeDocument: document,
       Date: { now: () => clock },
       require: makeRequire(),
     });

@@ -520,9 +520,9 @@ const { outputText: modalOutput } = ts.transpileModule(
   { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
 );
 const {
-  ConflictBlocks, restoreLineEndings, computeDiffLines,
+  computeDiffLines,
   mapBaseLineToLocalInsertIndex, applyDiffLineToContent,
-} = new Function("window", "exports", modalOutput + "\nreturn exports;")(globalThis, {});
+} = runInNewContext(modalOutput + "\nexports;", { window: { setTimeout }, performance, exports: {} });
 
 test("4: apply-line preserves mixed CRLF/LF/lone-CR endings and remote insert position", () => {
   // Mixed EOL incl. lone CR: untouched lines keep exact endings, inserted line uses nearby EOL.
@@ -594,7 +594,7 @@ function smartHarness(pendingSources = new Set()) {
     clearTimeout: noop, setInterval: () => 2,
   };
   runInNewContext(smartCode, {
-    exports, window, document, Date: { now: () => clock },
+    exports, window, document, activeDocument: document, Date: { now: () => clock },
     require: () => ({
       TFile: TFileStub,
       dumpError: noop,

@@ -129,6 +129,7 @@ function createHarness() {
     WebSocket: FakeWebSocket,
     window: windowObj,
     document: documentObj,
+    activeDocument: documentObj,
     TextEncoder,
     TextDecoder,
     Uint8Array,

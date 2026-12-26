@@ -336,7 +336,7 @@ test("ConfigConflictManager applies remote content and accepts remote deletes", 
 
 test("ConfigConflictManager handles virtual localStorage config conflicts", async () => {
   const env = loadManager();
-  const { manager, plugin, calls, hash } = env;
+  const { manager, calls, hash } = env;
   const path = "_localStorage/theme";
   env.virtual.set("theme", "light");
   await manager.recordConflict({
@@ -669,7 +669,7 @@ test("large remote adoption records a full digest and identical restored conflic
 
 test("startup auto-resolve keeps the snapshot until config hash manager is ready", async () => {
   const env = loadManager();
-  const { manager, plugin, disk, hash } = env;
+  const { manager, plugin, hash } = env;
   await plugin.app.vault.adapter.write(".obsidian/app.json", "old local");
   await manager.recordConflict({
     path: ".obsidian/app.json",

@@ -39,14 +39,6 @@ export class RuleEditorModal extends Modal {
     this.modalEl.addClass("fns-rule-editor-modal-container");
     this.editor.load();
     this.editor.render();
-
-    // 延迟处理以抵消 Obsidian Modal 默认的自动聚焦行为
-    window.setTimeout(() => {
-      const activeEl = activeDocument.activeElement;
-      if ((activeEl instanceof HTMLInputElement || activeEl instanceof HTMLTextAreaElement) && this.contentEl.contains(activeEl)) {
-        (activeEl as HTMLElement).blur();
-      }
-    }, 50);
   }
 
   onClose() {

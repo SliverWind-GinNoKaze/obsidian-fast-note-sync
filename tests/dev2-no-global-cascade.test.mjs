@@ -6,6 +6,7 @@ import vm from "node:vm";
 import ts from "typescript";
 import { test } from "node:test";
 
+const testDocument = { hidden: false };
 const root = path.resolve(import.meta.dirname, "..");
 const noop = () => {};
 
@@ -123,7 +124,7 @@ moduleStubs["./operator_config"] = loadModule("src/lib/sync/operator_config.ts",
 moduleStubs["./operator_folder"] = loadModule("src/lib/sync/operator_folder.ts", (id) => moduleStubs[id] ?? {}, {});
 const op = loadModule("src/lib/sync/operator.ts", (id) => moduleStubs[id] ?? {}, {});
 const { SmartSync } = loadModule("src/lib/sync/smart_sync.ts", (id) => moduleStubs[id] ?? {}, {
-  document: { hidden: false },
+  document: testDocument, activeDocument: testDocument,
 });
 const { SyncState } = loadModule("src/lib/sync/sync_state.ts", (id) => moduleStubs[id] ?? {}, {});
 const { SyncProgressTracker } = loadModule("src/lib/sync/sync_progress_tracker.ts", (id) => moduleStubs[id] ?? {}, {});

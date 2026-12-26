@@ -13,7 +13,7 @@ if (fs.existsSync(dtsPath)) {
     content = content.replace(/import Long = require\("long"\);/g, 'import Long from "long";');
 
     // 将空接口替换为类型别名 (Fixes no-empty-interface rule)
-    content = content.replace(/interface\s+(\w+)\s+extends\s+([a-zA-Z0-9_\.$]+)\s*\{\s*\r?\n?\s*\}/g, "type $1 = $2;");
+    content = content.replace(/interface\s+(\w+)\s+extends\s+([a-zA-Z0-9_.$]+)\s*\{\s*\r?\n?\s*\}/g, "type $1 = $2;");
 
     // 将 { [k: string]: any } 替换为 { [k: string]: unknown }
     content = content.replace(/\{\s*\[\s*k\s*:\s*string\s*\]\s*:\s*any\s*\}/g, "{ [k: string]: unknown }");

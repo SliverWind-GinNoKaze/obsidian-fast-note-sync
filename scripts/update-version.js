@@ -20,10 +20,8 @@ function readJson(filePath) {
     const txt = fs.readFileSync(filePath, 'utf8');
     return JSON.parse(txt);
 }
-function writeJsonWithBackup(filePath, obj) {
+function writeJson(filePath, obj) {
     const txt = JSON.stringify(obj, null, 2) + '\n';
-    const bak = filePath + '.bak';
-    //if (fs.existsSync(filePath)) fs.copyFileSync(filePath, bak);
     fs.writeFileSync(filePath, txt, 'utf8');
 }
 function isValidSemver(v) {
@@ -72,7 +70,7 @@ function updateFileVersion(filePath, targetVersion) {
     }
     const from = data.version;
     data.version = targetVersion;
-    writeJsonWithBackup(filePath, data);
+    writeJson(filePath, data);
     return { filePath, from, to: targetVersion };
 }
 

@@ -5,6 +5,7 @@ import { runInNewContext } from "node:vm";
 import { createHash, webcrypto } from "node:crypto";
 import ts from "typescript";
 
+const testDocument = { hidden: false };
 const noop = () => {};
 const sha = (bytes) => createHash("sha256").update(new Uint8Array(bytes)).digest("hex");
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -296,7 +297,7 @@ function createOperatorFileHarness() {
     ArrayBuffer,
     DataView,
     window: windowObj,
-    document: { hidden: false },
+    document: testDocument, activeDocument: testDocument,
     require: () => ({}),
   });
 
@@ -314,7 +315,7 @@ function createOperatorFileHarness() {
     ArrayBuffer,
     DataView,
     window: windowObj,
-    document: { hidden: false },
+    document: testDocument, activeDocument: testDocument,
     require: () => ({
       ...downloadWindowExports,
       normalizePath: (s) => s,

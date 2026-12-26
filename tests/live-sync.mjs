@@ -4,9 +4,26 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdir, mkdtemp, writeFile, rm } from "node:fs/promises";
 import { createServer } from "node:net";
+import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+
+// These requests run under Node against the isolated loopback test process.
+// 仅由 Node 请求独立测试进程的回环地址。
+function localRequest(url, { body, ...options }) {
+  return new Promise((resolve, reject) => {
+    const req = request(url, options, response => {
+      response.setEncoding("utf8");
+      let text = "";
+      response.on("data", chunk => { text += chunk; });
+      response.on("error", reject);
+      response.on("end", () => resolve(text));
+    });
+    req.on("error", reject);
+    req.end(body);
+  });
+}
 
 export async function exerciseSync(binary, helpers, api, f) {
   const probe = createServer();
@@ -34,10 +51,9 @@ export async function exerciseSync(binary, helpers, api, f) {
     for (let i = 0; i < 150; i++) {
       assert.equal(child.exitCode, null, "test server exited during startup");
       try {
-        const res = await fetch("http://" + addr + "/", {
+        await localRequest("http://" + addr + "/", {
           signal: AbortSignal.timeout(500),
         });
-        await res.body?.cancel();
         return;
       } catch {
         await delay(50);
@@ -71,13 +87,13 @@ app:
     const password = crypto.randomUUID(),
       username = "testuser";
     const post = async (route, body) =>
-      (
-        await fetch(url + route, {
+      JSON.parse(
+        await localRequest(url + route, {
           method: "POST",
           headers: { "x-client": "webgui", "Content-Type": "application/json" },
           body: JSON.stringify(body),
         })
-      ).json();
+      );
     const reg = await post("register", {
       username,
       email: "test@example.com",
@@ -87,8 +103,8 @@ app:
     assert.equal(reg.code, 1, reg.message);
     const login = await post("login", { credentials: username, password });
     assert.equal(login.code, 1, login.message);
-    const issue = await (
-      await fetch(url.replace("user/", "token"), {
+    const issue = JSON.parse(
+      await localRequest(url.replace("user/", "token"), {
         method: "POST",
         headers: {
           "x-client": "webgui",
@@ -97,7 +113,7 @@ app:
         },
         body: JSON.stringify({ clientType: "ObsidianPlugin", expiredDays: 1 }),
       })
-    ).json();
+    );
     assert.equal(issue.code, 1, issue.message);
     const { token } = issue.data;
     const vault = "v";

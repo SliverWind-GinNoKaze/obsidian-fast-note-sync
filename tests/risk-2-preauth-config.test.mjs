@@ -57,6 +57,7 @@ function loadTsModule(relPath, mocks = {}, extraGlobals = {}) {
       console,
       window: windowObj,
       document: documentObj,
+      activeDocument: documentObj,
       setTimeout,
       clearTimeout,
       setInterval,

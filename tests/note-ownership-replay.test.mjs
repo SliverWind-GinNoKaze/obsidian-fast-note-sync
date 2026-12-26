@@ -2,7 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {helpers, loadModule, makePlugin, moduleStubs, noop, TFile} from "./simulation-fixture.mjs";
 
-const load = name => loadModule("src/lib/"+name+".ts", id=>moduleStubs[id]??{}, {document:{hidden:false}});
+const testDocument = {hidden:false};
+const load = name => loadModule("src/lib/"+name+".ts", id=>moduleStubs[id]??{}, {document: testDocument, activeDocument: testDocument});
 const note = load("sync/operator_note");
 const {SmartSync} = load("sync/smart_sync");
 const {LocalStorageManager} = load("storage/local_storage_manager");

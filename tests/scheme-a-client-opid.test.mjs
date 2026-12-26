@@ -11,7 +11,6 @@ const opFile = loadModule("src/lib/sync/operator_file.ts", id => moduleStubs[id]
 const opConfig = loadModule("src/lib/sync/operator_config.ts", id => moduleStubs[id] ?? {});
 const opFolder = loadModule("src/lib/sync/operator_folder.ts", id => moduleStubs[id] ?? {});
 const { ConcurrencyLimiter } = loadModule("src/lib/sync/concurrency_limiter.ts", id => moduleStubs[id] ?? {});
-const { SyncState } = loadModule("src/lib/sync/sync_state.ts", id => moduleStubs[id] ?? {});
 
 const CONFIG_PATH = ".obsidian/app.json";
 const tick = (ms = 0) => new Promise(resolve => setTimeout(resolve, ms));

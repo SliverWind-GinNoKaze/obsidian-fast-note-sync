@@ -1,3 +1,4 @@
+import { runInNewContext } from "node:vm";
 import assert from "node:assert/strict";
 import test from "node:test";
 import fs from "node:fs";
@@ -20,7 +21,7 @@ const source=fs.readFileSync(new URL("../src/lib/sync/operator_file.ts",import.m
 const policy=source.slice(source.indexOf("function fileDeliveryGuard"),source.indexOf("/**",source.indexOf("async function verifyAttachmentTarget")));
 const js=ts.transpile(policy,{target:ts.ScriptTarget.ES2022});
 const deps={...helpers,activeUploadsMap:new Map(),isPluginUnloading:false};
-const verify=new Function(...Object.keys(deps),js+";return verifyAttachmentTarget")(...Object.values(deps));
+const verify=runInNewContext(js+";verifyAttachmentTarget",deps);
 
 test("binary overwrite requires stable clocks, verified backup and no in-flight upload",async t=>{
   for(const [gap,expected] of [[29999,null],[30000,null],[30001,"remote"],[-30001,"local"],[40000,"busy"],[50000,"failed"]]){

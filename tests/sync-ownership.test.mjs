@@ -24,7 +24,7 @@ const modules = {
   "./sync_log_manager": { SyncLogManager: { getInstance: () => ({ addOrUpdateLog: noop, addLog: noop }) } },
   "../utils/helpers": {
     dump: noop, dumpError: noop, logMemorySnapshot: noop, showSyncNotice: noop,
-    getPluginDir: () => ".plugin", conflictDirectory: () => ".plugin/conflict-notes", conflictBackupStem: path => path.replace(/[\/]/g, "_"), ensureConflictDirectory: noop, getConfigSyncCustomDirs: () => [], generateUUID: () => "round",
+    getPluginDir: () => ".plugin", conflictDirectory: () => ".plugin/conflict-notes", conflictBackupStem: path => path.replaceAll("/", "_"), ensureConflictDirectory: noop, getConfigSyncCustomDirs: () => [], generateUUID: () => "round",
     isPathExcluded: () => false, isFolderSyncPathExcluded: () => false, getSafeCtime: s => s.ctime,
     isLargeBinarySyncRisk: (size, p) => p.settings.binarySyncLimitEnabled !== false && size > (p.settings.attachmentSyncLimit ?? 50) * 1048576,
     hashContent: hashes, hashContentAsync: async text => hashes(text),

@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
-import { build } from "esbuild";
+import { logRows, groupAutomatic, pinRealtimeGroup, REALTIME_ONLINE_GROUP_ID, countSyncedFiles, computeCumulativeFileStats } from "../src/lib/ui/log_rows.ts";
 
-const { outputFiles } = await build({ entryPoints: ["src/lib/ui/log_rows.ts"], bundle: true, write: false, format: "esm" });
-const { logRows } = await import("data:text/javascript;base64," + Buffer.from(outputFiles[0].contents).toString("base64"));
 const start = { id:"1", timestamp:1, vault:"A", path:"doc.json", clientName:"Debian Linux",
     type:"send", action:"FileUpload", status:"success", progress:100 };
 const ack = { id:"2", timestamp:2, vault:"A", path:"doc.json", type:"receive", action:"FileUploadAck", status:"success" };
@@ -19,7 +17,6 @@ assert.equal(logRows([{...ack,action:"NoteModifyAck"},{...start,action:"NoteModi
 assert.equal(logRows([{...start,status:"pending",progress:45}],false)[0].progress,45);
 console.log("Log row checks passed");
 
-const {groupAutomatic, pinRealtimeGroup, REALTIME_ONLINE_GROUP_ID} = await import("data:text/javascript;base64," + Buffer.from(outputFiles[0].contents).toString("base64"));
 const auto = {...start,automatic:true};
 const error = {...auto,id:"err",status:"error"};
 const manual = {...start,id:"manual",automatic:false};
@@ -50,7 +47,6 @@ assert.equal(pinnedWhenEmpty[0].realtimeOnline, true);
 assert.deepEqual(pinnedWhenEmpty[0].entries, []);
 
 // File-count helpers: count distinct synced files rather than protocol/chunk/summary blocks
-const { countSyncedFiles, computeCumulativeFileStats } = await import("data:text/javascript;base64," + Buffer.from(outputFiles[0].contents).toString("base64"));
 const mixedLogs = [
   { id: "p1", timestamp: 10, vault: "A", type: "info", action: "VaultScanning_incremental", category: "other", status: "success" },
   { id: "p2", timestamp: 11, vault: "A", type: "send", action: "FolderSync_incremental", category: "folder", status: "success" },

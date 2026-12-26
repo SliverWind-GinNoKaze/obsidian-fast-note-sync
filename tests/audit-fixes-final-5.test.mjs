@@ -8,6 +8,7 @@ import { createHash } from "node:crypto";
 import ts from "typescript";
 
 const noop = () => {};
+const testDocument = { visibilityState: "visible", addEventListener: noop, removeEventListener: noop };
 const sha = (s) => createHash("sha256").update(String(s)).digest("hex");
 
 function transpile(relPath) {
@@ -358,7 +359,7 @@ test("#3 EventManager collapses deferred rename+delete to origin delete and clea
       addEventListener: noop,
       removeEventListener: noop,
     },
-    document: { visibilityState: "visible", addEventListener: noop, removeEventListener: noop },
+    document: testDocument, activeDocument: testDocument,
     Date,
     require(id) {
       if (id === "obsidian") {

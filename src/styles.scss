@@ -3629,6 +3629,13 @@ button.conflict-mode-btn {
       overflow: auto hidden;
       transition: border-color 0.2s ease;
 
+      &[wrap="soft"] {
+        field-sizing: content;
+        height: auto;
+        width: 100%;
+        min-width: 0;
+      }
+
       @media screen and (width <= 480px) {
         flex: 1 1 100%;
       }
@@ -4558,9 +4565,15 @@ body .suggestion-container {
 .fns-text-ellipsis { text-overflow: ellipsis; overflow: hidden; }
 .fns-font-sm { font-size: 0.8em; }
 
-/* Rule Editor specifics */
-.fns-rule-textarea-base {
-  height: 32px;
+.fns-recycle-bin-modal,
+.fns-share-manage-modal {
+  .fns-empty-state {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+    min-height: 250px;
+  }
 }
 
 .fns-hidden { display: none; }
@@ -4678,6 +4691,11 @@ body .suggestion-container {
   box-shadow: 0 2px 5px rgb(0 0 0 / 10%);
   margin-bottom: 10px;
   background-color: var(--background-primary);
+
+  > canvas {
+    width: 100%;
+    height: 100%;
+  }
 }
 
 .fns-pdf-thumbnail {

@@ -106,14 +106,15 @@ export class RuleEditor {
         const updateHeight = (el: HTMLTextAreaElement, forceExpand: boolean) => {
           if (forceExpand && (el.scrollWidth > el.clientWidth || el.scrollHeight > 32)) {
             el.setAttr("wrap", "soft");
-            // Use setCssProps for dynamic height calculation (theme-compatible)
-            // 使用 setCssProps 动态设置高度（主题兼容）
-            el.setCssProps({ height: "auto" });
-            el.setCssProps({ height: `${el.scrollHeight}px` });
+            // 旧版 WebView 需清除上次测量值，缩短规则时才能收缩。
+            // Older WebViews must clear the last measurement before measuring a shorter rule.
+            if (!CSS.supports("field-sizing", "content")) {
+              el.setCssProps({ height: "" });
+              el.setCssProps({ height: `${el.scrollHeight}px` });
+            }
           } else {
             el.setAttr("wrap", "off");
             el.setCssProps({ height: "" }); // 清除内联高度，允许类名生效 / Clear inline height to allow CSS class to take effect
-            el.addClass("fns-rule-textarea-base");
           }
         };
 
@@ -145,8 +146,8 @@ export class RuleEditor {
         inputEl.addEventListener("keydown", (e: KeyboardEvent) => {
           if (e.key === "Enter") {
             // 如果建议菜单没打开，才执行失去焦点逻辑 / Only execute blur logic if the suggestion menu is not open
-            const suggestContainer = activeDocument.querySelector(".suggestion-container");
-            const isSuggestVisible = suggestContainer instanceof HTMLElement && getComputedStyle(suggestContainer).display !== "none";
+            const suggestContainer = inputEl.ownerDocument.querySelector(".suggestion-container");
+            const isSuggestVisible = suggestContainer?.instanceOf(HTMLElement) && suggestContainer.win.getComputedStyle(suggestContainer).display !== "none";
             
             if (!isSuggestVisible) {
               e.preventDefault();
@@ -211,8 +212,8 @@ export class RuleEditor {
     if (!this.hasRenderedOnce) {
       this.hasRenderedOnce = true;
       const preventAutoFocus = () => {
-        const activeEl = activeDocument.activeElement;
-        if ((activeEl instanceof HTMLInputElement || activeEl instanceof HTMLTextAreaElement) && containerEl.contains(activeEl)) {
+        const activeEl = containerEl.ownerDocument.activeElement;
+        if ((activeEl?.instanceOf(HTMLInputElement) || activeEl?.instanceOf(HTMLTextAreaElement)) && containerEl.contains(activeEl)) {
           activeEl.blur();
         }
       };
@@ -261,6 +262,7 @@ export class RuleEditor {
       this.save(true);
     }
     this.clearPreventFocusTimers();
+    this.hasRenderedOnce = false;
     this.closeSuggests();
     this.component.unload();
   }

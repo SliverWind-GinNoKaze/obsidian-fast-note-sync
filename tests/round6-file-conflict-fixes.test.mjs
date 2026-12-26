@@ -1,8 +1,9 @@
+import { runInNewContext } from "node:vm";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import ts from "typescript";
-import { TFile, helpers, loadModule, moduleStubs, makePlugin, noop } from "./simulation-fixture.mjs";
+import { TFile, helpers, loadModule, moduleStubs, noop } from "./simulation-fixture.mjs";
 
 const tick = (ms = 10) => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -302,7 +303,7 @@ const { outputText: modalOutput } = ts.transpileModule(
   { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
 );
 const { computeDiffLines, applyDiffLineToContent } =
-  new Function("window", "exports", modalOutput + "\nreturn exports;")(globalThis, {});
+  runInNewContext(modalOutput + "\nexports;", { window: { setTimeout }, performance, exports: {} });
 
 test("2a: applying multiple remote-added lines in sequence keeps order at each base boundary", () => {
   const base = "A\nB\nC";
@@ -337,7 +338,6 @@ test("2c: local line application stays aligned after remote lines were inserted"
   const local = "A\nB\nL1\nL2\nC";
   const remote = "A\nB\nR\nC";
   const localDiff = computeDiffLines(base, local);
-  const remoteDiff = computeDiffLines(base, remote);
   let merged = remote;
   for (const text of ["L1", "L2"]) {
     const line = localDiff.find(item => item.type === "add" && item.text === text);

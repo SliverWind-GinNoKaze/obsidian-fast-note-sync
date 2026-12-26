@@ -29,7 +29,6 @@ const {
   updateVaultName,
   parseConnectionConfig,
   applyPastedConnectionConfig,
-  resetRemoteSyncState,
 } = vaultName;
 
 function makeOwner(options = {}) {

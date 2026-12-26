@@ -2,6 +2,11 @@ import { fileURLToPath } from "node:url";
 import crypto from "node:crypto";
 import path from "node:path";
 import fs from "node:fs";
+import http from "node:http";
+import https from "node:https";
+import { createInterface } from "node:readline";
+import { json, text } from "node:stream/consumers";
+import ts from "typescript";
 
 
 /**
@@ -148,7 +153,13 @@ function parseLocaleFile(filePath) {
   const content = fs.readFileSync(filePath, "utf-8");
   const match = content.match(/export\s+default\s+(\{[\s\S]*\})\s*;?\s*$/);
   if (!match) throw new Error(`Cannot parse locale file: ${filePath}`);
-  return new Function(`return ${match[1]}`)();
+  // Parse comments and trailing commas as data, never execute the locale.
+  // 按数据解析注释和尾逗号，不执行语言包代码。
+  const { config, error } = ts.parseConfigFileTextToJson(filePath, match[1]);
+  if (error || !config || Object.values(config).some(value => typeof value !== "string")) {
+    throw new Error(`Invalid locale dictionary: ${filePath}`);
+  }
+  return config;
 }
 
 function writeLocaleFile(filePath, translations, sourceContent) {
@@ -186,75 +197,61 @@ function loadExistingTranslations(langCode) {
   return {};
 }
 
-async function callOpenAIStream(messages, { onToken } = {}) {
-  const res = await fetch(`${OPENAI_BASE_URL}/chat/completions`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${OPENAI_API_KEY}`,
-    },
-    body: JSON.stringify({
-      model: MODEL,
-      temperature: 0.3,
-      stream: true,
-      messages,
-      thinking: { type: "disabled" },
-    }),
+// Both the SSE request and the fallback run in Node, outside Obsidian.
+// 流式请求与回退请求都在独立的 Node 脚本中运行。
+async function requestCompletion(messages, stream) {
+  const url = new URL(OPENAI_BASE_URL.replace(/\/+$/, "") + "/chat/completions");
+  const client = url.protocol === "https:" ? https : http;
+  const payload = JSON.stringify({
+    model: MODEL,
+    temperature: 0.3,
+    stream,
+    messages,
+    thinking: { type: "disabled" },
   });
-
-  if (!res.ok) {
-    const body = await res.text();
-    throw new Error(`API error: ${res.status} ${body}`);
+  const response = await new Promise((resolve, reject) => {
+    const req = client.request(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(payload),
+        Authorization: "Bearer " + OPENAI_API_KEY,
+      },
+    }, resolve);
+    req.on("error", reject);
+    req.end(payload);
+  });
+  if (response.statusCode < 200 || response.statusCode >= 300) {
+    throw new Error("API error: " + response.statusCode + " " + await text(response));
   }
+  return response;
+}
 
+async function callOpenAIStream(messages, { onToken } = {}) {
+  const response = await requestCompletion(messages, true);
+  const lines = createInterface({ input: response, crlfDelay: Infinity });
   let fullContent = "";
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() || "";
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed || !trimmed.startsWith("data: ")) continue;
-      const data = trimmed.slice(6);
-      if (data === "[DONE]") continue;
-      try {
-        const parsed = JSON.parse(data);
-        const delta = parsed.choices?.[0]?.delta?.content;
-        if (delta) {
-          fullContent += delta;
-          onToken?.(delta, fullContent);
-        }
-      } catch { }
+  for await (const line of lines) {
+    if (!line.startsWith("data:")) continue;
+    const data = line.slice(5).trim();
+    if (data === "[DONE]") break;
+    let parsed;
+    try {
+      parsed = JSON.parse(data);
+    } catch {
+      continue;
+    }
+    const delta = parsed.choices?.[0]?.delta?.content;
+    if (delta) {
+      fullContent += delta;
+      onToken?.(delta, fullContent);
     }
   }
   return fullContent;
 }
 
 async function callOpenAI(messages) {
-  const res = await fetch(`${OPENAI_BASE_URL}/chat/completions`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${OPENAI_API_KEY}`,
-    },
-    body: JSON.stringify({
-      model: MODEL,
-      temperature: 0.3,
-      messages,
-      thinking: { type: "disabled" },
-    }),
-  });
-  if (!res.ok) {
-    const body = await res.text();
-    throw new Error(`API error: ${res.status} ${body}`);
-  }
-  const data = await res.json();
+  const data = await json(await requestCompletion(messages, false));
   return data.choices[0].message.content;
 }
 
@@ -320,7 +317,7 @@ async function translateBatch(entries, targetLangName) {
   process.stdout.write("\n");
   try {
     return extractJSON(content);
-  } catch (e) {
+  } catch {
     console.error(`     ⚠️  JSON 解析失败，正在重试...`);
     const retryContent = await callOpenAI([
       { role: "system", content: systemPrompt },

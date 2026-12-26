@@ -6,6 +6,7 @@ import { runInNewContext } from "node:vm";
 import { createHash, webcrypto } from "node:crypto";
 import ts from "typescript";
 
+const testDocument = {hidden:false};
 const noop=()=>{};
 const sha = bytes => createHash("sha256").update(new Uint8Array(bytes)).digest("hex");
 const errors=[];
@@ -14,7 +15,7 @@ function load(name, stubs={}) {
   const src=readFileSync(new URL("../src/lib/sync/"+name+".ts",import.meta.url),"utf8");
   const js=ts.transpileModule(src,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText;
   runInNewContext(js,{exports,setTimeout,crypto:webcrypto,TextEncoder,TextDecoder,performance,Blob,Uint8Array,ArrayBuffer,DataView,
-    window:{setTimeout:name==="../utils/helpers"?setTimeout:noop},document:{hidden:false},require:id=>waveModules[id] ?? stubs});
+    window:{setTimeout:name==="../utils/helpers"?setTimeout:noop},document: testDocument, activeDocument: testDocument,require:id=>waveModules[id] ?? stubs});
   return exports;
 }
 const mod = load("download_window");

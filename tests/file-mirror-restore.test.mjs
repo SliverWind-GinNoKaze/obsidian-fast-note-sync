@@ -421,7 +421,6 @@ console.log("file-mirror-restore.test.mjs: all scenarios passed");
   const key = "fns-hash-part-v1-" + id;
   const mirrorKey = `.obsidian/plugins/fast-note-sync/hash-part-${id}.json`;
   const raw = ls.get(key);
-  const header = /^v2:[0-9a-f]+:(\d+):(\d+):([01]):/.exec(raw);
   const match = /^v2:[0-9a-f]+:\d+:(\d+):[01]:(.*)$/s.exec(raw);
   const payload = `${id}:${match[1]}:1:${match[2]}`;
   const guarded = `v2:${fnv(payload)}:${payload}`;

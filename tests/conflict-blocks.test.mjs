@@ -1,3 +1,4 @@
+import { runInNewContext } from "node:vm";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
@@ -7,7 +8,7 @@ const source = readFileSync(new URL("../src/views/conflict-resolve-modal.ts", im
 const { outputText } = ts.transpileModule(source.slice(source.indexOf("export function needsBlocks")), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 });
-const { ConflictBlocks, needsBlocks } = new Function("window", "exports", outputText + "\nreturn exports;")(globalThis, {});
+const { ConflictBlocks, needsBlocks } = runInNewContext(outputText + "\nexports;", { window: { setTimeout }, performance, exports: {} });
 
 test("bounded comparison finds a single middle edit inside a 20 MiB JSON line", async () => {
   const data = "a".repeat(10 * 1024 * 1024);

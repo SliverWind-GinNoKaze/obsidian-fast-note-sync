@@ -8,7 +8,7 @@ export const setLogEnabled = (level) => {
 
 export const dump = function (...message) {
   if (logLevel === "console") {
-    console.log(...message);
+    console.debug(...message);
   } else if (logLevel === "internal") {
     DebugLogManager.getInstance().addLog(...message);
   }
@@ -24,15 +24,17 @@ export const dumpError = function (...message) {
 };
 
 export async function nativeFetch(input, init) {
-  return await fetch(input, init);
+  // Use the active webview for local byte ranges, redirect URLs and the opt-in browser transport.
+  // 本地分段读取、重定向终点探测及用户选用的浏览器网络请求需要当前窗口的 Web API。
+  return activeWindow.fetch(input, init);
 }
 
 export async function vaultDelete(vault, file, force) {
   return await vault.delete(file, force);
 }
 
-// 直接移除底层路径（不经回收站），用于配置同步删除并绕过 Obsidian lint 检查
-// Directly remove a path via adapter without trash, used for config sync deletions to bypass Obsidian lint rules.
+// 直接移除底层路径（不经回收站），仅用于隐藏配置同步删除
+// Directly remove a path via adapter without trash, used for hidden configuration files outside the vault index.
 export async function adapterRemove(adapter, normalizedPath) {
   return await adapter.remove(normalizedPath);
 }

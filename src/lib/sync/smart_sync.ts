@@ -737,10 +737,10 @@ export class SmartSync {
       this.lastEdit = Date.now();
       this.editingUntil = this.lastEdit + 1200;
     };
-    if (typeof document !== "undefined") {
-      p.registerDomEvent?.(document, "pointerdown", input, {passive:true});
-      p.registerDomEvent?.(document, "wheel", input, {passive:true});
-      p.registerDomEvent?.(document, "keydown", input);
+    if (typeof activeDocument !== "undefined") {
+      p.registerDomEvent?.(activeDocument, "pointerdown", input, {passive:true});
+      p.registerDomEvent?.(activeDocument, "wheel", input, {passive:true});
+      p.registerDomEvent?.(activeDocument, "keydown", input);
     }
     p.registerInterval(window.setInterval(() => { void this.idle(); }, 30_000));
     this.startedAt = Date.now();
@@ -1142,7 +1142,7 @@ export class SmartSync {
     const p = this.plugin;
     return this.started && !p.unloaded && !p.isSyncing && !p.settings.manualSyncEnabled &&
       (p.settings.syncEnabled || p.settings.configSyncEnabled) && p.fileHashManager?.isReady() && p.websocket?.isRegister && p.websocket.isAuth &&
-      !p.websocket.oneWayPending && !p.syncState.direction && !document.hidden &&
+      !p.websocket.oneWayPending && !p.syncState.direction && !activeDocument.hidden &&
       !p.fileDownloadSessions.size && !p.syncState.pendingFileSendSnapshots.size &&
       Date.now() >= this.rateLimitUntil && Date.now() - this.lastEdit > 15_000;
   }

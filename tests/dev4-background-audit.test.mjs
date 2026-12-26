@@ -82,6 +82,7 @@ function createSmartSyncHarness({
     exports,
     window: windowObj,
     document,
+    activeDocument: document,
     Date: { now: () => clock },
     require: () => ({
       TFile,
