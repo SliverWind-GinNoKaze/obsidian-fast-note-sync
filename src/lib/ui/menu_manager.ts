@@ -372,35 +372,72 @@ export class MenuManager {
    */
   updateMobileHeaderIcon(status: boolean) {
     this.mobileHeaderIconStatus = status;
+    const title = $("ui.menu.ribbon_title");
     this.plugin.app.workspace.iterateRootLeaves((leaf: WorkspaceLeaf) => {
-      // containerEl 通常是 .workspace-leaf-content，直接向下查询 .view-actions
-      // containerEl is usually .workspace-leaf-content, query .view-actions downward
-      const viewActions = (leaf.view.containerEl.querySelector('.view-actions')
-        ?? leaf.view.containerEl.closest?.('.workspace-leaf-content')?.querySelector('.view-actions')) as HTMLElement | null;
-      if (!viewActions) return;
+      type HeaderButtonEntry = { el?: HTMLElement };
+      const view = leaf.view as unknown as {
+        addAction?: (icon: string, title: string, cb: (e: MouseEvent) => void) => HTMLElement;
+        headerButtons?: { buttons?: HeaderButtonEntry[]; setButtons?: (buttons: HeaderButtonEntry[]) => void };
+        containerEl?: HTMLElement;
+      };
+      const container = view?.containerEl;
+      if (!container) return;
 
-      let btn = viewActions.querySelector('.fns-status-action');
+      // 1.16+ 原生顶栏从 view.headerButtons 读取按钮，必须走 view.addAction 注册；
+      // 旧版 / 桌面回退仍直接注入 .view-actions。
+      // Obsidian 1.16+ native header reads view.headerButtons; register via view.addAction.
+      // Fall back to direct .view-actions injection for older clients.
+      const existing = container.querySelector<HTMLElement>('.fns-status-action');
+      const registered = !!existing && !!view.headerButtons?.buttons?.some(entry => entry?.el === existing);
+      let btn: HTMLElement | null = existing && (registered || typeof view.addAction !== "function") ? existing : null;
+      if (existing && !btn) existing.remove();
+
       if (!btn) {
-        btn = viewActions.createEl('button', {
-          cls: 'clickable-icon view-action fns-status-action fns-ribbon-container',
-          attr: { 'aria-label': $("ui.menu.ribbon_title") }
-        });
-        viewActions.prepend(btn);
+        if (typeof view.addAction === "function") {
+          let created: HTMLElement | null = null;
+          created = view.addAction(status ? "wifi" : "wifi-off", title, (e: MouseEvent) => {
+            if (created) this.showRibbonMenu(e, created);
+          });
+          btn = created;
+        } else {
+          const viewActions = (container.querySelector('.view-actions')
+            ?? container.closest?.('.workspace-leaf-content')?.querySelector('.view-actions')) as HTMLElement | null;
+          if (!viewActions) return;
+          btn = viewActions.createEl('button', {
+            cls: 'clickable-icon view-action fns-status-action fns-ribbon-container',
+            attr: { 'aria-label': title }
+          });
+          viewActions.prepend(btn);
+          btn.onclick = (e: MouseEvent) => this.showRibbonMenu(e, btn as HTMLElement);
+        }
       }
+      if (!btn) return;
 
+      btn.addClass('fns-status-action', 'fns-ribbon-container');
       btn.empty();
-      setIcon(btn as HTMLElement, status ? 'wifi' : 'wifi-off');
+      setIcon(btn, status ? 'wifi' : 'wifi-off');
       btn.createDiv("fns-ribbon-badge");
-      (btn as HTMLElement).onclick = (e: MouseEvent) => this.showRibbonMenu(e, btn as HTMLElement);
+      btn.setAttribute('aria-label', title);
     });
     this.refreshUpgradeBadge();
   }
 
   /**
-   * 清理所有注入到 view-actions 中的 FNS 状态图标
-   * Remove all injected FNS status icons from view-actions
+   * 清理所有注入到顶栏的 FNS 状态图标（含 headerButtons 注册项）
+   * Remove all injected FNS status icons, including registered headerButtons entries
    */
   cleanupMobileHeaderIcons() {
+    this.plugin.app.workspace.iterateRootLeaves((leaf: WorkspaceLeaf) => {
+      type HeaderButtonEntry = { el?: HTMLElement };
+      const view = leaf.view as unknown as {
+        headerButtons?: { buttons?: HeaderButtonEntry[]; setButtons?: (buttons: HeaderButtonEntry[]) => void };
+      };
+      const hb = view?.headerButtons;
+      if (hb?.buttons && typeof hb.setButtons === "function") {
+        const kept = hb.buttons.filter(entry => !entry?.el?.classList?.contains("fns-status-action"));
+        if (kept.length !== hb.buttons.length) hb.setButtons(kept);
+      }
+    });
     this.getMainDocument().querySelectorAll('.fns-status-action').forEach(el => el.remove());
   }
 

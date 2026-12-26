@@ -59,7 +59,8 @@ Fast Note Sync Altered focuses on four everyday goals: **fast startup, smooth ty
 
 - **Mobile layout pass**: Recycle bin, conflict list/comparison, history list/detail, About/update panels, dashboard stat cards and action buttons were reworked for narrow screens with consistent rounded corners and touch-friendly controls.
 - **History & pagination**: Page number is now an editable number input, pagination buttons are compact, and mobile history comparison uses a native-style circular back button.
-- **Floating ball & progress rings**: The active floating ball now shows an 18px progress ring with an accent sheen clipped to the completed arc instead of a spinning icon; the status bar ring sheen is sped up to 0.36s; the floating popup header now has a title plus icon-only open-dashboard and close buttons.
+- **Floating ball & progress rings**: The active floating ball now shows an 18px progress ring with an accent sheen clipped to the completed arc instead of a spinning icon; its settled logo uses `wifi-sync`; the status bar ring sheen is sped up to 0.36s; the floating popup header now has a title plus icon-only open-dashboard and close buttons.
+- **Android 1.16 native header**: The menu-bar status icon now registers through `view.addAction()` / `headerButtons` so it appears in the native Android top bar instead of being hidden with `.view-actions`.
 - **Sync menu & dashboard**: Advanced sync modes are grouped under *More sync options* with icons unified with the panel; the menu's *Sync Log* entry is replaced by *File History*; opening the sync dashboard on mobile collapses sidebars and returns to the main view; quick sync now highlights icon + label instead of filling the background.
 - **Polish & fixes**: Recycle bin shows the file name and directory path on separate lines; the conflict list remove button has a visible label; the merged tab is renamed to *Resolved preview*; redundant rows in the update-check panel were removed.
 

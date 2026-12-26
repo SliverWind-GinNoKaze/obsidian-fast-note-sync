@@ -1,4 +1,4 @@
-import { addIcon, setIcon, type App } from "obsidian";
+import { setIcon, type App } from "obsidian";
 import { $ } from "../../i18n/lang";
 
 export type SyncDisplay = { icon: string; label: string; tone: "idle" | "active" | "success" | "warning" | "error"; progress?: number };
@@ -6,10 +6,7 @@ const POSITION_KEY = "fast-note-sync-floating-position";
 const EDGE_GAP = 8;
 const LONG_PRESS_MS = 450;
 const TERMINAL_LOGO_DELAY_MS = 1000;
-let fnsLogoRegistered = false;
-// 将 FNS 标志在 100×100 viewBox 中居中并放大，避免贴在底部显得过小或被裁切
-// Center and enlarge the FNS mark inside the 100×100 viewBox so it fills the ball properly
-const FNS_LOGO_MARKUP = '<g transform="translate(-12.4,-28) scale(5.2)" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13a10 10 0 0 1 14 0"/><path d="M8.5 16.5a5 5 0 0 1 7 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></g>';
+const FLOATING_LOGO_ICON = "wifi-sync";
 
 export function mountStatusControls(app: App, options: {
   activate: () => void;
@@ -19,10 +16,6 @@ export function mountStatusControls(app: App, options: {
 }) {
   const document = app.workspace.containerEl.doc;
   const win = app.workspace.containerEl.win;
-  if (!fnsLogoRegistered) {
-    addIcon("fns-logo", FNS_LOGO_MARKUP);
-    fnsLogoRegistered = true;
-  }
   const ball = document.body.createEl("button", { cls: "clickable-icon fns-floating-status", attr: { type: "button" } });
   ball.hidden = true;
   const ballIcon = ball.createSpan({ cls: "fns-floating-icon", attr: { "aria-hidden": "true" } });
@@ -236,7 +229,7 @@ export function mountStatusControls(app: App, options: {
   const revealLogo = () => {
     logoTimer = undefined;
     if (ball.dataset.tone === "success") ball.addClass("is-success-settled");
-    setIcon(ballIcon, "fns-logo");
+    setIcon(ballIcon, FLOATING_LOGO_ICON);
     ballIcon.removeClass("is-logo-reveal");
     ballIcon.addClass("is-logo-reveal");
     logoRevealTimer = win.setTimeout(() => {
