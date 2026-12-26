@@ -4057,3 +4057,113 @@ test("19. VersionManager & VersionBlockedModal survive GitHub API 403, fall back
     assert.equal(activeTimers.size, 0, "no dangling timers left after upgrade completes");
   }
 });
+
+async function attachmentRecoveryFixture(remote = [1, 2, 3]) {
+  const h = createFullHarness();
+  await h.wsManager.register();
+  h.wsManager.client.isOpen = true;
+  h.wsManager.handleStructuredMessage("Authorization", { code: 200, vault: "main", data: makeVNextCapabilities() });
+  const path = "recovery.json";
+  const file = new FakeTFile(path, new Uint8Array([1, 2, 3]), 3000, 2000);
+  h.diskFiles.set(path, file);
+  const bytes = new Uint8Array(remote);
+  const head = { path, exists: true, deleted: false, lastTime: 4000, mtime: 2000, size: bytes.length,
+    contentHash: await realHelpers.hashArrayBuffer(bytes.buffer), revision: vnextProtocol.computeRevision(4000, 2000, bytes) };
+  const backups = new Map();
+  Object.assign(h.plugin.app.vault.adapter, {
+    writeBinary: async (key, value) => backups.set(key, value.slice(0)),
+    readBinary: async key => backups.get(key),
+  });
+  h.plugin.api = { readAttachmentForBackup: async () => bytes.buffer.slice(0) };
+  h.plugin.fileHashManager.awaitingRepair = () => !h.noteHashes.has(path);
+  h.plugin.smartSync = { holdRepair: () => !h.noteHashes.has(path) };
+  h.sent.length = 0;
+  h.wsManager.SendMessage = async (action, data) => {
+    h.sent.push({ action, data });
+    if (action === wsAction.ResourceHeads) queueMicrotask(() => {
+      h.wsManager.handleStructuredMessage(wsAction.ResourceHeadsAck, {
+        code: 200, status: true, vault: "main", context: data.context, data: { items: [head] },
+      });
+    });
+    return true;
+  };
+  return { h, file, path, head, backups };
+}
+
+test("attachment recovery verifies identical full bytes without a commit and resolves the old error", async () => {
+  const { h, path, head } = await attachmentRecoveryFixture();
+  assert.equal(await h.operatorMod.retrySingleFile(h.plugin, path, "attachment"), true);
+  assert.deepEqual(h.sent.map(m => m.action), [wsAction.ResourceHeads]);
+  assert.equal(h.noteHashes.get(path), head.contentHash);
+  assert.equal(vnextProtocol.getCachedRevision(h.plugin, "file", path), head.revision);
+  assert.ok(h.logs.some(l => l.kind === "resolveFailures" && l.args[0].includes("IndexRecovery") && l.args[1] === path));
+});
+
+test("attachment recovery cancellation, damaged backup, tombstone and local edit all fail closed", async () => {
+  const { h, file, path, head, backups } = await attachmentRecoveryFixture([4, 5, 6]);
+  head.contentHash = await realHelpers.hashArrayBuffer(file.content.buffer);
+  const retry = decide => h.opFile.retryAttachment(file, h.plugin, decide);
+  assert.equal(await retry(async () => false), "cancelled");
+  assert.equal(backups.size, 0);
+  const adapter = h.plugin.app.vault.adapter;
+  const read = adapter.readBinary;
+  adapter.readBinary = async () => new Uint8Array([7, 8, 9]).buffer;
+  await assert.rejects(retry(async () => true), /backup_failed/);
+  adapter.readBinary = read;
+  assert.equal(await retry(async () => { file.content = new Uint8Array([3, 2, 1]); return true; }), "blocked");
+  head.deleted = true;
+  assert.equal(await retry(async () => true), "blocked");
+  assert.ok(h.sent.every(m => m.action === wsAction.ResourceHeads));
+  assert.equal(h.noteHashes.has(path), false);
+  assert.equal(vnextProtocol.getCachedRevision(h.plugin, "file", path), undefined);
+});
+
+test("attachment recovery archives remote bytes and binds approval to a single conditional write", async () => {
+  const { h, file, path, head, backups } = await attachmentRecoveryFixture([4, 5, 6]);
+  assert.equal(await h.opFile.retryAttachment(file, h.plugin, async () => true), "sent");
+  assert.deepEqual([...new Uint8Array([...backups.values()][0])], [4, 5, 6]);
+  const commit = h.sent.at(-1);
+  assert.equal(commit.action, wsAction.FileCommit);
+  assert.equal(commit.data.baseHash, head.revision);
+  assert.equal(h.noteHashes.has(path), false);
+  assert.equal(vnextProtocol.getCachedRevision(h.plugin, "file", path), undefined);
+  h.wsManager.handleStructuredMessage(wsAction.FileCommitAck, {
+    code: 441, status: false, vault: "main", details: "REVISION_CHANGED",
+    data: { path, clientOpId: commit.data.clientOpId, reason: "REVISION_CHANGED",
+      conflict: { ...head, cause: "modified", kind: "file", revision: "sha256:" + "9".repeat(64),
+        contentHash: commit.data.contentHash, contentOmitted: true } },
+  });
+  assert.equal(h.noteHashes.has(path), false);
+  assert.equal(vnextProtocol.getCachedRevision(h.plugin, "file", path), undefined);
+  assert.equal(h.state.pendingFileSendSnapshots.has(path), false);
+});
+
+test("attachment recovery ignores pre-upgrade live revisions without an acknowledged base", async () => {
+  const { h, path, head } = await attachmentRecoveryFixture([4, 5, 6]);
+  vnextProtocol.setCachedRevision(h.plugin, "file", path, head.revision);
+  const result = await vnextProtocol.resolveCommitBaseHash(h.plugin, "file", path, "modify", null);
+  assert.equal(result.baseHash, "absent");
+});
+
+test("attachment recovery creates only on confirmed absence and never adopts a rejected write", async () => {
+  const { h, file, path, head, backups } = await attachmentRecoveryFixture();
+  Object.assign(head, { exists: false, revision: "absent" });
+  assert.equal(await h.opFile.retryAttachment(file, h.plugin, async () => assert.fail()), "sent");
+  assert.equal(backups.size, 0);
+  const commit = h.sent.at(-1);
+  assert.equal(commit.data.baseHash, "absent");
+  const rejected = { ...head, exists: true, cause: "already_exists", kind: "file",
+    revision: "sha256:" + "f".repeat(64), contentHash: "different", contentOmitted: true };
+  const reject = clientOpId => h.wsManager.handleStructuredMessage(wsAction.FileCommitAck, {
+    code: 441, status: false, vault: "main", details: "REVISION_CHANGED",
+    data: { path, clientOpId, reason: "REVISION_CHANGED", conflict: rejected },
+  });
+  reject(commit.data.clientOpId);
+  assert.equal(h.state.pendingFileSendSnapshots.has(path), false);
+  assert.equal(vnextProtocol.getCachedRevision(h.plugin, "file", path), undefined);
+  h.plugin.smartSync.holdRepair = () => false;
+  assert.equal(await h.opFile.fileModify(file, h.plugin), true);
+  reject(h.sent.at(-1).data.clientOpId);
+  assert.equal(vnextProtocol.getCachedRevision(h.plugin, "file", path), undefined);
+  assert.equal(h.noteHashes.has(path), false);
+});

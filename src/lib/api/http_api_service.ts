@@ -283,6 +283,33 @@ export interface ApiResponse<T = unknown> {
 export class HttpApiService {
     constructor(private plugin: FastSync) { }
 
+    async readAttachmentForBackup(path: string): Promise<ArrayBuffer> {
+        const { settings, runApi, manifest } = this.plugin;
+        const base = (runApi || settings.api).replace(/\/+$/, "");
+        const params = new URLSearchParams({ vault: settings.vault, path, isRecycle: "false" });
+        const request = requestUrl({
+            url: base + "/api/file?" + params.toString(),
+            headers: {
+                Authorization: "Bearer " + settings.apiToken,
+                "x-client": CLIENT_TYPE,
+                "x-client-name": encodeURIComponent(this.plugin.getClientName()),
+                "x-client-version": manifest.version
+            },
+            throw: false
+        });
+        let timer: number | undefined;
+        try {
+            const timeout = new Promise<never>((_, reject) => {
+                timer = window.setTimeout(() => reject(Error("Network request timeout")), 30000);
+            });
+            const response = await Promise.race([request, timeout]);
+            if (response.status !== 200) throw Error("HTTP " + response.status);
+            return response.arrayBuffer;
+        } finally {
+            window.clearTimeout(timer);
+        }
+    }
+
     /**
      * 判断响应是否成功 (code > 0 && code < 300)
      */

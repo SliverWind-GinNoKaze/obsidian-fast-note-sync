@@ -141,12 +141,14 @@ export class FileHashManager {
     if (this.manualRepairBypass?.has(path)) return false;
     return !!this.quarantined?.size && this.quarantined.has(this.bucket(path)) && !this.syncHashMap.has(path);
   }
-  /** 用户主动点击单文件重试时，放行该单个路径的隔离锁，待服务端 ACK 写回正式基准后自动收敛。 */
+  /** 仅在旧协议发起重试时短暂放行。 / Temporary guard for legacy dispatch only. */
   releaseRepairHold(path: string) {
     if (!this.manualRepairBypass) this.manualRepairBypass = new Set();
     this.manualRepairBypass.add(path);
     this.repairPulls?.delete(path);
   }
+  hasRepairBypass(path: string) { return this.manualRepairBypass?.has(path); }
+  restoreRepairHold(path: string) { this.manualRepairBypass?.delete(path); }
   recoveryPulls() { return [...(this.repairPulls ?? [])].filter(path => this.requiresVerification(path)); }
 
   // Only read server inventory. Never infer a deletion or select a winner
@@ -872,6 +874,7 @@ export class FileHashManager {
    * 添加或更新单个文件的对齐基准哈希值 (在 Ack 确认或收到推送时调用)
    */
   setFileHash(path: string, hash: string, mtime: number = 0, size: number = 0, digest?: string): void {
+    this.manualRepairBypass?.delete(path);
     if (this.syncHashMap.get(path) === hash && this.getValidHash(path, mtime, size) === hash &&
         (!digest || digest === this.getConfirmedDigest(path))) return;
     this.cacheHash(path, hash, mtime, size, digest);

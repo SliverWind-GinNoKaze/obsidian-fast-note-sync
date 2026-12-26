@@ -1185,6 +1185,12 @@ export async function resolveCommitBaseHash(
   knownBaseHash?: string | null
 ): Promise<ResolvedCommitBase> {
   const cached = getCachedRevision(plugin, kind, path);
+  // Older clients cached live revisions from rejected uploads. Without an
+  // acknowledged hash those revisions cannot authorize an overwrite.
+  if (kind === "file" && operation === "modify" && !knownBaseHash && isLiveRevision(cached)) {
+    deleteCachedRevision(plugin, kind, path);
+    return { baseHash: REVISION_ABSENT };
+  }
   if (cached) {
     if (operation === "folder_create" && isLiveRevision(cached)) {
       return { baseHash: cached, alreadyExists: true };

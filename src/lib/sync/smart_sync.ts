@@ -467,6 +467,8 @@ export class SmartSync {
   }
 
   /** 清除单个文件的重试退避/暂停/隔离计数，供单文件手动重试立即执行。 */
+  recheckRepair() { this.nextRepair = 0; }
+
   resetPathRetry(path: string) {
     if (!path) return;
     this.ensureScope();

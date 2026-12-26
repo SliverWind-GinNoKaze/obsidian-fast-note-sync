@@ -11,6 +11,8 @@ import {
   supportsClientOpId,
   supportsResourceHeads,
   hydrateResourceHeads,
+  computeRevisionAsync,
+  isLiveRevision,
   useResourceCommit,
   applyOrInvalidateRevision,
   deleteCachedRevision,
@@ -907,11 +909,77 @@ export function invalidateFileRevision(plugin: FastSync, path: string): void {
 
 export const BINARY_PREFIX_FILE_SYNC = "00";
 
+interface AttachmentRetry {
+  baseHash: string;
+  manifest: string;
+  current: () => boolean;
+}
+
+// 重试只授权本次操作，不能把冲突回包当作已同步基准。
+// Bind consent to one local manifest and one server revision, never to a path alone.
+export async function retryAttachment(file: TFile, plugin: FastSync, confirm: (backup: string) => Promise<boolean>) {
+  const { path, stat: { mtime, size } } = file;
+  const vault = plugin.app.vault;
+  const inScope = fileDeliveryGuard(plugin);
+  const base = plugin.fileHashManager.getPathHash(path);
+  const current = () => inScope() && !plugin.isSyncing && plugin.websocket.isAuth &&
+    !plugin.settings.readonlySyncEnabled && useResourceCommit(plugin) && !isPathExcluded(path, plugin) &&
+    !hasPendingDownloadCommit(plugin, path) && !plugin.smartSync?.interruptedPath?.(path) &&
+    !plugin.syncState.conflictedPaths.has(path) &&
+    file === vault.getFileByPath(path) && file.path === path && file.stat.mtime === mtime &&
+    file.stat.size === size && plugin.fileHashManager.getPathHash(path) === base;
+  const ready = () => current() && !plugin.syncState.pendingFileSendSnapshots.has(path) && !activeUploadsMap.has(path);
+  if (!ready() || isLargeBinarySyncRisk(size, plugin)) return "blocked";
+  const head = (await hydrateResourceHeads(plugin, "file", [path])).get(path);
+  if (!head || !ready() || (!head.exists && !head.deleted && head.revision !== "absent")) return "blocked";
+  if (head.deleted) {
+    showSyncNotice($("ui.log.conflict.remote_deleted"), 5000, { tone: "warning" });
+    return "blocked";
+  }
+  const bytes = await vault.readBinary(file);
+  if (!ready() || bytes.byteLength !== size) return "blocked";
+  const manifest = await formatAttachmentManifestAsync(bytes);
+  if (head.exists) {
+    const { lastTime, mtime: remoteTime, revision, contentHash } = head;
+    if (!isLiveRevision(revision) || lastTime === undefined || remoteTime === undefined ||
+        !contentHash || isLargeBinarySyncRisk(head.size ?? 0, plugin)) return "blocked";
+    const matches = async (data: ArrayBuffer) => await computeRevisionAsync(lastTime, remoteTime, data) === revision;
+    if (await matches(bytes)) {
+      const digest = await attachmentDigest(bytes);
+      if (!ready() || await formatAttachmentManifestAsync(await vault.readBinary(file)) !== manifest || !ready()) return "blocked";
+      plugin.fileHashManager.setFileHash(path, contentHash, mtime, size, digest);
+      plugin.lastSyncMtime.set(path, mtime);
+      applyOrInvalidateRevision(plugin, "file", path, revision);
+      if (plugin.pendingUploadHashes.delete(path)) plugin.localStorageManager.savePending("pendingUploadHashes", plugin.pendingUploadHashes);
+      plugin.smartSync?.ackStructural?.(path);
+      plugin.smartSync?.recheckRepair?.();
+      SyncLogManager.getInstance().resolveFailures?.(
+        ["TransferRetry", "ScanRetry", "IndexRecovery", "FileUploadCheck", "FileUpload", "FileUploadAck", "FileCommit", "FileCommitAck", "FileDownloadConflict"],
+        path, plugin.settings.vault);
+      return "verified";
+    }
+    const dir = getPluginDir(plugin) + "/conflict-archive";
+    const backup = dir + "/" + hashContent(path) + "-" + Date.now() + "-remote.bin";
+    if (!ready() || !await confirm(backup)) return "cancelled";
+    if (!ready()) return "blocked";
+    const remote = await plugin.api.readAttachmentForBackup(path);
+    if (!await matches(remote) || !ready()) throw Error($("ui.retry.backup_failed"));
+    const adapter = vault.adapter;
+    if (!await adapter.exists(dir)) await adapter.mkdir(dir);
+    if (await adapter.exists(backup) || !ready()) throw Error($("ui.retry.backup_failed"));
+    await adapter.writeBinary(backup, remote);
+    if (!await matches(await adapter.readBinary(backup))) throw Error($("ui.retry.backup_failed"));
+  }
+  if (!ready()) return "blocked";
+  return await fileModify(file, plugin, false, { baseHash: head.revision, manifest, current }) ? "sent" : "blocked";
+}
+
+
 /**
  * 文件（非笔记）修改事件处理
  */
-export const fileModify = async function (file: TAbstractFile, plugin: FastSync, eventEnter: boolean = false) {
-  if (plugin.smartSync?.holdRepair?.(normalizePath(file.path))) return;
+export const fileModify = async function (file: TAbstractFile, plugin: FastSync, eventEnter: boolean = false, retry?: AttachmentRetry) {
+  if (!retry && plugin.smartSync?.holdRepair?.(normalizePath(file.path))) return;
   if (plugin.settings.syncEnabled == false || plugin.settings.readonlySyncEnabled) return;
   if (!(file instanceof TFile)) return;
   const normalizedPath = normalizePath(file.path);
@@ -955,7 +1023,7 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
         return;
       }
       // A real modify event invalidates metadata-only hits (same size and timestamp).
-      const cachedEntry = eventEnter ? null : plugin.fileHashManager.getValidHashEntry(normalizedPath, mtime, size);
+      const cachedEntry = eventEnter || retry ? null : plugin.fileHashManager.getValidHashEntry(normalizedPath, mtime, size);
       let contentHash: string;
       let sampleHash: string;
       let actualSize = size;
@@ -989,7 +1057,7 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
       return;
     }
     const {mtime, size, contentHash, sampleHash} = snapshot;
-    if (contentHash === baseHash && lastSyncMtime === mtime) return;
+    if (!retry && contentHash === baseHash && lastSyncMtime === mtime) return;
 
     const data = {
       vault: plugin.settings.vault,
@@ -1020,7 +1088,8 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
         return;
       }
       const manifest = await formatAttachmentManifestAsync(bytes);
-      const resolved = await resolveCommitBaseHash(plugin, "file", normalizedPath, "modify", baseHash);
+      if (retry && (manifest !== retry.manifest || !retry.current())) return;
+      const resolved = retry ?? await resolveCommitBaseHash(plugin, "file", normalizedPath, "modify", baseHash);
       commitPayload = {
         vault: plugin.settings.vault,
         path: normalizedPath,
@@ -1042,13 +1111,20 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
       return;
     }
 
+    if (retry && (!useCommit || !retry.current())) {
+      plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+      return;
+    }
     const earlier = plugin.syncState.pendingFileSendSnapshots.get(normalizedPath);
     if (earlier) {
       earlier.dirty = true;
       return;
     }
     const clientOpId = newFileClientOpId();
-    const checkSnapshot = {hash: wireHash, mtime, size, clientOpId};
+    const checkSnapshot = {
+      hash: wireHash, mtime, size, clientOpId, retryManifest: retry?.manifest,
+      repairUpload: !!retry || plugin.fileHashManager.hasRepairBypass?.(normalizedPath),
+    };
     plugin.syncState.pendingFileSendSnapshots.set(normalizedPath, checkSnapshot);
     dropPendingFileDeleteReservation(plugin, normalizedPath, { markRetired: true });
     plugin.pendingUploadHashes.set(normalizedPath, wireHash);
@@ -1471,7 +1547,7 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
     }
   };
 
-  if (plugin.settings.readonlySyncEnabled || plugin.syncState.conflictedPaths?.has(normalizedPath) || plugin.smartSync?.holdRepair?.(normalizedPath)) {
+  if (plugin.settings.readonlySyncEnabled || plugin.syncState.conflictedPaths?.has(normalizedPath) || (!previous?.repairUpload && plugin.smartSync?.holdRepair?.(normalizedPath))) {
     dump(`Read-only mode: Intercepted file upload request for ${normalizedPath}`);
     completeSyncPush(false);
     return;
@@ -1595,7 +1671,8 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
         return;
       }
       // Never stream new bytes into a session negotiated for a different file.
-      if ((previous && (previous.size !== content.byteLength || previous.hash !== contentHash)) ||
+      if ((previous?.retryManifest && previous.retryManifest !== await formatAttachmentManifestAsync(content)) ||
+          (previous && (previous.size !== content.byteLength || previous.hash !== contentHash)) ||
           (declared && (declared.size !== content.byteLength || declared.contentHash !== contentHash))) {
         plugin.totalChunksToUpload = Math.max(0, plugin.totalChunksToUpload - actualTotalChunks);
         plugin.app.saveLocalStorage(checkpointKey, null);
@@ -1614,7 +1691,7 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
       // 此处仅更新本地哈希缓存（setLocalHashCache），绝不提前污染同步基准表（syncHashMap）
       const sent = {
         hash: contentHash, mtime: readMtime, size: content.byteLength,
-        context: incomingContext, dirty: previous?.dirty, sessionId: data.sessionId,
+        context: incomingContext, dirty: previous?.dirty, sessionId: data.sessionId, retryManifest: previous?.retryManifest,
         ...(previous?.clientOpId ? { clientOpId: previous.clientOpId } : {}),
       };
       if (digest) uploadDigests.set(sent, digest);
@@ -3784,6 +3861,7 @@ export const receiveFileUploadAck = function (data: { lastTime?: number; path?: 
           const statSize = file?.stat.size ?? 0;
           const changed = snapshot.dirty || snapshot.mtime !== file?.stat.mtime || (statSize > 0 && snapshot.size !== statSize);
           plugin.fileHashManager.setFileHash(normalizedPath, snapshot.hash, changed ? -1 : snapshot.mtime, snapshot.size, uploadDigests.get(snapshot));
+          if (snapshot.retryManifest) plugin.smartSync?.recheckRepair?.();
           if (changed && file instanceof TFile) void fileModify(file, plugin, false);
           else if (!changed) plugin.smartSync?.ackStructural?.(normalizedPath);
         }

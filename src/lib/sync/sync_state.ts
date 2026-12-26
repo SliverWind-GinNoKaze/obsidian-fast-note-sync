@@ -35,6 +35,9 @@ interface UploadSnapshot {
   clientOpId?: string;
   /** vNext commit baseHash sent with this upload (e.g. "absent" for brand-new creates). */
   commitBaseHash?: string;
+  /** One user-approved attachment version, valid only for this operation. */
+  retryManifest?: string;
+  repairUpload?: boolean;
   /** Whether the sent note content was empty (""), enabling silent 1-RTT auto-fill on already_exists. */
   sentEmpty?: boolean;
 }

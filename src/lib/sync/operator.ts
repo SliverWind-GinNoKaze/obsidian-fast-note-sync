@@ -1,12 +1,12 @@
 import { prepareMirror } from "./mirror";
 import { TFolder, TFile, normalizePath } from "obsidian";
 
-import { fileModify, invalidateFileRevision, receiveFileUpload, receiveFileSyncUpdate, receiveFileSyncDelete, receiveFileSyncMtime, receiveFileSyncChunkDownload, receiveFileSyncEnd, checkAndUploadAttachments, receiveFileSyncRename, receiveFileRenameAck, receiveFileUploadAck, receiveFileDeleteAck, isPluginUnloading, resetFileDownloadSessions, failStalledFileDownloadSessions, clearUploadQueue, releasePendingFileOpSlots, hasPendingDownloadCommit, recoverInterruptedDownloads, resetDownloadCommitAttempts } from "./operator_file";
+import { retryAttachment, fileModify, invalidateFileRevision, receiveFileUpload, receiveFileSyncUpdate, receiveFileSyncDelete, receiveFileSyncMtime, receiveFileSyncChunkDownload, receiveFileSyncEnd, checkAndUploadAttachments, receiveFileSyncRename, receiveFileRenameAck, receiveFileUploadAck, receiveFileDeleteAck, isPluginUnloading, resetFileDownloadSessions, failStalledFileDownloadSessions, clearUploadQueue, releasePendingFileOpSlots, hasPendingDownloadCommit, recoverInterruptedDownloads, resetDownloadCommitAttempts } from "./operator_file";
 import { attachmentVersionHash, COMPLETE_SAMPLE_LIMIT, hashQueue, hashContent, hashContentAsync, dump, dumpError, isPathExcluded, isFolderSyncPathExcluded, configIsPathExcluded, isPathInConfigSyncDirs, getConfigSyncCustomDirs, generateUUID, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, hashFileWithSize, readFileSnapshot, formatFileSize, yieldToMain, conflictDirectory, conflictBackupStem, sleep } from "../utils/helpers";
 import { configModify, invalidateConfigRevision, receiveConfigSyncModify, receiveConfigUpload, receiveConfigSyncMtime, receiveConfigSyncDelete, receiveConfigSyncEnd, configRead, readStableConfigSnapshot, configAllPaths, configShouldSyncFile, receiveConfigSyncClear, receiveConfigModifyAck, receiveConfigDeleteAck, releasePendingConfigDeleteAckSlots, hasPendingConfigUploadWait, isConfigUploadRefused, hasRefusedConfigUpload, clearConfigUploadRefusals, liveConfigWriteSlotPaths, releaseRoundConfigWrites } from "./operator_config";
 import { noteModify, invalidateNoteRevision, receiveNoteSyncModify, receiveNoteUpload, receiveNoteSyncMtime, receiveNoteSyncDelete, receiveNoteSyncEnd, receiveNoteSyncRename, receiveNoteModifyAck, receiveNoteRenameAck, receiveNoteDeleteAck, releasePendingNoteOpSlots, isPendingRenameConflictSource } from "./operator_note";
 import { probeEmptyNoteInsteadOfUpload } from "./empty_note_probe";
-import { useNoteCommit } from "./vnext_protocol";
+import { supportsResourceHeads, useNoteCommit, useResourceCommit } from "./vnext_protocol";
 import { SyncMode, SnapFile, SnapFolder, SyncEndData, PathHashFile, NoteSyncData, FileSyncData, ConfigSyncData, FolderSyncData } from "../utils/types";
 import { receiveFolderSyncModify, receiveFolderSyncDelete, receiveFolderSyncRename, receiveFolderSyncEnd, receiveFolderModifyAck, receiveFolderRenameAck, receiveFolderDeleteAck, pendingFolderRenameAffects, pendingFolderDeleteAffects } from "./operator_folder";
 import { FileCloudPreview } from "../storage/file_cloud_preview";
@@ -223,6 +223,7 @@ export const retrySingleFile = async (
     return false;
   }
 
+  let temporaryHold = false;
   try {
     let sent = false;
     if (isConfig) {
@@ -246,28 +247,45 @@ export const retrySingleFile = async (
         showSyncNotice($("ui.retry.sync_disabled"), 2500, { tone: "warning" });
         return false;
       }
-      if (plugin.fileHashManager?.awaitingRepair?.(normalizedPath)) {
-        const active = () => !isPluginUnloading && !!plugin.websocket?.isAuth;
-        await plugin.fileHashManager.repairPartitions?.(active, async () => false).catch(() => false);
-        if (plugin.fileHashManager.awaitingRepair(normalizedPath)) {
-          plugin.fileHashManager.releaseRepairHold?.(normalizedPath);
-        }
-      }
       const abstractFile = plugin.app.vault.getAbstractFileByPath(normalizedPath);
-      if (abstractFile instanceof TFile) {
-        if (plugin.settings.readonlySyncEnabled) {
-          showSyncNotice($("ui.retry.readonly_cannot_upload", { name: shortName }), 2500, { tone: "warning" });
-          return false;
+      if (!isNote && abstractFile instanceof TFile && !plugin.settings.readonlySyncEnabled &&
+          useResourceCommit?.(plugin) && supportsResourceHeads?.(plugin)) {
+        const result = await retryAttachment(abstractFile, plugin, backup => new Promise<boolean>(resolve => {
+          new ConfirmModal(plugin.app, $("ui.retry.divergent"),
+            $("ui.retry.backup_detail", { path: normalizedPath, backup }),
+            () => resolve(true), $("ui.retry.backup_upload"), undefined, true, () => resolve(false)).open();
+        }));
+        if (result === "cancelled") return false;
+        if (result === "verified") {
+          plugin.smartSync?.resetPathRetry?.(normalizedPath);
+          showSyncNotice($("ui.retry.verified", { name: shortName }), 3000, { tone: "success" });
+          return true;
         }
-        if (isNote) {
-          invalidateNoteRevision?.(plugin, normalizedPath);
-          sent = await noteModify(abstractFile, plugin, false) === true;
-        } else {
-          invalidateFileRevision?.(plugin, normalizedPath);
-          sent = await fileModify(abstractFile, plugin, false) === true;
-        }
+        sent = result === "sent";
       } else {
-        return await requestSinglePull(plugin, normalizedPath, isNote ? "note" : "file");
+        if (plugin.fileHashManager?.awaitingRepair?.(normalizedPath)) {
+          const active = () => !isPluginUnloading && !!plugin.websocket?.isAuth;
+          await plugin.fileHashManager.repairPartitions?.(active, async () => false).catch(() => false);
+          if (plugin.fileHashManager.awaitingRepair(normalizedPath)) {
+            temporaryHold = true;
+            plugin.fileHashManager.releaseRepairHold?.(normalizedPath);
+          }
+        }
+        if (abstractFile instanceof TFile) {
+          if (plugin.settings.readonlySyncEnabled) {
+            showSyncNotice($("ui.retry.readonly_cannot_upload", { name: shortName }), 2500, { tone: "warning" });
+            return false;
+          }
+          if (isNote) {
+            invalidateNoteRevision?.(plugin, normalizedPath);
+            sent = await noteModify(abstractFile, plugin, false) === true;
+          } else {
+            invalidateFileRevision?.(plugin, normalizedPath);
+            sent = await fileModify(abstractFile, plugin, false) === true;
+          }
+        } else {
+          return await requestSinglePull(plugin, normalizedPath, isNote ? "note" : "file");
+        }
       }
     }
 
@@ -284,6 +302,8 @@ export const retrySingleFile = async (
     dumpError(`[RetrySingleFile] Failed for ${normalizedPath}:`, error);
     showSyncNotice($("ui.retry.failed", { name: shortName, error: error instanceof Error ? error.message : String(error) }), 4000, { tone: "error" });
     return false;
+  } finally {
+    if (temporaryHold) plugin.fileHashManager.restoreRepairHold?.(normalizedPath);
   }
 };
 

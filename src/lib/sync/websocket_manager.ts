@@ -1072,7 +1072,9 @@ export class WebSocketManager {
       const conflictPath = conflict.path
         ? (kind === "setting" && virtualPrefix && conflict.path.startsWith(virtualPrefix) ? conflict.path : normalizePath(conflict.path))
         : (normalizedPath ?? "");
-      if (conflictPath) {
+      // A rejected file write does not establish a common baseline.
+      const rejectedUpload = kind === "file" && (conflict.cause === "modified" || conflict.cause === "already_exists");
+      if (conflictPath && !rejectedUpload) {
         if (isLiveRevision(conflict.revision) || isTombstoneRevision(conflict.revision)) {
           setCachedRevision(this.plugin, kind, conflictPath, conflict.revision);
         } else if (conflict.deleted && conflict.lastTime) {
@@ -1088,7 +1090,7 @@ export class WebSocketManager {
       const fileSnapshot = normalizedPath && kind === "file"
         ? this.plugin.syncState.pendingFileSendSnapshots.get(normalizedPath)
         : undefined;
-      const classified = classifyConflict(parsedConflict, data.details, fileSnapshot ? {
+      const classified = classifyConflict(parsedConflict, data.details, fileSnapshot && !fileSnapshot.retryManifest ? {
         contentHash: fileSnapshot.hash,
         size: fileSnapshot.size,
       } : undefined);
@@ -1137,6 +1139,7 @@ export class WebSocketManager {
       // File identical-content fast auto-converge (synchronous check via captured snapshot)
       if (kind === "file" && classified.kind === "identical" && normalizedPath && fileSnapshot) {
         const pushMeta = this.cleanupCommitErrorState(msgAction, normalizedPath, rawPathStr, data.context, pageIndex, false);
+        if (isLiveRevision(conflict.revision)) setCachedRevision(this.plugin, "file", normalizedPath, conflict.revision);
         fileSnapshot.onAccepted?.();
         const confirmedMtime = conflict.mtime || fileSnapshot.mtime;
         this.plugin.fileHashManager?.setFileHash?.(normalizedPath, fileSnapshot.hash, confirmedMtime, fileSnapshot.size);
