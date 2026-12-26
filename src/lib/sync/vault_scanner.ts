@@ -545,13 +545,16 @@ export async function scanVaultForSync(
     folderTime = Number(plugin.localStorageManager.getMetadata("lastFolderSyncTime"));
   }
 
+  // A create/rename can land after enumeration while hashes or configs are loading.
+  // 枚举后的异步读取期间可能有文件重建，只复核缺失项，无需再次遍历整个库。
+  const stillAbsent = ({ path }: PathHashFile) => !plugin.app.vault.getAbstractFileByPath?.(path);
   dump(`[Sync] Arrays ready: notes=${notes.length}, files=${files.length}, folders=${folders.length}, configs=${configs.length}`);
 
   return {
     aborted: false,
-    noteData: { lastTime: noteTime, notes, delNotes, missingNotes, context },
-    fileData: { lastTime: fileTime, files, delFiles, missingFiles, context },
+    noteData: { lastTime: noteTime, notes, delNotes: delNotes.filter(stillAbsent), missingNotes: missingNotes.filter(stillAbsent), context },
+    fileData: { lastTime: fileTime, files, delFiles: delFiles.filter(stillAbsent), missingFiles: missingFiles.filter(stillAbsent), context },
     configData: { lastTime: configTime, configs, delConfigs, missingConfigs, context },
-    folderData: { lastTime: folderTime, folders, delFolders, missingFolders, context },
+    folderData: { lastTime: folderTime, folders, delFolders: delFolders.filter(stillAbsent), missingFolders: missingFolders.filter(stillAbsent), context },
   };
 }

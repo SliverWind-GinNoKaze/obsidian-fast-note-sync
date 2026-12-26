@@ -1,7 +1,36 @@
 import { dump } from "../utils/helpers";
-import { SyncMode, NoteSyncData, FileSyncData, ConfigSyncData, FolderSyncData } from "../utils/types";
+import { PathHashFile, SyncMode, NoteSyncData, FileSyncData, ConfigSyncData, FolderSyncData } from "../utils/types";
 import type FastSync from "../../main";
 import type { SyncLifecycleParticipant } from "./sync_runtime";
+
+// A batch can wait for another ACK or for socket backpressure after enumeration.
+// 只复核本批次的缺失路径，在首次发送、缓冲恢复及重传时防止旧清单误删重建文件。
+function sendBatchFrame(plugin: FastSync, action: string, payload: Record<string, unknown>, after?: () => void) {
+  const fields = action === "NoteSync" ? ["delNotes", "missingNotes", plugin.pendingDeleteNotePaths] as const
+    : action === "FileSync" ? ["delFiles", "missingFiles", plugin.pendingDeleteFilePaths] as const
+    : action === "FolderSync" ? ["delFolders", "missingFolders", plugin.pendingDeleteFolderPaths] as const
+    : null;
+  if (!fields) return plugin.websocket.SendMessage(action, payload, undefined, after);
+  const [deletes, missing, pending] = fields;
+  const items = payload as Partial<Record<typeof deletes | typeof missing, PathHashFile[]>>;
+  if (!items[deletes]?.length && !items[missing]?.length) {
+    return plugin.websocket.SendMessage(action, payload, undefined, after);
+  }
+  const absent = ({ path }: PathHashFile) => !plugin.app.vault.getAbstractFileByPath(path);
+  return plugin.websocket.SendMessage(action, payload, () => {
+    if (payload.context && plugin.syncState.activeSyncContext !== payload.context) return true;
+    const removed = items[deletes];
+    if (removed) {
+      for (const item of removed) pending.delete(item.path);
+      items[deletes] = plugin.settings.offlineDeleteSyncEnabled ? removed.filter(absent) : [];
+    }
+    if (items[missing]) items[missing] = items[missing].filter(absent);
+    return false;
+  }, () => {
+    for (const item of items[deletes] ?? []) pending.add(item.path);
+    after?.();
+  });
+}
 
 /**
  * Sliding-window state machine for a single upload batch-send session (design §3.2).
@@ -90,7 +119,7 @@ export class BatchSendSession {
   private async sendBatch(idx: number, isRetry = false): Promise<void> {
     const payload = isRetry ? this.inFlight.get(idx)?.payload : this.buildPayloadForIndex(idx);
     if (!payload) return;
-    await this.plugin.websocket.SendMessage(this.action, payload);
+    await sendBatchFrame(this.plugin, this.action, payload);
     if (this.settled) return;
     const timer = window.setTimeout(() => this.onTimeout(idx), 10000);
     const entry = this.inFlight.get(idx);
@@ -304,7 +333,7 @@ async function sendSyncInBatchesLegacy<T1, T2, T3>(
           }
         };
         plugin.websocket.on(batchAckEvent, ackHandler);
-        void plugin.websocket.SendMessage(action, payload);
+        void sendBatchFrame(plugin, action, payload);
 
         window.setTimeout(() => {
           plugin.websocket.off(batchAckEvent, ackHandler);
@@ -312,7 +341,7 @@ async function sendSyncInBatchesLegacy<T1, T2, T3>(
         }, 15000);
       });
     } else {
-      void plugin.websocket.SendMessage(action, payload, undefined, () => {
+      void sendBatchFrame(plugin, action, payload, () => {
         onLastBatchAcked?.();
       });
     }
@@ -542,12 +571,6 @@ export async function dispatchSyncRequests(
   }
 
   await Promise.allSettled(jobs);
-
-  if (plugin.settings.syncEnabled && shouldSyncNotes && plugin.settings.offlineDeleteSyncEnabled) {
-    plugin.pendingDeleteNotePaths = new Set(noteData.delNotes.map((i) => i.path));
-    plugin.pendingDeleteFilePaths = new Set(fileData.delFiles.map((i) => i.path));
-    plugin.pendingDeleteFolderPaths = new Set(folderData.delFolders.map((i) => i.path));
-  }
 
   if (plugin.settings.configSyncEnabled && shouldSyncConfigs) {
     if (plugin.settings.offlineDeleteSyncEnabled && plugin.configHashManager && plugin.configHashManager.isReady()) {

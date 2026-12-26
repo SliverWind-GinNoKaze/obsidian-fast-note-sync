@@ -157,3 +157,32 @@ plugin.fileHashManager.auditSlice();
 assert.ok(inspected > 0 && inspected <= 64);
 for (let i = 0; i < 10 && plugin.fileHashManager.auditCursor; i++) plugin.fileHashManager.auditSlice();
 assert.equal(inspected, plugin.fileHashManager.getStats().totalFiles);
+
+helpers.yieldToMain = async () => {};
+vault.getAbstractFileByPath = path => vault.getFileByPath(path);
+// A file can return after enumeration but before an unrelated asynchronous read ends.
+// A stale full listing must not advertise its absence to the server.
+for (const deleteOffline of [true, false]) {
+  plugin.settings.offlineDeleteSyncEnabled = deleteOffline;
+  vault.getAllLoadedFiles = () => [...files];
+  vault.getFileByPath = path => files.find(file => file.path === path) ?? null;
+  plugin.fileHashManager.scanIndex.listen(true);
+  const revived = new TFile("recreated.md");
+  plugin.fileHashManager.setFileHash(revived.path, "prior", 100, 4);
+  events.watchModify(note);
+  vault.read = async file => {
+    if (file === note && !files.includes(revived)) {
+      files.push(revived);
+      events.watchModify(revived);
+    }
+    return "next";
+  };
+  const { noteData } = await scan();
+  assert.ok(files.includes(revived));
+  assert.ok(!noteData.delNotes.some(item => item.path === revived.path), "do not delete a recreated note");
+  assert.ok(!noteData.missingNotes.some(item => item.path === revived.path), "do not restore over a recreated note");
+  const retry = await scan();
+  assert.ok(retry.noteData.notes.some(item => item.path === revived.path), "retry the new contents");
+  files.pop();
+  plugin.fileHashManager.removeFileHash(revived.path);
+}
