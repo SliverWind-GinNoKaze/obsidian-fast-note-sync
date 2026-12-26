@@ -245,7 +245,8 @@ export class WebSocketClient {
 
     const wsUrl = this.options.getWsUrl(this.count);
     if (isWsUrl(wsUrl)) {
-      this.ws = new WebSocket(wsUrl);
+      const ws = new WebSocket(wsUrl);
+      this.ws = ws;
       this.ws.binaryType = "arraybuffer";
       this.count++;
       this.plugin.app.saveLocalStorage(getWsCountStorageKey(this.plugin), this.count.toString());
@@ -309,7 +310,8 @@ export class WebSocketClient {
             } else {
               buf = event.data as ArrayBuffer;
             }
-            if (buf.byteLength < 2) return;
+            // Blob conversion may outlive the socket and its vault.
+            if (this.ws !== ws || ws.readyState !== WebSocket.OPEN || buf.byteLength < 2) return;
 
             const prefixBytes = new Uint8Array(buf.slice(0, 2));
             const prefixStr = new TextDecoder().decode(prefixBytes);
@@ -458,14 +460,11 @@ export class WebSocketClient {
   /**
    * Waits until the WebSocket bufferedAmount drops below the specified threshold.
    * 等待 WebSocket 发送缓冲区积压字节数降至指定阈值以下。
+   * @param ws Connection that owns the pending frame / 拥有待发送帧的连接
    * @param maxBufferSize Maximum allowed buffered bytes before resuming / 允许继续发送的最大缓冲字节数
    */
-  private async waitForBufferDrain(maxBufferSize = 5 * 1024 * 1024): Promise<void> {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      return;
-    }
-
-    while (this.ws.bufferedAmount > maxBufferSize) {
+  private async waitForBufferDrain(ws: WebSocket, maxBufferSize = 5 * 1024 * 1024): Promise<void> {
+    while (this.ws === ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount > maxBufferSize) {
       await new Promise(resolve => window.setTimeout(resolve, 50));
     }
   }
@@ -486,7 +485,13 @@ export class WebSocketClient {
       return true;
     }
 
-    await this.waitForBufferDrain();
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    await this.waitForBufferDrain(ws);
+    // An account change or reconnect invalidates queued work, even if the new socket is open.
+    // 换库或重连后不能把旧连接的消息发送到新连接。
+    if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+    if (before?.()) return true;
 
     this.Send(action, data, () => {
       after?.();
@@ -567,7 +572,8 @@ export class WebSocketClient {
    * @returns Delivery status ('sent' | 'cancelled' | 'closed') / 发送结果三态值
    */
   public async SendBinary(data: ArrayBuffer | Uint8Array, prefix: string, before?: () => boolean, after?: () => void): Promise<'sent' | 'cancelled' | 'closed'> {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
       return 'closed';
     }
 
@@ -579,13 +585,15 @@ export class WebSocketClient {
       return 'cancelled';
     }
 
-    await this.waitForBufferDrain();
+    await this.waitForBufferDrain(ws);
 
     // Connection may have dropped while waiting for the buffer to drain; re-check before sending.
     // 等待缓冲区排空期间连接可能已断开，发送前再次确认，避免对已关闭的 socket 调用 send()。
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+    if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) {
       return 'closed';
     }
+
+    if (before?.()) return 'cancelled';
 
     const prefixBytes = new TextEncoder().encode(prefix);
     let dataToSend: Uint8Array;
@@ -601,7 +609,7 @@ export class WebSocketClient {
       dataToSend.set(dataView, prefixBytes.length);
     }
 
-    this.ws.send(dataToSend);
+    ws.send(dataToSend);
     after?.();
     this.notifyActivity();
     return 'sent';

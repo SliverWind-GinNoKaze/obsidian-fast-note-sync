@@ -597,7 +597,7 @@ export const handleSync = async function (
       plugin.configSyncEnd = true;
     }
 
-    const floors = plugin.websocket?.prepareReplay?.();
+    const floors = plugin.websocket?.prepareReplay?.(activeTypes);
     const scanResult = await scanVaultForSync(plugin, {
       context,
       isLoadLastTime,
