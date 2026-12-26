@@ -55,6 +55,13 @@ Fast Note Sync Altered focuses on four everyday goals: **fast startup, smooth ty
 
 ---
 
+## What's new in 3.3.3
+
+- **Smarter conflict comparison**: Find text in either version, compare by section, and build a merge draft with *Merge selection*, *Merge all*, or *Selective merge* (overlapping changes are flagged for review). Nothing is saved until you click Resolve Conflict.
+- **History restore fixes**: Note and config history now show the correct before/after text.
+- **Command palette**: Pause and resume sync directly from the command palette.
+- **Sync log file**: Optional local diagnostic log (see below).
+
 ## Local sync logs
 
 In the plugin’s debug settings, turn on **Save sync logs to a file** to record new sync events. **Open log** reads both files on desktop and mobile, even after recording is turned off. The plugin keeps `sync.log` and one previous file, `sync.log.1`, in its own directory, up to 1 MiB each. Both are excluded from configuration sync. Credentials are redacted, but relative file paths, device names and error messages can still be sensitive. Review before sharing. Clearing the sync log removes both files.
