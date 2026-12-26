@@ -1,3 +1,4 @@
+import { waveModules } from "./wave-fixture.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -24,6 +25,7 @@ const module = { exports: {} };
 const handlers = new Map();
 const rounds = [];
 const requireStub = (id) => {
+  if (Object.hasOwn(waveModules, id)) return waveModules[id];
   switch (id) {
     case "obsidian":
       return {
@@ -108,6 +110,7 @@ const requireStub = (id) => {
       return { CLIENT_TYPE: "ObsidianPlugin" };
     case "../../i18n/lang":
       return { $: (key) => key };
+    case "../../views/version-blocked-modal": return { VersionBlockedModal: class { open() {} } };
     default:
       throw new Error(`Unexpected require: ${id}`);
   }

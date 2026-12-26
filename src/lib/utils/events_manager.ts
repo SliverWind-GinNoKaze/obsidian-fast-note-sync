@@ -668,7 +668,13 @@ export class EventManager {
     if (this.plugin.settings.manualSyncEnabled || this.plugin.settings.readonlySyncEnabled) return
 
     const normalizedNewPath = normalizePath(file.path)
-    if (this.plugin.isIgnoredFile?.(file.path) || this.plugin.lastSyncPathRenamed?.has(normalizedNewPath)) {
+    const normalizedOldPath = normalizePath(oldFile)
+    if (
+      this.plugin.isIgnoredFile?.(file.path) ||
+      this.plugin.lastSyncPathRenamed?.has(normalizedNewPath) ||
+      this.plugin.isIgnoredFile?.(oldFile) ||
+      this.plugin.lastSyncPathDeleted?.has(normalizedOldPath)
+    ) {
       this.clearAuthRetryTimer(oldFile)
       this.clearAuthRetryTimer(file.path)
       return

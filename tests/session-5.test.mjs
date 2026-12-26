@@ -1,3 +1,4 @@
+import { waveModules } from "./wave-fixture.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
@@ -11,6 +12,7 @@ const notices = [];
 const mocks = {
   obsidian: { TFile, normalizePath: p => p },
   "../../i18n/lang": { $: k => k },
+  ...waveModules,
   "../utils/helpers": {
     dump: noop, dumpError: console.error, hashContent: String, hashContentAsync: String,
     getSafeCtime: s => s.ctime, isPathExcluded: () => false, isLargeBinarySyncRisk: () => false,

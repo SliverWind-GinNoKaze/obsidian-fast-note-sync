@@ -1,3 +1,4 @@
+import { waveModules } from "./wave-fixture.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -29,6 +30,7 @@ function loadTsModule(relPath, mocks = {}) {
   const mod = { exports: {} };
   const customRequire = (id) => {
     if (id in mocks) return mocks[id];
+    if (Object.hasOwn(waveModules, id)) return waveModules[id];
     return require(id);
   };
   const fn = vm.runInThisContext(`(function(exports, require, module, __filename, __dirname){${outputText}\n})`, { filename: fullPath });

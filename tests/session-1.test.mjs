@@ -1,3 +1,4 @@
+import { waveModules } from "./wave-fixture.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
@@ -17,6 +18,7 @@ const mocks = {
     resetFileDownloadSessions: plugin => plugin.fileDownloadSessions.clear(),
   },
   "../../i18n/lang": { $: key => key },
+  ...waveModules,
 };
 function load(name) {
   const source = readFileSync(new URL("../src/lib/sync/" + name + ".ts", import.meta.url), "utf8");

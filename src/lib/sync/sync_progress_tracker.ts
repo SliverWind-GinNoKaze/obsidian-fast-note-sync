@@ -186,12 +186,20 @@ export class SyncProgressTracker {
     this.notifyPending = false;
   }
 
-  private clearStagnationTimer(type: SyncType): void {
+  clearStagnationTimer(type: SyncType): void {
     const existing = this.stagnationTimers.get(type);
     if (existing !== undefined) {
       window.clearTimeout(existing);
       this.stagnationTimers.delete(type);
     }
+  }
+
+  /**
+   * Check whether all server pages (up to and including isLast: true) have been received.
+   * 检查指定同步类型是否已收齐全部分页（含最后一页 isLast: true）。
+   */
+  hasReceivedAllPages(type: SyncType): boolean {
+    return this.progressMap.get(type)?.allPagesReceived ?? false;
   }
 
   private clearAllStagnationTimers(): void {

@@ -1,5 +1,7 @@
 // Run with: node --test tests/risk-4-sync-event-defer.test.mjs
 // Regression tests for Risk #4: Live vault events racing active isSyncing round.
+import { waveModules } from "./wave-fixture.mjs";
+import { vnextProtocol } from "./vnext-protocol-loader.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import fs from "node:fs";
@@ -42,6 +44,8 @@ function loadTsModule(relPath, customStubs = {}) {
   });
   const mod = { exports: {} };
   const stubs = {
+    ...waveModules,
+    "./vnext_protocol": vnextProtocol,
     obsidian: {
       TFile,
       TFolder,

@@ -1,8 +1,10 @@
+import { waveModules } from "./wave-fixture.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
+import { vnextProtocol } from "./vnext-protocol-loader.mjs";
 
 const noop = () => {};
 class TFolder {
@@ -18,13 +20,16 @@ function operator(name) {
     hashContent: text => text, isSyncRulesFilePath: () => false,
     waitForFolderEmpty: async (path, plugin) => { plugin.wait(path); return true; },
     ensureParentFolder: async plugin => plugin.ensure(),
-    vaultDelete: (vault, item, force) => vault.delete(item, force),
+    trashVaultItem: (app, item, force) => app.vault.delete(item, force),
+    adapterRemove: (adapter, path) => adapter.remove(path),
     readFileSnapshot: (app, path) => app.vault.adapter.snapshot(path),
   };
   const imports = {
+    ...waveModules,
     obsidian: { TFolder, normalizePath: path => path },
     "../utils/helpers": helpers,
     "./sync_log_manager": { SyncLogManager: { getInstance: () => ({ addLog: noop }) } },
+    "./vnext_protocol": vnextProtocol,
   };
   const code = readFileSync(new URL("../src/lib/sync/operator_" + name + ".ts", import.meta.url), "utf8");
   runInNewContext(ts.transpileModule(code, {
@@ -59,6 +64,8 @@ for (const [name, apply] of [["delete", receiveFolderSyncDelete], ["rename", rec
   test("folder " + name + " preserves new occupants during lock or empty wait", async () => {
     for (const change of ["lock", "replace", "child", "cancel", "switch"]) {
       const { plugin, entries, calls } = folderFixture();
+      const retries = [];
+      plugin.smartSync.retryTransfer = path => retries.push(path);
       const replace = () => entries.set("target", new TFolder("target"));
       if (change === "lock") plugin.lock = replace;
       if (change === "replace") plugin.wait = replace;
@@ -69,6 +76,7 @@ for (const [name, apply] of [["delete", receiveFolderSyncDelete], ["rename", rec
       const stale = change === "cancel" || change === "switch";
       assert.deepEqual(calls, stale ? [] : ["complete"], change);
       assert.equal(plugin.folderSyncTasks.failed, stale ? 0 : 1, change);
+      assert.deepEqual(retries, stale ? [] : name === "delete" ? ["target"] : ["old", "target"], change);
     }
   });
   test("folder " + name + " removes an unchanged empty folder without force", async () => {
@@ -77,6 +85,16 @@ for (const [name, apply] of [["delete", receiveFolderSyncDelete], ["rename", rec
     assert.deepEqual(calls, [["delete", false], ...(name === "rename" ? ["rename"] : []), "ack", "complete"]);
   });
 }
+
+test("folder delete acknowledges disappearance during the empty wait without deleting twice", async () => {
+  const { plugin, entries, calls } = folderFixture();
+  plugin.wait = path => entries.delete(path);
+  plugin.folderSnapshotManager.removeFolder = path => calls.push(["forget", path]);
+  plugin.smartSync.retryTransfer = path => calls.push(["retry", path]);
+  await receiveFolderSyncDelete(message, plugin);
+  assert.deepEqual(calls, [["forget", "target"], "ack", "complete"]);
+  assert.equal(plugin.folderSyncTasks.failed, 0);
+});
 
 test("folder rename rechecks both paths after parent creation", async () => {
   for (const path of ["old", "target"]) {

@@ -3,7 +3,7 @@ import { KofiImage, WXImage } from "src/lib/utils/helpers_image";
 import { createPortal } from "react-dom";
 import { dump, showSyncNotice } from "src/lib/utils/helpers";
 import FastSync from "src/main";
-import { applyPastedConnectionConfig, parseConnectionConfig } from "../lib/settings/vault_name";
+import { applyPastedConnectionConfig } from "../lib/settings/vault_name";
 
 import { UserDTO, SupportRecord, SupportPager } from "../lib/api/http_api_service";
 import { LucideIcon } from "./note-history/lucide-icon";
@@ -68,10 +68,122 @@ function saveFailureMessage(): string {
   return "Could not save. Check storage permissions.";
 }
 
+export interface RemoteAuthConfig {
+  api: string;
+  apiToken: string;
+  vault: string;
+}
+
+export type ClipboardImportResult =
+  | { status: "success"; config: RemoteAuthConfig; message: string; allowManualInput: false }
+  | { status: "clipboard_unavailable"; message: string; allowManualInput: true }
+  | { status: "clipboard_read_failed"; message: string; allowManualInput: true }
+  | { status: "invalid_config"; message: string; allowManualInput: false }
+  | { status: "save_failed"; message: string; allowManualInput: false };
+
+export function parseRemoteConfigText(rawText: string): RemoteAuthConfig | null {
+  const withoutBom = rawText.charCodeAt(0) === 0xfeff ? rawText.slice(1) : rawText;
+  const normalized = withoutBom.trim();
+  if (!normalized) {
+    return null;
+  }
+
+  let parsedData: unknown;
+  try {
+    parsedData = JSON.parse(normalized);
+  } catch {
+    return null;
+  }
+
+  if (typeof parsedData !== "object" || parsedData === null || Array.isArray(parsedData)) {
+    return null;
+  }
+
+  const record = parsedData as Record<string, unknown>;
+  if (!("api" in record) || !("apiToken" in record) || !("vault" in record)) {
+    return null;
+  }
+  if (typeof record.api !== "string" || typeof record.apiToken !== "string" || typeof record.vault !== "string") {
+    return null;
+  }
+  if (!record.api.trim() || !record.apiToken.trim()) {
+    return null;
+  }
+
+  return {
+    api: record.api,
+    apiToken: record.apiToken,
+    vault: record.vault,
+  };
+}
+
+export async function importRemoteConfigFromText(plugin: FastSync, text: string): Promise<ClipboardImportResult> {
+  const config = parseRemoteConfigText(text);
+  if (!config) {
+    return {
+      status: "invalid_config",
+      message: $("setting.remote.invalid_config"),
+      allowManualInput: false,
+    };
+  }
+
+  try {
+    // Persist transactionally via Altered's applyPastedConnectionConfig:
+    // remote scope is reset only after the durable save succeeds, and failures roll back cleanly.
+    await applyPastedConnectionConfig(plugin, config);
+  } catch (err) {
+    dump(err);
+    return {
+      status: "save_failed",
+      message: saveFailureMessage(),
+      allowManualInput: false,
+    };
+  }
+
+  plugin.settingTab?.refresh?.();
+  return {
+    status: "success",
+    config,
+    message: $("setting.remote.paste_success"),
+    allowManualInput: false,
+  };
+}
+
+export async function pasteRemoteConfigFromClipboard(
+  plugin: FastSync,
+  clipboard: { readText?: () => Promise<string> } | null | undefined = typeof navigator !== "undefined"
+    ? navigator.clipboard
+    : undefined,
+): Promise<ClipboardImportResult> {
+  if (!clipboard || typeof clipboard.readText !== "function") {
+    return {
+      status: "clipboard_unavailable",
+      message: $("setting.remote.clipboard_unavailable"),
+      allowManualInput: true,
+    };
+  }
+
+  let text: string;
+  try {
+    text = await clipboard.readText();
+  } catch (err) {
+    dump(err);
+    return {
+      status: "clipboard_read_failed",
+      message: $("setting.remote.clipboard_read_failed"),
+      allowManualInput: true,
+    };
+  }
+
+  return importRemoteConfigFromText(plugin, text);
+}
+
 export const SettingsView = ({ plugin }: { plugin: FastSync }) => {
   const [isConnected, setIsConnected] = useState<boolean>(plugin.websocket.isConnected());
   const [userInfo, setUserInfo] = useState<UserDTO | null>(null);
-  const [clipboardTip, setClipboardTip] = useState<string>("");
+  const [pasteTip, setPasteTip] = useState<{ message: string; isError: boolean } | null>(null);
+  const [showManualPaste, setShowManualPaste] = useState<boolean>(false);
+  const [manualConfigText, setManualConfigText] = useState<string>("");
   const isMounted = useRef(true);
   const userInfoFetchedRef = useRef(false);
   const tipTimerRef = useRef<number | null>(null);
@@ -87,53 +199,64 @@ export const SettingsView = ({ plugin }: { plugin: FastSync }) => {
     };
   }, []);
 
-  const showClipboardTip = useCallback((tip: string) => {
+  const showPasteTip = useCallback((message: string, isError: boolean) => {
     if (!isMounted.current) return;
     if (tipTimerRef.current !== null) {
       window.clearTimeout(tipTimerRef.current);
-    }
-    setClipboardTip(tip);
-    tipTimerRef.current = window.setTimeout(() => {
       tipTimerRef.current = null;
-      if (isMounted.current) {
-        setClipboardTip("");
-      }
-    }, 2000);
+    }
+    setPasteTip({ message, isError });
+    if (!isError) {
+      tipTimerRef.current = window.setTimeout(() => {
+        tipTimerRef.current = null;
+        if (isMounted.current) {
+          setPasteTip(null);
+        }
+      }, 2000);
+    }
   }, []);
 
+  const handleImportOutcome = useCallback((result: ClipboardImportResult) => {
+    if (!isMounted.current) return;
+    if (result.status === "success") {
+      setShowManualPaste(false);
+      setManualConfigText("");
+      showSyncNotice(result.message, 2500, { tone: "success" });
+      showPasteTip(result.message, false);
+      return;
+    }
+    if (result.allowManualInput) {
+      setShowManualPaste(true);
+    }
+    if (result.status === "save_failed") {
+      showSyncNotice(result.message, 3000, { tone: "error" });
+    }
+    showPasteTip(result.message, true);
+  }, [showPasteTip]);
+
   const handleClipboardClick = useCallback(async () => {
-    if (!navigator.clipboard) {
-      return;
-    }
-    let text: string;
     try {
-      text = await navigator.clipboard.readText();
+      const result = await pasteRemoteConfigFromClipboard(plugin);
+      handleImportOutcome(result);
     } catch (err) {
       dump(err);
-      showClipboardTip($("setting.remote.no_config"));
-      return;
     }
-    const config = parseConnectionConfig(text);
-    if (!config) {
-      showClipboardTip($("setting.remote.no_config"));
-      return;
-    }
+  }, [plugin, handleImportOutcome]);
+
+  const handleManualApply = useCallback(async () => {
     try {
-      // Persist transactionally: remote scope is reset only after the durable save succeeds,
-      // and failures restore the previous settings/local token instead of reporting no_config.
-      // 事务化持久化：仅落盘成功后才重置远端范围；失败时恢复旧设置与本地令牌，不再误报未检测到配置。
-      await applyPastedConnectionConfig(plugin, config);
+      const result = await importRemoteConfigFromText(plugin, manualConfigText);
+      handleImportOutcome(result);
     } catch (err) {
       dump(err);
-      const message = saveFailureMessage();
-      showSyncNotice(message, 3000, { tone: "error" });
-      showClipboardTip(message);
-      return;
     }
-    showSyncNotice($("setting.remote.paste_success"), 2500, { tone: "success" });
-    showClipboardTip($("setting.remote.paste_success"));
-    plugin.settingTab.refresh();
-  }, [plugin, showClipboardTip]);
+  }, [plugin, manualConfigText, handleImportOutcome]);
+
+  const handleManualCancel = useCallback(() => {
+    setShowManualPaste(false);
+    setManualConfigText("");
+    setPasteTip(null);
+  }, []);
 
   useEffect(() => {
     const listener = (status: boolean) => {
@@ -227,7 +350,7 @@ export const SettingsView = ({ plugin }: { plugin: FastSync }) => {
           {renderMarkdownTable($("setting.remote.setup_table"))}
 
           <div className="fns-action-group">
-            <button className="mod-cta fns-paste-config" onClick={() => { void handleClipboardClick(); }}>
+            <button type="button" className="mod-cta fns-paste-config" onClick={() => { void handleClipboardClick(); }}>
               <LucideIcon icon="clipboard-paste" />
               {$("setting.remote.paste_config")}
             </button>
@@ -245,8 +368,41 @@ export const SettingsView = ({ plugin }: { plugin: FastSync }) => {
               )}
             </div>
 
-            {clipboardTip && (
-              <div className="fns-paste-toast" role="status" aria-live="polite">{clipboardTip}</div>
+            {pasteTip && (
+              <div className={`fns-paste-toast${pasteTip.isError ? " is-error" : ""}`} role="status" aria-live="polite">
+                {pasteTip.message}
+              </div>
+            )}
+
+            {showManualPaste && (
+              <div className="fns-manual-paste-panel">
+                <label className="fns-manual-paste-field">
+                  <span className="fns-manual-paste-hint">{$("setting.remote.manual_paste_hint")}</span>
+                  <textarea
+                    className="fns-manual-paste-textarea"
+                    rows={4}
+                    value={manualConfigText}
+                    onChange={(e) => setManualConfigText(e.target.value)}
+                    placeholder={$("setting.remote.manual_paste_placeholder")}
+                  />
+                </label>
+                <div className="fns-manual-paste-actions">
+                  <button
+                    type="button"
+                    className="fns-manual-paste-btn mod-cta"
+                    onClick={() => { void handleManualApply(); }}
+                  >
+                    {$("setting.remote.manual_paste_apply")}
+                  </button>
+                  <button
+                    type="button"
+                    className="fns-manual-paste-btn"
+                    onClick={handleManualCancel}
+                  >
+                    {$("ui.button.cancel")}
+                  </button>
+                </div>
+              </div>
             )}
           </div>
         </div>

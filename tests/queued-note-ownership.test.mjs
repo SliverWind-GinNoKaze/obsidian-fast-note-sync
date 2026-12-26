@@ -1,3 +1,5 @@
+import { waveModules } from "./wave-fixture.mjs";
+import { vnextProtocol } from "./vnext-protocol-loader.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -9,9 +11,11 @@ class TFile { path = "keep.md"; stat = { mtime: 1, size: 3 }; }
 const helpers = {
   dump: noop, dumpError: noop, isPathExcluded: () => false, checkAndNotifyCaseConflict: () => false,
   hashContentAsync: async text => text,
-  vaultDelete: (vault, file) => vault.delete(file),
+  trashVaultItem: (app, file) => app.vault.delete(file),
 };
 const modules = {
+  ...waveModules,
+  "./vnext_protocol": vnextProtocol,
   obsidian: { TFile, normalizePath: path => path },
   "../utils/helpers": helpers,
   "./sync_log_manager": { SyncLogManager: { getInstance: () => ({ addLog: noop }) } },

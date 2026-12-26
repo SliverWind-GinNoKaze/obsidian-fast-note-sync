@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {runInNewContext} from "node:vm";
 import ts from "typescript";
+import { vnextProtocol } from "./vnext-protocol-loader.mjs";
 
 class TFile { constructor(path) {this.path = path;} }
 const noop=()=>{};
@@ -10,7 +11,8 @@ const mocks = {
   obsidian:{TFile, normalizePath:x=>x},
   "../utils/helpers":{isPathExcluded:path=>path==="excluded.md",isPathInConfigSyncDirs:()=>false,isLargeBinarySyncRisk:()=>false,
     isFolderSyncPathExcluded:()=>false,dump:noop,dumpError:noop,hashContent:String},
-  "../storage/file_cloud_preview":{FileCloudPreview:{isRestrictedType:()=>true}}
+  "../storage/file_cloud_preview":{FileCloudPreview:{isRestrictedType:()=>true}},
+  "./vnext_protocol":vnextProtocol
 };
 function load(name) {
   const source=readFileSync(new URL("../src/lib/sync/"+name+".ts",import.meta.url),"utf8");

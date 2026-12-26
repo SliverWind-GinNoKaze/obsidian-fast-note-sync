@@ -1,3 +1,4 @@
+import { waveModules } from "./wave-fixture.mjs";
 // Run with node --test tests/sync-integrity.test.mjs. No vault or live service.
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -12,6 +13,7 @@ const stubs = {
   "../helpers_obsidian_bypass": { dump: noop, dumpError: noop },
   "./operator_file": { failStalledFileDownloadSessions: noop, resetFileDownloadSessions: noop },
   "./websocket_client": { WebSocketClient: class { registerBinaryHandler() {} } },
+  ...waveModules,
 };
 const log = { getLogs: () => [], addLog: noop, addOrUpdateLog: noop, logReceivedMessage: noop };
 stubs["./sync_log_manager"] = stubs["../sync/sync_log_manager"] = {SyncLogManager: { getInstance: () => log }};
@@ -32,6 +34,7 @@ const {handleSync,checkSyncCompletion} = stubs["./operator"] = load("sync/operat
 const {SyncProgressTracker} = load("sync/sync_progress_tracker");
 const {SyncState} = load("sync/sync_state");
 stubs["./operator_config"] = load("sync/operator_config");
+stubs["../sync/operator_note"] = { ...load("sync/operator_note"), scheduleNoteAckWatchdog: noop };
 const {WebSocketManager} = load("sync/websocket_manager");
 const {loadConflictData,resolveConflictWithContent} = load("ui/conflict_resolution");
 
@@ -267,19 +270,38 @@ test("mixed config reconciliation settles only compared and unchanged disconnect
   assert.deepEqual([...p.pendingConfigModifies.keys()],paths.slice(1));
 });
 
-test("config hash schema rejects legacy shape and tolerates Android zero-size cache", t => {
+test("config and file hash cache only tolerate zero-size fallback on Android", t => {
   const p=pluginFor(t);
   const {ConfigHashManager}=load("storage/config_hash_manager");
+  const {FileHashManager}=load("storage/file_hash_manager");
   let saved;
   p.app.saveLocalStorage=(_,value)=>{saved=value;};
   const m=Object.create(ConfigHashManager.prototype);
   Object.assign(m,{plugin:p,hashMap:new Map(),storageKey:"fns-configHashMap",isDirty:false,
     debouncedFlush:Object.assign(noop,{cancel:noop}),mirror:{scheduleWrite:noop,flush:noop}});
+  const fm=Object.create(FileHashManager.prototype);
+  Object.assign(fm,{plugin:p,hashMap:new Map([[ "note.md", { hash: "fh", mtime: 5, size: 12 } ]]),syncHashMap:new Map()});
   assert.equal(m.parseAndLoad(JSON.stringify({".obsidian/app.json":{hash:"legacy",mtime:1,size:2}})),false);
   assert.equal(m.parseAndLoad(JSON.stringify({schema:2,entries:{".obsidian/app.json":{hash:"h",mtime:5,size:12}}})),true);
+
+  const prevAndroid = stubs.obsidian.Platform.isAndroidApp;
+  t.after(() => { stubs.obsidian.Platform.isAndroidApp = prevAndroid; });
+
+  // Non-Android (desktop/iOS): size=0 with same mtime must NOT hit stale non-empty cache
+  stubs.obsidian.Platform.isAndroidApp = false;
+  assert.equal(m.getValidHash(".obsidian/app.json",5,0),null);
+  assert.equal(fm.getValidHash("note.md",5,0),null);
+  assert.equal(fm.getValidHash("note.md",5,12),"fh");
+
+  // Android: tolerate stat.size=0 when mtime matches and cache recorded real size > 0
+  stubs.obsidian.Platform.isAndroidApp = true;
   assert.equal(m.getValidHash(".obsidian/app.json",5,0),"h");
   assert.equal(m.getValidHashEntry(".obsidian/app.json",5,0).size,12);
   assert.equal(m.getValidHash(".obsidian/app.json",6,0),null);
+  assert.equal(fm.getValidHash("note.md",5,0),"fh");
+  assert.equal(fm.getValidHashEntry("note.md",5,0).size,12);
+  assert.equal(fm.getValidHash("note.md",6,0),null);
+
   m.setFileHash(".obsidian/app.json","next",6,12);
   m.saveToStorage();
   assert.match(saved,/"schema":2/);

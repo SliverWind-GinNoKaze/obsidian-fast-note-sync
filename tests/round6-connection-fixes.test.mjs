@@ -173,6 +173,7 @@ function loadWs() {
           isPathExcluded: () => false,
           isFolderSyncPathExcluded: () => false,
           configIsPathExcluded: () => false,
+          clearNotifiedSyncFailures: noop,
         };
       case "./operator_file":
         return {
@@ -187,6 +188,8 @@ function loadWs() {
         };
       case "./operator_note":
         return { clearAllNoteAckWatchdogs: noop, clearRenameConflictSourceByNewPath: noop };
+      case "./empty_note_probe":
+        return { clearEmptyNoteProbes: noop, releaseEmptyNoteProbe: noop, markEmptyNoteAutoFill: noop };
       case "./operator_config":
         return { cancelConfigWrite: noop, clearAllConfigAckWatchdogs: noop, clearConfigDeleteAck: noop };
       case "./operator_folder":
@@ -203,6 +206,7 @@ function loadWs() {
           startupFullSync: noop,
           startupInventorySync: noop,
           settleAllBatchSendSessionsOnClose: noop,
+          resetStalledSyncState: noop,
         };
       case "./sync_log_manager":
         return { SyncLogManager: { getInstance: () => ({ logReceivedMessage: noop, logSentMessage: noop, addLog: noop }) } };
@@ -237,6 +241,9 @@ function loadWs() {
         return { CLIENT_TYPE: "ObsidianPlugin" };
       case "../../i18n/lang":
         return { $: key => key, logMessageLabel: key => key };
+      case "../../views/version-blocked-modal": return { VersionBlockedModal: class { open() {} } };
+      case "./vnext_protocol":
+        return moduleStubs["./vnext_protocol"];
       default:
         throw new Error(`Unexpected websocket_manager import ${id}`);
     }
@@ -851,7 +858,16 @@ function loadSettingModule() {
       case "./lib/ui/floating_panel_sections":
         return { renderFloatingPanelSectionToggles: noop };
       case "./lib/ui/shortcut_controls":
-        return { bindShortcutSetting: noop };
+        return { attachShortcutSetting: noop, bindShortcutSetting: noop };
+      case "./lib/settings/setting_declarative":
+        return {
+          buildRenderedSettingDef: () => ({}),
+          isCustomBlockDef: () => false,
+          renderDefinitionsLegacy: noop,
+          renderDescWithBreaks: noop,
+        };
+      case "./lib/sync/sync_diagnostics":
+        return { copySyncDiagnostics: async () => true };
       case "./lib/ui/menu_toggle":
         return { MenuToggleController: class { dispose() {} } };
       case "./main":

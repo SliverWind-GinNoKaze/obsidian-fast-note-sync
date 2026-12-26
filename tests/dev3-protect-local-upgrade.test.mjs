@@ -2,6 +2,7 @@
 // Verifies Deviation 3 fixes:
 // 1. Legacy 3.2.x upgraded ConfigHashManager baseline migration & protection under protectLocal()
 // 2. Pre-download attachment conflict protection & convergence in receiveFileSyncUpdate()
+import { waveModules } from "./wave-fixture.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import fs from "node:fs";
@@ -25,8 +26,10 @@ function createLoader() {
   const notices = [];
   const logs = [];
   const stubs = {
+    ...waveModules,
     obsidian: {
       TFile,
+      Notice: class { constructor(...args) { notices.push(args); } },
       TAbstractFile: class {},
       normalizePath: s => String(s).replace(/\\/g, "/").replace(/\/+/g, "/").replace(/^\/|\/$/g, ""),
       Platform: { isMobile: false },
@@ -96,6 +99,7 @@ function createLoader() {
     getPluginDir: () => ".obsidian/plugins/fast-note-sync",
     ensureParentFolder: async () => {},
     vaultDelete: async () => {},
+    adapterRemove: (adapter, path) => adapter.remove(path),
     readFileSnapshot: async (app, path, options = {}) => {
       const stat = await app.vault.adapter.stat(path);
       if (!stat) return null;

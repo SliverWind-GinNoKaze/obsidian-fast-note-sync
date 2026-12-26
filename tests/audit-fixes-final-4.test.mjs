@@ -1,3 +1,4 @@
+import { waveModules } from "./wave-fixture.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
@@ -154,7 +155,8 @@ test("Fix B: retrySingleFile blocks during active sync, on conflicted notes, and
       if (id === "./sync_progress_tracker") return {};
       if (id === "../../views/confirm-modal") return { ConfirmModal: class {} };
       if (id === "../utils/types") return {};
-      if (id === "../../i18n/lang") return { $: (k) => k };
+      if (id === "../../i18n/lang") return { $: (k, params) => (params ? `${k}:${JSON.stringify(params)}` : k) };
+      if (Object.hasOwn(waveModules, id)) return waveModules[id];
       throw new Error(`Unexpected require in operator.ts: ${id}`);
     },
   });
@@ -186,14 +188,14 @@ test("Fix B: retrySingleFile blocks during active sync, on conflicted notes, and
   // 1. Blocked while main sync is running
   assert.equal(await retrySingleFile(plugin, "Notes/a.md", "note"), false);
   assert.equal(resolvedLogs.length, 0);
-  assert.match(notices[notices.length - 1].msg, /正在同步/);
+  assert.equal(notices[notices.length - 1].msg, "ui.retry.sync_in_progress");
 
   // 2. Blocked on unresolved conflicted note
   plugin.isSyncing = false;
   plugin.syncState.conflictedPaths.add("Notes/a.md");
   assert.equal(await retrySingleFile(plugin, "Notes/a.md", "note"), false);
   assert.equal(resolvedLogs.length, 0);
-  assert.match(notices[notices.length - 1].msg, /未解决冲突/);
+  assert.equal(notices[notices.length - 1].msg, 'ui.retry.note_has_conflict:{"name":"a.md"}');
 
   // 3. Blocked on readonly mode when local file exists (no fake success)
   plugin.syncState.conflictedPaths.clear();
@@ -201,7 +203,7 @@ test("Fix B: retrySingleFile blocks during active sync, on conflicted notes, and
   assert.equal(await retrySingleFile(plugin, "Notes/a.md", "note"), false);
   assert.equal(resolvedLogs.length, 0);
   assert.equal(noteModifies.length, 0);
-  assert.match(notices[notices.length - 1].msg, /只读模式/);
+  assert.equal(notices[notices.length - 1].msg, 'ui.retry.readonly_cannot_upload:{"name":"a.md"}');
 
   // 4. Readonly mode still ALLOWS pulling a missing local file!
   assert.equal(await retrySingleFile(plugin, "Notes/missing.md", "note"), true);
@@ -317,6 +319,7 @@ test("Fix D: clearPendingFolderRenames prevents stale FIFO FolderRenameAck match
         return { hashContent: (s) => sha(s), dump: noop, dumpError: noop, isFolderSyncPathExcluded: () => false, waitForFolderEmpty: async () => true, vaultDelete: async () => {}, checkAndNotifyCaseConflict: () => false, ensureParentFolder: async () => {} };
       }
       if (id === "./sync_log_manager") return { SyncLogManager: { getInstance: () => ({ addLog: noop }) } };
+      if (Object.hasOwn(waveModules, id)) return waveModules[id];
       throw new Error(`Unexpected require in operator_folder: ${id}`);
     },
   });

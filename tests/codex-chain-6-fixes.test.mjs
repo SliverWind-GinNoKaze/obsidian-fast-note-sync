@@ -1,9 +1,11 @@
+import { waveModules } from "./wave-fixture.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { createHash } from "node:crypto";
 import ts from "typescript";
+import { vnextProtocol } from "./vnext-protocol-loader.mjs";
 
 const noop = () => {};
 const sha = (s) => createHash("sha256").update(String(s)).digest("hex");
@@ -81,6 +83,7 @@ function loadOperatorNote() {
         return { SyncLogManager: { getInstance: () => ({ addLog: noop, addOrUpdateLog: noop, resolveFailures: noop }) } };
       }
       if (id === "../../i18n/lang") return { $: (k) => k };
+      if (Object.hasOwn(waveModules, id)) return waveModules[id];
       throw new Error(`Unexpected require in operator_note: ${id}`);
     },
   });
@@ -132,6 +135,7 @@ function loadOperatorFile() {
       if (id === "./sync_log_manager") return { SyncLogManager: { getInstance: () => ({ addLog: noop, addOrUpdateLog: noop, resolveFailures: noop }) } };
       if (id === "../api/http_api_service") return { HttpApiService: class {} };
       if (id === "../../i18n/lang") return { $: (k) => k };
+      if (Object.hasOwn(waveModules, id)) return waveModules[id];
       throw new Error(`Unexpected require in operator_file: ${id}`);
     },
   });
@@ -166,6 +170,7 @@ function loadOperatorFolder() {
         };
       }
       if (id === "./sync_log_manager") return { SyncLogManager: { getInstance: () => ({ addLog: noop }) } };
+      if (Object.hasOwn(waveModules, id)) return waveModules[id];
       throw new Error(`Unexpected require in operator_folder: ${id}`);
     },
   });
@@ -521,6 +526,7 @@ test("#6 receiveConfigSyncDelete removes virtual pdfjs.history from localStorage
       if (id === "./sync_log_manager") return { SyncLogManager: { getInstance: () => ({ addLog: noop, addOrUpdateLog: noop, resolveFailures: noop }) } };
       if (id === "../utils/types") return {};
       if (id === "../../i18n/lang") return { $: (k) => k };
+      if (id === "./vnext_protocol") return vnextProtocol;
       throw new Error(`Unexpected require in operator_config: ${id}`);
     },
   });

@@ -1,3 +1,4 @@
+import { waveModules } from "./wave-fixture.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
@@ -248,6 +249,7 @@ test("#9 noteModify ACK timeout releases slot, decays priority progressively int
       if (id === "../../i18n/lang") {
         return { $: (k) => k };
       }
+      if (Object.hasOwn(waveModules, id)) return waveModules[id];
       throw new Error(`Unexpected require in operator_note: ${id}`);
     },
   });
@@ -524,6 +526,7 @@ test("#10A/#10B manual sync while isSyncing queues follow-up sync, and note scan
       if (id === "../utils/types") return {};
       if (id === "../../i18n/lang") return { $: (k) => k };
       if (id === "../../views/offline-delete-guard-modal") return { confirmOfflineDeleteGuard: async () => true };
+      if (Object.hasOwn(waveModules, id)) return waveModules[id];
       throw new Error(`Unexpected require in operator.ts: ${id}`);
     },
   });

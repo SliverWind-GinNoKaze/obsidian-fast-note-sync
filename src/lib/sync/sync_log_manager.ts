@@ -5,6 +5,7 @@ const safeMoment = moment as unknown as (inp?: unknown) => { format(format: stri
 import FastSync from "../../main";
 import { dumpError } from "../utils/helpers";
 import { $, logMessageLabel } from "../../i18n/lang";
+import { mirrorSyncLog } from "./sync_diagnostics";
 
 
 // 常见错误码 -> i18n 人话文案键映射表（覆盖客户端已知的鉴权/冲突/上传会话等高频错误码，
@@ -22,7 +23,9 @@ const ERROR_CODE_MESSAGE_KEYS: Record<number, Parameters<typeof $>[0]> = {
     309: "ui.log.error_code.309",
     310: "ui.log.error_code.310",
     312: "ui.log.error_code.312",
+    316: "ui.log.error_code.316",
     420: "ui.log.error_code.420",
+    441: "ui.log.error_code.441",
     463: "ui.log.error_code.463",
     530: "ui.log.error_code.530",
 };
@@ -74,6 +77,7 @@ export interface LogFilterRequest {
 
 interface SyncSummaryStats {
     syncType?: string;
+    stalled?: boolean;
     note?: { upload: number; modify: number; delete: number };
     file?: { upload: number; modify: number; delete: number };
     config?: { upload: number; modify: number; delete: number };
@@ -94,11 +98,16 @@ interface SyncSummaryStats {
 const HIGH_FREQUENCY_RECEIVE_ACTIONS = new Set([
     "NoteSyncModify", "NoteSyncMtime", "NoteSyncDelete", "NoteSyncRename",
     "NoteModifyAck", "NoteRenameAck", "NoteDeleteAck",
+    "NoteCommitAck", "NoteCommitRenameAck", "NoteCommitDeleteAck",
     "FileSyncDelete", "FileSyncMtime", "FileSyncRename",
     "FileUploadAck", "FileRenameAck", "FileDeleteAck",
+    "FileCommitAck", "FileCommitRenameAck", "FileCommitDeleteAck",
     "SettingSyncModify", "SettingSyncMtime", "SettingSyncDelete",
     "SettingModifyAck", "SettingDeleteAck",
+    "SettingCommitAck", "SettingCommitDeleteAck",
     "FolderSyncModify", "FolderSyncDelete", "FolderSyncRename",
+    "FolderModifyAck", "FolderRenameAck", "FolderDeleteAck",
+    "FolderCommitAck", "FolderCommitRenameAck", "FolderCommitDeleteAck",
 ]);
 
 export class SyncLogManager {
@@ -278,6 +287,7 @@ export class SyncLogManager {
 
             if (statusChanged) {
                 this.onStatusTransition(log.id, existingLog.status, targetStatus);
+                mirrorSyncLog?.(updatedLog);
                 if (targetStatus === "error" && !this.isUnlimitedLogs()) this.enforceFailedCap();
             }
 
@@ -307,6 +317,7 @@ export class SyncLogManager {
                 this.track(newLog);
                 this.onStatusTransition(log.id, undefined, 'error');
             }
+            mirrorSyncLog?.(newLog);
 
             if (!this.isUnlimitedLogs()) {
                 if (this.logs.size > this.MAX_LOGS) {
@@ -326,19 +337,65 @@ export class SyncLogManager {
         const event = this.logs.get(log.id);
         if (event?.status === "success" && event.path && event.type === "receive" && this.openFailures.has(event.path)) {
             const action = event.action;
-            if (/^(NoteModify|FileUpload|SettingModify|NoteDelete|FileDelete|SettingDelete|NoteRename|FileRename)Ack$/.test(action)) {
+            if (/^(NoteModify|NoteCommit|FileUpload|FileCommit|SettingModify|SettingCommit|FolderModify|FolderCommit|NoteDelete|NoteCommitDelete|FileDelete|FileCommitDelete|SettingDelete|SettingCommitDelete|FolderDelete|FolderCommitDelete|NoteRename|NoteCommitRename|FileRename|FileCommitRename|FolderRename|FolderCommitRename)Ack$/.test(action)) {
                 const matches = [action];
                 // 只在上传确认时结算重试记录。 / Resolve retry failures on upload ACK only.
-                if (/^(NoteModify|FileUpload|SettingModify)Ack$/.test(action)) matches.push("TransferRetry", "ScanRetry", "IndexRecovery");
-                const sent = [action.slice(0,-3)];
-                if (action === "FileUploadAck") matches.push("FileUploadCheck","FileUpload");
-                if (action === "SettingModifyAck") sent.push("ConfigUpload","ConfigModify");
+                if (/^(NoteModify|NoteCommit|FileUpload|FileCommit|SettingModify|SettingCommit|FolderModify|FolderCommit)Ack$/.test(action)) {
+                    matches.push("TransferRetry", "ScanRetry", "IndexRecovery");
+                }
+                const baseAction = action.slice(0, -3);
+                const sent = [baseAction];
+                if (action.includes("Commit")) matches.push(baseAction);
+                if (action === "FileUploadAck" || action === "FileCommitAck") {
+                    matches.push("FileUploadCheck", "FileUpload", "FileUploadAck", "FileCommit", "FileCommitAck");
+                    sent.push("FileUpload", "FileCommit", "FileModify");
+                }
+                if (action === "SettingModifyAck" || action === "SettingCommitAck") {
+                    matches.push("SettingModifyAck", "SettingCommitAck", "SettingCommit", "ConfigModifyConflict");
+                    sent.push("ConfigUpload", "ConfigModify", "SettingModify", "SettingCommit");
+                }
+                if (action === "SettingDeleteAck" || action === "SettingCommitDeleteAck") {
+                    matches.push("SettingDeleteAck", "SettingCommitDeleteAck", "SettingCommitDelete");
+                    sent.push("SettingDelete", "SettingCommitDelete", "ConfigDelete");
+                }
+                if (action === "NoteModifyAck" || action === "NoteCommitAck") {
+                    matches.push("NoteModifyAck", "NoteCommitAck", "NoteCommit", "NoteModifyConflict", "NoteDeleteConflict");
+                    sent.push("NoteModify", "NoteCommit");
+                }
+                if (action === "NoteDeleteAck" || action === "NoteCommitDeleteAck") {
+                    matches.push("NoteDeleteAck", "NoteCommitDeleteAck", "NoteCommitDelete", "NoteDeleteConflict");
+                    sent.push("NoteDelete", "NoteCommitDelete");
+                }
+                if (action === "NoteRenameAck" || action === "NoteCommitRenameAck") {
+                    matches.push("NoteRenameAck", "NoteCommitRenameAck", "NoteCommitRename", "NoteRenameConflict");
+                    sent.push("NoteRename", "NoteCommitRename");
+                }
+                if (action === "FileDeleteAck" || action === "FileCommitDeleteAck") {
+                    matches.push("FileDeleteAck", "FileCommitDeleteAck", "FileCommitDelete");
+                    sent.push("FileDelete", "FileCommitDelete");
+                }
+                if (action === "FileRenameAck" || action === "FileCommitRenameAck") {
+                    matches.push("FileRenameAck", "FileCommitRenameAck", "FileCommitRename");
+                    sent.push("FileRename", "FileCommitRename");
+                }
+                if (action === "FolderModifyAck" || action === "FolderCommitAck") {
+                    matches.push("FolderModifyAck", "FolderCommitAck", "FolderCommit");
+                    sent.push("FolderModify", "FolderCommit");
+                }
+                if (action === "FolderDeleteAck" || action === "FolderCommitDeleteAck") {
+                    matches.push("FolderDeleteAck", "FolderCommitDeleteAck", "FolderCommitDelete");
+                    sent.push("FolderDelete", "FolderCommitDelete");
+                }
+                if (action === "FolderRenameAck" || action === "FolderCommitRenameAck") {
+                    matches.push("FolderRenameAck", "FolderCommitRenameAck", "FolderCommitRename");
+                    sent.push("FolderRename", "FolderCommitRename");
+                }
                 this.resolveFailures(matches,event.path,event.vault);
                 this.resolveFailures(sent,event.path,event.vault,"send");
             } else if (action === "FileDownload" && event.progress === 100) {
-                this.resolveFailures(["FileDownload"],event.path,event.vault);
+                this.resolveFailures(["FileDownload", "FileCommit", "FileCommitAck", "FileDownloadConflict"],event.path,event.vault);
             } else if (action === "ConfigAppliedScan" || action === "ConfigAppliedLive") {
-                this.resolveFailures(["SettingSyncModify","ConfigAppliedScan","ConfigAppliedLive","ConfigModify"],event.path,event.vault,"receive");
+                this.resolveFailures(["SettingSyncModify","ConfigAppliedScan","ConfigAppliedLive","ConfigModify","SettingCommit","SettingCommitAck","SettingCommitDelete","SettingCommitDeleteAck","ConfigModifyConflict"],event.path,event.vault,"receive");
             }
         }
         this.notify();
@@ -394,6 +451,47 @@ export class SyncLogManager {
         }
         if (unread) this.notifyFailedCountListeners();
         if (changed) this.notify();
+    }
+
+    /**
+     * 按路径/日志谓词批量结算未解决的失败记录（例如用户将文件、目录或扩展名加入排除规则后清除对应红点）
+     * Resolve open failures matching a predicate (e.g. clearing red badges when a path, folder, or extension is excluded).
+     */
+    public resolveFailuresMatching(
+        predicate: (path: string, log: SyncLog) => boolean,
+        vault = this.plugin?.settings.vault
+    ): number {
+        const currentServer = this.plugin?.settings.api || "";
+        let resolvedCount = 0;
+        let unread = false;
+        const now = Date.now();
+
+        for (const [path, rows] of Array.from(this.openFailures.entries())) {
+            if (!path) continue;
+            for (const [id, server] of Array.from(rows.entries())) {
+                const log = this.logs.get(id);
+                if (!log || log.vault !== vault || server !== currentServer || log.status !== "error" || log.resolvedAt) continue;
+                if (!predicate(path, log)) continue;
+                this.logs.set(id, { ...log, resolvedAt: now });
+                this.untrack(log);
+                if (this.unreadFailures.delete(id)) unread = true;
+                resolvedCount++;
+            }
+        }
+
+        if (resolvedCount > 0) {
+            for (const [id, server] of Array.from((this.openFailures.get("") ?? new Map<string, string>()).entries())) {
+                const row = this.logs.get(id);
+                if (!row?.failureIds?.length || row.vault !== vault || server !== currentServer) continue;
+                if (!row.failureIds.every(child => !!this.logs.get(child)?.resolvedAt)) continue;
+                this.logs.set(id, { ...row, resolvedAt: now });
+                this.untrack(row);
+                if (this.unreadFailures.delete(id)) unread = true;
+            }
+            if (unread) this.notifyFailedCountListeners();
+            this.notify();
+        }
+        return resolvedCount;
     }
 
     /**
@@ -543,7 +641,8 @@ export class SyncLogManager {
             "Pong", "Authorization", "ClientInfo", "FileUploadCheck", "FileChunkDownload", "NoteSyncNeedPush", "FileSyncUpdate", "FileSyncChunkDownload",
             "FolderSyncBatchAck", "NoteSyncBatchAck", "FileSyncBatchAck", "SettingSyncBatchAck",
             "FolderSyncPage", "NoteSyncPage", "FileSyncPage", "SettingSyncPage",
-            "FolderSyncPageAck", "NoteSyncPageAck", "FileSyncPageAck", "SettingSyncPageAck"
+            "FolderSyncPageAck", "NoteSyncPageAck", "FileSyncPageAck", "SettingSyncPageAck",
+            "ResourceHeadsAck"
         ];
         const envelope = data as {code?:number;status?:boolean;message?:string} | null;
         const code = envelope?.code;
@@ -623,7 +722,8 @@ export class SyncLogManager {
             "Ping", "Authorization", "ClientInfo", "FileUploadCheck", "FileChunkDownload", "NoteSyncNeedPush",
             "FolderSyncBatchAck", "NoteSyncBatchAck", "FileSyncBatchAck", "SettingSyncBatchAck",
             "FolderSyncPage", "NoteSyncPage", "FileSyncPage", "SettingSyncPage",
-            "FolderSyncPageAck", "NoteSyncPageAck", "FileSyncPageAck", "SettingSyncPageAck"
+            "FolderSyncPageAck", "NoteSyncPageAck", "FileSyncPageAck", "SettingSyncPageAck",
+            "ResourceHeads"
         ];
         if (excludedActions.includes(action)) {
             return;
@@ -788,7 +888,10 @@ export class SyncLogManager {
                 if (stats.note) parts.push(`Note(up:${stats.note.upload},recv:${stats.note.modify},del:${stats.note.delete})`);
                 if (stats.file) parts.push(`Attachment(up:${stats.file.upload},recv:${stats.file.modify},del:${stats.file.delete})`);
                 if (stats.config) parts.push(`Config(up:${stats.config.upload},recv:${stats.config.modify},del:${stats.config.delete})`);
-                msgStr = ` [Msg: Sync completed (${stats.syncType === 'full' ? 'Full' : 'Incremental'}): ${parts.join(', ')}]`;
+                const kind = stats.syncType === 'full' ? 'Full' : 'Incremental';
+                msgStr = stats.stalled
+                    ? ` [Msg: Sync stalled, restarted (${kind})]`
+                    : ` [Msg: Sync completed (${kind}): ${parts.join(', ')}]`;
             } catch {
                 // 解析失败时使用默认逻辑
                 // Fall back to default logic if parsing fails

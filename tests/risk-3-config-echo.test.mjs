@@ -5,6 +5,7 @@ import { test } from "node:test";
 import fs from "node:fs";
 import vm from "node:vm";
 import ts from "typescript";
+import { vnextProtocol } from "./vnext-protocol-loader.mjs";
 
 const noop = () => {};
 
@@ -52,6 +53,7 @@ function createFakeClock() {
 
 function loadOperatorConfig(clock) {
   const stubs = {
+    "../helpers_obsidian_bypass": { adapterRemove: (adapter, path) => adapter.remove(path) },
     obsidian: {
       normalizePath: s => String(s).replace(/\\/g, "/").replace(/\/+/g, "/").replace(/^\/|\/$/g, ""),
       Platform: { isMobile: false },
@@ -65,6 +67,7 @@ function loadOperatorConfig(clock) {
         }),
       },
     },
+    "./vnext_protocol": vnextProtocol,
   };
 
   function loadTs(relPath) {
@@ -381,6 +384,7 @@ test("receiveConfigSyncModify/Mtime/Delete keep path ignored for 800ms to suppre
   // 3. receiveConfigSyncDelete (sync disk back to confirmed remote version so delete actually runs)
   disk.set(path, { content: updated, mtime: 300, ctime: 100, size: Buffer.byteLength(updated) });
   await operatorConfig.receiveConfigSyncDelete({ path }, plugin);
+  assert.equal(disk.has(path), false);
   assert.equal(plugin.ignoredConfigFiles.has(path), true);
   await clock.advanceBy(799);
   assert.equal(plugin.ignoredConfigFiles.has(path), true);

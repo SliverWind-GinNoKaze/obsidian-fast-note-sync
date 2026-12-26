@@ -1,3 +1,4 @@
+import { waveModules } from "./wave-fixture.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
@@ -82,7 +83,9 @@ const SyncLogManagerStub = { SyncLogManager: { getInstance: () => logManager } }
 
 const bypassStub = {
   nativeFetch: async () => { throw new Error("network disabled in simulation"); },
-  vaultDelete: noop, dump: noop, dumpError: noop, setLogEnabled: noop, logLevel: () => "off",
+  vaultDelete: async (vault, file, force) => vault.delete(file, force),
+  adapterRemove: async (adapter, path) => adapter.remove(path),
+  dump: noop, dumpError: noop, setLogEnabled: noop, logLevel: () => "off",
 };
 const helperStubs = {
   obsidian: { Notice: class { setMessage() {} hide() {} }, normalizePath, TFolder, TFile, Platform: { isMobile: false }, App: class {} },
@@ -98,13 +101,14 @@ const helpers = loadModule("src/lib/utils/helpers.ts", (id) => helperStubs[id] ?
 });
 
 const moduleStubs = {
+  ...waveModules,
   obsidian: helperStubs.obsidian,
   "../../i18n/lang": helperStubs["../../i18n/lang"],
   "../../main": {},
   "../utils/helpers": helpers,
   "./sync_log_manager": SyncLogManagerStub,
   "../sync/sync_log_manager": SyncLogManagerStub,
-  "./operator_file": new Proxy({ isPluginUnloading: false, resetFileDownloadSessions: noop, failStalledFileDownloadSessions: noop, failWindowDownload: noop }, { get: (target, key) => key in target ? target[key] : noop }),
+  "./operator_file": new Proxy({ recoverInterruptedDownloads: async () => {}, isPluginUnloading: false, resetFileDownloadSessions: noop, failStalledFileDownloadSessions: noop, failWindowDownload: noop }, { get: (target, key) => key in target ? target[key] : noop }),
   "./operator_note": new Proxy({}, { get: () => noop }),
   "./operator_folder": null,
   "./operator_config": null,
@@ -116,6 +120,7 @@ const moduleStubs = {
   "./websocket_client": { WebSocketClient: class { registerBinaryHandler() {} } },
   "./websocket_action": loadModule("src/lib/sync/websocket_action.ts", (id) => moduleStubs[id] ?? {}, {}),
 };
+moduleStubs["../sync/vnext_protocol"] = moduleStubs["./vnext_protocol"];
 const opConfig = moduleStubs["./operator_config"] = loadModule("src/lib/sync/operator_config.ts", (id) => moduleStubs[id] ?? {}, {});
 moduleStubs["../sync/operator_config"] = opConfig;
 moduleStubs["./operator_folder"] = loadModule("src/lib/sync/operator_folder.ts", (id) => moduleStubs[id] ?? {}, {});

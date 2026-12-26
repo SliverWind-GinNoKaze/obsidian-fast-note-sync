@@ -88,7 +88,7 @@ assert.equal(saveCount, 1);
   assert.equal(switched.pendingDeleteNotePaths.size, 0);
   assert.equal(switched.pendingUploadHashes.size, 0);
   assert.deepEqual(events, ["disconnect", "events", "pending-config", "files", "configs", "folders", "timestamps",
-    "pendingNoteModifies", "pendingUploadHashes", "pendingConfigModifies"]);
+    "pendingNoteModifies", "pendingUploadHashes", "pendingConfigModifies", "pendingDownloadCommits"]);
   const before = meta.conflictScopeTime;
   module.exports.resetRemoteSyncState(switched);
   assert.ok(meta.conflictScopeTime > before);

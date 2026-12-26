@@ -44,6 +44,7 @@ const NON_FILE_TRANSFER_ACTIONS = new Set([
     "TransferRetry",
     "IndexRecovery",
     "ScanExcluded",
+    "FileDeleteVariantSkipped",
 ]);
 
 export function isFileSyncLog(log: SyncLog): log is SyncLog & { path: string; category: FileSyncCategory } {

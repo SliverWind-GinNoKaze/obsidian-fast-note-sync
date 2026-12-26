@@ -483,6 +483,7 @@ test("repairPartitions passes buckets, reuses cached remote snapshot across paus
   const { FileHashManager } = loadModule(
     "src/lib/storage/file_hash_manager.ts",
     (id) => {
+      if (id === "obsidian") return { Platform: { isAndroidApp: false } };
       if (id === "../utils/helpers") return helpers;
       if (id === "../../main") return {};
       throw new Error(`Unexpected require in file_hash_manager: ${id}`);

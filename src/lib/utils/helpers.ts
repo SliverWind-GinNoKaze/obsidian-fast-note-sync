@@ -1,11 +1,23 @@
-import { setIcon, Notice, normalizePath, type TFile, TFolder, Platform, App, PluginManifest } from "obsidian";
+import { setIcon, Notice, normalizePath, type TAbstractFile, type TFile, TFolder, Platform, App, PluginManifest } from "obsidian";
 import { $ } from "../../i18n/lang";
 
 import FastSync from "../../main";
 import { SyncLogManager } from "../sync/sync_log_manager";
-import { nativeFetch, vaultDelete, dump, dumpError, setLogEnabled, logLevel } from "../helpers_obsidian_bypass";
+import { nativeFetch, vaultDelete, adapterRemove, dump, dumpError, setLogEnabled, logLevel } from "../helpers_obsidian_bypass";
 
-export { nativeFetch, vaultDelete, dump, dumpError, setLogEnabled, logLevel };
+export { nativeFetch, vaultDelete, adapterRemove, dump, dumpError, setLogEnabled, logLevel };
+
+/**
+ * Move a vault note, attachment, or empty folder to Obsidian's configured trash via FileManager.trashFile,
+ * falling back to vaultDelete only when fileManager.trashFile is unavailable (e.g. minimal test mocks / legacy builds).
+ */
+export const trashVaultItem = async function (app: App, file: TAbstractFile, force: boolean = false): Promise<void> {
+  if (typeof app?.fileManager?.trashFile === "function") {
+    await app.fileManager.trashFile(file);
+    return;
+  }
+  await vaultDelete(app.vault, file, force);
+};
 
 
 export const cloudPreviewTypes = {
@@ -430,6 +442,8 @@ export const stringifyRules = function (rules: SyncRule[]): string {
 export const isPathExcluded = function (path: string, plugin: FastSync): boolean {
   const { syncExcludeFolders, syncExcludeExtensions, syncExcludeWhitelist } = plugin.settings
   const normalizedPath = path.replace(/\\/g, "/")
+  // Recovery copies in Obsidian's local .trash must never be uploaded or deleted by remote sync, even with a whitelist.
+  if (normalizedPath === ".trash" || normalizedPath.startsWith(".trash/")) return true
 
   // 白名单模式：仅同步显式命中优先列表（白名单）的路径
   // Whitelist mode: only paths explicitly present in the priority (whitelist) list are synced
@@ -484,6 +498,9 @@ export const isPathExcluded = function (path: string, plugin: FastSync): boolean
  */
 export const isFolderSyncPathExcluded = function (path: string, plugin: FastSync): boolean {
   const normalizedPath = path.replace(/\\/g, "/")
+  if (normalizedPath === ".trash" || normalizedPath.startsWith(".trash/")) {
+    return true
+  }
   const configDir = plugin.app.vault.configDir.replace(/\\/g, "/")
   if (normalizedPath === configDir || normalizedPath.startsWith(configDir + "/")) {
     return true
@@ -532,6 +549,10 @@ export const isInWhitelist = function (path: string, plugin: FastSync): boolean 
  */
 export const configIsPathExcluded = function (relativePath: string, plugin: FastSync): boolean {
   const normalizedPath = relativePath.replace(/\\/g, "/")
+  // Recovery copies in Obsidian's local .trash must never be uploaded or deleted by remote sync, even with a whitelist.
+  if (normalizedPath === ".trash" || normalizedPath.startsWith(".trash/")) {
+    return true
+  }
   // 同步规则文件必须始终参与配置同步，不受任何排除规则影响
   // The sync-rules file must always participate in config sync and bypass all exclusion rules
   if (isSyncRulesFilePath(plugin, normalizedPath)) {
@@ -1832,6 +1853,28 @@ export const checkAndNotifyCaseConflict = function (
   }
   return false;
 }
+
+// PR #333: 同一插件/连接会话中每条失败路径只通知一次；重试仍逐次保留同步错误日志。
+// Notify each failed path once per session; retries still record every error in the sync log.
+const notifiedSyncFailures = new WeakMap<FastSync, Set<string>>();
+
+export const clearNotifiedSyncFailures = function (plugin: FastSync): void {
+  notifiedSyncFailures.delete(plugin);
+};
+
+export const notifySyncFailureOnce = function (plugin: FastSync, path: string, error: unknown): void {
+  const message = error instanceof Error ? error.message : String(error);
+  const key = normalizePath(path) || path;
+  let notifiedPaths = notifiedSyncFailures.get(plugin);
+  if (!notifiedPaths) {
+    notifiedPaths = new Set();
+    notifiedSyncFailures.set(plugin, notifiedPaths);
+  }
+  if (!notifiedPaths.has(key)) {
+    notifiedPaths.add(key);
+    showSyncNotice(`${$("ui.status.failed")}: ${path}\n${message}`, 15000, { tone: "error" });
+  }
+};
 
 // Bound both read count and estimated bytes. A single oversized item can
 // progress alone, including when a range read needs the full-read fallback.

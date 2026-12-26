@@ -236,8 +236,8 @@ test("settings view paste flow persists transactionally and reports save failure
   const source = readFileSync(new URL("../src/views/settings-view.tsx", import.meta.url), "utf8");
   assert.match(source, /applyPastedConnectionConfig\(plugin, config\)/);
   assert.doesNotMatch(source, /resetRemoteSyncState\(plugin\)/);
-  assert.match(source, /catch \(err\) \{\s*dump\(err\);\s*const message = saveFailureMessage\(\);\s*showSyncNotice\(message, 3000, \{ tone: "error" \}\);/);
-  assert.match(source, /saveFailureMessage\(\)/);
+  assert.match(source, /catch \(err\) \{\s*dump\(err\);\s*return \{\s*status: "save_failed",\s*message: saveFailureMessage\(\),\s*allowManualInput: false,/);
+  assert.match(source, /if \(result.status === "save_failed"\) \{\s*showSyncNotice\(result.message, 3000, \{ tone: "error" \}\);/);
   assert.match(source, /Could not save\. Check storage permissions\./);
 });
 
@@ -446,12 +446,13 @@ test("repeated external settings notifications do not double-reset or re-enter",
   };
 
   const first = main.prototype.onExternalSettingsChange.call(p);
-  // Re-entrant call while the first pass is applying must be ignored.
+  // Coalesce notifications while the first pass is in flight, then re-read once.
   await main.prototype.onExternalSettingsChange.call(p);
+  assert.equal(loadCount, 1);
   releaseLoad();
   await first;
 
-  assert.equal(loadCount, 1);
+  assert.equal(loadCount, 2);
   assert.equal(calls.resets.length, 1);
   assert.equal(events.filter(e => e === "reload:api").length, 1);
 

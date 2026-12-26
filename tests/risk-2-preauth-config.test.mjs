@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 import ts from "typescript";
+import { vnextProtocol } from "./vnext-protocol-loader.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
 
@@ -131,6 +132,7 @@ function createHarness() {
       SyncLogManager: { getInstance: () => ({ addLog: () => "id", addOrUpdateLog: () => "id" }) },
     },
     "../../i18n/lang": { $: (k) => k },
+    "./vnext_protocol": vnextProtocol,
   });
 
   const { ConfigManager } = loadTsModule("src/lib/sync/config_manager.ts", {
@@ -161,6 +163,7 @@ function createHarness() {
     "../sync/operator_config": { configShouldSyncFile: opConfig.configShouldSyncFile },
     "../../views/share-modal": { ShareModal: class {} },
     "../../i18n/lang": { $: (k) => k },
+    "./vnext_protocol": vnextProtocol,
   });
 
   const rawListeners = [];

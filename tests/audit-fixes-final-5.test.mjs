@@ -1,7 +1,9 @@
+import { waveModules } from "./wave-fixture.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
+import { vnextProtocol } from "./vnext-protocol-loader.mjs";
 import { createHash } from "node:crypto";
 import ts from "typescript";
 
@@ -70,6 +72,8 @@ test("#1 configReload never disables self (fast-note-sync-rev) and sorts self la
       }
       if (id === "../utils/types") return {};
       if (id === "../../i18n/lang") return { $: (k) => k };
+      if (id === "./vnext_protocol") return vnextProtocol;
+      if (id === "../../views/version-blocked-modal") return { VersionBlockedModal: class { open() {} } };
       throw new Error(`Unexpected require in operator_config: ${id}`);
     },
   });
@@ -239,6 +243,7 @@ test("#2 WebSocketManager defaults to 6s auth timeout, forceReconnects on hung a
       if (id === "./operator") {
         return {
           cancelSync: noop,
+          resetStalledSyncState: noop,
           handleSync: noop,
           receiveOperators: new Map(),
           startupSync: noop,
@@ -270,6 +275,9 @@ test("#2 WebSocketManager defaults to 6s auth timeout, forceReconnects on hung a
       if (id === "./websocket_client") return { WebSocketClient: FakeClient };
       if (id === "../utils/types") return { CLIENT_TYPE: "ObsidianPlugin" };
       if (id === "../../i18n/lang") return { $: (k) => k, logMessageLabel: (k) => k };
+      if (id === "./vnext_protocol") return vnextProtocol;
+      if (id === "../../views/version-blocked-modal") return { VersionBlockedModal: class { open() {} } };
+      if (Object.hasOwn(waveModules, id)) return waveModules[id];
       throw new Error(`Unexpected require in websocket_manager: ${id}`);
     },
   });
@@ -527,6 +535,9 @@ test("#4 fileModify FileUploadCheck watchdog releases slot & decays priority whe
       if (id === "./sync_log_manager") return { SyncLogManager: { getInstance: () => ({ addOrUpdateLog: noop, addLog: noop, resolveFailures: noop }) } };
       if (id === "../api/http_api_service") return { HttpApiService: class {} };
       if (id === "../../i18n/lang") return { $: (k) => k };
+      if (id === "./vnext_protocol") return vnextProtocol;
+      if (id === "../../views/version-blocked-modal") return { VersionBlockedModal: class { open() {} } };
+      if (Object.hasOwn(waveModules, id)) return waveModules[id];
       throw new Error(`Unexpected require in operator_file: ${id}`);
     },
   });

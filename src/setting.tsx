@@ -1,5 +1,20 @@
 import { SyncGuide, IgnoreGuide, defaultExclusions, tr } from "./views/sync-guide";
-import { App, PluginSettingTab, Setting, Platform, SearchComponent, MarkdownRenderer, Component, requestUrl, Modal, setIcon, TextComponent, SliderComponent, Menu } from "obsidian";
+import {
+  App,
+  PluginSettingTab,
+  Setting,
+  Platform,
+  SearchComponent,
+  Component,
+  requestUrl,
+  Modal,
+  setIcon,
+  TextComponent,
+  SliderComponent,
+  Menu,
+  type SettingDefinitionItem,
+  type SettingGroup,
+} from "obsidian";
 import { createRoot, Root } from "react-dom/client";
 import { unzipSync } from "fflate";
 
@@ -14,14 +29,24 @@ import { ShareManageModal } from "./views/share-manage-modal";
 import { AppWithInternal } from "./lib/utils/types";
 import { RuleEditor } from "./views/rule-editor";
 import { $ } from "./i18n/lang";
+import { copySyncDiagnostics } from "./lib/sync/sync_diagnostics";
 import FastSync from "./main";
 import { updateVaultName, RemoteConnectionSaveScheduler } from "./lib/settings/vault_name";
 import { FLOATING_ACTIONS, isFloatingActionId } from "./lib/ui/floating_actions";
 import { DEFAULT_STATUS_BAR_ICONS, type StatusBarIconVisibility, renderStatusBarIconToggles } from "./lib/ui/status_bar_icons";
 import { DEFAULT_FLOATING_BUTTONS, type FloatingButtonVisibility, renderFloatingButtonToggles } from "./lib/ui/floating_buttons";
 import { renderFloatingPanelSectionToggles } from "./lib/ui/floating_panel_sections";
-import { bindShortcutSetting } from "./lib/ui/shortcut_controls";
+import { attachShortcutSetting } from "./lib/ui/shortcut_controls";
 import { MenuToggleController } from "./lib/ui/menu_toggle";
+import {
+  buildRenderedSettingDef,
+  isCustomBlockDef,
+  renderDefinitionsLegacy,
+  renderDescWithBreaks,
+  type DeclarativeRowContext,
+  type DeclarativeSettingDef,
+  type DeclarativeSettingGroup,
+} from "./lib/settings/setting_declarative";
 
 
 export interface PluginSettings {
@@ -235,6 +260,9 @@ export const DEFAULT_SETTINGS: PluginSettings = {
 
 export type TabId = "GENERAL" | "DISPLAY" | "SHORTCUT" | "REMOTE" | "SYNC" | "CLOUD" | "DEBUG"
 
+const TAB_ORDER: TabId[] = ["GENERAL", "DISPLAY", "REMOTE", "SYNC", "SHORTCUT", "CLOUD", "DEBUG"];
+const HIGHLIGHT_CLASS_RE = /flash|highlight|search-result|focus/i;
+
 // 预览 toast 位置，文案固定为 "Toast" / Preview toast position with fixed text "Toast"
 function showTestToast(top: number) {
   const existing = activeDocument.querySelector(".fns-preview-toast")
@@ -268,17 +296,308 @@ export class SettingTab extends PluginSettingTab {
 
   private renderComponent: Component | null = null
   private activeInlineEditors: Set<RuleEditor> = new Set()
+  private legacyCleanups: Array<() => void> = []
   private isOpen: boolean = false
+  private declarativeMounted: boolean = false
   private remoteSaveScheduler: RemoteConnectionSaveScheduler | null = null
   private tabMenuToggle = new MenuToggleController()
 
   constructor(app: App, plugin: FastSync) {
     super(app, plugin)
     this.plugin = plugin
+    // 在 Obsidian 设置侧边栏中使用插件主图标（Obsidian 1.11+ 生效，旧版安全忽略）
+    // Use the plugin's primary icon in Obsidian's settings sidebar (Obsidian 1.11+, safe no-op on older versions)
+    ;(this as unknown as { icon?: string }).icon = "wifi"
   }
 
-  getSettingDefinitions() {
-    return []
+  /**
+   * Returns declarative setting definitions for Obsidian 1.13+ global settings search and rendering.
+   * Keeps all 7 tab groups visible to Obsidian's indexer and switches active tab via CSS classes.
+   * 返回适用于 Obsidian 1.13+ 全局设置搜索与渲染的声明式设置定义。
+   * 保持 7 个分类分组对索引器可见，通过 CSS 类控制当前激活选项卡的显示。
+   */
+  getSettingDefinitions(): SettingDefinitionItem[] {
+    const ctx = this.getDeclarativeContext()
+
+    const shellHeaderGroup: DeclarativeSettingGroup = {
+      type: "group",
+      id: "fns-shell-header",
+      cls: "fns-declarative-shell-header",
+      items: [
+        {
+          id: "fns-shell-search-and-tabs",
+          name: "",
+          searchable: false,
+          render: (setting: Setting) => {
+            this.declarativeMounted = true
+            this.isOpen = true
+            setting.settingEl.addClass("fns-setting-custom-block", "fns-declarative-shell-row")
+            setting.infoEl.addClass("fns-hidden")
+            setting.controlEl.addClass("fns-hidden")
+
+            const shellContainer = setting.settingEl.createDiv("fns-declarative-shell-container")
+            this.renderSearch(shellContainer, true)
+            this.renderHeader(shellContainer)
+
+            const cleanups: Array<() => void> = []
+
+            if (Platform.isMobile) {
+              cleanups.push(this.attachSwipeListeners(this.containerEl))
+            }
+
+            cleanups.push(this.observeSearchJumpHighlights(this.containerEl))
+
+            this.syncDeclarativeView()
+            const rafId = window.requestAnimationFrame(() => {
+              if (this.declarativeMounted) {
+                this.syncDeclarativeView()
+              }
+            })
+            cleanups.push(() => window.cancelAnimationFrame(rafId))
+
+            return () => {
+              this.declarativeMounted = false
+              this.isOpen = false
+              this.closeTabMenu()
+              this.flushPendingRemoteSave()
+              for (const fn of cleanups) {
+                try {
+                  fn()
+                } catch {
+                  // Ignore cleanup errors on detached nodes.
+                }
+              }
+            }
+          },
+        } as DeclarativeSettingDef,
+      ],
+    }
+
+    const tabEntries: Array<{ tabId: TabId; defs: DeclarativeSettingDef[] }> = [
+      { tabId: "GENERAL", defs: this.getGeneralSettingDefinitions(ctx) },
+      { tabId: "DISPLAY", defs: this.getDisplaySettingDefinitions(ctx) },
+      { tabId: "REMOTE", defs: this.getRemoteSettingDefinitions(ctx) },
+      { tabId: "SYNC", defs: this.getSyncSettingDefinitions(ctx) },
+      { tabId: "SHORTCUT", defs: this.getShortcutSettingDefinitions(ctx) },
+      { tabId: "CLOUD", defs: this.getCloudSettingDefinitions(ctx) },
+      { tabId: "DEBUG", defs: this.getDebugSettingDefinitions(ctx) },
+    ]
+
+    const tabGroups: DeclarativeSettingGroup[] = []
+    for (const { tabId, defs } of tabEntries) {
+      for (const def of defs) {
+        const variantCls = isCustomBlockDef(def) ? "fns-declarative-bare-group" : "fns-declarative-item-group"
+        tabGroups.push({
+          type: "group",
+          id: `fns-group-${def.id}`,
+          cls: `fns-declarative-tab-group fns-declarative-tab-${tabId} ${variantCls}`,
+          ...(def.visible !== undefined ? { visible: def.visible } : {}),
+          items: [def],
+        })
+      }
+    }
+
+    return [shellHeaderGroup, ...tabGroups]
+  }
+
+  private getDeclarativeContext(): DeclarativeRowContext {
+    if (!this.renderComponent) {
+      this.renderComponent = new Component()
+      this.renderComponent.load()
+    }
+    return {
+      app: this.app,
+      component: this.renderComponent,
+      renderDescWithBreaks: (el, desc) => renderDescWithBreaks(this.app, this.renderComponent!, el, desc),
+      registerCleanup: (cleanup) => {
+        this.legacyCleanups.push(cleanup)
+      },
+      bindDeclarativeRow: (tabId, setting, group) => this.bindDeclarativeRow(tabId as TabId, setting, group),
+    }
+  }
+
+  private bindDeclarativeRow(tabId: TabId, setting: Setting, group?: SettingGroup): (() => void) | void {
+    const settingEl = setting?.settingEl
+    if (!settingEl) return
+
+    const listEl = (group as unknown as { listEl?: HTMLElement } | undefined)?.listEl
+    const groupEl =
+      listEl?.closest<HTMLElement>(".fns-declarative-tab-group") ??
+      settingEl.closest<HTMLElement>(".fns-declarative-tab-group")
+    if (groupEl) {
+      groupEl.dataset.tabId = tabId
+      const shouldHide = !this.searchQuery && this.activeTab !== tabId
+      groupEl.toggleClass("fns-tab-inactive", shouldHide)
+    }
+
+    const rawScrollIntoView: unknown = Reflect.get(settingEl, "scrollIntoView")
+    if (typeof rawScrollIntoView !== "function") return
+    const boundScrollIntoView = (rawScrollIntoView as (arg?: boolean | ScrollIntoViewOptions) => void).bind(
+      settingEl,
+    ) as (arg?: boolean | ScrollIntoViewOptions) => void
+    settingEl.scrollIntoView = (arg?: boolean | ScrollIntoViewOptions): void => {
+      this.revealTabForSearchJump(tabId)
+      boundScrollIntoView(arg)
+    }
+
+    return () => {
+      try {
+        Reflect.set(settingEl, "scrollIntoView", rawScrollIntoView)
+      } catch {
+        // Ignore restoration errors on detached nodes.
+      }
+    }
+  }
+
+  private revealTabForSearchJump(tabId: TabId): void {
+    const needsSwitch = this.activeTab !== tabId || Boolean(this.searchQuery)
+    if (!needsSwitch) return
+
+    this.activeTab = tabId
+    if (this.searchQuery) {
+      this.searchQuery = ""
+      this.searchComponent?.setValue("")
+    }
+    this.syncDeclarativeView()
+  }
+
+  private observeSearchJumpHighlights(containerEl: HTMLElement): () => void {
+    if (typeof MutationObserver === "undefined") {
+      return () => {}
+    }
+
+    const observer = new MutationObserver((mutations) => {
+      for (const mutation of mutations) {
+        if (mutation.type !== "attributes" || mutation.attributeName !== "class") continue
+        const target = mutation.target as HTMLElement | null
+        if (!target || typeof target.className !== "string") continue
+        if (!HIGHLIGHT_CLASS_RE.test(target.className)) continue
+
+        const groupEl = target.closest?.<HTMLElement>(".fns-declarative-tab-group.fns-tab-inactive")
+        if (!groupEl) continue
+
+        const tabId = this.extractTabIdFromGroup(groupEl)
+        if (tabId) {
+          this.revealTabForSearchJump(tabId)
+          window.requestAnimationFrame(() => {
+            target.scrollIntoView?.({ behavior: "smooth", block: "center" })
+          })
+          break
+        }
+      }
+    })
+
+    observer.observe(containerEl, {
+      attributes: true,
+      attributeFilter: ["class"],
+      subtree: true,
+    })
+
+    return () => observer.disconnect()
+  }
+
+  private extractTabIdFromGroup(groupEl: HTMLElement): TabId | null {
+    const fromDataset = groupEl.dataset?.tabId as TabId | undefined
+    if (fromDataset && TAB_ORDER.includes(fromDataset)) {
+      return fromDataset
+    }
+    for (const tabId of TAB_ORDER) {
+      if (groupEl.classList.contains(`fns-declarative-tab-${tabId}`)) {
+        return tabId
+      }
+    }
+    return null
+  }
+
+  private syncDeclarativeView(): void {
+    const rootEl = this.containerEl
+    if (!rootEl) return
+
+    const headerEl = rootEl.querySelector<HTMLElement>(".fns-setting-tab-header")
+    if (headerEl) {
+      this.updateHeaderSelection(headerEl)
+    }
+
+    const groups = Array.from(rootEl.querySelectorAll<HTMLElement>(".fns-declarative-tab-group"))
+    if (groups.length === 0) return
+
+    rootEl.querySelectorAll(".fns-setting-no-results").forEach((el) => el.remove())
+
+    const query = this.searchQuery.trim().toLowerCase()
+    if (!query) {
+      for (const groupEl of groups) {
+        const tabId = this.extractTabIdFromGroup(groupEl)
+        groupEl.toggleClass("fns-tab-inactive", tabId !== this.activeTab)
+        groupEl.querySelectorAll(".fns-search-hidden").forEach((el) => el.removeClass("fns-search-hidden"))
+      }
+      return
+    }
+
+    let hasAnyVisible = false
+    for (const groupEl of groups) {
+      if (groupEl.classList.contains("is-hidden")) {
+        groupEl.addClass("fns-tab-inactive")
+        continue
+      }
+
+      const listEl = groupEl.querySelector<HTMLElement>(".setting-items") ?? groupEl
+      const items = Array.from(listEl.children) as HTMLElement[]
+      let groupHasMatch = false
+
+      for (const item of items) {
+        if (!item.classList.contains("setting-item")) continue
+        if (
+          item.dataset?.searchable === "false" ||
+          item.classList.contains("is-hidden") ||
+          (item.querySelector(".fast-note-sync-settings-tag-desc") && !item.querySelector(".fast-note-sync-settings"))
+        ) {
+          item.addClass("fns-search-hidden")
+          continue
+        }
+
+        const name = item.querySelector(".setting-item-name")?.textContent?.toLowerCase() || ""
+        const desc = item.querySelector(".setting-item-description")?.textContent?.toLowerCase() || ""
+        const customText = item.classList.contains("fns-setting-custom-block") ? item.textContent?.toLowerCase() || "" : ""
+
+        if (name.includes(query) || desc.includes(query) || customText.includes(query)) {
+          item.removeClass("fns-search-hidden")
+          groupHasMatch = true
+          hasAnyVisible = true
+        } else {
+          item.addClass("fns-search-hidden")
+        }
+      }
+
+      groupEl.toggleClass("fns-tab-inactive", !groupHasMatch)
+    }
+
+    if (!hasAnyVisible) {
+      rootEl.createDiv({ cls: "fns-setting-no-results", attr: { role: "status" } }).setText($("ui.setting.no_results"))
+    }
+  }
+
+  private attachSwipeListeners(targetEl: HTMLElement): () => void {
+    let touchStartX = 0
+    let touchStartY = 0
+
+    const onTouchStart = (e: TouchEvent) => {
+      touchStartX = e.changedTouches[0].screenX
+      touchStartY = e.changedTouches[0].screenY
+    }
+
+    const onTouchEnd = (e: TouchEvent) => {
+      const touchEndX = e.changedTouches[0].screenX
+      const touchEndY = e.changedTouches[0].screenY
+      this.handleSwipe(touchStartX, touchStartY, touchEndX, touchEndY)
+    }
+
+    targetEl.addEventListener("touchstart", onTouchStart, { passive: true })
+    targetEl.addEventListener("touchend", onTouchEnd, { passive: true })
+
+    return () => {
+      targetEl.removeEventListener("touchstart", onTouchStart)
+      targetEl.removeEventListener("touchend", onTouchEnd)
+    }
   }
 
   private getRemoteSaveScheduler(): RemoteConnectionSaveScheduler {
@@ -338,6 +657,7 @@ export class SettingTab extends PluginSettingTab {
 
   hide(): void {
     this.isOpen = false
+    this.declarativeMounted = false
     this.closeTabMenu()
     this.flushPendingRemoteSave()
     this.unloadInlineEditors()
@@ -350,10 +670,28 @@ export class SettingTab extends PluginSettingTab {
 
   refresh(): void {
     if (!this.isOpen) return
+    const updateFn = (this as unknown as { update?: () => void }).update
+    if (this.declarativeMounted && typeof updateFn === "function") {
+      updateFn.call(this)
+      this.syncDeclarativeView()
+      return
+    }
     ;(this as unknown as { display(): void }).display()
   }
 
+  refreshState(): void {
+    if (!this.isOpen) return
+    const refreshDomStateFn = (this as unknown as { refreshDomState?: () => void }).refreshDomState
+    if (this.declarativeMounted && typeof refreshDomStateFn === "function") {
+      refreshDomStateFn.call(this)
+      this.syncDeclarativeView()
+      return
+    }
+    this.refresh()
+  }
+
   display(): void {
+    this.declarativeMounted = false
     this.isOpen = true
     const { containerEl: set } = this
 
@@ -370,7 +708,7 @@ export class SettingTab extends PluginSettingTab {
       set.empty()
       this.unloadInlineEditors()
       this.unmountRoots()
-      this.renderSearch(set)
+      this.renderSearch(set, false)
       this.renderHeader(set)
       this.contentEl = set.createDiv("fns-setting-tab-content")
       prevViewMode = "" // 重置模式以强制从顶部开始渲染
@@ -384,26 +722,7 @@ export class SettingTab extends PluginSettingTab {
     // 2. 移动端滑动监听 (如果 contentEl 是新建的，需要重新挂载)
     if (Platform.isMobile && !contentEl.hasAttribute("data-swipe-init")) {
       contentEl.setAttribute("data-swipe-init", "true")
-      let touchStartX = 0
-      let touchStartY = 0
-      contentEl.addEventListener(
-        "touchstart",
-        (e) => {
-          touchStartX = e.changedTouches[0].screenX
-          touchStartY = e.changedTouches[0].screenY
-        },
-        { passive: true },
-      )
-
-      contentEl.addEventListener(
-        "touchend",
-        (e) => {
-          const touchEndX = e.changedTouches[0].screenX
-          const touchEndY = e.changedTouches[0].screenY
-          this.handleSwipe(touchStartX, touchStartY, touchEndX, touchEndY)
-        },
-        { passive: true },
-      )
+      this.attachSwipeListeners(contentEl)
     }
 
     // 3. 根据搜索状态或标签页渲染内容
@@ -506,7 +825,11 @@ export class SettingTab extends PluginSettingTab {
 
   private selectTab(tabId: TabId) {
     this.prepareTab(tabId)
-    this.refresh()
+    if (this.declarativeMounted) {
+      this.syncDeclarativeView()
+    } else {
+      this.refresh()
+    }
   }
 
   private closeTabMenu() {
@@ -548,6 +871,16 @@ export class SettingTab extends PluginSettingTab {
   }
 
   private unmountRoots() {
+    const cleanups = this.legacyCleanups
+    this.legacyCleanups = []
+    for (const cleanup of cleanups) {
+      try {
+        cleanup()
+      } catch {
+        /* ignore */
+      }
+    }
+
     this.roots.forEach((root) => {
       try {
         root.unmount()
@@ -577,7 +910,7 @@ export class SettingTab extends PluginSettingTab {
     }
   }
 
-  private renderSearch(containerEl: HTMLElement) {
+  private renderSearch(containerEl: HTMLElement, isDeclarative: boolean = false) {
     const searchContainer = containerEl.createDiv("fns-setting-search-container")
     const search = new SearchComponent(searchContainer).setPlaceholder($("setting.search.placeholder")).setValue(this.searchQuery)
     search.inputEl.setAttribute("aria-label", $("setting.search.placeholder"))
@@ -586,7 +919,11 @@ export class SettingTab extends PluginSettingTab {
 
     // 优化：使用防抖减少重绘，并提高响应速度 (从 500ms 默认降低到 150ms)
     const debouncedApply = debounce(() => {
-      this.refresh()
+      if (isDeclarative) {
+        this.syncDeclarativeView()
+      } else {
+        this.refresh()
+      }
     }, 150)
 
     search.onChange((value) => {
@@ -614,18 +951,28 @@ export class SettingTab extends PluginSettingTab {
     children.forEach((item) => {
       // 标题栏在第二阶段处理
       if (item.classList.contains("setting-item-heading")) return
+      if (
+        item.dataset?.searchable === "false" ||
+        (item.querySelector(".fast-note-sync-settings-tag-desc") && !item.querySelector(".fast-note-sync-settings"))
+      ) {
+        item.addClass("fns-search-hidden")
+        return
+      }
 
       // 对于普通的 setting-item，检查名称和描述
       const name = item.querySelector(".setting-item-name")?.textContent?.toLowerCase() || ""
       const desc = item.querySelector(".setting-item-description")?.textContent?.toLowerCase() || ""
       // 对于其他 div (如 React 渲染的容器)，检查其整体文本内容
-      const otherText = item.classList.contains("setting-item") ? "" : item.textContent?.toLowerCase() || ""
+      const otherText =
+        !item.classList.contains("setting-item") || item.classList.contains("fns-setting-custom-block")
+          ? item.textContent?.toLowerCase() || ""
+          : ""
 
       if (name.includes(query) || desc.includes(query) || otherText.includes(query)) {
-        item.removeClass("fns-hidden")
+        item.removeClass("fns-search-hidden")
         hasVisibleItem = true
       } else {
-        item.addClass("fns-hidden")
+        item.addClass("fns-search-hidden")
       }
     })
 
@@ -638,15 +985,15 @@ export class SettingTab extends PluginSettingTab {
       for (let i = index + 1; i < children.length; i++) {
         const next = children[i]
         if (next.classList.contains("setting-item-heading")) break
-        if (!next.classList.contains("fns-hidden")) {
+        if (!next.classList.contains("fns-search-hidden")) {
           shouldShow = true
           break
         }
       }
       if (shouldShow) {
-        item.removeClass("fns-hidden")
+        item.removeClass("fns-search-hidden")
       } else {
-        item.addClass("fns-hidden")
+        item.addClass("fns-search-hidden")
       }
     })
 
@@ -733,46 +1080,91 @@ export class SettingTab extends PluginSettingTab {
     }
   }
 
-  private renderGeneralSettings(set: HTMLElement) {
-    new Setting(set).setName(tr("初次配置与恢复", "Setup and recovery"))
-      .setDesc(tr("搭建服务器、连接设备、备份和排查同步异常", "Deploy, connect, back up and troubleshoot sync"))
-      .addButton(b => b.setButtonText(tr("部署服务端", "Deploy service")).onClick(() => new SyncGuide(this.plugin, true).open()))
-      .addButton(b => b.setButtonText(tr("打开向导", "Open guide")).onClick(() => new SyncGuide(this.plugin).open()))
-    new Setting(set).setName($("setting.sync.startup_delay")).addText((text) =>
-      text
-        .setPlaceholder($("setting.sync.startup_delay_placeholder"))
-        .setValue(this.plugin.settings.startupDelay.toString())
-        .onChange(async (value) => {
-          const numValue = parseInt(value)
-          if (!isNaN(numValue) && numValue >= 0) {
-            this.plugin.settings.startupDelay = numValue
-            await this.plugin.saveAndReloadServices()
+  private getGeneralSettingDefinitions(ctx: DeclarativeRowContext): DeclarativeSettingDef[] {
+    return [
+      buildRenderedSettingDef(ctx, "GENERAL", {
+        id: "general-setup-recovery",
+        name: tr("初次配置与恢复", "Setup and recovery"),
+        rawDesc: tr("搭建服务器、连接设备、备份和排查同步异常", "Deploy, connect, back up and troubleshoot sync"),
+        useMarkdownDesc: false,
+        configure: (setting) => {
+          setting
+            .setDesc(tr("搭建服务器、连接设备、备份和排查同步异常", "Deploy, connect, back up and troubleshoot sync"))
+            .addButton((b) => b.setButtonText(tr("部署服务端", "Deploy service")).onClick(() => new SyncGuide(this.plugin, true).open()))
+            .addButton((b) => b.setButtonText(tr("打开向导", "Open guide")).onClick(() => new SyncGuide(this.plugin).open()))
+        },
+      }),
+      buildRenderedSettingDef(ctx, "GENERAL", {
+        id: "general-startup-delay",
+        name: $("setting.sync.startup_delay"),
+        rawDesc: $("setting.sync.startup_delay_desc"),
+        configure: (setting) => {
+          setting.addText((text) =>
+            text
+              .setPlaceholder($("setting.sync.startup_delay_placeholder"))
+              .setValue(this.plugin.settings.startupDelay.toString())
+              .onChange(async (value) => {
+                const numValue = parseInt(value)
+                if (!isNaN(numValue) && numValue >= 0) {
+                  this.plugin.settings.startupDelay = numValue
+                  await this.plugin.saveAndReloadServices()
+                }
+              }),
+          )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "GENERAL", {
+        id: "general-update-source",
+        name: $("setting.debug.update_source"),
+        rawDesc: $("setting.debug.update_source_desc"),
+        configure: (setting) => {
+          setting.addDropdown((dropdown) =>
+            dropdown
+              .addOption("altered", "Altered (sliverwind-ginnokaze)")
+              .addOption("github", "Upstream GitHub (haierkeys)")
+              .addOption("cnb", "腾讯 cnb (haierkeys)")
+              .setValue(this.plugin.settings.updateSource || "altered")
+              .onChange(async (value: "altered" | "github" | "cnb") => {
+                this.plugin.settings.updateSource = value
+                await this.plugin.saveAndReloadServices()
+              }),
+          )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "GENERAL", {
+        id: "general-support-view",
+        name: $("setting.support.title"),
+        searchDesc: $("setting.support.desc"),
+        customBlock: true,
+        configure: (setting) => {
+          new Setting(setting.settingEl)
+            .setName($("setting.support.title"))
+            .setHeading()
+            .setClass("fast-note-sync-settings-tag")
+
+          const supportSet = setting.settingEl.createDiv("fns-custom-block-body")
+          const root = createRoot(supportSet)
+          this.roots.push(root)
+          root.render(<SupportView plugin={this.plugin} />)
+
+          return () => {
+            const idx = this.roots.indexOf(root)
+            if (idx !== -1) this.roots.splice(idx, 1)
+            try {
+              root.unmount()
+            } catch {
+              /* ignore */
+            }
           }
-        }),
-    )
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.startup_delay_desc"))
+        },
+      }),
+      this.getDebugToolsSettingDef(ctx, "GENERAL", true),
+    ]
+  }
 
-    new Setting(set).setName($("setting.debug.update_source")).addDropdown((dropdown) =>
-      dropdown
-        .addOption("altered", "Altered (sliverwind-ginnokaze)")
-        .addOption("github", "Upstream GitHub (haierkeys)")
-        .addOption("cnb", "腾讯 cnb (haierkeys)")
-        .setValue(this.plugin.settings.updateSource || "altered")
-        .onChange(async (value: "altered" | "github" | "cnb") => {
-          this.plugin.settings.updateSource = value
-          await this.plugin.saveAndReloadServices()
-        }),
-    )
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.debug.update_source_desc"))
-
-    new Setting(set).setName($("setting.support.title")).setHeading().setClass("fast-note-sync-settings-tag")
-
-    const supportSet = set.createDiv()
-    const root = createRoot(supportSet)
-    this.roots.push(root)
-    root.render(<SupportView plugin={this.plugin} />)
-
-    this.renderDebugTools(set, true)
+  private renderGeneralSettings(set: HTMLElement) {
+    const ctx = this.getDeclarativeContext()
+    renderDefinitionsLegacy(this.getGeneralSettingDefinitions(ctx), ctx, set)
   }
 
   private getDebugInfo(): string {
@@ -859,6 +1251,7 @@ export class SettingTab extends PluginSettingTab {
         ...this.plugin.settings,
         api: maskValue(this.plugin.settings.api),
         apiToken: this.plugin.settings.apiToken ? "***HIDDEN***" : "",
+        vault: this.plugin.settings.vault ? "[vault]" : "",
       },
       runtimeInfo: {
         runApi: maskValue(this.plugin.runApi),
@@ -930,6 +1323,19 @@ export class SettingTab extends PluginSettingTab {
           showSyncNotice($("ui.setting.copy_debug_failed"), 2500, { tone: "error" })
         }
       })()
+    }
+
+    const diagButton = debugDiv.createEl("button")
+    diagButton.setText($("setting.support.copy_diagnostics"))
+    diagButton.setAttribute("title", $("setting.support.copy_diagnostics_desc"))
+    diagButton.onclick = () => {
+      void copySyncDiagnostics(this.plugin).then((ok) => {
+        showSyncNotice(
+          ok ? $("ui.history.copied") : $("setting.support.copy_diagnostics_failed"),
+          2500,
+          { tone: ok ? "success" : "error" },
+        )
+      })
     }
 
     if (isHomePage) {
@@ -1141,109 +1547,197 @@ export class SettingTab extends PluginSettingTab {
     }
   }
 
-  private renderDebugSettings(set: HTMLElement) {
-    new Setting(set).setName($("ui.log.developer")).setDesc($("ui.log.developer_desc"))
-      .addToggle(toggle => toggle.setValue(this.plugin.settings.developerLogOutput)
-        .onChange(value => this.plugin.setDeveloperLogOutput(value)))
+  private getDebugToolsSettingDef(
+    ctx: DeclarativeRowContext,
+    tabId: TabId,
+    isHomePage: boolean,
+  ): DeclarativeSettingDef {
+    const toolLabels = isHomePage
+      ? [
+          $("setting.support.debug_copy"),
+          $("setting.support.copy_diagnostics"),
+          $("setting.support.issue"),
+          $("setting.support.feature"),
+          $("setting.support.telegram"),
+          $("ui.log.view_log"),
+        ]
+      : [
+          $("setting.support.debug_copy"),
+          $("setting.support.copy_diagnostics"),
+          $("ui.menu.clear_cache"),
+          $("ui.menu.rebuild_hash"),
+          $("setting.debug.version_install_title"),
+          $("setting.debug.reset_all"),
+        ]
 
-    new Setting(set).setName($("setting.debug.unlimited_logs")).setDesc($("setting.debug.unlimited_logs_desc"))
-      .setClass("fns-setting-item-checkbox").addToggle(toggle => toggle.setValue(!!this.plugin.settings.syncLogUnlimited)
-        .onChange(async value => {
-          this.plugin.settings.syncLogUnlimited = value
-          await this.plugin.saveSettings()
-        }))
+    return buildRenderedSettingDef(ctx, tabId, {
+      id: isHomePage ? "general-debug-tools" : "debug-tools",
+      name: isHomePage ? $("setting.support.debug_copy") : $("ui.menu.clear_cache"),
+      searchDesc: toolLabels.filter(Boolean).join(" / "),
+      customBlock: true,
+      configure: (setting) => {
+        this.renderDebugTools(setting.settingEl, isHomePage)
+      },
+    })
+  }
 
-    new Setting(set).setName($("setting.support.log")).addDropdown((dropdown) =>
-      dropdown
-        .addOption("off", $("setting.support.log_off"))
-        .addOption("console", $("setting.support.log_console"))
-        .addOption("internal", $("setting.support.log_internal"))
-        .setValue(this.plugin.settings.logEnabled || "off")
-        .onChange(async (value: "off" | "console" | "internal") => {
-          this.plugin.settings.logEnabled = value
-          await this.plugin.saveAndReloadServices()
-          this.refresh() // 重新渲染以更新按钮显示状态
-        }),
-    )
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.support.log_desc"))
-
-    if (this.plugin.settings.logEnabled === "internal") {
-      new Setting(set).setName($("setting.support.log_view")).addButton((btn) =>
-        btn.setButtonText($("setting.support.log_view")).onClick(() => {
-          new DebugLogModal(this.app).open()
-        }),
-      )
-    }
-
-    new Setting(set).setName($("setting.debug.network_library")).addDropdown((dropdown) =>
-      dropdown
-        .addOption("fetch", "Fetch")
-        .addOption("requestUrl", "Request URL")
-        .setValue(this.plugin.settings.networkLibrary)
-        .onChange(async (value: "fetch" | "requestUrl") => {
-          this.plugin.settings.networkLibrary = value
-          await this.plugin.saveAndReloadServices()
-        }),
-    )
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.debug.network_library_desc"))
-
-    new Setting(set).setName($("setting.support.debug_url")).addTextArea((text) =>
-      text
-        .setPlaceholder("http://192.168.1.100:8080\nhttp://debug.example.com")
-        .setValue(this.plugin.settings.debugRemoteUrls)
-        .onChange(async (value) => {
-          this.plugin.settings.debugRemoteUrls = value
-          await this.plugin.saveAndReloadServices()
-        }),
-    )
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.support.debug_url_desc"))
-
-    new Setting(set).setName($("setting.debug.protobuf")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
-      toggle.setValue(this.plugin.settings.protobufEnabled !== false).onChange(async (value) => {
-        this.plugin.settings.protobufEnabled = value
-        await this.plugin.saveAndReloadServices()
-        // Send updated ClientInfo immediately to sync protocol change to the server
-        // 立即发送更新后的 ClientInfo 以便向服务端同步协议变更
-        this.plugin.websocket?.sendClientInfo()
+  private getDebugSettingDefinitions(ctx: DeclarativeRowContext): DeclarativeSettingDef[] {
+    return [
+      buildRenderedSettingDef(ctx, "DEBUG", {
+        id: "debug-developer-log",
+        name: $("ui.log.developer"),
+        rawDesc: $("ui.log.developer_desc"),
+        useMarkdownDesc: false,
+        configure: (setting) => {
+          setting
+            .setDesc($("ui.log.developer_desc"))
+            .addToggle((toggle) =>
+              toggle.setValue(this.plugin.settings.developerLogOutput).onChange((value) => this.plugin.setDeveloperLogOutput(value)),
+            )
+        },
       }),
-    )
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.debug.protobuf_desc"))
-
-    new Setting(set)
-      .setName($("setting.sync.clear_remote"))
-      .setDesc($("setting.sync.clear_remote_desc"))
-      .setClass("fns-setting-item-vertical")
-      .addButton((btn) => {
-        const destBtn = btn as unknown as { setDestructive(): void };
-        if (typeof destBtn.setDestructive === "function") {
-          destBtn.setDestructive();
-        } else {
-          const legacyBtn = btn as unknown as { setWarning(): void };
-          legacyBtn.setWarning();
-        }
-        btn
-          .setButtonText($("setting.sync.clear_remote"))
-          .onClick(async () => {
-            new ConfirmModal(this.app, $("setting.sync.clear_remote"), $("setting.sync.clear_remote_confirm"), () => {
-              if (this.plugin.settings.configSyncEnabled) {
-                this.plugin.isWaitClearSync = true
+      buildRenderedSettingDef(ctx, "DEBUG", {
+        id: "debug-unlimited-logs",
+        name: $("setting.debug.unlimited_logs"),
+        rawDesc: $("setting.debug.unlimited_logs_desc"),
+        useMarkdownDesc: false,
+        configure: (setting) => {
+          setting
+            .setDesc($("setting.debug.unlimited_logs_desc"))
+            .setClass("fns-setting-item-checkbox")
+            .addToggle((toggle) =>
+              toggle.setValue(!!this.plugin.settings.syncLogUnlimited).onChange(async (value) => {
+                this.plugin.settings.syncLogUnlimited = value
+                await this.plugin.saveSettings()
+              }),
+            )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "DEBUG", {
+        id: "debug-log-level",
+        name: $("setting.support.log"),
+        rawDesc: $("setting.support.log_desc"),
+        configure: (setting) => {
+          setting.addDropdown((dropdown) =>
+            dropdown
+              .addOption("off", $("setting.support.log_off"))
+              .addOption("console", $("setting.support.log_console"))
+              .addOption("internal", $("setting.support.log_internal"))
+              .setValue(this.plugin.settings.logEnabled || "off")
+              .onChange(async (value: "off" | "console" | "internal") => {
+                this.plugin.settings.logEnabled = value
+                await this.plugin.saveAndReloadServices()
+                this.refreshState() // 重新渲染以更新按钮显示状态
+              }),
+          )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "DEBUG", {
+        id: "debug-log-view",
+        name: $("setting.support.log_view"),
+        visible: () => this.plugin.settings.logEnabled === "internal",
+        configure: (setting) => {
+          setting.addButton((btn) =>
+            btn.setButtonText($("setting.support.log_view")).onClick(() => {
+              new DebugLogModal(this.app).open()
+            }),
+          )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "DEBUG", {
+        id: "debug-network-library",
+        name: $("setting.debug.network_library"),
+        rawDesc: $("setting.debug.network_library_desc"),
+        configure: (setting) => {
+          setting.addDropdown((dropdown) =>
+            dropdown
+              .addOption("fetch", "Fetch")
+              .addOption("requestUrl", "Request URL")
+              .setValue(this.plugin.settings.networkLibrary)
+              .onChange(async (value: "fetch" | "requestUrl") => {
+                this.plugin.settings.networkLibrary = value
+                await this.plugin.saveAndReloadServices()
+              }),
+          )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "DEBUG", {
+        id: "debug-remote-urls",
+        name: $("setting.support.debug_url"),
+        rawDesc: $("setting.support.debug_url_desc"),
+        configure: (setting) => {
+          setting.addTextArea((text) =>
+            text
+              .setPlaceholder("http://192.168.1.100:8080\nhttp://debug.example.com")
+              .setValue(this.plugin.settings.debugRemoteUrls)
+              .onChange(async (value) => {
+                this.plugin.settings.debugRemoteUrls = value
+                await this.plugin.saveAndReloadServices()
+              }),
+          )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "DEBUG", {
+        id: "debug-protobuf",
+        name: $("setting.debug.protobuf"),
+        rawDesc: $("setting.debug.protobuf_desc"),
+        configure: (setting) => {
+          setting.setClass("fns-setting-item-checkbox").addToggle((toggle) =>
+            toggle.setValue(this.plugin.settings.protobufEnabled !== false).onChange(async (value) => {
+              this.plugin.settings.protobufEnabled = value
+              await this.plugin.saveAndReloadServices()
+              // Send updated ClientInfo immediately to sync protocol change to the server
+              // 立即发送更新后的 ClientInfo 以便向服务端同步协议变更
+              this.plugin.websocket?.sendClientInfo()
+            }),
+          )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "DEBUG", {
+        id: "debug-clear-remote",
+        name: $("setting.sync.clear_remote"),
+        rawDesc: $("setting.sync.clear_remote_desc"),
+        useMarkdownDesc: false,
+        configure: (setting) => {
+          setting
+            .setDesc($("setting.sync.clear_remote_desc"))
+            .setClass("fns-setting-item-vertical")
+            .addButton((btn) => {
+              const destBtn = btn as unknown as { setDestructive(): void }
+              if (typeof destBtn.setDestructive === "function") {
+                destBtn.setDestructive()
+              } else {
+                const legacyBtn = btn as unknown as { setWarning(): void }
+                legacyBtn.setWarning()
               }
-              void this.plugin.websocket.SendMessage("SettingClear", {
-                vault: this.plugin.settings.vault,
+              btn.setButtonText($("setting.sync.clear_remote")).onClick(() => {
+                new ConfirmModal(this.app, $("setting.sync.clear_remote"), $("setting.sync.clear_remote_confirm"), () => {
+                  if (this.plugin.settings.configSyncEnabled) {
+                    this.plugin.isWaitClearSync = true
+                  }
+                  void this.plugin.websocket.SendMessage("SettingClear", {
+                    vault: this.plugin.settings.vault,
+                  })
+
+                  btn.setDisabled(true)
+                  btn.setIcon("check")
+                  window.setTimeout(() => {
+                    btn.setDisabled(false)
+                    btn.setIcon("")
+                    btn.setButtonText($("setting.sync.clear_remote"))
+                  }, 5000)
+                }).open()
               })
+            })
+        },
+      }),
+      this.getDebugToolsSettingDef(ctx, "DEBUG", false),
+    ]
+  }
 
-              btn.setDisabled(true)
-              btn.setIcon("check")
-              window.setTimeout(() => {
-                btn.setDisabled(false)
-                btn.setIcon("")
-                btn.setButtonText($("setting.sync.clear_remote"))
-              }, 5000)
-            }).open()
-          })
-      })
-
-    this.renderDebugTools(set, false)
+  private renderDebugSettings(set: HTMLElement) {
+    const ctx = this.getDeclarativeContext()
+    renderDefinitionsLegacy(this.getDebugSettingDefinitions(ctx), ctx, set)
   }
 
   /**
@@ -1421,182 +1915,289 @@ export class SettingTab extends PluginSettingTab {
     ).open();
   }
 
-  private renderDisplaySettings(set: HTMLElement) {
-    new Setting(set).setName($("setting.general.show_notice")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
-      toggle.setValue(this.plugin.settings.isShowNotice).onChange(async (value) => {
-        if (value != this.plugin.settings.isShowNotice) {
-          this.plugin.settings.isShowNotice = value
-          await this.plugin.saveAndReloadServices()
-          this.refresh()
-        }
-      }),
-    )
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.general.show_notice_desc"))
-
-    // 仅移动端且通知开启时显示子选项 / Show sub-option only on mobile with notifications enabled
-    if (Platform.isMobile && this.plugin.settings.isShowNotice) {
-      // 用闭包保存 TextComponent，供测试按钮读取当前输入值 / Capture TextComponent for test button to read current value
-      let toastTopText: import("obsidian").TextComponent
-      new Setting(set)
-        .setName($("setting.general.mobile_toast_top"))
-        .addText((text) => {
-          text
-            .setPlaceholder(Platform.isTablet ? "126" : "110")
-            .setValue(this.plugin.settings.mobileToastTop.toString())
-            .onChange(async (value) => {
-              const numValue = parseInt(value)
-              if (!isNaN(numValue) && numValue >= 0) {
-                this.plugin.settings.mobileToastTop = numValue
-                this.plugin.applyMobileToastTop()
-                await this.plugin.saveAndReloadServices()
-              }
-            })
-          toastTopText = text
-        })
-        .addButton((btn) =>
-          btn.setButtonText($("setting.general.mobile_toast_top_test")).onClick(() => {
-            const current = parseInt(toastTopText.getValue())
-            const top = isNaN(current) ? this.plugin.settings.mobileToastTop : current
-            showTestToast(top)
-          }),
-        )
-      this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.general.mobile_toast_top_desc"))
-    }
-
-    // 状态栏图标显示开关（参考 Notebook Navigator 工具栏按钮切换条）/ Status bar icon visibility toggles
-    const statusIconsSetting = new Setting(set)
-      .setName($("setting.display.status_bar_icons"))
-      .setDesc($("setting.display.status_bar_icons_desc"))
-    renderStatusBarIconToggles(statusIconsSetting, this.plugin)
-
-    new Setting(set).setName($("setting.general.show_share_icon")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
-      toggle.setValue(this.plugin.settings.showShareIcon).onChange(async (value) => {
-        if (value != this.plugin.settings.showShareIcon) {
-          this.plugin.settings.showShareIcon = value
-          await this.plugin.saveAndReloadServices()
-          this.plugin.shareIndicatorManager.regenerateCss()
-        }
-      }),
-    )
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.general.show_share_icon_desc"))
-
-    new Setting(set).setName($("setting.general.share_manage")).addButton((btn) =>
-      btn.setButtonText($("setting.general.share_manage_button")).onClick(() => {
-        new ShareManageModal(this.app, this.plugin).open()
-      }),
-    )
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.general.share_manage_desc"))
-
-    new Setting(set).setName($("setting.general.show_upgrade_badge")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
-      toggle.setValue(this.plugin.settings.showUpgradeBadge).onChange(async (value) => {
-        if (value != this.plugin.settings.showUpgradeBadge) {
-          this.plugin.settings.showUpgradeBadge = value
-          await this.plugin.saveAndReloadServices()
-          this.plugin.menuManager?.refreshUpgradeBadge()
-          // 触发设置变更事件以通知 React 视图 / Trigger settings change event to notify React views
-          this.app.workspace.trigger("fns:settings-change")
-        }
-      }),
-    )
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.general.show_upgrade_badge_desc"))
-
-    new Setting(set).setName($("ui.tools.startup")).setClass("fns-setting-item-checkbox")
-      .addToggle(toggle => toggle.setValue(this.plugin.settings.dashboardOnStartup).onChange(async value => {
-        this.plugin.settings.dashboardOnStartup = value
-        await this.plugin.saveSettings()
-      }))
-    new Setting(set).setName($("ui.tools.ball")).setDesc($("ui.tools.ballHint"))
-      .setClass("fns-setting-item-checkbox").addToggle(toggle => toggle.setValue(this.plugin.settings.floatingStatus)
-        .onChange(async value => {
-          this.plugin.settings.floatingStatus = value
-          await this.plugin.saveSettings()
-        }))
-    let setFloatingActionValue: (value: string) => void = () => {};
-    new Setting(set).setName($("setting.general.floating_custom_action")).setDesc($("setting.general.floating_custom_action_desc"))
-      .setClass("fns-setting-item-checkbox").addToggle(toggle => toggle.setValue(this.plugin.settings.floatingCustomActionEnabled)
-        .onChange(async value => {
-          this.plugin.settings.floatingCustomActionEnabled = value
-          if (value && !isFloatingActionId(this.plugin.settings.floatingAction)) {
-            this.plugin.settings.floatingAction = "sync"
-            setFloatingActionValue("sync")
-          }
-          await this.plugin.saveSettings()
-          if (value) showSyncNotice($("setting.general.floating_custom_action_notice"), 5000, { tone: "info" })
-        }))
-    new Setting(set).setName($("setting.general.floating_action")).setDesc($("setting.general.floating_action_desc"))
-      .addDropdown(dropdown => {
-        for (const action of FLOATING_ACTIONS) dropdown.addOption(action.id, $(action.labelKey))
-        setFloatingActionValue = value => { dropdown.setValue(value); }
-        dropdown.setValue(isFloatingActionId(this.plugin.settings.floatingAction) ? this.plugin.settings.floatingAction : "sync")
-          .onChange(async value => {
-            if (!isFloatingActionId(value)) return
-            this.plugin.settings.floatingAction = value
-            await this.plugin.saveSettings()
-          })
-      })
-    const floatingSectionsSetting = new Setting(set)
-      .setName($("setting.general.floating_sections"))
-      .setDesc($("setting.general.floating_sections_desc"))
-    renderFloatingPanelSectionToggles(floatingSectionsSetting, this.plugin)
-
-    const floatingButtonsSetting = new Setting(set)
-      .setName(tr("悬浮球快捷按钮", "Floating ball buttons"))
-      .setDesc(tr("点击图标开关控制悬浮球弹出面板顶部快捷按钮的显示与隐藏", "Toggle which quick action buttons are shown in the floating ball popup"))
-    renderFloatingButtonToggles(floatingButtonsSetting, this.plugin)
-
-    // 同步状态指示器 / Sync status indicator
-    const syncSetting = new Setting(set).setName($("setting.display.show_sync_indicator")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
-      toggle.setValue(this.plugin.settings.showSyncIndicator).onChange(async (value) => {
-        this.plugin.settings.showSyncIndicator = value
-        if (!value) {
-          this.plugin.menuManager?.setSyncStatus(false)
-        }
-        await this.plugin.saveSettings()
-      }),
-    )
-    // 在标签右侧嵌入合成图标的静态预览 / Embed static composite icon preview next to label
-    const preview = syncSetting.nameEl.createDiv("fns-sync-indicator-preview")
-    const previewContainer = preview.createDiv("fns-ribbon-container")
-    setIcon(previewContainer, "wifi")
-    const previewSpinner = previewContainer.createDiv("fns-sync-spinner")
-    previewSpinner.classList.add("fns-sync-preview")
-    setIcon(previewSpinner, "refresh-cw")
-    const syncDescEl = set.lastElementChild as HTMLElement
-    this.setDescWithBreaks(syncDescEl, $("setting.display.show_sync_indicator_desc"))
-
-    new Setting(set).setName($("setting.debug.show_version")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
-      toggle.setValue(this.plugin.settings.showVersionInfo).onChange(async (value) => {
-        this.plugin.settings.showVersionInfo = value
-        await this.plugin.saveAndReloadServices()
-      }),
-    )
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.debug.show_version_desc"))
-
-    new Setting(set).setName($("setting.remote.mobile_status_dot_pos")).addDropdown((dropdown) =>
-      dropdown
-        .addOption("hidden", $("setting.remote.mobile_status_dot_pos_hidden"))
-        .addOption("top-right", $("setting.remote.mobile_status_dot_pos_tr"))
-        .addOption("top-left", $("setting.remote.mobile_status_dot_pos_tl"))
-        .addOption("bottom-right", $("setting.remote.mobile_status_dot_pos_br"))
-        .addOption("bottom-left", $("setting.remote.mobile_status_dot_pos_bl"))
-        .addOption("menu-bar", $("setting.remote.mobile_status_dot_pos_menu"))
-        .setValue(this.plugin.settings.mobileStatusDotPosition || "top-right")
-        .setDisabled(!Platform.isMobile)
-        .onChange(async (value: string) => {
-          this.plugin.settings.mobileStatusDotPosition = value as "hidden" | "top-right" | "top-left" | "bottom-right" | "bottom-left" | "menu-bar"
-          await this.plugin.saveAndReloadServices()
-          this.plugin.menuManager?.updateRibbonIcon(this.plugin.websocket.isAuth)
-        }),
-    )
-    const item = set.lastElementChild as HTMLElement
-    this.setDescWithBreaks(item, $("setting.remote.mobile_status_dot_pos_desc"))
+  private getDisplaySettingDefinitions(ctx: DeclarativeRowContext): DeclarativeSettingDef[] {
+    let setFloatingActionValue: (value: string) => void = () => {}
+    let posDesc = $("setting.remote.mobile_status_dot_pos_desc")
     if (!Platform.isMobile) {
-      const hint = item.querySelector(".setting-item-info")?.createDiv("fns-setting-warning")
-      if (hint) {
-        setIcon(hint.createSpan(), "smartphone")
-        hint.createSpan({ text: $("setting.remote.mobile_status_dot_pos_hint") })
-      }
+      posDesc += "\n\n" + $("setting.remote.mobile_status_dot_pos_hint")
     }
+
+    return [
+      buildRenderedSettingDef(ctx, "DISPLAY", {
+        id: "display-show-notice",
+        name: $("setting.general.show_notice"),
+        rawDesc: $("setting.general.show_notice_desc"),
+        configure: (setting) => {
+          setting.setClass("fns-setting-item-checkbox").addToggle((toggle) =>
+            toggle.setValue(this.plugin.settings.isShowNotice).onChange(async (value) => {
+              if (value != this.plugin.settings.isShowNotice) {
+                this.plugin.settings.isShowNotice = value
+                await this.plugin.saveAndReloadServices()
+                this.refreshState()
+              }
+            }),
+          )
+        },
+      }),
+      // 仅移动端且通知开启时显示子选项 / Show sub-option only on mobile with notifications enabled
+      buildRenderedSettingDef(ctx, "DISPLAY", {
+        id: "display-mobile-toast-top",
+        name: $("setting.general.mobile_toast_top"),
+        rawDesc: $("setting.general.mobile_toast_top_desc"),
+        visible: () => Platform.isMobile && this.plugin.settings.isShowNotice,
+        configure: (setting) => {
+          // 用闭包保存 TextComponent，供测试按钮读取当前输入值 / Capture TextComponent for test button to read current value
+          let toastTopText: TextComponent
+          setting
+            .addText((text) => {
+              text
+                .setPlaceholder(Platform.isTablet ? "126" : "110")
+                .setValue(this.plugin.settings.mobileToastTop.toString())
+                .onChange(async (value) => {
+                  const numValue = parseInt(value)
+                  if (!isNaN(numValue) && numValue >= 0) {
+                    this.plugin.settings.mobileToastTop = numValue
+                    this.plugin.applyMobileToastTop()
+                    await this.plugin.saveAndReloadServices()
+                  }
+                })
+              toastTopText = text
+            })
+            .addButton((btn) =>
+              btn.setButtonText($("setting.general.mobile_toast_top_test")).onClick(() => {
+                const current = parseInt(toastTopText.getValue())
+                const top = isNaN(current) ? this.plugin.settings.mobileToastTop : current
+                showTestToast(top)
+              }),
+            )
+        },
+      }),
+      // 状态栏图标显示开关（参考 Notebook Navigator 工具栏按钮切换条）/ Status bar icon visibility toggles
+      buildRenderedSettingDef(ctx, "DISPLAY", {
+        id: "display-status-bar-icons",
+        name: $("setting.display.status_bar_icons"),
+        rawDesc: $("setting.display.status_bar_icons_desc"),
+        useMarkdownDesc: false,
+        configure: (setting) => {
+          setting.setDesc($("setting.display.status_bar_icons_desc"))
+          renderStatusBarIconToggles(setting, this.plugin)
+        },
+      }),
+      buildRenderedSettingDef(ctx, "DISPLAY", {
+        id: "display-show-share-icon",
+        name: $("setting.general.show_share_icon"),
+        rawDesc: $("setting.general.show_share_icon_desc"),
+        configure: (setting) => {
+          setting.setClass("fns-setting-item-checkbox").addToggle((toggle) =>
+            toggle.setValue(this.plugin.settings.showShareIcon).onChange(async (value) => {
+              if (value != this.plugin.settings.showShareIcon) {
+                this.plugin.settings.showShareIcon = value
+                await this.plugin.saveAndReloadServices()
+                this.plugin.shareIndicatorManager.regenerateCss()
+              }
+            }),
+          )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "DISPLAY", {
+        id: "display-share-manage",
+        name: $("setting.general.share_manage"),
+        rawDesc: $("setting.general.share_manage_desc"),
+        configure: (setting) => {
+          setting.addButton((btn) =>
+            btn.setButtonText($("setting.general.share_manage_button")).onClick(() => {
+              new ShareManageModal(this.app, this.plugin).open()
+            }),
+          )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "DISPLAY", {
+        id: "display-show-upgrade-badge",
+        name: $("setting.general.show_upgrade_badge"),
+        rawDesc: $("setting.general.show_upgrade_badge_desc"),
+        configure: (setting) => {
+          setting.setClass("fns-setting-item-checkbox").addToggle((toggle) =>
+            toggle.setValue(this.plugin.settings.showUpgradeBadge).onChange(async (value) => {
+              if (value != this.plugin.settings.showUpgradeBadge) {
+                this.plugin.settings.showUpgradeBadge = value
+                await this.plugin.saveAndReloadServices()
+                this.plugin.menuManager?.refreshUpgradeBadge()
+                // 触发设置变更事件以通知 React 视图 / Trigger settings change event to notify React views
+                this.app.workspace.trigger("fns:settings-change")
+              }
+            }),
+          )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "DISPLAY", {
+        id: "display-dashboard-on-startup",
+        name: $("ui.tools.startup"),
+        configure: (setting) => {
+          setting.setClass("fns-setting-item-checkbox").addToggle((toggle) =>
+            toggle.setValue(this.plugin.settings.dashboardOnStartup).onChange(async (value) => {
+              this.plugin.settings.dashboardOnStartup = value
+              await this.plugin.saveSettings()
+            }),
+          )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "DISPLAY", {
+        id: "display-floating-status",
+        name: $("ui.tools.ball"),
+        rawDesc: $("ui.tools.ballHint"),
+        useMarkdownDesc: false,
+        configure: (setting) => {
+          setting
+            .setDesc($("ui.tools.ballHint"))
+            .setClass("fns-setting-item-checkbox")
+            .addToggle((toggle) =>
+              toggle.setValue(this.plugin.settings.floatingStatus).onChange(async (value) => {
+                this.plugin.settings.floatingStatus = value
+                await this.plugin.saveSettings()
+              }),
+            )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "DISPLAY", {
+        id: "display-floating-custom-action",
+        name: $("setting.general.floating_custom_action"),
+        rawDesc: $("setting.general.floating_custom_action_desc"),
+        useMarkdownDesc: false,
+        configure: (setting) => {
+          setting
+            .setDesc($("setting.general.floating_custom_action_desc"))
+            .setClass("fns-setting-item-checkbox")
+            .addToggle((toggle) =>
+              toggle.setValue(this.plugin.settings.floatingCustomActionEnabled).onChange(async (value) => {
+                this.plugin.settings.floatingCustomActionEnabled = value
+                if (value && !isFloatingActionId(this.plugin.settings.floatingAction)) {
+                  this.plugin.settings.floatingAction = "sync"
+                  setFloatingActionValue("sync")
+                }
+                await this.plugin.saveSettings()
+                if (value) showSyncNotice($("setting.general.floating_custom_action_notice"), 5000, { tone: "info" })
+              }),
+            )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "DISPLAY", {
+        id: "display-floating-action",
+        name: $("setting.general.floating_action"),
+        rawDesc: $("setting.general.floating_action_desc"),
+        useMarkdownDesc: false,
+        configure: (setting) => {
+          setting.setDesc($("setting.general.floating_action_desc")).addDropdown((dropdown) => {
+            for (const action of FLOATING_ACTIONS) dropdown.addOption(action.id, $(action.labelKey))
+            setFloatingActionValue = (value) => {
+              dropdown.setValue(value)
+            }
+            dropdown
+              .setValue(isFloatingActionId(this.plugin.settings.floatingAction) ? this.plugin.settings.floatingAction : "sync")
+              .onChange(async (value) => {
+                if (!isFloatingActionId(value)) return
+                this.plugin.settings.floatingAction = value
+                await this.plugin.saveSettings()
+              })
+          })
+          return () => {
+            setFloatingActionValue = () => {}
+          }
+        },
+      }),
+      buildRenderedSettingDef(ctx, "DISPLAY", {
+        id: "display-floating-sections",
+        name: $("setting.general.floating_sections"),
+        rawDesc: $("setting.general.floating_sections_desc"),
+        useMarkdownDesc: false,
+        configure: (setting) => {
+          setting.setDesc($("setting.general.floating_sections_desc"))
+          renderFloatingPanelSectionToggles(setting, this.plugin)
+        },
+      }),
+      buildRenderedSettingDef(ctx, "DISPLAY", {
+        id: "display-floating-buttons",
+        name: tr("悬浮球快捷按钮", "Floating ball buttons"),
+        rawDesc: tr("点击图标开关控制悬浮球弹出面板顶部快捷按钮的显示与隐藏", "Toggle which quick action buttons are shown in the floating ball popup"),
+        useMarkdownDesc: false,
+        configure: (setting) => {
+          setting.setDesc(tr("点击图标开关控制悬浮球弹出面板顶部快捷按钮的显示与隐藏", "Toggle which quick action buttons are shown in the floating ball popup"))
+          renderFloatingButtonToggles(setting, this.plugin)
+        },
+      }),
+      // 同步状态指示器 / Sync status indicator
+      buildRenderedSettingDef(ctx, "DISPLAY", {
+        id: "display-show-sync-indicator",
+        name: $("setting.display.show_sync_indicator"),
+        rawDesc: $("setting.display.show_sync_indicator_desc"),
+        configure: (setting) => {
+          setting.setClass("fns-setting-item-checkbox").addToggle((toggle) =>
+            toggle.setValue(this.plugin.settings.showSyncIndicator).onChange(async (value) => {
+              this.plugin.settings.showSyncIndicator = value
+              if (!value) {
+                this.plugin.menuManager?.setSyncStatus(false)
+              }
+              await this.plugin.saveSettings()
+            }),
+          )
+          // 在标签右侧嵌入合成图标的静态预览 / Embed static composite icon preview next to label
+          const preview = setting.nameEl.createDiv("fns-sync-indicator-preview")
+          const previewContainer = preview.createDiv("fns-ribbon-container")
+          setIcon(previewContainer, "wifi")
+          const previewSpinner = previewContainer.createDiv("fns-sync-spinner")
+          previewSpinner.classList.add("fns-sync-preview")
+          setIcon(previewSpinner, "refresh-cw")
+        },
+      }),
+      buildRenderedSettingDef(ctx, "DISPLAY", {
+        id: "display-show-version",
+        name: $("setting.debug.show_version"),
+        rawDesc: $("setting.debug.show_version_desc"),
+        configure: (setting) => {
+          setting.setClass("fns-setting-item-checkbox").addToggle((toggle) =>
+            toggle.setValue(this.plugin.settings.showVersionInfo).onChange(async (value) => {
+              this.plugin.settings.showVersionInfo = value
+              await this.plugin.saveAndReloadServices()
+            }),
+          )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "DISPLAY", {
+        id: "display-mobile-status-dot-pos",
+        name: $("setting.remote.mobile_status_dot_pos"),
+        rawDesc: $("setting.remote.mobile_status_dot_pos_desc"),
+        searchDesc: posDesc.replace(/\s+/g, " ").trim(),
+        configure: (setting) => {
+          setting.addDropdown((dropdown) =>
+            dropdown
+              .addOption("hidden", $("setting.remote.mobile_status_dot_pos_hidden"))
+              .addOption("top-right", $("setting.remote.mobile_status_dot_pos_tr"))
+              .addOption("top-left", $("setting.remote.mobile_status_dot_pos_tl"))
+              .addOption("bottom-right", $("setting.remote.mobile_status_dot_pos_br"))
+              .addOption("bottom-left", $("setting.remote.mobile_status_dot_pos_bl"))
+              .addOption("menu-bar", $("setting.remote.mobile_status_dot_pos_menu"))
+              .setValue(this.plugin.settings.mobileStatusDotPosition || "top-right")
+              .setDisabled(!Platform.isMobile)
+              .onChange(async (value: string) => {
+                this.plugin.settings.mobileStatusDotPosition = value as "hidden" | "top-right" | "top-left" | "bottom-right" | "bottom-left" | "menu-bar"
+                await this.plugin.saveAndReloadServices()
+                this.plugin.menuManager?.updateRibbonIcon(this.plugin.websocket.isAuth)
+              }),
+          )
+          if (!Platform.isMobile) {
+            const hint = setting.settingEl.querySelector(".setting-item-info")?.createDiv("fns-setting-warning")
+            if (hint) {
+              setIcon(hint.createSpan(), "smartphone")
+              hint.createSpan({ text: $("setting.remote.mobile_status_dot_pos_hint") })
+            }
+          }
+        },
+      }),
+    ]
+  }
+
+  private renderDisplaySettings(set: HTMLElement) {
+    const ctx = this.getDeclarativeContext()
+    renderDefinitionsLegacy(this.getDisplaySettingDefinitions(ctx), ctx, set)
   }
 
   private addSectionDescription(set: HTMLElement, text: string) {
@@ -1605,706 +2206,1016 @@ export class SettingTab extends PluginSettingTab {
     heading.descEl.createSpan({ text })
   }
 
-  private renderRemoteSettings(set: HTMLElement) {
-    this.addSectionDescription(set, $("setting.remote.setup_desc"))
+  private getRemoteSettingDefinitions(ctx: DeclarativeRowContext): DeclarativeSettingDef[] {
+    return [
+      buildRenderedSettingDef(ctx, "REMOTE", {
+        id: "remote-setup-panel",
+        name: $("setting.remote.paste_config"),
+        searchDesc: `${$("setting.remote.setup_desc")} ${$("setting.remote.paste_config")}`,
+        customBlock: true,
+        configure: (setting) => {
+          this.addSectionDescription(setting.settingEl, $("setting.remote.setup_desc"))
 
-    const apiSet = set.createDiv()
-    apiSet.addClass("fast-note-sync-settings")
+          const apiSet = setting.settingEl.createDiv("fast-note-sync-settings fns-custom-block-body")
+          const root = createRoot(apiSet)
+          this.roots.push(root)
+          root.render(<SettingsView plugin={this.plugin} />)
 
-    const root = createRoot(apiSet)
-    this.roots.push(root)
-    root.render(<SettingsView plugin={this.plugin} />)
-
-    new Setting(set)
-      .setClass("fns-setting-item-vertical")
-      .setName($("setting.remote.api_url"))
-      .addText((text) =>
-        text
-          .setPlaceholder($("setting.remote.api_url_placeholder"))
-          .setValue(this.remoteConnectionValue("api"))
-          .onChange((value) => {
-            const scheduler = this.getRemoteSaveScheduler()
-            if (value != scheduler.pendingValue("api")) {
-              scheduler.schedule({ api: value }, "api")
+          return () => {
+            const idx = this.roots.indexOf(root)
+            if (idx !== -1) this.roots.splice(idx, 1)
+            try {
+              root.unmount()
+            } catch {
+              /* ignore */
             }
-          }),
-      )
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.remote.api_url_desc"))
+          }
+        },
+      }),
+      buildRenderedSettingDef(ctx, "REMOTE", {
+        id: "remote-api-url",
+        name: $("setting.remote.api_url"),
+        rawDesc: $("setting.remote.api_url_desc"),
+        configure: (setting) => {
+          setting.setClass("fns-setting-item-vertical").addText((text) =>
+            text
+              .setPlaceholder($("setting.remote.api_url_placeholder"))
+              .setValue(this.remoteConnectionValue("api"))
+              .onChange((value) => {
+                const scheduler = this.getRemoteSaveScheduler()
+                if (value != scheduler.pendingValue("api")) {
+                  scheduler.schedule({ api: value }, "api")
+                }
+              }),
+          )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "REMOTE", {
+        id: "remote-http-warning",
+        name: "",
+        searchable: false,
+        customBlock: true,
+        visible: () => {
+          const effectiveApi = this.remoteConnectionValue("api")
+          return Boolean(effectiveApi && effectiveApi.toLowerCase().startsWith("http://"))
+        },
+        configure: (setting) => {
+          const warningEl = setting.settingEl.createDiv("fns-setting-warning")
+          setIcon(warningEl.createSpan(), "alert-triangle")
+          warningEl.createSpan({ text: $("setting.remote.http_warning") })
+        },
+      }),
+      buildRenderedSettingDef(ctx, "REMOTE", {
+        id: "remote-api-token",
+        name: $("setting.remote.api_token"),
+        rawDesc: $("setting.remote.api_token_desc"),
+        configure: (setting) => {
+          let tokenInputEl: HTMLInputElement | null = null
+          let isTokenVisible = false
+          setting
+            .setClass("fns-setting-item-vertical")
+            .addText((text) => {
+              tokenInputEl = text.inputEl
+              text.inputEl.type = "password"
+              text
+                .setPlaceholder($("setting.remote.api_token_placeholder"))
+                .setValue(this.remoteConnectionValue("apiToken"))
+                .onChange((value) => {
+                  const scheduler = this.getRemoteSaveScheduler()
+                  if (value != scheduler.pendingValue("apiToken")) {
+                    scheduler.schedule({ apiToken: value }, "")
+                  }
+                })
+            })
+            .addExtraButton((btn) => {
+              btn.setIcon("eye").onClick(() => {
+                isTokenVisible = !isTokenVisible
+                if (tokenInputEl) {
+                  tokenInputEl.type = isTokenVisible ? "text" : "password"
+                }
+                btn.setIcon(isTokenVisible ? "eye-off" : "eye")
+              })
+            })
+        },
+      }),
+      buildRenderedSettingDef(ctx, "REMOTE", {
+        id: "remote-vault-name",
+        name: $("setting.remote.vault_name"),
+        rawDesc: $("setting.remote.vault_name_desc"),
+        configure: (setting) => {
+          setting.addText((text) => {
+            text
+              .setPlaceholder($("setting.remote.vault_name"))
+              .setValue(this.plugin.settings.vault)
 
-    const effectiveApi = this.remoteConnectionValue("api")
-    if (effectiveApi && effectiveApi.toLowerCase().startsWith("http://")) {
-      const warningEl = set.createDiv("fns-setting-warning");
-      setIcon(warningEl.createSpan(), "alert-triangle");
-      warningEl.createSpan({ text: $("setting.remote.http_warning") });
-    }
+            text.inputEl.readOnly = true
+            text.inputEl.addClass("fns-clickable")
 
-    let tokenInputEl: HTMLInputElement | null = null
-    let isTokenVisible = false
-    new Setting(set)
-      .setClass("fns-setting-item-vertical")
-      .setName($("setting.remote.api_token"))
-      .addText((text) => {
-        tokenInputEl = text.inputEl
-        text.inputEl.type = "password"
-        text
-          .setPlaceholder($("setting.remote.api_token_placeholder"))
-          .setValue(this.remoteConnectionValue("apiToken"))
-          .onChange((value) => {
-            const scheduler = this.getRemoteSaveScheduler()
-            if (value != scheduler.pendingValue("apiToken")) {
-              scheduler.schedule({ apiToken: value }, "")
+            text.inputEl.addEventListener("focus", () => {
+              text.inputEl.blur()
+            })
+
+            text.inputEl.onclick = () => {
+              new VaultNameModal(this.app, this.plugin.settings.vault, async (newValue) => {
+                await updateVaultName(this.plugin, newValue);
+                this.refresh();
+                showSyncNotice($("setting.debug.clear_cache_success") || "Sync cache cleared successfully", 2500, { tone: "success" });
+              }).open()
             }
           })
-      })
-      .addExtraButton((btn) => {
-        btn.setIcon("eye").onClick(() => {
-          isTokenVisible = !isTokenVisible
-          if (tokenInputEl) {
-            tokenInputEl.type = isTokenVisible ? "text" : "password"
-          }
-          btn.setIcon(isTokenVisible ? "eye-off" : "eye")
-        })
-      })
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.remote.api_token_desc"))
-
-    new Setting(set)
-      .setName($("setting.remote.vault_name"))
-      .addText((text) => {
-        text
-          .setPlaceholder($("setting.remote.vault_name"))
-          .setValue(this.plugin.settings.vault);
-        
-        text.inputEl.readOnly = true;
-        text.inputEl.addClass("fns-clickable");
-
-        text.inputEl.addEventListener("focus", () => {
-          text.inputEl.blur();
-        });
-
-        text.inputEl.onclick = () => {
-          new VaultNameModal(this.app, this.plugin.settings.vault, async (newValue) => {
-            await updateVaultName(this.plugin, newValue);
-            this.refresh();
-            showSyncNotice($("setting.debug.clear_cache_success") || "Sync cache cleared successfully", 2500, { tone: "success" });
-          }).open();
-        };
-      });
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.remote.vault_name_desc"))
-
-    new Setting(set).setName($("setting.remote.auto_redirect")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
-      toggle.setValue(this.plugin.settings.autoRedirectEnabled).onChange(async (value) => {
-        this.plugin.settings.autoRedirectEnabled = value
-        await this.plugin.saveAndReloadServices()
-        this.refresh()
+        },
       }),
-    )
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.remote.auto_redirect_desc"))
-
-    if (this.plugin.settings.autoRedirectEnabled) {
-      new Setting(set)
-        .setName($("setting.remote.allowed_redirect_domains") || "跳转域名允许清单")
-        .addTextArea((text) =>
-          text
-            .setPlaceholder("例如: *.example.com\nbackup.myvault.cn")
-            .setValue(this.plugin.settings.allowedRedirectDomains || "")
-            .onChange(async (value) => {
-              this.plugin.settings.allowedRedirectDomains = value
-              await this.plugin.saveSettings()
+      buildRenderedSettingDef(ctx, "REMOTE", {
+        id: "remote-auto-redirect",
+        name: $("setting.remote.auto_redirect"),
+        rawDesc: $("setting.remote.auto_redirect_desc"),
+        configure: (setting) => {
+          setting.setClass("fns-setting-item-checkbox").addToggle((toggle) =>
+            toggle.setValue(this.plugin.settings.autoRedirectEnabled).onChange(async (value) => {
+              this.plugin.settings.autoRedirectEnabled = value
+              await this.plugin.saveAndReloadServices()
+              this.refreshState()
             }),
-        )
-      this.setDescWithBreaks(
-        set.lastElementChild as HTMLElement,
-        $("setting.remote.allowed_redirect_domains_desc") || "设置允许自动重定向的目标域名列表。相同域名下的重定向默认允许。多条规则请使用换行或逗号分隔，支持通配符（如 *.example.com）。"
-      )
+          )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "REMOTE", {
+        id: "remote-allowed-redirect-domains",
+        name: $("setting.remote.allowed_redirect_domains") || "跳转域名允许清单",
+        rawDesc:
+          $("setting.remote.allowed_redirect_domains_desc") ||
+          "设置允许自动重定向的目标域名列表。相同域名下的重定向默认允许。多条规则请使用换行或逗号分隔，支持通配符（如 *.example.com）。",
+        visible: () => this.plugin.settings.autoRedirectEnabled,
+        configure: (setting) => {
+          setting.addTextArea((text) =>
+            text
+              .setPlaceholder("例如: *.example.com\nbackup.myvault.cn")
+              .setValue(this.plugin.settings.allowedRedirectDomains || "")
+              .onChange(async (value) => {
+                this.plugin.settings.allowedRedirectDomains = value
+                await this.plugin.saveSettings()
+              }),
+          )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "REMOTE", {
+        id: "remote-ws-pre-probe",
+        name: $("setting.remote.ws_pre_probe"),
+        rawDesc: $("setting.remote.ws_pre_probe_desc"),
+        configure: (setting) => {
+          setting.setClass("fns-setting-item-checkbox").addToggle((toggle) =>
+            toggle.setValue(this.plugin.settings.wsPreProbeEnabled).onChange(async (value) => {
+              this.plugin.settings.wsPreProbeEnabled = value
+              await this.plugin.saveAndReloadServices()
+            }),
+          )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "REMOTE", {
+        id: "remote-client-name",
+        name: $("setting.remote.client_name"),
+        rawDesc:
+          $("setting.remote.client_name_desc") +
+          "\n*(隐私提示：若不配置将默认回退为操作系统通用标识，如需自定义建议使用不包含您真实全名或设备隐私特征的代号)*",
+        configure: (setting) => {
+          setting.addText((text) =>
+            text
+              .setPlaceholder($("setting.remote.client_name_placeholder"))
+              .setValue(this.plugin.localStorageManager.getMetadata("clientName") as string)
+              .onChange((value) => {
+                const trimmedValue = value.trim()
+                if (trimmedValue != this.plugin.localStorageManager.getMetadata("clientName")) {
+                  this.plugin.localStorageManager.setMetadata("clientName", trimmedValue)
+                }
+              }),
+          )
+        },
+      }),
+    ]
+  }
+
+  private renderRemoteSettings(set: HTMLElement) {
+    const ctx = this.getDeclarativeContext()
+    renderDefinitionsLegacy(this.getRemoteSettingDefinitions(ctx), ctx, set)
+  }
+
+  private getShortcutSettingDefinitions(ctx: DeclarativeRowContext): DeclarativeSettingDef[] {
+    const onReset = () => {
+      if (!this.declarativeMounted) {
+        this.lastViewMode = "" // 强制重新渲染内容
+        this.refresh()
+      }
     }
 
-    new Setting(set).setName($("setting.remote.ws_pre_probe")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
-      toggle.setValue(this.plugin.settings.wsPreProbeEnabled).onChange(async (value) => {
-        this.plugin.settings.wsPreProbeEnabled = value
-        await this.plugin.saveAndReloadServices()
+    return [
+      buildRenderedSettingDef(ctx, "SHORTCUT", {
+        id: "shortcut-title-desc",
+        name: "",
+        searchable: false,
+        customBlock: true,
+        configure: (setting) => {
+          this.addSectionDescription(setting.settingEl, $("setting.shortcut.title_desc"))
+        },
       }),
-    )
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.remote.ws_pre_probe_desc"))
-
-    new Setting(set).setName($("setting.remote.client_name")).addText((text) =>
-      text
-        .setPlaceholder($("setting.remote.client_name_placeholder"))
-        .setValue(this.plugin.localStorageManager.getMetadata("clientName") as string)
-        .onChange(async (value) => {
-          const trimmedValue = value.trim()
-          if (trimmedValue != this.plugin.localStorageManager.getMetadata("clientName")) {
-            this.plugin.localStorageManager.setMetadata("clientName", trimmedValue)
-          }
-        }),
-    )
-    this.setDescWithBreaks(
-      set.lastElementChild as HTMLElement,
-      $("setting.remote.client_name_desc") + "\n*(隐私提示：若不配置将默认回退为操作系统通用标识，如需自定义建议使用不包含您真实全名或设备隐私特征的代号)*"
-    )
+      buildRenderedSettingDef(ctx, "SHORTCUT", {
+        id: "shortcut-open-log",
+        name: $("setting.shortcut.open_log"),
+        rawDesc: $("setting.shortcut.open_log_desc"),
+        useMarkdownDesc: false,
+        configure: (setting) => {
+          setting.setDesc($("setting.shortcut.open_log_desc"))
+          attachShortcutSetting(setting, this.plugin, "open-sync-log", "Mod+Shift+Q", onReset)
+        },
+      }),
+      buildRenderedSettingDef(ctx, "SHORTCUT", {
+        id: "shortcut-open-menu",
+        name: $("setting.shortcut.open_menu"),
+        rawDesc: $("setting.shortcut.open_menu_desc"),
+        useMarkdownDesc: false,
+        configure: (setting) => {
+          setting.setDesc($("setting.shortcut.open_menu_desc"))
+          attachShortcutSetting(setting, this.plugin, "open-sync-menu", "Mod+Shift+W", onReset)
+        },
+      }),
+      buildRenderedSettingDef(ctx, "SHORTCUT", {
+        id: "shortcut-open-settings",
+        name: $("setting.shortcut.open_settings"),
+        rawDesc: $("setting.shortcut.open_settings_desc"),
+        useMarkdownDesc: false,
+        configure: (setting) => {
+          setting.setDesc($("setting.shortcut.open_settings_desc"))
+          attachShortcutSetting(setting, this.plugin, "open-settings", "Mod+Shift+S", onReset)
+        },
+      }),
+    ]
   }
 
   private renderShortcutSettings(set: HTMLElement) {
-    this.addSectionDescription(set, $("setting.shortcut.title_desc"))
-
-    const onReset = () => {
-      this.lastViewMode = "" // 强制重新渲染内容
-      this.refresh()
-    }
-
-    bindShortcutSetting(
-      set,
-      this.plugin,
-      $("setting.shortcut.open_log"),
-      $("setting.shortcut.open_log_desc"),
-      "open-sync-log",
-      "Mod+Shift+Q",
-      onReset,
-    )
-
-    bindShortcutSetting(
-      set,
-      this.plugin,
-      $("setting.shortcut.open_menu"),
-      $("setting.shortcut.open_menu_desc"),
-      "open-sync-menu",
-      "Mod+Shift+W",
-      onReset,
-    )
-
-    bindShortcutSetting(
-      set,
-      this.plugin,
-      $("setting.shortcut.open_settings"),
-      $("setting.shortcut.open_settings_desc"),
-      "open-settings",
-      "Mod+Shift+S",
-      onReset,
-    )
+    const ctx = this.getDeclarativeContext()
+    renderDefinitionsLegacy(this.getShortcutSettingDefinitions(ctx), ctx, set)
   }
 
-  private renderSyncSettings(set: HTMLElement) {
-    new Setting(set).setName($("setting.sync.auto_note")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
-      toggle.setValue(this.plugin.settings.syncEnabled).onChange(async (value) => {
-        if (value != this.plugin.settings.syncEnabled) {
-          this.plugin.settings.syncEnabled = value
-          this.refresh()
-          await this.plugin.saveAndReloadServices("syncEnabled")
-        }
+  private getSyncSettingDefinitions(ctx: DeclarativeRowContext): DeclarativeSettingDef[] {
+    return [
+      buildRenderedSettingDef(ctx, "SYNC", {
+        id: "sync-auto-note",
+        name: $("setting.sync.auto_note"),
+        rawDesc: $("setting.sync.auto_note_desc"),
+        configure: (setting) => {
+          setting.setClass("fns-setting-item-checkbox").addToggle((toggle) =>
+            toggle.setValue(this.plugin.settings.syncEnabled).onChange(async (value) => {
+              if (value != this.plugin.settings.syncEnabled) {
+                this.plugin.settings.syncEnabled = value
+                this.refreshState()
+                await this.plugin.saveAndReloadServices("syncEnabled")
+              }
+            }),
+          )
+        },
       }),
-    )
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.auto_note_desc"))
-
-    new Setting(set).setName($("setting.sync.auto_config")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
-      toggle.setValue(this.plugin.settings.configSyncEnabled).onChange(async (value) => {
-        if (value != this.plugin.settings.configSyncEnabled) {
-          this.plugin.settings.configSyncEnabled = value
-          await this.plugin.saveAndReloadServices("configSyncEnabled")
-        }
+      buildRenderedSettingDef(ctx, "SYNC", {
+        id: "sync-auto-config",
+        name: $("setting.sync.auto_config"),
+        rawDesc: $("setting.sync.auto_config_desc"),
+        configure: (setting) => {
+          setting.setClass("fns-setting-item-checkbox").addToggle((toggle) =>
+            toggle.setValue(this.plugin.settings.configSyncEnabled).onChange(async (value) => {
+              if (value != this.plugin.settings.configSyncEnabled) {
+                this.plugin.settings.configSyncEnabled = value
+                await this.plugin.saveAndReloadServices("configSyncEnabled")
+              }
+            }),
+          )
+        },
       }),
-    )
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.auto_config_desc"))
-
-    new Setting(set)
-      .setName($("setting.sync.config_strategy"))
-      .setDesc($("setting.sync.config_strategy_desc"))
-      .addDropdown(dropdown => dropdown
-        .addOption("", $("setting.sync.inherit_strategy"))
-        .addOption("latest", $("setting.sync.strategy_default"))
-        .addOption("manualMerge", $("setting.sync.strategy_manual"))
-        .setValue(this.plugin.settings.configSyncStrategy || "")
-        .onChange(async value => {
-          this.plugin.settings.configSyncStrategy = value
-          await this.plugin.saveAndReloadServices("configSyncStrategy")
-        }))
-
-    new Setting(set).setName($("setting.sync.binary_limit")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
-      toggle.setValue(this.plugin.settings.binarySyncLimitEnabled).onChange(async (value) => {
-        if (value != this.plugin.settings.binarySyncLimitEnabled) {
-          this.plugin.settings.binarySyncLimitEnabled = value
-          this.refresh()
-          await this.plugin.saveAndReloadServices("binarySyncLimitEnabled")
-        }
+      buildRenderedSettingDef(ctx, "SYNC", {
+        id: "sync-config-strategy",
+        name: $("setting.sync.config_strategy"),
+        rawDesc: $("setting.sync.config_strategy_desc"),
+        useMarkdownDesc: false,
+        configure: (setting) => {
+          setting
+            .setDesc($("setting.sync.config_strategy_desc"))
+            .addDropdown((dropdown) =>
+              dropdown
+                .addOption("", $("setting.sync.inherit_strategy"))
+                .addOption("latest", $("setting.sync.strategy_default"))
+                .addOption("manualMerge", $("setting.sync.strategy_manual"))
+                .setValue(this.plugin.settings.configSyncStrategy || "")
+                .onChange(async (value) => {
+                  this.plugin.settings.configSyncStrategy = value
+                  await this.plugin.saveAndReloadServices("configSyncStrategy")
+                }),
+            )
+        },
       }),
-    )
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.binary_limit_desc"))
-
-    if (this.plugin.settings.binarySyncLimitEnabled) {
-      new Setting(set).setName($("setting.sync.attachment_limit")).addText((text) =>
-        text
-          .setPlaceholder("50")
-          .setValue((this.plugin.settings.attachmentSyncLimit ?? 50).toString())
-          .onChange(async (value) => {
-            const numValue = parseInt(value)
-            if (!isNaN(numValue) && numValue >= 0) {
-              this.plugin.settings.attachmentSyncLimit = numValue
-              await this.plugin.saveAndReloadServices()
-            }
-          }),
-      )
-      this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.attachment_limit_desc") + "\n" + $("setting.sync.hash_sampling_desc"))
-    }
-
-    new Setting(set).setName($("setting.sync.note_limit")).addText((text) =>
-      text
-        .setPlaceholder("20")
-        .setValue((this.plugin.settings.noteSyncLimit ?? 20).toString())
-        .onChange(async (value) => {
-          const numValue = parseInt(value)
-          if (!isNaN(numValue) && numValue >= 0) {
-            this.plugin.settings.noteSyncLimit = numValue
-            await this.plugin.saveAndReloadServices()
-          }
-        }),
-    )
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.note_limit_desc"))
-
-    new Setting(set).setName($("setting.sync.pdf_state")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
-      toggle.setValue(this.plugin.settings.pdfSyncEnabled).onChange(async (value) => {
-        if (value != this.plugin.settings.pdfSyncEnabled) {
-          this.plugin.settings.pdfSyncEnabled = value
-          await this.plugin.saveAndReloadServices()
-        }
+      buildRenderedSettingDef(ctx, "SYNC", {
+        id: "sync-binary-limit",
+        name: $("setting.sync.binary_limit"),
+        rawDesc: $("setting.sync.binary_limit_desc"),
+        configure: (setting) => {
+          setting.setClass("fns-setting-item-checkbox").addToggle((toggle) =>
+            toggle.setValue(this.plugin.settings.binarySyncLimitEnabled).onChange(async (value) => {
+              if (value != this.plugin.settings.binarySyncLimitEnabled) {
+                this.plugin.settings.binarySyncLimitEnabled = value
+                this.refreshState()
+                await this.plugin.saveAndReloadServices("binarySyncLimitEnabled")
+              }
+            }),
+          )
+        },
       }),
-    )
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.pdf_state_desc"))
-
-    new Setting(set).setName($("setting.sync.offline_delete")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
-      toggle.setValue(this.plugin.settings.offlineDeleteSyncEnabled).onChange(async (value) => {
-        if (value != this.plugin.settings.offlineDeleteSyncEnabled) {
-          this.plugin.settings.offlineDeleteSyncEnabled = value
-          await this.plugin.saveAndReloadServices()
-        }
+      buildRenderedSettingDef(ctx, "SYNC", {
+        id: "sync-attachment-limit",
+        name: $("setting.sync.attachment_limit"),
+        rawDesc: $("setting.sync.attachment_limit_desc") + "\n" + $("setting.sync.hash_sampling_desc"),
+        visible: () => this.plugin.settings.binarySyncLimitEnabled,
+        configure: (setting) => {
+          setting.addText((text) =>
+            text
+              .setPlaceholder("50")
+              .setValue((this.plugin.settings.attachmentSyncLimit ?? 50).toString())
+              .onChange(async (value) => {
+                const numValue = parseInt(value)
+                if (!isNaN(numValue) && numValue >= 0) {
+                  this.plugin.settings.attachmentSyncLimit = numValue
+                  await this.plugin.saveAndReloadServices()
+                }
+              }),
+          )
+        },
       }),
-    )
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.offline_delete_desc"))
-
-    new Setting(set).setName($("setting.sync.manual_sync")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
-      toggle.setValue(this.plugin.settings.manualSyncEnabled).onChange(async (value) => {
-        if (value != this.plugin.settings.manualSyncEnabled) {
-          this.plugin.settings.manualSyncEnabled = value
-          await this.plugin.saveAndReloadServices()
-          if (!value) this.plugin.setSetupHold(false)
-        }
+      buildRenderedSettingDef(ctx, "SYNC", {
+        id: "sync-note-limit",
+        name: $("setting.sync.note_limit"),
+        rawDesc: $("setting.sync.note_limit_desc"),
+        configure: (setting) => {
+          setting.addText((text) =>
+            text
+              .setPlaceholder("20")
+              .setValue((this.plugin.settings.noteSyncLimit ?? 20).toString())
+              .onChange(async (value) => {
+                const numValue = parseInt(value)
+                if (!isNaN(numValue) && numValue >= 0) {
+                  this.plugin.settings.noteSyncLimit = numValue
+                  await this.plugin.saveAndReloadServices()
+                }
+              }),
+          )
+        },
       }),
-    )
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.manual_sync_desc"))
-
-    new Setting(set).setName($("setting.sync.readonly_sync")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
-      toggle.setValue(this.plugin.settings.readonlySyncEnabled).onChange(async (value) => {
-        if (value != this.plugin.settings.readonlySyncEnabled) {
-          this.plugin.settings.readonlySyncEnabled = value
-          await this.plugin.saveAndReloadServices()
-        }
-      }),
-    )
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.readonly_sync_desc"))
-
-    new Setting(set).setName($("setting.sync.auto_pause_minimized")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
-      toggle.setValue(this.plugin.settings.autoPauseMinimized).onChange(async (value) => {
-        if (value != this.plugin.settings.autoPauseMinimized) {
-          this.plugin.settings.autoPauseMinimized = value
-          await this.plugin.saveAndReloadServices()
-        }
-      }),
-    )
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.auto_pause_minimized_desc"))
-
-    new Setting(set).setName($("setting.sync.mobile_blur_pause")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
-      toggle.setValue(this.plugin.settings.mobileBlurPauseEnabled).onChange(async (value) => {
-        if (value != this.plugin.settings.mobileBlurPauseEnabled) {
-          this.plugin.settings.mobileBlurPauseEnabled = value
-          await this.plugin.saveAndReloadServices()
-        }
-      }),
-    )
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.mobile_blur_pause_desc"))
-
-    new Setting(set).setName($("setting.sync.smart")).setClass("fns-setting-item-checkbox")
-      .setDesc($("setting.sync.smart_desc"))
-      .addToggle(toggle => toggle.setValue(this.plugin.settings.smartSync).onChange(async value => {
-        this.plugin.settings.smartSync = value
-        await this.plugin.saveSettings()
-        this.refresh()
-      }))
-    new Setting(set).setName($("setting.sync.advanced")).setClass("fns-setting-item-checkbox")
-      .setDesc($("setting.sync.advanced_desc"))
-      .addToggle(toggle => toggle.setValue(this.plugin.settings.advancedSyncSettings).onChange(async value => {
-        this.plugin.settings.advancedSyncSettings = value
-        await this.plugin.saveSettings()
-        this.refresh()
-      }))
-
-    if (this.plugin.settings.advancedSyncSettings) {
-      if (this.plugin.settings.smartSync) {
-        new Setting(set).setName($("setting.sync.audit")).setClass("fns-setting-item-checkbox")
-          .setDesc($("setting.sync.audit_desc"))
-          .addToggle(toggle => toggle.setValue(this.plugin.settings.backgroundAudit).onChange(async value => {
-            this.plugin.settings.backgroundAudit = value
-            await this.plugin.saveSettings()
-            this.refresh()
-          }))
-      }
-      new Setting(set).setName($("setting.sync.sequence")).setClass("fns-setting-item-checkbox")
-        .setDesc($("setting.sync.sequence_desc"))
-        .addToggle(toggle => toggle.setValue(this.plugin.settings.changeSequence).onChange(async value => {
-          this.plugin.settings.changeSequence = value
-          await this.plugin.saveSettings()
-          this.refresh()
-        }))
-      new Setting(set).setName($("setting.sync.private_chunks")).setClass("fns-setting-item-checkbox")
-        .setDesc($("setting.sync.private_chunks_desc"))
-        .addToggle(toggle => toggle.setValue(this.plugin.settings.privateChunks).onChange(async value => {
-          this.plugin.settings.privateChunks = value
-          await this.plugin.saveSettings()
-          this.refresh()
-        }))
-      if (Platform.isMobile) {
-        new Setting(set).setName($("setting.sync.fast_resume")).setClass("fns-setting-item-checkbox")
-          .setDesc($("setting.sync.fast_resume_desc"))
-          .addToggle(toggle => toggle.setValue(this.plugin.settings.fastMobileResume).onChange(async value => {
-            this.plugin.settings.fastMobileResume = value
-            await this.plugin.saveSettings()
-          }))
-      }
-      new Setting(set).setName($("setting.sync.hash_limit_toggle")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
-        toggle.setValue(this.plugin.settings.hashSyncLimitEnabled === true).onChange(async (value) => {
-          if (value != this.plugin.settings.hashSyncLimitEnabled) {
-            this.plugin.settings.hashSyncLimitEnabled = value
-            this.refresh()
-            await this.plugin.saveAndReloadServices()
-          }
-        }),
-      )
-      this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.hash_limit_toggle_desc"))
-
-      if (this.plugin.settings.hashSyncLimitEnabled === true) {
-        new Setting(set).setName($("setting.sync.hash_limit")).addText((text) =>
-          text
-            .setPlaceholder("50000")
-            .setValue((this.plugin.settings.hashSyncLimit ?? 50000).toString())
-            .onChange(async (value) => {
-              const numValue = parseInt(value)
-              if (!isNaN(numValue) && numValue >= 0) {
-                this.plugin.settings.hashSyncLimit = numValue
+      buildRenderedSettingDef(ctx, "SYNC", {
+        id: "sync-pdf-state",
+        name: $("setting.sync.pdf_state"),
+        rawDesc: $("setting.sync.pdf_state_desc"),
+        configure: (setting) => {
+          setting.setClass("fns-setting-item-checkbox").addToggle((toggle) =>
+            toggle.setValue(this.plugin.settings.pdfSyncEnabled).onChange(async (value) => {
+              if (value != this.plugin.settings.pdfSyncEnabled) {
+                this.plugin.settings.pdfSyncEnabled = value
                 await this.plugin.saveAndReloadServices()
               }
             }),
-        )
-        this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.hash_limit_desc"))
-      }
-
-      new Setting(set).setName($("setting.sync.concurrency_control")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
-        toggle.setValue(this.plugin.settings.concurrencyControlEnabled).onChange(async (value) => {
-          if (value != this.plugin.settings.concurrencyControlEnabled) {
-            this.plugin.settings.concurrencyControlEnabled = value
-            this.plugin.menuManager.refreshConcurrencyIndicator()
-            this.refresh()
-            await this.plugin.saveAndReloadServices("concurrencyControlEnabled")
-          }
-        }),
-      )
-      this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.concurrency_control_desc"))
-
-      if (this.plugin.settings.concurrencyControlEnabled) {
-        let concurrencySlider: SliderComponent | null = null
-        let concurrencyText: TextComponent | null = null
-        new Setting(set)
-          .setName($("setting.sync.max_concurrency"))
-          .addSlider((slider) => {
-            concurrencySlider = slider
-            slider
-              .setLimits(1, 200, 1)
-              .setValue(this.plugin.settings.maxConcurrentUploads)
-              .onChange(async (value) => {
-                if (concurrencyText && concurrencyText.getValue() !== String(value)) {
-                  concurrencyText.setValue(String(value))
-                }
-                if (value != this.plugin.settings.maxConcurrentUploads) {
-                  this.plugin.settings.maxConcurrentUploads = value
-                  this.plugin.menuManager.refreshConcurrencyIndicator()
-                  await this.plugin.saveAndReloadServices("maxConcurrentUploads")
-                }
-              })
-          })
-          .addText((text) => {
-            concurrencyText = text
-            text.inputEl.type = "number"
-            text.inputEl.min = "1"
-            text.inputEl.max = "200"
-            text.inputEl.addClass("fns-concurrency-number-input")
+          )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "SYNC", {
+        id: "sync-offline-delete",
+        name: $("setting.sync.offline_delete"),
+        rawDesc: $("setting.sync.offline_delete_desc"),
+        configure: (setting) => {
+          setting.setClass("fns-setting-item-checkbox").addToggle((toggle) =>
+            toggle.setValue(this.plugin.settings.offlineDeleteSyncEnabled).onChange(async (value) => {
+              if (value != this.plugin.settings.offlineDeleteSyncEnabled) {
+                this.plugin.settings.offlineDeleteSyncEnabled = value
+                await this.plugin.saveAndReloadServices()
+              }
+            }),
+          )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "SYNC", {
+        id: "sync-manual-sync",
+        name: $("setting.sync.manual_sync"),
+        rawDesc: $("setting.sync.manual_sync_desc"),
+        configure: (setting) => {
+          setting.setClass("fns-setting-item-checkbox").addToggle((toggle) =>
+            toggle.setValue(this.plugin.settings.manualSyncEnabled).onChange(async (value) => {
+              if (value != this.plugin.settings.manualSyncEnabled) {
+                this.plugin.settings.manualSyncEnabled = value
+                await this.plugin.saveAndReloadServices()
+                if (!value) this.plugin.setSetupHold(false)
+              }
+            }),
+          )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "SYNC", {
+        id: "sync-readonly-sync",
+        name: $("setting.sync.readonly_sync"),
+        rawDesc: $("setting.sync.readonly_sync_desc"),
+        configure: (setting) => {
+          setting.setClass("fns-setting-item-checkbox").addToggle((toggle) =>
+            toggle.setValue(this.plugin.settings.readonlySyncEnabled).onChange(async (value) => {
+              if (value != this.plugin.settings.readonlySyncEnabled) {
+                this.plugin.settings.readonlySyncEnabled = value
+                await this.plugin.saveAndReloadServices()
+              }
+            }),
+          )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "SYNC", {
+        id: "sync-auto-pause-minimized",
+        name: $("setting.sync.auto_pause_minimized"),
+        rawDesc: $("setting.sync.auto_pause_minimized_desc"),
+        configure: (setting) => {
+          setting.setClass("fns-setting-item-checkbox").addToggle((toggle) =>
+            toggle.setValue(this.plugin.settings.autoPauseMinimized).onChange(async (value) => {
+              if (value != this.plugin.settings.autoPauseMinimized) {
+                this.plugin.settings.autoPauseMinimized = value
+                await this.plugin.saveAndReloadServices()
+              }
+            }),
+          )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "SYNC", {
+        id: "sync-mobile-blur-pause",
+        name: $("setting.sync.mobile_blur_pause"),
+        rawDesc: $("setting.sync.mobile_blur_pause_desc"),
+        configure: (setting) => {
+          setting.setClass("fns-setting-item-checkbox").addToggle((toggle) =>
+            toggle.setValue(this.plugin.settings.mobileBlurPauseEnabled).onChange(async (value) => {
+              if (value != this.plugin.settings.mobileBlurPauseEnabled) {
+                this.plugin.settings.mobileBlurPauseEnabled = value
+                await this.plugin.saveAndReloadServices()
+              }
+            }),
+          )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "SYNC", {
+        id: "sync-smart",
+        name: $("setting.sync.smart"),
+        rawDesc: $("setting.sync.smart_desc"),
+        useMarkdownDesc: false,
+        configure: (setting) => {
+          setting
+            .setClass("fns-setting-item-checkbox")
+            .setDesc($("setting.sync.smart_desc"))
+            .addToggle((toggle) =>
+              toggle.setValue(this.plugin.settings.smartSync).onChange(async (value) => {
+                this.plugin.settings.smartSync = value
+                await this.plugin.saveSettings()
+                this.refreshState()
+              }),
+            )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "SYNC", {
+        id: "sync-advanced",
+        name: $("setting.sync.advanced"),
+        rawDesc: $("setting.sync.advanced_desc"),
+        useMarkdownDesc: false,
+        configure: (setting) => {
+          setting
+            .setClass("fns-setting-item-checkbox")
+            .setDesc($("setting.sync.advanced_desc"))
+            .addToggle((toggle) =>
+              toggle.setValue(this.plugin.settings.advancedSyncSettings).onChange(async (value) => {
+                this.plugin.settings.advancedSyncSettings = value
+                await this.plugin.saveSettings()
+                this.refreshState()
+              }),
+            )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "SYNC", {
+        id: "sync-audit",
+        name: $("setting.sync.audit"),
+        rawDesc: $("setting.sync.audit_desc"),
+        useMarkdownDesc: false,
+        visible: () => Boolean(this.plugin.settings.advancedSyncSettings && this.plugin.settings.smartSync),
+        configure: (setting) => {
+          setting
+            .setClass("fns-setting-item-checkbox")
+            .setDesc($("setting.sync.audit_desc"))
+            .addToggle((toggle) =>
+              toggle.setValue(this.plugin.settings.backgroundAudit).onChange(async (value) => {
+                this.plugin.settings.backgroundAudit = value
+                await this.plugin.saveSettings()
+                this.refreshState()
+              }),
+            )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "SYNC", {
+        id: "sync-sequence",
+        name: $("setting.sync.sequence"),
+        rawDesc: $("setting.sync.sequence_desc"),
+        useMarkdownDesc: false,
+        visible: () => Boolean(this.plugin.settings.advancedSyncSettings),
+        configure: (setting) => {
+          setting
+            .setClass("fns-setting-item-checkbox")
+            .setDesc($("setting.sync.sequence_desc"))
+            .addToggle((toggle) =>
+              toggle.setValue(this.plugin.settings.changeSequence).onChange(async (value) => {
+                this.plugin.settings.changeSequence = value
+                await this.plugin.saveSettings()
+                this.refreshState()
+              }),
+            )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "SYNC", {
+        id: "sync-private-chunks",
+        name: $("setting.sync.private_chunks"),
+        rawDesc: $("setting.sync.private_chunks_desc"),
+        useMarkdownDesc: false,
+        visible: () => Boolean(this.plugin.settings.advancedSyncSettings),
+        configure: (setting) => {
+          setting
+            .setClass("fns-setting-item-checkbox")
+            .setDesc($("setting.sync.private_chunks_desc"))
+            .addToggle((toggle) =>
+              toggle.setValue(this.plugin.settings.privateChunks).onChange(async (value) => {
+                this.plugin.settings.privateChunks = value
+                await this.plugin.saveSettings()
+                this.refreshState()
+              }),
+            )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "SYNC", {
+        id: "sync-fast-resume",
+        name: $("setting.sync.fast_resume"),
+        rawDesc: $("setting.sync.fast_resume_desc"),
+        useMarkdownDesc: false,
+        visible: () => Boolean(this.plugin.settings.advancedSyncSettings && Platform.isMobile),
+        configure: (setting) => {
+          setting
+            .setClass("fns-setting-item-checkbox")
+            .setDesc($("setting.sync.fast_resume_desc"))
+            .addToggle((toggle) =>
+              toggle.setValue(this.plugin.settings.fastMobileResume).onChange(async (value) => {
+                this.plugin.settings.fastMobileResume = value
+                await this.plugin.saveSettings()
+              }),
+            )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "SYNC", {
+        id: "sync-hash-limit-toggle",
+        name: $("setting.sync.hash_limit_toggle"),
+        rawDesc: $("setting.sync.hash_limit_toggle_desc"),
+        visible: () => Boolean(this.plugin.settings.advancedSyncSettings),
+        configure: (setting) => {
+          setting.setClass("fns-setting-item-checkbox").addToggle((toggle) =>
+            toggle.setValue(this.plugin.settings.hashSyncLimitEnabled === true).onChange(async (value) => {
+              if (value != this.plugin.settings.hashSyncLimitEnabled) {
+                this.plugin.settings.hashSyncLimitEnabled = value
+                this.refreshState()
+                await this.plugin.saveAndReloadServices()
+              }
+            }),
+          )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "SYNC", {
+        id: "sync-hash-limit",
+        name: $("setting.sync.hash_limit"),
+        rawDesc: $("setting.sync.hash_limit_desc"),
+        visible: () => Boolean(this.plugin.settings.advancedSyncSettings && this.plugin.settings.hashSyncLimitEnabled === true),
+        configure: (setting) => {
+          setting.addText((text) =>
             text
-              .setPlaceholder("20")
-              .setValue(String(this.plugin.settings.maxConcurrentUploads))
+              .setPlaceholder("50000")
+              .setValue((this.plugin.settings.hashSyncLimit ?? 50000).toString())
               .onChange(async (value) => {
-                const parsed = parseInt(value, 10)
-                if (!isNaN(parsed) && parsed >= 1 && parsed <= 200) {
-                  if (concurrencySlider && concurrencySlider.getValue() !== parsed) {
-                    concurrencySlider.setValue(parsed)
+                const numValue = parseInt(value)
+                if (!isNaN(numValue) && numValue >= 0) {
+                  this.plugin.settings.hashSyncLimit = numValue
+                  await this.plugin.saveAndReloadServices()
+                }
+              }),
+          )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "SYNC", {
+        id: "sync-concurrency-control",
+        name: $("setting.sync.concurrency_control"),
+        rawDesc: $("setting.sync.concurrency_control_desc"),
+        visible: () => Boolean(this.plugin.settings.advancedSyncSettings),
+        configure: (setting) => {
+          setting.setClass("fns-setting-item-checkbox").addToggle((toggle) =>
+            toggle.setValue(this.plugin.settings.concurrencyControlEnabled).onChange(async (value) => {
+              if (value != this.plugin.settings.concurrencyControlEnabled) {
+                this.plugin.settings.concurrencyControlEnabled = value
+                this.plugin.menuManager.refreshConcurrencyIndicator()
+                this.refreshState()
+                await this.plugin.saveAndReloadServices("concurrencyControlEnabled")
+              }
+            }),
+          )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "SYNC", {
+        id: "sync-max-concurrency",
+        name: $("setting.sync.max_concurrency"),
+        rawDesc: $("setting.sync.max_concurrency_desc"),
+        visible: () => Boolean(this.plugin.settings.advancedSyncSettings && this.plugin.settings.concurrencyControlEnabled),
+        configure: (setting) => {
+          let concurrencySlider: SliderComponent | null = null
+          let concurrencyText: TextComponent | null = null
+          setting
+            .addSlider((slider) => {
+              concurrencySlider = slider
+              slider
+                .setLimits(1, 200, 1)
+                .setValue(this.plugin.settings.maxConcurrentUploads)
+                .onChange(async (value) => {
+                  if (concurrencyText && concurrencyText.getValue() !== String(value)) {
+                    concurrencyText.setValue(String(value))
                   }
-                  if (parsed !== this.plugin.settings.maxConcurrentUploads) {
-                    this.plugin.settings.maxConcurrentUploads = parsed
+                  if (value != this.plugin.settings.maxConcurrentUploads) {
+                    this.plugin.settings.maxConcurrentUploads = value
                     this.plugin.menuManager.refreshConcurrencyIndicator()
                     await this.plugin.saveAndReloadServices("maxConcurrentUploads")
                   }
+                })
+            })
+            .addText((text) => {
+              concurrencyText = text
+              text.inputEl.type = "number"
+              text.inputEl.min = "1"
+              text.inputEl.max = "200"
+              text.inputEl.addClass("fns-concurrency-number-input")
+              text
+                .setPlaceholder("20")
+                .setValue(String(this.plugin.settings.maxConcurrentUploads))
+                .onChange(async (value) => {
+                  const parsed = parseInt(value, 10)
+                  if (!isNaN(parsed) && parsed >= 1 && parsed <= 200) {
+                    if (concurrencySlider && concurrencySlider.getValue() !== parsed) {
+                      concurrencySlider.setValue(parsed)
+                    }
+                    if (parsed !== this.plugin.settings.maxConcurrentUploads) {
+                      this.plugin.settings.maxConcurrentUploads = parsed
+                      this.plugin.menuManager.refreshConcurrencyIndicator()
+                      await this.plugin.saveAndReloadServices("maxConcurrentUploads")
+                    }
+                  }
+                })
+            })
+        },
+      }),
+      buildRenderedSettingDef(ctx, "SYNC", {
+        id: "sync-list-mode",
+        name: $("setting.sync.list_mode"),
+        rawDesc: $("setting.sync.list_mode_desc"),
+        configure: (setting) => {
+          setting.setClass("fns-setting-item-vertical").addDropdown((dropdown) =>
+            dropdown
+              .addOption("blacklist", $("setting.sync.list_mode_blacklist"))
+              .addOption("whitelist", $("setting.sync.list_mode_whitelist"))
+              .setValue(this.plugin.settings.syncListMode === "whitelist" ? "whitelist" : "blacklist")
+              .onChange(async (value) => {
+                this.plugin.settings.syncListMode = value === "whitelist" ? "whitelist" : "blacklist"
+                await this.plugin.saveAndReloadServices()
+              }),
+          )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "SYNC", {
+        id: "sync-ignore-guide",
+        name: tr("忽略建议", "Suggested exclusions"),
+        rawDesc: tr("先预览再选择。可选用 AI 协助，默认离线。", "Review local suggestions. AI assistance is optional."),
+        useMarkdownDesc: false,
+        configure: (setting) => {
+          setting
+            .setDesc(tr("先预览再选择。可选用 AI 协助，默认离线。", "Review local suggestions. AI assistance is optional."))
+            .addButton((b) => b.setButtonText(tr("查看建议", "Review suggestions")).onClick(() => new IgnoreGuide(this.plugin).open()))
+        },
+      }),
+      this.createRuleSettingDef(
+        ctx,
+        "SYNC",
+        "sync-exclude-folders",
+        $("setting.sync.exclude"),
+        $("setting.sync.exclude_desc"),
+        () => parseRules(this.plugin.settings.syncExcludeFolders),
+        async (rules) => {
+          this.plugin.settings.syncExcludeFolders = JSON.stringify(rules)
+          await this.plugin.saveAndReloadServices()
+        },
+        true,
+        $("ui.button.add_rule"),
+        $("setting.sync.exclude_placeholder"),
+        $("ui.button.edit_exclude"),
+        true,
+      ),
+      this.createRuleSettingDef(
+        ctx,
+        "SYNC",
+        "sync-exclude-extensions",
+        $("setting.sync.exclude_extensions"),
+        $("setting.sync.exclude_extensions_desc"),
+        () => parseRules(this.plugin.settings.syncExcludeExtensions),
+        async (rules) => {
+          this.plugin.settings.syncExcludeExtensions = JSON.stringify(rules)
+          await this.plugin.saveAndReloadServices()
+        },
+        false,
+        $("ui.button.add_rule"),
+        $("setting.sync.exclude_extensions_placeholder"),
+        $("ui.button.edit_extension"),
+      ),
+      this.createRuleSettingDef(
+        ctx,
+        "SYNC",
+        "sync-exclude-whitelist",
+        $("setting.sync.exclude_whitelist"),
+        $("setting.sync.exclude_whitelist_desc"),
+        () => parseRules(this.plugin.settings.syncExcludeWhitelist),
+        async (rules) => {
+          this.plugin.settings.syncExcludeWhitelist = JSON.stringify(rules)
+          await this.plugin.saveAndReloadServices()
+        },
+        true,
+        $("ui.button.add_rule"),
+        $("setting.sync.exclude_placeholder"),
+        $("ui.button.edit_whitelist"),
+        true,
+      ),
+      this.createRuleSettingDef(
+        ctx,
+        "SYNC",
+        "sync-config-dirs",
+        $("setting.sync.config_dirs"),
+        $("setting.sync.config_dirs_desc"),
+        () => parseRules(this.plugin.settings.configSyncOtherDirs),
+        async (rules) => {
+          this.plugin.settings.configSyncOtherDirs = JSON.stringify(rules)
+          await this.plugin.saveAndReloadServices()
+        },
+        false,
+        $("ui.button.add_dir"),
+        $("setting.sync.config_dirs_placeholder"),
+        $("ui.button.edit_dir"),
+        true,
+        { onlyFolders: true, onlyHidden: false, excludeConfigDir: true },
+      ),
+      buildRenderedSettingDef(ctx, "SYNC", {
+        id: "sync-delay",
+        name: $("setting.sync.sync_delay"),
+        rawDesc: $("setting.sync.sync_delay_desc"),
+        configure: (setting) => {
+          setting.addText((text) =>
+            text
+              .setPlaceholder("0")
+              .setValue(this.plugin.settings.syncUpdateDelay.toString())
+              .onChange(async (value) => {
+                const numValue = parseInt(value)
+                if (!isNaN(numValue) && numValue >= 0) {
+                  this.plugin.settings.syncUpdateDelay = numValue
+                  await this.plugin.saveAndReloadServices()
+                }
+              }),
+          )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "SYNC", {
+        id: "sync-merge-strategy",
+        name: $("setting.sync.merge_strategy"),
+        rawDesc: $("setting.sync.merge_strategy_desc"),
+        configure: (setting) => {
+          setting.setClass("fns-setting-item-vertical").addDropdown((dropdown) =>
+            dropdown
+              .addOption("", $("setting.sync.strategy_default"))
+              .addOption("newTimeMerge", $("setting.sync.strategy_new"))
+              .addOption("ignoreTimeMerge", $("setting.sync.strategy_force"))
+              .addOption("manualMerge", $("setting.sync.strategy_manual"))
+              .setValue(this.plugin.settings.offlineSyncStrategy || "")
+              .onChange(async (value) => {
+                this.plugin.settings.offlineSyncStrategy = value
+                await this.plugin.saveAndReloadServices("offlineSyncStrategy")
+                this.plugin.websocket.sendClientInfo()
+              }),
+          )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "SYNC", {
+        id: "sync-conflict-window",
+        name: $("setting.sync.conflict_window"),
+        rawDesc: $("setting.sync.conflict_window_desc"),
+        useMarkdownDesc: false,
+        configure: (setting) => {
+          setting
+            .setClass("fns-setting-item-vertical fns-conflict-window-setting")
+            .setDesc($("setting.sync.conflict_window_desc"))
+            .addText((text) => {
+              const input = text.inputEl
+              input.type = "number"
+              input.min = "0"
+              input.step = "1"
+              input.inputMode = "numeric"
+              input.required = true
+              input.setAttribute("aria-label", $("setting.sync.conflict_window"))
+              const restore = () => text.setValue(String(this.plugin.settings.conflictWindowSeconds ?? DEFAULT_CONFLICT_WINDOW_SECONDS))
+              restore()
+              input.addEventListener("change", () => {
+                const settings = this.plugin.settings
+                const seconds = input.valueAsNumber
+                if (!input.validity.valid || !Number.isSafeInteger(seconds) || seconds < 0) {
+                  restore()
+                  return
+                }
+                if (settings.conflictWindowSeconds === seconds) return
+                settings.conflictWindowSeconds = seconds
+                void this.plugin.saveSettings()
+              })
+            })
+        },
+      }),
+    ]
+  }
+
+  private renderSyncSettings(set: HTMLElement) {
+    const ctx = this.getDeclarativeContext()
+    renderDefinitionsLegacy(this.getSyncSettingDefinitions(ctx), ctx, set)
+  }
+
+  private getCloudSettingDefinitions(ctx: DeclarativeRowContext): DeclarativeSettingDef[] {
+    return [
+      buildRenderedSettingDef(ctx, "CLOUD", {
+        id: "cloud-preview-enabled",
+        name: $("setting.cloud.title"),
+        rawDesc: $("setting.cloud.desc"),
+        configure: (setting) => {
+          setting.setClass("fns-setting-item-checkbox").addToggle((toggle) =>
+            toggle.setValue(this.plugin.settings.cloudPreviewEnabled).onChange(async (value) => {
+              if (value != this.plugin.settings.cloudPreviewEnabled) {
+                this.plugin.settings.cloudPreviewEnabled = value
+                await this.plugin.saveAndReloadServices()
+                this.refreshState()
+              }
+            }),
+          )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "CLOUD", {
+        id: "cloud-type-limit",
+        name: $("setting.cloud.type_limit"),
+        rawDesc: $("setting.cloud.type_limit_desc"),
+        visible: () => this.plugin.settings.cloudPreviewEnabled,
+        configure: (setting) => {
+          setting.setClass("fns-setting-item-checkbox").addToggle((toggle) =>
+            toggle.setValue(this.plugin.settings.cloudPreviewTypeRestricted).onChange(async (value) => {
+              if (value != this.plugin.settings.cloudPreviewTypeRestricted) {
+                this.plugin.settings.cloudPreviewTypeRestricted = value
+                await this.plugin.saveAndReloadServices()
+              }
+            }),
+          )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "CLOUD", {
+        id: "cloud-remote-source",
+        name: $("setting.cloud.remote_source"),
+        rawDesc: $("setting.cloud.remote_source_desc"),
+        visible: () => this.plugin.settings.cloudPreviewEnabled,
+        configure: (setting) => {
+          setting.settingEl.addClass("fast-note-sync-remote-url-setting")
+          setting.addTextArea((text) =>
+            text
+              .setPlaceholder("prefix@.jpg$.png#http://domain.com/{path}")
+              .setValue(this.plugin.settings.cloudPreviewRemoteUrl)
+              .onChange(async (value) => {
+                if (value != this.plugin.settings.cloudPreviewRemoteUrl) {
+                  this.plugin.settings.cloudPreviewRemoteUrl = value
+                  await this.plugin.saveAndReloadServices()
                 }
               })
-          })
-        this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.max_concurrency_desc"))
-      }
-    }
-
-    new Setting(set)
-      .setName($("setting.sync.list_mode"))
-      .setClass("fns-setting-item-vertical")
-      .addDropdown((dropdown) =>
-        dropdown
-          .addOption("blacklist", $("setting.sync.list_mode_blacklist"))
-          .addOption("whitelist", $("setting.sync.list_mode_whitelist"))
-          .setValue(this.plugin.settings.syncListMode === "whitelist" ? "whitelist" : "blacklist")
-          .onChange(async (value) => {
-            this.plugin.settings.syncListMode = value === "whitelist" ? "whitelist" : "blacklist"
-            await this.plugin.saveAndReloadServices()
-          }),
-      )
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.list_mode_desc"))
-
-    new Setting(set).setName(tr("忽略建议", "Suggested exclusions"))
-      .setDesc(tr("先预览再选择。可选用 AI 协助，默认离线。", "Review local suggestions. AI assistance is optional."))
-      .addButton(b => b.setButtonText(tr("查看建议", "Review suggestions")).onClick(() => new IgnoreGuide(this.plugin).open()))
-
-    this.addRuleSetting(
-      set,
-      $("setting.sync.exclude"),
-      $("setting.sync.exclude_desc"),
-      () => parseRules(this.plugin.settings.syncExcludeFolders),
-      async (rules) => {
-        this.plugin.settings.syncExcludeFolders = JSON.stringify(rules)
-        await this.plugin.saveAndReloadServices()
-      },
-      true,
-      $("ui.button.add_rule"),
-      $("setting.sync.exclude_placeholder"),
-      $("ui.button.edit_exclude"),
-      true,
-    )
-
-    this.addRuleSetting(
-      set,
-      $("setting.sync.exclude_extensions"),
-      $("setting.sync.exclude_extensions_desc"),
-      () => parseRules(this.plugin.settings.syncExcludeExtensions),
-      async (rules) => {
-        this.plugin.settings.syncExcludeExtensions = JSON.stringify(rules)
-        await this.plugin.saveAndReloadServices()
-      },
-      false,
-      $("ui.button.add_rule"),
-      $("setting.sync.exclude_extensions_placeholder"),
-      $("ui.button.edit_extension"),
-    )
-
-    this.addRuleSetting(
-      set,
-      $("setting.sync.exclude_whitelist"),
-      $("setting.sync.exclude_whitelist_desc"),
-      () => parseRules(this.plugin.settings.syncExcludeWhitelist),
-      async (rules) => {
-        this.plugin.settings.syncExcludeWhitelist = JSON.stringify(rules)
-        await this.plugin.saveAndReloadServices()
-      },
-      true,
-      $("ui.button.add_rule"),
-      $("setting.sync.exclude_placeholder"),
-      $("ui.button.edit_whitelist"),
-      true,
-    )
-
-    this.addRuleSetting(
-      set,
-      $("setting.sync.config_dirs"),
-      $("setting.sync.config_dirs_desc"),
-      () => parseRules(this.plugin.settings.configSyncOtherDirs),
-      async (rules) => {
-        this.plugin.settings.configSyncOtherDirs = JSON.stringify(rules)
-        await this.plugin.saveAndReloadServices()
-      },
-      false,
-      $("ui.button.add_dir"),
-      $("setting.sync.config_dirs_placeholder"),
-      $("ui.button.edit_dir"),
-      true,
-      { onlyFolders: true, onlyHidden: false, excludeConfigDir: true },
-    )
-
-    new Setting(set).setName($("setting.sync.sync_delay")).addText((text) =>
-      text
-        .setPlaceholder("0")
-        .setValue(this.plugin.settings.syncUpdateDelay.toString())
-        .onChange(async (value) => {
-          const numValue = parseInt(value)
-          if (!isNaN(numValue) && numValue >= 0) {
-            this.plugin.settings.syncUpdateDelay = numValue
-            await this.plugin.saveAndReloadServices()
-          }
-        }),
-    )
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.sync_delay_desc"))
-
-    new Setting(set)
-      .setName($("setting.sync.merge_strategy"))
-      .setClass("fns-setting-item-vertical")
-      .addDropdown((dropdown) =>
-        dropdown
-          .addOption("", $("setting.sync.strategy_default"))
-          .addOption("newTimeMerge", $("setting.sync.strategy_new"))
-          .addOption("ignoreTimeMerge", $("setting.sync.strategy_force"))
-          .addOption("manualMerge", $("setting.sync.strategy_manual"))
-          .setValue(this.plugin.settings.offlineSyncStrategy || "")
-          .onChange(async (value) => {
-            this.plugin.settings.offlineSyncStrategy = value
-            await this.plugin.saveAndReloadServices("offlineSyncStrategy")
-            this.plugin.websocket.sendClientInfo()
-          }),
-      )
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.sync.merge_strategy_desc"))
-
-    new Setting(set)
-      .setName($("setting.sync.conflict_window"))
-      .setClass("fns-setting-item-vertical fns-conflict-window-setting")
-      .setDesc($("setting.sync.conflict_window_desc"))
-      .addText(text => {
-        const input = text.inputEl
-        input.type = "number"
-        input.min = "0"
-        input.step = "1"
-        input.inputMode = "numeric"
-        input.required = true
-        input.setAttribute("aria-label", $("setting.sync.conflict_window"))
-        const restore = () => text.setValue(String(this.plugin.settings.conflictWindowSeconds ?? DEFAULT_CONFLICT_WINDOW_SECONDS))
-        restore()
-        input.addEventListener("change", () => {
-          const settings = this.plugin.settings
-          const seconds = input.valueAsNumber
-          if (!input.validity.valid || !Number.isSafeInteger(seconds) || seconds < 0) {
-            restore()
-            return
-          }
-          if (settings.conflictWindowSeconds === seconds) return
-          settings.conflictWindowSeconds = seconds
-          void this.plugin.saveSettings()
-        })
-      })
+              .inputEl.addClass("fast-note-sync-remote-url-area"),
+          )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "CLOUD", {
+        id: "cloud-delete-after-upload",
+        name: $("setting.cloud.delete_after_upload"),
+        rawDesc: $("setting.cloud.delete_after_upload_desc"),
+        visible: () => this.plugin.settings.cloudPreviewEnabled,
+        configure: (setting) => {
+          setting.setClass("fns-setting-item-checkbox").addToggle((toggle) =>
+            toggle.setValue(this.plugin.settings.cloudPreviewAutoDeleteLocal).onChange(async (value) => {
+              if (value != this.plugin.settings.cloudPreviewAutoDeleteLocal) {
+                this.plugin.settings.cloudPreviewAutoDeleteLocal = value
+                await this.plugin.saveAndReloadServices()
+              }
+            }),
+          )
+        },
+      }),
+      buildRenderedSettingDef(ctx, "CLOUD", {
+        id: "cloud-dynamic-attachment",
+        name: $("setting.cloud.dynamic_attachment"),
+        rawDesc: $("setting.cloud.dynamic_attachment_desc"),
+        visible: () => this.plugin.settings.cloudPreviewEnabled,
+        configure: (setting) => {
+          setting.setClass("fns-setting-item-checkbox").addToggle((toggle) =>
+            toggle.setValue(this.plugin.settings.cloudPreviewDynamicAttachment).onChange(async (value) => {
+              if (value != this.plugin.settings.cloudPreviewDynamicAttachment) {
+                this.plugin.settings.cloudPreviewDynamicAttachment = value
+                await this.plugin.saveAndReloadServices()
+              }
+            }),
+          )
+        },
+      }),
+    ]
   }
 
   private renderCloudSettings(set: HTMLElement) {
-    new Setting(set).setName($("setting.cloud.title")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
-      toggle.setValue(this.plugin.settings.cloudPreviewEnabled).onChange(async (value) => {
-        if (value != this.plugin.settings.cloudPreviewEnabled) {
-          this.plugin.settings.cloudPreviewEnabled = value
-          await this.plugin.saveAndReloadServices()
-          this.refresh()
-        }
-      }),
-    )
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.cloud.desc"))
+    const ctx = this.getDeclarativeContext()
+    renderDefinitionsLegacy(this.getCloudSettingDefinitions(ctx), ctx, set)
+  }
 
-    if (this.plugin.settings.cloudPreviewEnabled) {
-      new Setting(set).setName($("setting.cloud.type_limit")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
-        toggle.setValue(this.plugin.settings.cloudPreviewTypeRestricted).onChange(async (value) => {
-          if (value != this.plugin.settings.cloudPreviewTypeRestricted) {
-            this.plugin.settings.cloudPreviewTypeRestricted = value
-            await this.plugin.saveAndReloadServices()
-          }
-        }),
-      )
-      this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.cloud.type_limit_desc"))
+  private createRuleSettingDef(
+    ctx: DeclarativeRowContext,
+    tabId: TabId,
+    id: string,
+    name: string,
+    desc: string,
+    getRules: () => SyncRule[],
+    onSave: (rules: SyncRule[]) => void | Promise<void>,
+    showCaseSensitive: boolean = true,
+    addButtonText?: string,
+    inputPlaceholder?: string,
+    editButtonText?: string,
+    usePathSuggest: boolean = false,
+    pathSuggestOptions: PathSuggestOptions = {},
+  ): DeclarativeSettingDef {
+    return buildRenderedSettingDef(ctx, tabId, {
+      id,
+      name,
+      rawDesc: desc,
+      configure: (setting) => {
+        setting.setClass("fns-setting-item-vertical")
+        const inlineContainer = setting.settingEl.createDiv("fns-rule-editor-inline")
+        inlineContainer.hide()
 
-      new Setting(set).setName($("setting.cloud.remote_source")).addTextArea((text) =>
-        text
-          .setPlaceholder("prefix@.jpg$.png#http://domain.com/{path}")
-          .setValue(this.plugin.settings.cloudPreviewRemoteUrl)
-          .onChange(async (value) => {
-            if (value != this.plugin.settings.cloudPreviewRemoteUrl) {
-              this.plugin.settings.cloudPreviewRemoteUrl = value
-              await this.plugin.saveAndReloadServices()
+        const defaultEditBtnText = editButtonText || $("ui.button.edit_rule")
+        let inlineEditor: RuleEditor | null = null
+
+        setting.addButton((btn) => {
+          btn.setButtonText(defaultEditBtnText).onClick(() => {
+            if (Platform.isMobile) {
+              if (inlineContainer.isShown()) {
+                if (inlineEditor) {
+                  inlineEditor.unload()
+                  this.activeInlineEditors.delete(inlineEditor)
+                  inlineEditor = null
+                }
+                inlineContainer.hide()
+                btn.setButtonText(defaultEditBtnText)
+                inlineContainer.empty()
+              } else {
+                inlineContainer.show()
+                btn.setButtonText($("ui.button.collapse"))
+                const editor = new RuleEditor(
+                  inlineContainer,
+                  this.app,
+                  name,
+                  "",
+                  getRules(),
+                  onSave,
+                  showCaseSensitive,
+                  addButtonText,
+                  inputPlaceholder,
+                  usePathSuggest,
+                  pathSuggestOptions,
+                )
+                inlineEditor = editor
+                this.activeInlineEditors.add(editor)
+                editor.load()
+                editor.render()
+              }
+            } else {
+              new RuleEditorModal(this.app, name, desc, getRules(), onSave, showCaseSensitive, addButtonText, inputPlaceholder, usePathSuggest, pathSuggestOptions).open()
             }
           })
-          .inputEl.addClass("fast-note-sync-remote-url-area"),
-      )
-      const remoteUrlSetting = set.lastElementChild as HTMLElement
-      remoteUrlSetting.addClass("fast-note-sync-remote-url-setting")
-      this.setDescWithBreaks(remoteUrlSetting, $("setting.cloud.remote_source_desc"))
+        })
 
-      new Setting(set).setName($("setting.cloud.delete_after_upload")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
-        toggle.setValue(this.plugin.settings.cloudPreviewAutoDeleteLocal).onChange(async (value) => {
-          if (value != this.plugin.settings.cloudPreviewAutoDeleteLocal) {
-            this.plugin.settings.cloudPreviewAutoDeleteLocal = value
-            await this.plugin.saveAndReloadServices()
+        return () => {
+          if (inlineEditor) {
+            inlineEditor.unload()
+            this.activeInlineEditors.delete(inlineEditor)
+            inlineEditor = null
           }
-        }),
-      )
-      this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.cloud.delete_after_upload_desc"))
-
-      new Setting(set).setName($("setting.cloud.dynamic_attachment")).setClass("fns-setting-item-checkbox").addToggle((toggle) =>
-        toggle.setValue(this.plugin.settings.cloudPreviewDynamicAttachment).onChange(async (value) => {
-          if (value != this.plugin.settings.cloudPreviewDynamicAttachment) {
-            this.plugin.settings.cloudPreviewDynamicAttachment = value
-            await this.plugin.saveAndReloadServices()
-          }
-        }),
-      )
-      this.setDescWithBreaks(set.lastElementChild as HTMLElement, $("setting.cloud.dynamic_attachment_desc"))
-    }
-  }
-
-  private setDescWithBreaks(el: HTMLElement, desc: string) {
-    const descEl = el.querySelector(".setting-item-description") as HTMLElement
-    if (descEl) {
-      descEl.empty()
-      descEl.addClass("fns-setting-desc-markdown")
-      // 动态替换配置目录占位符 / Dynamically replace config directory placeholder
-      const finalDesc = desc.replace(/\$\{configDir\}/g, this.app.vault.configDir);
-      if (this.renderComponent) {
-        void MarkdownRenderer.render(this.app, finalDesc, descEl, "", this.renderComponent)
-      }
-    }
-  }
-
-  private addRuleSetting(set: HTMLElement, name: string, desc: string, getRules: () => SyncRule[], onSave: (rules: SyncRule[]) => void | Promise<void>, showCaseSensitive: boolean = true, addButtonText?: string, inputPlaceholder?: string, editButtonText?: string, usePathSuggest: boolean = false, pathSuggestOptions: PathSuggestOptions = {}) {
-    const setting = new Setting(set).setName(name).setClass("fns-setting-item-vertical")
-    this.setDescWithBreaks(set.lastElementChild as HTMLElement, desc)
-
-    const inlineContainer = setting.settingEl.createDiv("fns-rule-editor-inline")
-    inlineContainer.hide()
-
-    const defaultEditBtnText = editButtonText || $("ui.button.edit_rule")
-    let inlineEditor: RuleEditor | null = null
-
-    setting.addButton((btn) => {
-      btn.setButtonText(defaultEditBtnText).onClick(() => {
-        if (Platform.isMobile) {
-          if (inlineContainer.isShown()) {
-            if (inlineEditor) {
-              inlineEditor.unload()
-              this.activeInlineEditors.delete(inlineEditor)
-              inlineEditor = null
-            }
-            inlineContainer.hide()
-            btn.setButtonText(defaultEditBtnText)
-            inlineContainer.empty()
-          } else {
-            inlineContainer.show()
-            btn.setButtonText($("ui.button.collapse"))
-            const editor = new RuleEditor(inlineContainer, this.app, name, "", getRules(), onSave, showCaseSensitive, addButtonText, inputPlaceholder, usePathSuggest, pathSuggestOptions)
-            inlineEditor = editor
-            this.activeInlineEditors.add(editor)
-            editor.load()
-            editor.render()
-          }
-        } else {
-          new RuleEditorModal(this.app, name, desc, getRules(), onSave, showCaseSensitive, addButtonText, inputPlaceholder, usePathSuggest, pathSuggestOptions).open()
         }
-      })
+      },
     })
   }
 }

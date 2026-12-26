@@ -15,19 +15,16 @@ export function displayShortcut(val: string): string {
 }
 
 /**
- * 渲染单个命令快捷键绑定项，并写回 Obsidian 系统快捷键
- * Render one command hotkey binding row and persist it to Obsidian's hotkey manager
+ * 将单个命令快捷键绑定控件挂载到已创建的 Setting 实例上
+ * Attach command hotkey binding controls onto an existing Setting instance
  */
-export function bindShortcutSetting(
-  containerEl: HTMLElement,
+export function attachShortcutSetting(
+  setting: Setting,
   plugin: FastSync,
-  name: string,
-  desc: string,
   commandId: string,
   defaultStorageShortcut: string,
   onReset?: () => void,
 ): void {
-  const setting = new Setting(containerEl).setName(name).setDesc(desc);
   let textComponent: TextComponent | null = null;
   setting.addText((text) => {
     textComponent = text;
@@ -79,4 +76,21 @@ export function bindShortcutSetting(
       onReset?.();
     });
   });
+}
+
+/**
+ * 渲染单个命令快捷键绑定项，并写回 Obsidian 系统快捷键
+ * Render one command hotkey binding row and persist it to Obsidian's hotkey manager
+ */
+export function bindShortcutSetting(
+  containerEl: HTMLElement,
+  plugin: FastSync,
+  name: string,
+  desc: string,
+  commandId: string,
+  defaultStorageShortcut: string,
+  onReset?: () => void,
+): void {
+  const setting = new Setting(containerEl).setName(name).setDesc(desc);
+  attachShortcutSetting(setting, plugin, commandId, defaultStorageShortcut, onReset);
 }

@@ -76,6 +76,8 @@ const helpers = loadModule("src/lib/utils/helpers.ts", helpersRequireStub, {
 // --- 载入 file_hash_manager.ts ---
 const fhmRequireStub = (id) => {
   switch (id) {
+    case "obsidian":
+      return { Platform: { isAndroidApp: false } };
     case "../utils/helpers":
       return helpers;
     case "../../main":

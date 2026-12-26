@@ -1,22 +1,72 @@
-import { moment, Platform, normalizePath } from "obsidian";
+import { moment, Platform, normalizePath, TFolder } from "obsidian";
 
 import { confirmUploadPrefix, failWindowDownload, handleFileChunkDownload, BINARY_PREFIX_FILE_SYNC, clearUploadQueue, clearAllFileAckWatchdogs, receiveFileUploadSessionNotFound, resetFileDownloadSessions, acceptFileClientOpError } from "./operator_file";
 import { clearAllNoteAckWatchdogs, clearRenameConflictSourceByNewPath, acceptNoteClientOpError } from "./operator_note";
+import { clearEmptyNoteProbes, releaseEmptyNoteProbe, markEmptyNoteAutoFill } from "./empty_note_probe";
 import { cancelConfigWrite, clearAllConfigAckWatchdogs, clearConfigDeleteAck, acceptConfigClientOpError } from "./operator_config";
-import { clearPendingFolderRenames, clearPendingFolderRenamePath, clearPendingFolderDeletePath, acceptFolderClientOpError } from "./operator_folder";
-import { dump, dumpError, hashContentAsync, addRandomParam, showSyncNotice, safeStringify, conflictDirectory, conflictScope, ensureConflictDirectory, conflictBackupStem, isPathExcluded, isFolderSyncPathExcluded, configIsPathExcluded } from "../utils/helpers";
+import { clearPendingFolderRenames, clearPendingFolderRenamePath, clearPendingFolderDeletePath, acceptFolderClientOpError, folderModify, ensureFolderCommitted, notifyFolderCommitSettled } from "./operator_folder";
+import { dump, dumpError, hashContent, hashContentAsync, addRandomParam, showSyncNotice, safeStringify, conflictDirectory, conflictScope, ensureConflictDirectory, conflictBackupStem, isPathExcluded, isFolderSyncPathExcluded, configIsPathExcluded, clearNotifiedSyncFailures } from "../utils/helpers";
 import { enSendDTOToProtobuf, deReceivePacket } from "../../pb/protobuf_mapper";
-import { cancelSync, consumeQueuedManualSync, handleSync, receiveOperators, startupSync, startupFullSync, startupInventorySync, settleAllBatchSendSessionsOnClose } from "./operator";
+import { cancelSync, consumeQueuedManualSync, handleSync, receiveOperators, startupSync, startupFullSync, startupInventorySync, settleAllBatchSendSessionsOnClose, resetStalledSyncState } from "./operator";
 import { SyncLogManager } from "./sync_log_manager";
 import * as WSAction from "./websocket_action";
 import { WebSocketClient } from "./websocket_client";
+import {
+  CLIENT_VERSION_TOO_OLD_CODE,
+  CLIENT_VERSION_TOO_OLD_CLOSE_CODE,
+  CLIENT_VERSION_TOO_OLD_CLOSE_REASON,
+  NOTE_CONFLICT_CODE,
+  SYNC_CONFLICT_CODE,
+  REVISION_ABSENT,
+  parseServerCapabilities,
+  parseVersionGateError,
+  checkServerVersionRequirement,
+  parseConflictPayload,
+  classifyConflict,
+  handleResourceHeadsAck,
+  clearPendingResourceHeads,
+  clearAllCachedRevisions,
+  getCachedRevision,
+  setCachedRevision,
+  deleteCachedRevision,
+  recordTombstoneRevision,
+  isLiveRevision,
+  isTombstoneRevision,
+  type ResourceKind,
+  type ConflictCause,
+  type ConflictSnapshot,
+  type VersionBlockedState,
+} from "./vnext_protocol";
 import { CLIENT_TYPE } from "../utils/types";
+import { VersionBlockedModal } from "../../views/version-blocked-modal";
 import type FastSync from "../../main";
 import { $, logMessageLabel } from "../../i18n/lang";
 
 
 // 冲突相关错误码
-const ERROR_SYNC_CONFLICT = 530;
+const ERROR_SYNC_CONFLICT = SYNC_CONFLICT_CODE;
+const MAX_FOLDER_PARENT_HEAL_ATTEMPTS = 2;
+
+function isVaultFolder(entry: unknown): entry is TFolder {
+  if (!entry || typeof entry !== "object") return false;
+  if (typeof TFolder === "function") return entry instanceof TFolder;
+  return "children" in entry && Array.isArray((entry as { children?: unknown }).children);
+}
+
+function conflictCauseMessageKey(cause: ConflictCause): Parameters<typeof $>[0] {
+  switch (cause) {
+    case "target_exists":
+      return "ui.log.conflict.target_exists";
+    case "folder_not_empty":
+      return "ui.log.conflict.folder_not_empty";
+    case "parent_missing":
+      return "ui.log.conflict.parent_missing";
+    case "not_found":
+      return "ui.log.conflict.not_found";
+    default:
+      return "ui.log.conflict.rejected";
+  }
+}
 
 const AUTH_ERROR_REIMPORT_CODES = new Set([307, 308, 309, 310]);
 
@@ -26,14 +76,26 @@ const LIVE_EDIT_ACTIONS = new Set<WSAction.WSSendAction>([
   WSAction.NoteReceiveModify,
   WSAction.NoteReceiveDelete,
   WSAction.NoteReceiveRename,
+  WSAction.NoteCommit,
+  WSAction.NoteCommitDelete,
+  WSAction.NoteCommitRename,
   WSAction.FileReceiveUploadCheck,
   WSAction.FileReceiveDelete,
   WSAction.FileReceiveRename,
+  WSAction.FileCommit,
+  WSAction.FileCommitDelete,
+  WSAction.FileCommitRename,
   WSAction.FolderReceiveModify,
   WSAction.FolderReceiveDelete,
   WSAction.FolderReceiveRename,
+  WSAction.FolderCommit,
+  WSAction.FolderCommitDelete,
+  WSAction.FolderCommitRename,
   WSAction.SettingReceiveModify,
   WSAction.SettingReceiveDelete,
+  WSAction.SettingCommit,
+  WSAction.SettingCommitDelete,
+  WSAction.ResourceHeads,
 ]);
 
 export function skipDirectionalAction(direction: "pull" | "push", action: string): boolean {
@@ -171,6 +233,15 @@ export class WebSocketManager {
   // --- 轻量事件总线，用于分批发送时等待服务端 BatchAck ---
   // Lightweight event bus for awaiting server BatchAck during batch send
   private _listeners: Map<string, Set<(...args: unknown[]) => void>> = new Map();
+  // Bounded per-path counter for silent FolderCommit `parent_missing` auto-heal retries.
+  private folderParentHealAttempts = new Map<string, number>();
+
+  private getFolderParentHealAttempts(): Map<string, number> {
+    if (!this.folderParentHealAttempts) {
+      this.folderParentHealAttempts = new Map<string, number>();
+    }
+    return this.folderParentHealAttempts;
+  }
 
   /**
    * 订阅事件 / Subscribe to an event
@@ -215,10 +286,10 @@ export class WebSocketManager {
         // Always include protocol=protobuf regardless of settings
         // 无论设置如何，始终包含 protocol=protobuf 参数
         const useProtoParam = "&protocol=protobuf";
-        // pv=2：声明客户端支持 v2 握手协商（auth 响应携带协商块、窗口流水线、pb 提前升级）
+        // pv=3：声明客户端支持 vNext 协议协商（兼容 3.9.0 服务端 pv >= 2 检查）
         // pb=1/0：客户端本地 protobufEnabled 设置，供服务端判定是否提前升级 pb（设计稿 §2.2）
         const isProtobufEnabled = this.plugin.settings.protobufEnabled !== false;
-        const negotiationParams = "&pv=2&pb=" + (isProtobufEnabled ? "1" : "0");
+        const negotiationParams = "&pv=3&pb=" + (isProtobufEnabled ? "1" : "0");
         return addRandomParam(
           this.plugin.runWsApi +
           "/api/user/sync?lang=" +
@@ -258,9 +329,16 @@ export class WebSocketManager {
           this.client.forceReconnect("auth-timeout");
         }, this.authTimeoutMs);
       },
-      onClose: (_client, _code, _reason) => {
+      onClose: (_client, code, reason) => {
         this.endTemporary();
         this.resetConnectionRuntimeState();
+        if (code === CLIENT_VERSION_TOO_OLD_CLOSE_CODE || reason === CLIENT_VERSION_TOO_OLD_CLOSE_REASON) {
+          if (!this.plugin.syncState.versionBlocked) {
+            this.enterVersionBlockedState({ reason: "CLIENT_VERSION_TOO_OLD", upgradeRequired: true }, false);
+          } else {
+            this.plugin.updateStatusBar?.($("ui.status.version_blocked"));
+          }
+        }
       },
       onMessage: (_client, action, data) => {
         this.handleStructuredMessage(action, data);
@@ -309,19 +387,34 @@ export class WebSocketManager {
       this.plugin.syncState.progressCheckIntervalId = null;
     }
 
-    // 重置 pv2 协商字段为默认值，避免重连到旧版本服务端时沿用上一次协商参数
+    // 重置 pv2/vNext 协商字段为默认值，避免重连到旧版本服务端时沿用上一次协商参数
+    // 注意：保留 syncState.versionBlocked，直至用户修改配置/切换远端或手动重试
     this.plugin.syncState.pipelineWindowUp = 0;
     this.plugin.syncState.pipelineWindowDown = 0;
     this.plugin.syncState.syncUpChunkNum = 100;
     this.plugin.syncState.syncDownChunkNum = 50;
     this.plugin.syncState.negotiated = false;
+    if (typeof this.plugin.syncState.resetServerCapabilities === "function") {
+      this.plugin.syncState.resetServerCapabilities();
+    } else {
+      this.plugin.syncState.serverProtocolVersion = 0;
+      this.plugin.syncState.serverSupportsClientOpId = false;
+      this.plugin.syncState.serverSupportsConflictSnapshot = false;
+      this.plugin.syncState.serverSupportsResourceHeads = false;
+      this.plugin.syncState.serverCommitProtocol = null;
+    }
 
     this.clearAuthTimeout();
+    clearPendingResourceHeads(this.plugin);
+    clearEmptyNoteProbes(this.plugin);
+    clearNotifiedSyncFailures?.(this.plugin);
+    resetStalledSyncState(this.plugin, true);
     resetFileDownloadSessions(this.plugin);
     clearAllNoteAckWatchdogs(this.plugin);
     clearAllFileAckWatchdogs(this.plugin);
     clearAllConfigAckWatchdogs(this.plugin);
     clearPendingFolderRenames(this.plugin);
+    this.folderParentHealAttempts?.clear();
     clearUploadQueue();
     // Limiter is created by startLocalServices(); an imported device reads its connection
     // before services start, so resetting the connection must tolerate a not-yet-created limiter.
@@ -378,10 +471,12 @@ export class WebSocketManager {
   public resume(connectOnly = false) {
     if (this.temporary) return;
     this.connectOnly = connectOnly;
+    this.plugin.syncState.versionBlocked = null;
     window.sessionStorage.removeItem("fast-note-sync:paused:" + this.plugin.app.vault.getName());
     return this.register();
   }
   public register() {
+    this.plugin.syncState.versionBlocked = null;
     return this.client.register();
   }
   public unRegister(setUnregistered = false) {
@@ -391,11 +486,51 @@ export class WebSocketManager {
       this.plugin.syncState.queuedManualSync = undefined;
       this.plugin.syncState.pendingSyncType = null;
     }
+    if (this.plugin.wsSettingChange) {
+      this.plugin.syncState.versionBlocked = null;
+      clearAllCachedRevisions(this.plugin);
+    }
     this.clearAuthTimeout();
     if (setUnregistered) this.hasNotifiedAuthTimeout = false;
     if (this.temporary) this.endTemporary();
     else this.client.unRegister(setUnregistered);
     this.resetConnectionRuntimeState();
+  }
+
+  /**
+   * Safe Version Gate Blocked State (code 316 / close 4426 / ClientVersionTooOld):
+   * stops reconnect loops, cancels any active sync without resetting watermarks or
+   * mutating local files, updates status bar, and surfaces a single clear upgrade notice.
+   */
+  private enterVersionBlockedState(blocked: VersionBlockedState, disconnect = true): void {
+    const alreadyBlocked = this.plugin.syncState.versionBlocked !== null;
+    this.plugin.syncState.versionBlocked = blocked;
+    this.client.isRegister = false;
+    this.clearAuthTimeout();
+    if (this.plugin.isSyncing || this.plugin.syncState.activeSyncContext) {
+      cancelSync(this.plugin, true, true, "failure");
+    }
+    if (disconnect) {
+      this.unRegister(true);
+    }
+    const statusLabel = $("ui.status.version_blocked") || "Plugin update required";
+    this.plugin.updateStatusBar?.(statusLabel);
+    if (!alreadyBlocked) {
+      const reqParts: string[] = [];
+      if (blocked.minClientVersion) reqParts.push(`>= ${blocked.minClientVersion}`);
+      if (blocked.minProtocolVersion) reqParts.push(`pv >= ${blocked.minProtocolVersion}`);
+      const requirement = reqParts.join(", ") || blocked.reason;
+      const noticeText = $("ui.status.version_blocked_notice", { requirement }) ||
+        `Sync paused: server requires a newer plugin version (${requirement}). Please update the plugin; local files were not modified.`;
+      SyncLogManager.getInstance().addLog("receive", "VersionGateBlocked", noticeText, "error", undefined, this.plugin.settings.vault);
+      showSyncNotice(noticeText, 12000, { tone: "error" });
+      // 强制升级弹窗：每次进入阻塞态只弹一次，提供一键原地升级与发布页链接。
+      try {
+        new VersionBlockedModal(this.plugin.app, this.plugin, blocked).open();
+      } catch (e) {
+        dumpError("Failed to open version-blocked modal:", e);
+      }
+    }
   }
   public isConnected(): boolean {
     return this.client.isConnected();
@@ -521,6 +656,12 @@ export class WebSocketManager {
       return;
     }
 
+    if (msgAction === WSAction.ResourceHeadsAck) {
+      if (this.isAuth && (!data.vault || data.vault === this.plugin.settings.vault)) {
+        handleResourceHeadsAck(this.plugin, data);
+      }
+      return;
+    }
     if (msgAction === "SyncUploadPrefix") {
       if (this.isAuth && data.code === 200 && data.vault === this.plugin.settings.vault && data.data)
         confirmUploadPrefix(this.plugin,data.data);
@@ -544,12 +685,23 @@ export class WebSocketManager {
     }
     // Reject stale rounds before logging. Handshake replies are connection-scoped.
     const incomingContext = typeof data.context === "string" ? data.context : "";
+    if (data.code === CLIENT_VERSION_TOO_OLD_CODE) {
+      if (!data.vault || data.vault === this.plugin.settings.vault) {
+        this.enterVersionBlockedState(parseVersionGateError(data.data, data.details));
+      }
+      return;
+    }
     if (msgAction !== WSAction.ClientReceiveAuth && msgAction !== WSAction.ClientReceiveInfo) {
       if (this.temporary && !this.plugin.syncState.activeSyncContext) return;
 
       // 校验 Vault 归属（错误与成功分支均需先校验，防止跨库消息污染本库计数与状态）
       if (typeof data === "object" && "vault" in data && data.vault != null && data.vault !== "" && data.vault !== this.plugin.settings.vault) {
-        dump("Service vault " + data.vault + " not match " + this.plugin.settings.vault);
+        // PR #335: 库名放进结构化字段，落日志时与脱敏口径一致地遮成 [vault]
+        dump("Service vault mismatch", {
+          action: msgAction,
+          remoteVault: data.vault,
+          localVault: this.plugin.settings.vault,
+        });
         return;
       }
       // Keep only a hint for same-vault live changes, never apply them inside a mirror.
@@ -586,7 +738,14 @@ export class WebSocketManager {
         /^(Setting|Config)/.test(msgAction) ? configIsPathExcluded(normalized, this.plugin) :
         /^Folder/.test(msgAction) ? isFolderSyncPathExcluded(normalized, this.plugin) :
         /^(Note|File)/.test(msgAction) ? isPathExcluded(normalized, this.plugin) : false);
-      if (!excluded || data.code <= 0 || data.code >= 300) SyncLogManager.getInstance().logReceivedMessage(msgAction, data, this.plugin.currentSyncType);
+      const isStructuredVNextError =
+        (data.code <= 0 || data.code >= 300) &&
+        (data.details === "OP_ID_REUSED" ||
+          ((data.code === NOTE_CONFLICT_CODE || data.code === ERROR_SYNC_CONFLICT) &&
+            Boolean(parseConflictPayload(data.data, data.details)?.conflict)));
+      if (!isStructuredVNextError && (!excluded || data.code <= 0 || data.code >= 300)) {
+        SyncLogManager.getInstance().logReceivedMessage(msgAction, data, this.plugin.currentSyncType);
+      }
     }
 
     if (msgAction === WSAction.ClientReceiveAuth) {
@@ -600,6 +759,21 @@ export class WebSocketManager {
         // A duplicate success on this socket must not schedule another
         // startup inventory. A real reconnect clears isAuth on open.
         if (this.client.isAuth) return;
+        // Client-side version gate: block immediately before starting any sync when server
+        // is >= 3.10.0 on a pre-3.3.0 client or advertises higher minClientVersion/minProtocolVersion.
+        const incomingServerVersion = typeof data.data?.["version"] === "string" ? data.data["version"] : undefined;
+        const clientGateBlock = checkServerVersionRequirement(
+          incomingServerVersion,
+          this.plugin.manifest?.version,
+          data.data
+        );
+        if (clientGateBlock) {
+          if (incomingServerVersion) {
+            this.plugin.localStorageManager.setMetadata("serverVersion", incomingServerVersion);
+          }
+          this.enterVersionBlockedState(clientGateBlock, true);
+          return;
+        }
         this.client.isAuth = true;
         const paths = (data.data?.["paths"] as string[]) || [];
         this.plugin.shareIndicatorManager?.updateSharedPaths(paths);
@@ -635,6 +809,14 @@ export class WebSocketManager {
             negotiated = true;
           }
           this.plugin.syncState.negotiated = negotiated;
+          // Parse vNext capability block (protocolVersion, clientOpId, conflictSnapshot, resourceHeads, commitProtocol)
+          const caps = parseServerCapabilities(nego);
+          this.plugin.syncState.serverProtocolVersion = caps.protocolVersion;
+          this.plugin.syncState.serverSupportsClientOpId = caps.clientOpId;
+          this.plugin.syncState.serverSupportsConflictSnapshot = caps.conflictSnapshot;
+          this.plugin.syncState.serverSupportsResourceHeads = caps.resourceHeads;
+          this.plugin.syncState.serverCommitProtocol = caps.commitProtocol;
+          this.plugin.syncState.versionBlocked = null;
           // protobufAck===true：服务端已在 auth 响应后提前 setUseProtobuf，本连接后续下行帧即为 pb，
           // 客户端同步跟进，无需再等 ClientInfo 响应触发升级（websocket_client.ts 该触发仍保留作旧服务端路径）
           if (nego.protobufAck === true && this.plugin.settings.protobufEnabled !== false) {
@@ -806,6 +988,9 @@ export class WebSocketManager {
         if (pageIndex !== undefined) merged.pageIndex = pageIndex;
         payload = merged;
       }
+      if (msgAction === WSAction.FolderCommitAck && path) {
+        this.folderParentHealAttempts?.delete(normalizePath(path));
+      }
       void handler(payload, this.plugin);
       this.client.notifyActivity();
     }
@@ -845,12 +1030,146 @@ export class WebSocketManager {
         return;
       }
     }
-    const configModifyWrite = /^(Setting|Config)Modify(Ack)?$/.test(msgAction);
-    const configDelete = /^(Setting|Config)Delete(Ack)?$/.test(msgAction);
+    const configModifyWrite = /^(Setting|Config)(Modify|Commit)(Ack)?$/.test(msgAction);
+    const configDelete = /^(Setting|Config)(Delete|CommitDelete)(Ack)?$/.test(msgAction);
     const configWrite = configModifyWrite || configDelete;
     const virtualPrefix = this.plugin.localStorageManager?.syncPathPrefix;
     const normalizedPath = rawPathStr && configWrite && virtualPrefix && rawPathStr.startsWith(virtualPrefix)
       ? rawPathStr : rawPathStr ? normalizePath(rawPathStr) : null;
+
+    // vNext OP_ID_REUSED: non-retryable — immediately stop retrying this opId and clean up state.
+    const parsedConflict = parseConflictPayload(payloadData, data.details);
+    if (data.details === "OP_ID_REUSED" || parsedConflict?.reason === "OP_ID_REUSED") {
+      dump(`[vNext] OP_ID_REUSED for ${msgAction} (path=${normalizedPath ?? ""}, clientOpId=${clientOpId ?? ""}); stopping retries.`);
+      SyncLogManager.getInstance().addLog(
+        "receive",
+        msgAction,
+        $("ui.log.conflict.op_id_reused"),
+        "error",
+        normalizedPath ?? undefined,
+        this.plugin.settings.vault
+      );
+      this.cleanupCommitErrorState(msgAction, normalizedPath, rawPathStr, data.context, pageIndex, true);
+      return;
+    }
+
+    // vNext structured REVISION_CHANGED with authoritative ConflictSnapshot
+    if (
+      (data.code === NOTE_CONFLICT_CODE || data.code === ERROR_SYNC_CONFLICT) &&
+      parsedConflict?.conflict
+    ) {
+      const conflict = parsedConflict.conflict;
+      const kind: ResourceKind =
+        conflict.kind === "note" || conflict.kind === "file" || conflict.kind === "setting" || conflict.kind === "folder"
+          ? conflict.kind
+          : msgAction.startsWith("Note")
+            ? "note"
+            : msgAction.startsWith("File")
+              ? "file"
+              : msgAction.startsWith("Folder")
+                ? "folder"
+                : "setting";
+      const conflictPath = conflict.path
+        ? (kind === "setting" && virtualPrefix && conflict.path.startsWith(virtualPrefix) ? conflict.path : normalizePath(conflict.path))
+        : (normalizedPath ?? "");
+      if (conflictPath) {
+        if (isLiveRevision(conflict.revision) || isTombstoneRevision(conflict.revision)) {
+          setCachedRevision(this.plugin, kind, conflictPath, conflict.revision);
+        } else if (conflict.deleted && conflict.lastTime) {
+          recordTombstoneRevision(this.plugin, kind, conflictPath, conflict.lastTime);
+        } else if (!conflict.exists && !conflict.deleted) {
+          setCachedRevision(this.plugin, kind, conflictPath, "absent");
+        }
+      }
+
+      const noteSnapshot = normalizedPath && kind === "note"
+        ? this.plugin.syncState.pendingNoteSendSnapshots.get(normalizedPath)
+        : undefined;
+      const fileSnapshot = normalizedPath && kind === "file"
+        ? this.plugin.syncState.pendingFileSendSnapshots.get(normalizedPath)
+        : undefined;
+      const classified = classifyConflict(parsedConflict, data.details, fileSnapshot ? {
+        contentHash: fileSnapshot.hash,
+        size: fileSnapshot.size,
+      } : undefined);
+
+      // Delete against an already-absent or already-deleted server item converges cleanly without error.
+      if ((classified.kind === "not_found" || classified.kind === "deleted") && msgAction.includes("Delete")) {
+        const pushMeta = this.cleanupCommitErrorState(msgAction, normalizedPath, rawPathStr, data.context, pageIndex, false);
+        if (normalizedPath) {
+          if (kind === "note" || kind === "file") {
+            this.plugin.fileHashManager?.removeFileHash?.(normalizedPath);
+            this.plugin.lastSyncMtime?.delete?.(normalizedPath);
+          } else if (kind === "setting") {
+            this.plugin.configHashManager?.removeFileHash?.(normalizedPath);
+            this.plugin.lastSyncMtime?.delete?.(normalizedPath);
+          } else if (kind === "folder") {
+            this.plugin.folderSnapshotManager?.removeFolder?.(normalizedPath);
+          }
+          this.plugin.smartSync?.ackStructural?.(normalizedPath);
+        }
+        if (pushMeta.wasSyncPush) {
+          this.plugin.recordSyncCompleted(kind, pushMeta.pushPageIndex);
+        }
+        return;
+      }
+
+      // FolderCommit create against an already-existing folder converges cleanly.
+      if (kind === "folder" && classified.kind === "already_exists" && !msgAction.includes("Delete") && !msgAction.includes("Rename")) {
+        const pushMeta = this.cleanupCommitErrorState(msgAction, normalizedPath, rawPathStr, data.context, pageIndex, false);
+        if (normalizedPath) {
+          this.folderParentHealAttempts?.delete(normalizedPath);
+          this.plugin.folderSnapshotManager?.setFolderMtime?.(normalizedPath, conflict.lastTime || Date.now());
+          this.plugin.smartSync?.ackStructural?.(normalizedPath);
+          SyncLogManager.getInstance().resolveFailures?.(
+            ["TransferRetry", "ScanRetry", "IndexRecovery", "FolderModify", "FolderModifyAck", "FolderCommit", "FolderCommitAck"],
+            normalizedPath,
+            this.plugin.settings.vault
+          );
+          notifyFolderCommitSettled?.(this.plugin, normalizedPath, true);
+        }
+        if (pushMeta.wasSyncPush) {
+          this.plugin.recordSyncCompleted("folder", pushMeta.pushPageIndex);
+        }
+        return;
+      }
+
+      // File identical-content fast auto-converge (synchronous check via captured snapshot)
+      if (kind === "file" && classified.kind === "identical" && normalizedPath && fileSnapshot) {
+        const pushMeta = this.cleanupCommitErrorState(msgAction, normalizedPath, rawPathStr, data.context, pageIndex, false);
+        fileSnapshot.onAccepted?.();
+        const confirmedMtime = conflict.mtime || fileSnapshot.mtime;
+        this.plugin.fileHashManager?.setFileHash?.(normalizedPath, fileSnapshot.hash, confirmedMtime, fileSnapshot.size);
+        this.plugin.lastSyncMtime?.set?.(normalizedPath, confirmedMtime);
+        this.plugin.pendingUploadHashes?.delete?.(normalizedPath);
+        if (this.plugin.pendingUploadHashes) {
+          this.plugin.localStorageManager?.savePending?.("pendingUploadHashes", this.plugin.pendingUploadHashes);
+        }
+        this.plugin.smartSync?.ackStructural?.(normalizedPath);
+        SyncLogManager.getInstance().resolveFailures?.(
+          ["TransferRetry", "ScanRetry", "IndexRecovery", "FileUpload", "FileUploadAck", "FileCommit", "FileCommitAck", "FileDownloadConflict"],
+          normalizedPath,
+          this.plugin.settings.vault
+        );
+        if (pushMeta.wasSyncPush) {
+          this.plugin.recordSyncCompleted("file", pushMeta.pushPageIndex);
+        }
+        return;
+      }
+
+      const pushMeta = this.cleanupCommitErrorState(msgAction, normalizedPath, rawPathStr, data.context, pageIndex, false);
+      void this.handleStructuredRevisionConflict(msgAction, data, kind, conflict, {
+        normalizedPath: normalizedPath ?? conflictPath,
+        pushMeta,
+        noteSnapshot,
+      });
+      return;
+    }
+
+    if (normalizedPath) {
+      releaseEmptyNoteProbe(this.plugin, normalizedPath);
+    }
+
     if (normalizedPath && configDelete) {
       clearConfigDeleteAck?.(this.plugin, normalizedPath);
       if (rawPathStr) clearConfigDeleteAck?.(this.plugin, rawPathStr);
@@ -860,10 +1179,12 @@ export class WebSocketManager {
     if (configModifyWrite && normalizedPath) cancelConfigWrite(this.plugin, normalizedPath);
 
     const isRateLimited = data.code === 303;
-    const nonRetryable = data.code === 305 || data.code === 401 || data.code === 403;
-    const retriableConfigAction = /^(Setting|Config)(Modify|Delete)(Ack)?$/.test(msgAction);
+    const nonRetryable = data.code === 305 || data.code === 401 || data.code === 403 ||
+      data.code === NOTE_CONFLICT_CODE || data.code === CLIENT_VERSION_TOO_OLD_CODE ||
+      data.details === "OP_ID_REUSED" || data.details === "COMMIT_REQUIRED" || data.details === "NOTE_COMMIT_REQUIRED";
+    const retriableConfigAction = /^(Setting|Config)(Modify|Delete|Commit|CommitDelete)(Ack)?$/.test(msgAction);
     if (normalizedPath && data.code !== ERROR_SYNC_CONFLICT && !nonRetryable &&
-        (retriableConfigAction || /^(Note|File|Setting)(Modify|Upload|ChunkDownload|SyncChunkDownload|UploadCheck|SyncUpdate)(Ack)?$/.test(msgAction))) {
+        (retriableConfigAction || /^(Note|File|Setting)(Modify|Commit|Upload|ChunkDownload|SyncChunkDownload|UploadCheck|SyncUpdate)(Ack)?$/.test(msgAction))) {
       this.plugin.smartSync?.retryTransfer(normalizedPath, /^(Setting|Config)/.test(msgAction), isRateLimited ? 303 : undefined);
       if (isRateLimited) {
         SyncLogManager.getInstance().addLog("receive", "RateLimited",
@@ -1016,6 +1337,9 @@ export class WebSocketManager {
     if (msgAction.startsWith("Folder")) {
       clearPendingFolderRenamePath(this.plugin, normalizedPath);
       clearPendingFolderDeletePath?.(this.plugin, normalizedPath || undefined);
+      if (normalizedPath && !msgAction.includes("Delete") && !msgAction.includes("Rename")) {
+        notifyFolderCommitSettled?.(this.plugin, normalizedPath, false);
+      }
       this.plugin.concurrencyLimiter.releaseSlot(normalizedPath);
       if (data.context && data.context === this.plugin.syncState.activeSyncContext) {
         this.plugin.folderSyncTasks.failed++;
@@ -1239,6 +1563,506 @@ export class WebSocketManager {
       void startupSync(this.plugin, false);
   }
 
+  private cleanupCommitErrorState(
+    msgAction: string,
+    normalizedPath: string | null,
+    rawPathStr: string | null,
+    context: string | undefined,
+    pageIndex: number | undefined,
+    recordFailedNow: boolean
+  ): { wasSyncPush: boolean; pushPageIndex: number | undefined } {
+    if (!normalizedPath) {
+      return { wasSyncPush: false, pushPageIndex: undefined };
+    }
+    let wasSyncPush = false;
+    let pushPageIndex: number | undefined = undefined;
+    let kind: ResourceKind = "note";
+
+    if (msgAction.startsWith("Note")) {
+      kind = "note";
+      this.plugin.concurrencyLimiter?.releaseSlot?.(normalizedPath, msgAction.includes("Rename") ? "note" : "default");
+      if (rawPathStr && rawPathStr !== normalizedPath) {
+        this.plugin.concurrencyLimiter?.releaseSlot?.(rawPathStr, msgAction.includes("Rename") ? "note" : "default");
+      }
+      this.plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
+      this.plugin.pendingNoteDeleteAcks.delete(normalizedPath);
+      if (msgAction.includes("Rename")) {
+        this.plugin.pendingNoteRenames.delete(normalizedPath);
+      }
+      wasSyncPush =
+        this.plugin.syncState.pendingNotePushPaths.delete(normalizedPath) ||
+        (rawPathStr !== null && this.plugin.syncState.pendingNotePushPaths.delete(rawPathStr)) ||
+        this.plugin.syncState.pendingNotePushPageIndex.has(normalizedPath);
+      pushPageIndex = this.plugin.syncState.pendingNotePushPageIndex.get(normalizedPath)
+        ?? (rawPathStr ? this.plugin.syncState.pendingNotePushPageIndex.get(rawPathStr) : undefined);
+      this.plugin.syncState.pendingNotePushPageIndex.delete(normalizedPath);
+      if (rawPathStr) this.plugin.syncState.pendingNotePushPageIndex.delete(rawPathStr);
+      if (!wasSyncPush && context && context === this.plugin.syncState.activeSyncContext && pageIndex !== undefined) {
+        wasSyncPush = true;
+        pushPageIndex = pageIndex;
+      }
+    } else if (msgAction.startsWith("Setting") || msgAction.startsWith("Config")) {
+      kind = "setting";
+      cancelConfigWrite(this.plugin, normalizedPath);
+      clearConfigDeleteAck?.(this.plugin, normalizedPath);
+      if (rawPathStr) clearConfigDeleteAck?.(this.plugin, rawPathStr);
+      this.plugin.pendingConfigDeleteAcks?.delete(normalizedPath);
+      if (rawPathStr) this.plugin.pendingConfigDeleteAcks?.delete(rawPathStr);
+      this.plugin.concurrencyLimiter?.releaseSlot?.(normalizedPath);
+      if (rawPathStr && rawPathStr !== normalizedPath) {
+        this.plugin.concurrencyLimiter?.releaseSlot?.(rawPathStr);
+      }
+      wasSyncPush =
+        this.plugin.syncState.pendingConfigPushPaths.delete(normalizedPath) ||
+        (rawPathStr !== null && this.plugin.syncState.pendingConfigPushPaths.delete(rawPathStr)) ||
+        this.plugin.syncState.pendingConfigPushPageIndex.has(normalizedPath);
+      pushPageIndex = this.plugin.syncState.pendingConfigPushPageIndex.get(normalizedPath)
+        ?? (rawPathStr ? this.plugin.syncState.pendingConfigPushPageIndex.get(rawPathStr) : undefined);
+      this.plugin.syncState.pendingConfigPushPageIndex.delete(normalizedPath);
+      if (rawPathStr) this.plugin.syncState.pendingConfigPushPageIndex.delete(rawPathStr);
+      if (!wasSyncPush && context && context === this.plugin.syncState.activeSyncContext && pageIndex !== undefined) {
+        wasSyncPush = true;
+        pushPageIndex = pageIndex;
+      }
+    } else if (msgAction.startsWith("File")) {
+      kind = "file";
+      this.plugin.syncState.pendingFileSendSnapshots.delete(normalizedPath);
+      this.plugin.pendingFileDeleteAcks.delete(normalizedPath);
+      if (msgAction.includes("Rename")) {
+        const idx = this.plugin.pendingFileRenames.findIndex(item => normalizePath(item.newPath) === normalizedPath);
+        if (idx !== -1) this.plugin.pendingFileRenames.splice(idx, 1);
+      }
+      this.plugin.concurrencyLimiter?.releaseSlot?.(normalizedPath, msgAction.includes("Rename") ? "file" : "default");
+      this.plugin.concurrencyLimiter?.releaseSlot?.(`download_${normalizedPath}`);
+      if (rawPathStr && rawPathStr !== normalizedPath) {
+        this.plugin.concurrencyLimiter?.releaseSlot?.(rawPathStr);
+        this.plugin.concurrencyLimiter?.releaseSlot?.(`download_${rawPathStr}`);
+      }
+      wasSyncPush =
+        this.plugin.syncState.pendingFilePushPaths.delete(normalizedPath) ||
+        (rawPathStr !== null && this.plugin.syncState.pendingFilePushPaths.delete(rawPathStr)) ||
+        this.plugin.syncState.pendingFilePushPageIndex.has(normalizedPath);
+      pushPageIndex = this.plugin.syncState.pendingFilePushPageIndex.get(normalizedPath)
+        ?? (rawPathStr ? this.plugin.syncState.pendingFilePushPageIndex.get(rawPathStr) : undefined);
+      this.plugin.syncState.pendingFilePushPageIndex.delete(normalizedPath);
+      if (rawPathStr) this.plugin.syncState.pendingFilePushPageIndex.delete(rawPathStr);
+      if (!wasSyncPush && context && context === this.plugin.syncState.activeSyncContext && pageIndex !== undefined) {
+        wasSyncPush = true;
+        pushPageIndex = pageIndex;
+      }
+    } else if (msgAction.startsWith("Folder")) {
+      kind = "folder";
+      clearPendingFolderRenamePath(this.plugin, normalizedPath);
+      clearPendingFolderDeletePath?.(this.plugin, normalizedPath || undefined);
+      if (recordFailedNow && !msgAction.includes("Delete") && !msgAction.includes("Rename")) {
+        notifyFolderCommitSettled?.(this.plugin, normalizedPath, false);
+      }
+      this.plugin.concurrencyLimiter?.releaseSlot?.(normalizedPath);
+      if (context && context === this.plugin.syncState.activeSyncContext) {
+        wasSyncPush = true;
+        pushPageIndex = pageIndex;
+      }
+    }
+
+    if (recordFailedNow && wasSyncPush) {
+      if (kind === "note") this.plugin.noteSyncTasks.failed++;
+      else if (kind === "file") this.plugin.fileSyncTasks.failed++;
+      else if (kind === "setting") this.plugin.configSyncTasks.failed++;
+      else if (kind === "folder") this.plugin.folderSyncTasks.failed++;
+      this.plugin.recordSyncCompleted(kind, pushPageIndex);
+    }
+    return { wasSyncPush, pushPageIndex };
+  }
+
+  private async handleStructuredRevisionConflict(
+    msgAction: string,
+    data: StructuredMessageData,
+    kind: ResourceKind,
+    conflict: ConflictSnapshot,
+    opts: {
+      normalizedPath: string;
+      pushMeta: { wasSyncPush: boolean; pushPageIndex: number | undefined };
+      noteSnapshot?: { mtime: number; size: number; commitBaseHash?: string; sentEmpty?: boolean };
+    }
+  ): Promise<void> {
+    const path = opts.normalizedPath || conflict.path;
+    const { wasSyncPush, pushPageIndex } = opts.pushMeta;
+    const recordFailureIfPush = () => {
+      if (!wasSyncPush) return;
+      if (kind === "note") this.plugin.noteSyncTasks.failed++;
+      else if (kind === "file") this.plugin.fileSyncTasks.failed++;
+      else if (kind === "setting") this.plugin.configSyncTasks.failed++;
+      else if (kind === "folder") this.plugin.folderSyncTasks.failed++;
+      this.plugin.recordSyncCompleted(kind, pushPageIndex);
+    };
+
+    if (conflict.cause === "modified" || conflict.cause === "already_exists") {
+      if (kind === "note" && path) {
+        const vault = this.plugin.app.vault;
+        const file = vault.getFileByPath?.(path);
+        // PR #326 (vNext 1-RTT empty-note auto-fill):
+        // When an unsynced 0-byte note commits with baseHash="absent" and the server reports
+        // already_exists, verify under path lock that the local file is still empty and unchanged:
+        // - inline content (<=256 KiB): write directly to disk, update hash/mtime/revision, zero modal/error!
+        // - omitted content (>256 KiB): issue NoteRePush (existence is confirmed, so no NoteSyncDelete risk).
+        // - user typed during the 1 RTT: fall through seamlessly to normal conflict merge (zero lost keystrokes).
+        const isEmptyAbsentCommit =
+          conflict.cause === "already_exists" &&
+          opts.noteSnapshot?.commitBaseHash === REVISION_ABSENT &&
+          opts.noteSnapshot?.sentEmpty === true;
+        if (isEmptyAbsentCommit && file) {
+          const scope = conflictScope(this.plugin);
+          const snapMtime = opts.noteSnapshot!.mtime;
+          const snapSize = opts.noteSnapshot!.size;
+          const withPathLock = this.plugin.lockManager?.withLock
+            ? <T>(fn: () => Promise<T>) => this.plugin.lockManager.withLock(path, fn, { maxRetries: 5, retryInterval: 50 })
+            : <T>(fn: () => Promise<T>) => fn();
+          const outcome = await withPathLock(async (): Promise<"filled" | "repushed" | "diverged" | "skipped"> => {
+            if (this.plugin.unloaded || scope !== conflictScope(this.plugin)) return "skipped";
+            const latestFile = vault.getFileByPath?.(path);
+            if (!latestFile) return "skipped";
+            if (this.plugin.syncState.pendingNoteSendSnapshots.has(path)) return "diverged";
+            if (latestFile.stat.mtime !== snapMtime || latestFile.stat.size !== snapSize) return "diverged";
+            const localContent = await vault.read(latestFile);
+            if (this.plugin.unloaded || scope !== conflictScope(this.plugin)) return "skipped";
+            if (
+              localContent !== "" ||
+              vault.getFileByPath?.(path) !== latestFile ||
+              latestFile.stat.mtime !== snapMtime ||
+              latestFile.stat.size !== snapSize ||
+              this.plugin.syncState.pendingNoteSendSnapshots.has(path)
+            ) {
+              return "diverged";
+            }
+            if (!conflict.contentOmitted && typeof conflict.content === "string") {
+              this.plugin.addIgnoredFile?.(path);
+              try {
+                await vault.modify(latestFile, conflict.content, {
+                  ...(conflict.ctime && conflict.ctime > 0 ? { ctime: conflict.ctime } : {}),
+                  ...(conflict.mtime && conflict.mtime > 0 ? { mtime: conflict.mtime } : {}),
+                });
+              } finally {
+                window.setTimeout(() => this.plugin.removeIgnoredFile?.(path), 500);
+              }
+              const confirmedHash = conflict.contentHash || await hashContentAsync(conflict.content);
+              const updatedFile = vault.getFileByPath?.(path);
+              const nextMtime = conflict.mtime || updatedFile?.stat?.mtime || Date.now();
+              const fallbackBytes = typeof TextEncoder !== "undefined"
+                ? new TextEncoder().encode(conflict.content).byteLength
+                : conflict.content.length;
+              const nextSize = (updatedFile?.stat?.size && updatedFile.stat.size > 0)
+                ? updatedFile.stat.size
+                : fallbackBytes;
+              this.plugin.fileHashManager?.setFileHash?.(path, confirmedHash, nextMtime, nextSize);
+              this.plugin.lastSyncMtime?.set?.(path, conflict.lastTime || nextMtime);
+              if (isLiveRevision(conflict.revision)) {
+                setCachedRevision(this.plugin, "note", path, conflict.revision);
+              }
+              this.plugin.pendingNoteModifies?.delete?.(path);
+              if (this.plugin.pendingNoteModifies) {
+                this.plugin.localStorageManager?.savePending?.("pendingNoteModifies", this.plugin.pendingNoteModifies);
+              }
+              this.plugin.syncState.dropConflict(
+                path,
+                () => this.plugin.localStorageManager?.setConflictedPaths?.(this.plugin.syncState.conflictedPaths),
+                () => this.plugin.statusBarManager?.updateConflictBadge?.()
+              );
+              if (typeof clearRenameConflictSourceByNewPath === "function") {
+                clearRenameConflictSourceByNewPath(this.plugin, path);
+              }
+              SyncLogManager.getInstance().resolveFailures?.(
+                ["TransferRetry", "ScanRetry", "IndexRecovery", "NoteModify", "NoteModifyAck", "NoteCommit", "NoteCommitAck", "NoteModifyConflict", "NoteDeleteConflict", "NoteManualMergeConflict"],
+                path,
+                this.plugin.settings.vault
+              );
+              this.plugin.smartSync?.ackStructural?.(path);
+              dump(`[vNext] Silently auto-filled empty unsynced note from inline conflict snapshot: ${path}`);
+              return "filled";
+            }
+            if (conflict.contentOmitted) {
+              this.plugin.pendingNoteModifies?.delete?.(path);
+              if (this.plugin.pendingNoteModifies) {
+                this.plugin.localStorageManager?.savePending?.("pendingNoteModifies", this.plugin.pendingNoteModifies);
+              }
+              markEmptyNoteAutoFill(this.plugin, path);
+              dump(`[vNext] Empty unsynced note exists on server (>256 KiB omitted); requesting NoteRePush: ${path}`);
+              void this.plugin.websocket.SendMessage("NoteRePush", {
+                vault: this.plugin.settings.vault,
+                path,
+                pathHash: hashContent(path),
+              });
+              return "repushed";
+            }
+            return "diverged";
+          }).catch((error) => {
+            dump("[vNext] Failed during empty-note auto-fill lock; falling back to conflict handling:", error);
+            return "diverged" as const;
+          });
+          if (outcome === "filled" || outcome === "repushed" || outcome === "skipped") {
+            if (wasSyncPush) this.plugin.recordSyncCompleted("note", pushPageIndex);
+            return;
+          }
+        }
+        if (file && !conflict.contentOmitted && typeof conflict.content === "string") {
+          const scope = conflictScope(this.plugin);
+          const { mtime, size } = file.stat;
+          try {
+            const localContent = await vault.read(file);
+            if (this.plugin.unloaded || scope !== conflictScope(this.plugin)) return;
+            if (
+              localContent === conflict.content &&
+              file === vault.getFileByPath(path) &&
+              mtime === file.stat.mtime &&
+              size === file.stat.size &&
+              !this.plugin.syncState.pendingNoteSendSnapshots.has(path)
+            ) {
+              // Identical content: silently auto-converge with zero user interruption!
+              const confirmedHash = conflict.contentHash || await hashContentAsync(localContent);
+              this.plugin.fileHashManager?.setFileHash?.(path, confirmedHash, mtime, size);
+              this.plugin.lastSyncMtime?.set?.(path, conflict.lastTime || conflict.mtime || mtime);
+              this.plugin.pendingNoteModifies?.delete?.(path);
+              if (this.plugin.pendingNoteModifies) {
+                this.plugin.localStorageManager?.savePending?.("pendingNoteModifies", this.plugin.pendingNoteModifies);
+              }
+              this.plugin.syncState.dropConflict(
+                path,
+                () => this.plugin.localStorageManager?.setConflictedPaths?.(this.plugin.syncState.conflictedPaths),
+                () => this.plugin.statusBarManager?.updateConflictBadge?.()
+              );
+              if (typeof clearRenameConflictSourceByNewPath === "function") {
+                clearRenameConflictSourceByNewPath(this.plugin, path);
+              }
+              SyncLogManager.getInstance().resolveFailures?.(
+                ["TransferRetry", "ScanRetry", "IndexRecovery", "NoteModify", "NoteModifyAck", "NoteCommit", "NoteCommitAck", "NoteModifyConflict", "NoteDeleteConflict", "NoteManualMergeConflict"],
+                path,
+                this.plugin.settings.vault
+              );
+              this.plugin.smartSync?.ackStructural?.(path);
+              if (wasSyncPush) this.plugin.recordSyncCompleted("note", pushPageIndex);
+              return;
+            }
+          } catch (error) {
+            dump("[vNext] Unable to read local note during REVISION_CHANGED check:", error);
+          }
+        }
+        // Divergent note conflict: hand off cleanly to existing conflict resolution flow with authoritative snapshot
+        if (!conflict.contentOmitted && typeof conflict.content === "string") {
+          const serverHash = conflict.contentHash || await hashContentAsync(conflict.content);
+          await this.handleConflictError({
+            ...data,
+            data: {
+              path,
+              serverContent: conflict.content,
+              serverHash,
+              serverMtime: conflict.mtime || 0,
+              serverRevision: conflict.revision,
+            },
+          });
+        } else {
+          dump("[vNext] Note conflict with omitted content:", { path, cause: conflict.cause, revision: conflict.revision });
+          SyncLogManager.getInstance().addLog("receive", "NoteModifyConflict", $("ui.log.conflict.note_modified"), "error", path, this.plugin.settings.vault);
+          showSyncNotice($("ui.status.conflict", { path }), 10000, { tone: "warning" });
+        }
+        if (wasSyncPush) this.plugin.recordSyncCompleted("note", pushPageIndex);
+        return;
+      }
+
+      if (kind === "setting" && path) {
+        let localContent: string | undefined;
+        try {
+          const virtualPrefix = this.plugin.localStorageManager?.syncPathPrefix;
+          if (virtualPrefix && path.startsWith(virtualPrefix)) {
+            localContent = this.plugin.localStorageManager?.getStorageSnapshot?.(path)?.text;
+          } else if (await this.plugin.app.vault.adapter?.exists?.(path)) {
+            localContent = await this.plugin.app.vault.adapter.read(path);
+          }
+        } catch (error) {
+          dump("[vNext] Unable to read local config during REVISION_CHANGED check:", error);
+        }
+        if (!conflict.contentOmitted && typeof conflict.content === "string" && localContent === conflict.content) {
+          const confirmedHash = conflict.contentHash || await hashContentAsync(localContent);
+          const stat = await this.plugin.app.vault.adapter?.stat?.(path).catch(() => null);
+          const mtime = stat?.mtime || conflict.mtime || Date.now();
+          const size = stat?.size || localContent.length;
+          if (this.plugin.configHashManager?.isReady?.()) {
+            this.plugin.configHashManager.setFileHash(path, confirmedHash, mtime, size);
+            this.plugin.configHashManager.confirm?.(path, confirmedHash);
+          }
+          this.plugin.lastSyncMtime?.set?.(path, conflict.lastTime || mtime);
+          this.plugin.pendingConfigModifies?.delete?.(path);
+          if (this.plugin.pendingConfigModifies) {
+            this.plugin.localStorageManager?.savePending?.("pendingConfigModifies", this.plugin.pendingConfigModifies);
+          }
+          if (this.plugin.configConflictManager?.has?.(path)) {
+            await this.plugin.configConflictManager.drop(path, true);
+          }
+          SyncLogManager.getInstance().resolveFailures?.(
+            ["TransferRetry", "ScanRetry", "IndexRecovery", "ConfigModify", "SettingModify", "SettingModifyAck", "SettingCommit", "SettingCommitAck", "ConfigModifyConflict"],
+            path,
+            this.plugin.settings.vault
+          );
+          if (wasSyncPush) this.plugin.recordSyncCompleted("setting", pushPageIndex);
+          return;
+        }
+        this.plugin.pendingConfigModifies?.delete?.(path);
+        if (this.plugin.pendingConfigModifies) {
+          this.plugin.localStorageManager?.savePending?.("pendingConfigModifies", this.plugin.pendingConfigModifies);
+        }
+        if (
+          this.plugin.configConflictManager?.recordConflict &&
+          !conflict.contentOmitted &&
+          typeof conflict.content === "string"
+        ) {
+          await this.plugin.configConflictManager.recordConflict({
+            path,
+            localContent: localContent ?? "",
+            remoteContent: conflict.content,
+            remoteHash: conflict.contentHash || "",
+            remoteMtime: conflict.mtime || 0,
+            remoteCtime: conflict.ctime || 0,
+            reason: "modify",
+          });
+        } else {
+          SyncLogManager.getInstance().addLog("receive", "ConfigModifyConflict", $("ui.log.conflict.config_modified"), "error", path, this.plugin.settings.vault);
+          showSyncNotice($("ui.status.config_conflict_protected", { path }), 8000, { tone: "warning" });
+        }
+        recordFailureIfPush();
+        return;
+      }
+
+      if (kind === "file" && path) {
+        this.plugin.pendingUploadHashes?.delete?.(path);
+        if (this.plugin.pendingUploadHashes) {
+          this.plugin.localStorageManager?.savePending?.("pendingUploadHashes", this.plugin.pendingUploadHashes);
+        }
+        dump("[vNext] Divergent attachment conflict:", { path, cause: conflict.cause, revision: conflict.revision });
+        SyncLogManager.getInstance().addLog("receive", msgAction, $("ui.log.conflict.attachment_changed"), "error", path, this.plugin.settings.vault);
+        showSyncNotice($("ui.status.conflict", { path }), 10000, { tone: "warning" });
+        recordFailureIfPush();
+        return;
+      }
+
+      if (kind === "folder" && path && !msgAction.includes("Delete") && !msgAction.includes("Rename")) {
+        notifyFolderCommitSettled?.(this.plugin, path, false);
+      }
+      recordFailureIfPush();
+      return;
+    }
+
+    if (conflict.cause === "deleted") {
+      // Tombstone revision is already recorded; never silently resurrect or overwrite!
+      if (path) {
+        if (kind === "note") {
+          this.plugin.pendingNoteModifies?.delete?.(path);
+          if (this.plugin.pendingNoteModifies) {
+            this.plugin.localStorageManager?.savePending?.("pendingNoteModifies", this.plugin.pendingNoteModifies);
+          }
+        } else if (kind === "file") {
+          this.plugin.pendingUploadHashes?.delete?.(path);
+          if (this.plugin.pendingUploadHashes) {
+            this.plugin.localStorageManager?.savePending?.("pendingUploadHashes", this.plugin.pendingUploadHashes);
+          }
+        } else if (kind === "setting") {
+          this.plugin.pendingConfigModifies?.delete?.(path);
+          if (this.plugin.pendingConfigModifies) {
+            this.plugin.localStorageManager?.savePending?.("pendingConfigModifies", this.plugin.pendingConfigModifies);
+          }
+        } else if (kind === "folder" && !msgAction.includes("Delete") && !msgAction.includes("Rename")) {
+          notifyFolderCommitSettled?.(this.plugin, path, false);
+        }
+        dump("[vNext] Commit blocked by remote tombstone (no silent resurrection):", { path, kind, revision: conflict.revision });
+        SyncLogManager.getInstance().addLog(
+          "receive",
+          kind === "note" ? "NoteDeleteConflict" : msgAction,
+          $("ui.log.conflict.remote_deleted"),
+          "error",
+          path,
+          this.plugin.settings.vault
+        );
+        showSyncNotice($("ui.status.conflict_protected_delete", { path }), 10000, { tone: "warning" });
+      }
+      recordFailureIfPush();
+      return;
+    }
+
+    // Silent bounded auto-heal for nested FolderCommit `parent_missing`:
+    // commit missing parent folder(s) top-down and retry child cleanly without surfacing scary errors.
+    if (
+      kind === "folder" &&
+      conflict.cause === "parent_missing" &&
+      !msgAction.includes("Delete") &&
+      !msgAction.includes("Rename")
+    ) {
+      const childPath = opts.normalizedPath;
+      const missingParentPath = conflict.path ? normalizePath(conflict.path) : "";
+      const canHeal = Boolean(
+        childPath &&
+        missingParentPath &&
+        childPath.startsWith(missingParentPath + "/") &&
+        !this.plugin.unloaded &&
+        this.plugin.settings.syncEnabled &&
+        !this.plugin.settings.readonlySyncEnabled &&
+        !isFolderSyncPathExcluded(childPath, this.plugin) &&
+        !isFolderSyncPathExcluded(missingParentPath, this.plugin) &&
+        typeof ensureFolderCommitted === "function" &&
+        typeof folderModify === "function"
+      );
+      const childEntry = canHeal ? this.plugin.app?.vault?.getAbstractFileByPath?.(childPath) : null;
+      const parentEntry = canHeal ? this.plugin.app?.vault?.getAbstractFileByPath?.(missingParentPath) : null;
+      const healAttempts = this.getFolderParentHealAttempts();
+      const attempts = childPath ? (healAttempts.get(childPath) ?? 0) : 0;
+
+      if (canHeal && isVaultFolder(childEntry) && isVaultFolder(parentEntry) && attempts < MAX_FOLDER_PARENT_HEAL_ATTEMPTS) {
+        healAttempts.set(childPath, attempts + 1);
+        // Evict any stale live cached revision for the missing parent so ensureFolderCommitted commits it fresh.
+        if (isLiveRevision(getCachedRevision(this.plugin, "folder", missingParentPath))) {
+          deleteCachedRevision(this.plugin, "folder", missingParentPath);
+        }
+        dump("[vNext] Silently auto-healing parent_missing for folder commit:", {
+          childPath,
+          missingParentPath,
+          attempt: attempts + 1,
+          maxAttempts: MAX_FOLDER_PARENT_HEAL_ATTEMPTS,
+        });
+        const parentOk = await ensureFolderCommitted(parentEntry, this.plugin);
+        if (this.plugin.unloaded || !this.plugin.settings.syncEnabled || this.plugin.settings.readonlySyncEnabled) {
+          notifyFolderCommitSettled?.(this.plugin, childPath, false);
+          return;
+        }
+        if (parentOk) {
+          const latestChild = this.plugin.app?.vault?.getAbstractFileByPath?.(childPath);
+          if (isVaultFolder(latestChild) && !isFolderSyncPathExcluded(childPath, this.plugin)) {
+            await folderModify(latestChild, this.plugin, false);
+            return;
+          }
+          // Child folder no longer exists locally; no need to log an error.
+          healAttempts.delete(childPath);
+          notifyFolderCommitSettled?.(this.plugin, childPath, false);
+          if (wasSyncPush) this.plugin.recordSyncCompleted("folder", pushPageIndex);
+          return;
+        }
+      }
+      if (childPath) {
+        healAttempts.delete(childPath);
+      }
+    }
+
+    // target_exists / folder_not_empty / parent_missing (unhealable or retries exhausted) / not_found / other
+    if (kind === "folder" && path && !msgAction.includes("Delete") && !msgAction.includes("Rename")) {
+      notifyFolderCommitSettled?.(this.plugin, path, false);
+    }
+    dump("[vNext] Structural/precondition conflict:", { msgAction, kind, path, cause: conflict.cause, revision: conflict.revision });
+    SyncLogManager.getInstance().addLog(
+      "receive",
+      msgAction,
+      $(conflictCauseMessageKey(conflict.cause)),
+      "error",
+      path || undefined,
+      this.plugin.settings.vault
+    );
+    recordFailureIfPush();
+  }
+
   private async handleConflictError(data: StructuredMessageData) {
     const payloadData = data.data;
     let path = "";
@@ -1246,6 +2070,7 @@ export class WebSocketManager {
     let hasServerContent = false;
     let baseContent = "";
     let serverHash = "";
+    let serverRevision = "";
     let remoteMtime = 0;
 
     if (payloadData && typeof payloadData === "object") {
@@ -1269,6 +2094,11 @@ export class WebSocketManager {
         serverHash = rawServerHash;
       } else if (typeof rawServerHash === "number") {
         serverHash = String(rawServerHash);
+      }
+      const rawServerRevision = payloadData.serverRevision ?? payloadData.revision;
+      if (typeof rawServerRevision === "string" && (isLiveRevision(rawServerRevision) || isTombstoneRevision(rawServerRevision))) {
+        serverRevision = rawServerRevision;
+        if (path) setCachedRevision(this.plugin, "note", path, serverRevision);
       }
     }
 
@@ -1315,6 +2145,7 @@ export class WebSocketManager {
         remoteMtime,
         baseContent: baseContent || "",
         serverHash,
+        ...(serverRevision ? { serverRevision } : {}),
         message: $("ui.log.error_code.530") || "检测到同步冲突，需要手动处理"
       };
 
@@ -1343,6 +2174,7 @@ export class WebSocketManager {
         await adapter.write(metaBackupPath, JSON.stringify({
           path,
           serverHash,
+          ...(serverRevision ? { serverRevision } : {}),
           remoteMtime,
           updatedAt: Date.now(),
         }));

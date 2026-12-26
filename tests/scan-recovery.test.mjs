@@ -5,6 +5,7 @@ import { stripTypeScriptTypes } from "node:module";
 import { test } from "node:test";
 import ts from "typescript";
 import { runInNewContext } from "node:vm";
+import { vnextProtocol } from "./vnext-protocol-loader.mjs";
 
 // Exercise the actual handlers without loading Obsidian or opening a connection.
 function handler(file, start, end, name, env) {
@@ -162,6 +163,8 @@ const js = ts.transpileModule(src, {
 }).outputText;
 const noop = () => {};
 const stubs = {
+  ...vnextProtocol,
+  adapterRemove: (adapter, path) => adapter.remove(path),
   dumpError: console.error,
   dump: noop,
   normalizePath: (x) => x,

@@ -1,4 +1,4 @@
-import { normalizePath } from "obsidian";
+import { normalizePath, Platform } from "obsidian";
 
 import { hashContent, hashContentAsync, dump, dumpError, configIsPathExcluded, getConfigSyncCustomDirs, showSyncNotice, readFileSnapshot, debounce, LocalStateFileMirror } from "../utils/helpers";
 import { configAllPaths } from "../sync/operator_config";
@@ -282,12 +282,12 @@ export class ConfigHashManager {
     }
 
     /**
-     * 获取有效的哈希缓存条目；容忍 Android stat.size=0 命中已记录真实大小的缓存。
+     * 获取有效的哈希缓存条目；仅在 Android 平台容忍 stat.size=0 命中已记录真实大小的缓存。
      */
     getValidHashEntry(path: string, mtime: number, size: number): HashCache | null {
         const cache = this.hashMap.get(path);
         if (cache && mtime !== 0 && cache.mtime === mtime &&
-            (cache.size === size || (size === 0 && cache.size > 0))) {
+            (cache.size === size || (Boolean(Platform?.isAndroidApp) && size === 0 && cache.size > 0))) {
             return cache;
         }
         return null;
@@ -319,6 +319,24 @@ export class ConfigHashManager {
      */
     setFileHash(path: string, hash: string, mtime: number = 0, size: number = 0): void {
         this.cacheHash(path, hash, mtime, size);
+        this.scheduleSave();
+    }
+
+    /**
+     * Update only the confirmed baseline hash without binding the current file stat (#341).
+     * Used when local config changed again before Ack: getConfirmedHash/getPathHash keeps
+     * the server-confirmed hash while getValidHash stays invalid (mtime 0) so the local
+     * content is re-checked on the next scan or vNext ResourceHeads hydration.
+     */
+    setBaselineHash(path: string, hash: string, digest?: string): void {
+        const next: HashCache = {
+            hash,
+            mtime: 0,
+            size: 0,
+            confirmedBy: this.peerKey(),
+        };
+        if (digest) next.confirmedDigest = digest;
+        this.hashMap.set(path, next);
         this.scheduleSave();
     }
 

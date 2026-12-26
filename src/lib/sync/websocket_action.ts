@@ -73,6 +73,21 @@ export const FolderRenameAck: WSReceiveAction = "FolderRenameAck";
  */
 export const FolderDeleteAck: WSReceiveAction = "FolderDeleteAck";
 
+/**
+ * FolderCommitAck vNext folder commit ack / vNext 文件夹提交 ack
+ */
+export const FolderCommitAck: WSReceiveAction = "FolderCommitAck";
+
+/**
+ * FolderCommitDeleteAck vNext folder commit delete ack / vNext 文件夹删除提交 ack
+ */
+export const FolderCommitDeleteAck: WSReceiveAction = "FolderCommitDeleteAck";
+
+/**
+ * FolderCommitRenameAck vNext folder commit rename ack / vNext 文件夹重命名提交 ack
+ */
+export const FolderCommitRenameAck: WSReceiveAction = "FolderCommitRenameAck";
+
 // ---------------- Note ----------------
 /**
  * NoteSyncModify note synchronization modification / 笔记同步修改
@@ -118,6 +133,21 @@ export const NoteRenameAck: WSReceiveAction = "NoteRenameAck";
  * NoteDeleteAck note delete operation ack / 笔记删除操作 ack
  */
 export const NoteDeleteAck: WSReceiveAction = "NoteDeleteAck";
+
+/**
+ * NoteCommitAck vNext note commit ack / vNext 笔记提交 ack
+ */
+export const NoteCommitAck: WSReceiveAction = "NoteCommitAck";
+
+/**
+ * NoteCommitDeleteAck vNext note commit delete ack / vNext 笔记删除提交 ack
+ */
+export const NoteCommitDeleteAck: WSReceiveAction = "NoteCommitDeleteAck";
+
+/**
+ * NoteCommitRenameAck vNext note commit rename ack / vNext 笔记重命名提交 ack
+ */
+export const NoteCommitRenameAck: WSReceiveAction = "NoteCommitRenameAck";
 
 /**
  * NoteSyncBatchAck note sync batch receive ack / 笔记分批同步接收确认
@@ -178,6 +208,21 @@ export const FileUploadAck: WSReceiveAction = "FileUploadAck";
 export const FileDeleteAck: WSReceiveAction = "FileDeleteAck";
 
 /**
+ * FileCommitAck vNext file commit ack / vNext 文件提交 ack
+ */
+export const FileCommitAck: WSReceiveAction = "FileCommitAck";
+
+/**
+ * FileCommitDeleteAck vNext file commit delete ack / vNext 文件删除提交 ack
+ */
+export const FileCommitDeleteAck: WSReceiveAction = "FileCommitDeleteAck";
+
+/**
+ * FileCommitRenameAck vNext file commit rename ack / vNext 文件重命名提交 ack
+ */
+export const FileCommitRenameAck: WSReceiveAction = "FileCommitRenameAck";
+
+/**
  * FileSyncBatchAck file sync batch receive ack / 附件分批同步接收确认
  * Sent by server after receiving a non-final file sync batch, signaling client to send next batch.
  * 服务端接收到中间批次后发回，通知客户端可以发送下一批数据。
@@ -226,6 +271,16 @@ export const SettingModifyAck: WSReceiveAction = "SettingModifyAck";
 export const SettingDeleteAck: WSReceiveAction = "SettingDeleteAck";
 
 /**
+ * SettingCommitAck vNext setting commit ack / vNext 设置提交 ack
+ */
+export const SettingCommitAck: WSReceiveAction = "SettingCommitAck";
+
+/**
+ * SettingCommitDeleteAck vNext setting commit delete ack / vNext 设置删除提交 ack
+ */
+export const SettingCommitDeleteAck: WSReceiveAction = "SettingCommitDeleteAck";
+
+/**
  * SettingSyncBatchAck setting sync batch receive ack / 配置分批同步接收确认
  * Sent by server after receiving a non-final setting sync batch, signaling client to send next batch.
  * 服务端接收到中间批次后发回，通知客户端可以发送下一批数据。
@@ -257,6 +312,12 @@ export const SettingSyncPage: WSReceiveAction = "SettingSyncPage";
  * ShareSyncRefresh notify clients to refresh share state / 通知客户端刷新分享状态
  */
 export const ShareSyncRefresh: WSReceiveAction = "ShareSyncRefresh";
+
+// ---------------- Resource (vNext) ----------------
+/**
+ * ResourceHeadsAck vNext resource heads query response / vNext 资源版本头查询响应
+ */
+export const ResourceHeadsAck: WSReceiveAction = "ResourceHeadsAck";
 
 
 // ==================== WSSendAction (客户端发往服务端，服务端接收) ====================
@@ -293,6 +354,21 @@ export const FolderReceiveDelete: WSSendAction = "FolderDelete";
  */
 export const FolderReceiveRename: WSSendAction = "FolderRename";
 
+/**
+ * FolderCommit vNext folder commit request / vNext 文件夹提交请求
+ */
+export const FolderCommit: WSSendAction = "FolderCommit";
+
+/**
+ * FolderCommitDelete vNext folder commit delete request / vNext 文件夹删除提交请求
+ */
+export const FolderCommitDelete: WSSendAction = "FolderCommitDelete";
+
+/**
+ * FolderCommitRename vNext folder commit rename request / vNext 文件夹重命名提交请求
+ */
+export const FolderCommitRename: WSSendAction = "FolderCommitRename";
+
 // ---------------- Note ----------------
 /**
  * NoteReceiveSync note synchronization request / 笔记同步请求
@@ -323,6 +399,21 @@ export const NoteReceiveCheck: WSSendAction = "NoteCheck";
  * NoteReceiveRePush Note missing pull request / 笔记缺失请求拉取
  */
 export const NoteReceiveRePush: WSSendAction = "NoteRePush";
+
+/**
+ * NoteCommit vNext note commit request / vNext 笔记提交请求
+ */
+export const NoteCommit: WSSendAction = "NoteCommit";
+
+/**
+ * NoteCommitDelete vNext note commit delete request / vNext 笔记删除提交请求
+ */
+export const NoteCommitDelete: WSSendAction = "NoteCommitDelete";
+
+/**
+ * NoteCommitRename vNext note commit rename request / vNext 笔记重命名提交请求
+ */
+export const NoteCommitRename: WSSendAction = "NoteCommitRename";
 
 // ---------------- File ----------------
 /**
@@ -355,6 +446,21 @@ export const FileReceiveChunkDownload: WSSendAction = "FileChunkDownload";
  */
 export const FileReceiveRePush: WSSendAction = "FileRePush";
 
+/**
+ * FileCommit vNext file commit request / vNext 文件提交请求
+ */
+export const FileCommit: WSSendAction = "FileCommit";
+
+/**
+ * FileCommitDelete vNext file commit delete request / vNext 文件删除提交请求
+ */
+export const FileCommitDelete: WSSendAction = "FileCommitDelete";
+
+/**
+ * FileCommitRename vNext file commit rename request / vNext 文件重命名提交请求
+ */
+export const FileCommitRename: WSSendAction = "FileCommitRename";
+
 // ---------------- Setting ----------------
 /**
  * SettingReceiveSync setting synchronization request / 设置同步请求
@@ -385,6 +491,22 @@ export const SettingReceiveClear: WSSendAction = "SettingClear";
  * SettingReceiveRePush setting missing pull request / 配置缺失请求拉取
  */
 export const SettingReceiveRePush: WSSendAction = "SettingRePush";
+
+/**
+ * SettingCommit vNext setting commit request / vNext 设置提交请求
+ */
+export const SettingCommit: WSSendAction = "SettingCommit";
+
+/**
+ * SettingCommitDelete vNext setting commit delete request / vNext 设置删除提交请求
+ */
+export const SettingCommitDelete: WSSendAction = "SettingCommitDelete";
+
+// ---------------- Resource (vNext) ----------------
+/**
+ * ResourceHeads vNext resource heads query request / vNext 资源版本头查询请求
+ */
+export const ResourceHeads: WSSendAction = "ResourceHeads";
 
 /**
  * FolderSyncPageAck folder sync page ack / 文件夹同步分页确认

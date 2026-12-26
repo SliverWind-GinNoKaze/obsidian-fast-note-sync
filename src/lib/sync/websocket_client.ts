@@ -12,8 +12,10 @@ const NON_RECONNECT_REASONS = new Set([
   "ClientClose",
   "kicked by admin",
   "TokenRotatedOrRevoked",
-  "broadcast failed"
+  "broadcast failed",
+  "ClientVersionTooOld",
 ]);
+const NON_RECONNECT_CLOSE_CODES = new Set([4426]);
 
 export interface AppStoragePlugin {
   app: {
@@ -286,13 +288,14 @@ export class WebSocketClient {
           isRegister: this.isRegister
         });
 
-        if (NON_RECONNECT_REASONS.has(e.reason)) {
+        const noReconnect = NON_RECONNECT_REASONS.has(e.reason) || NON_RECONNECT_CLOSE_CODES.has(e.code);
+        if (noReconnect) {
           this.isRegister = false;
         }
 
         this.options.onClose?.(this, e.code, e.reason);
 
-        if (this.isRegister && !NON_RECONNECT_REASONS.has(e.reason)) {
+        if (this.isRegister && !noReconnect) {
           this.checkReconnect();
         }
         dump("Service close");

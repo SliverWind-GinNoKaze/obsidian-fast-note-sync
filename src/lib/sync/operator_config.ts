@@ -1,11 +1,23 @@
 import { normalizePath, App } from "obsidian";
 
-import { COMPLETE_SAMPLE_LIMIT, fullContentDigest, getPluginDir, latestTimeIsDecisive, conflictScope, getConfigSyncCustomDirs, hashContent, dump, dumpError, configIsPathExcluded, isPathInConfigSyncDirs, showSyncNotice, isInWhitelist, readFileSnapshot, checkAndNotifyCaseConflict, parseRules, isPathMatch, SyncRule, isSyncRulesFilePath, isSyncRulesAncestor, generateClientOpId } from "../utils/helpers";
+import { COMPLETE_SAMPLE_LIMIT, fullContentDigest, getPluginDir, latestTimeIsDecisive, conflictScope, getConfigSyncCustomDirs, hashContent, dump, dumpError, configIsPathExcluded, isPathInConfigSyncDirs, showSyncNotice, isInWhitelist, readFileSnapshot, checkAndNotifyCaseConflict, notifySyncFailureOnce, parseRules, isPathMatch, SyncRule, isSyncRulesFilePath, isSyncRulesAncestor, generateClientOpId, adapterRemove } from "../utils/helpers";
 import { SyncLogManager } from "./sync_log_manager";
 import { ReceiveMessage, ReceiveMtimeMessage, ReceivePathMessage, SyncEndData } from "../utils/types";
+import {
+    supportsClientOpId,
+    useResourceCommit,
+    applyOrInvalidateRevision,
+    deleteCachedRevision,
+    recordTombstoneOrInvalidate,
+    resolveCommitBaseHash,
+} from "./vnext_protocol";
 import type FastSync from "../../main";
 import { $ } from "../../i18n/lang";
 
+
+export function invalidateConfigRevision(plugin: FastSync, path: string): void {
+    deleteCachedRevision(plugin, "setting", path);
+}
 
 /**
  * 排除监听文件的常量（针对 .obsidian 根目录）
@@ -20,6 +32,25 @@ const CONFIG_BINARY_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|ico|pdf|zip|gz|tar|7z|ra
 
 // 第三方插件原子写入/锁/缓存临时产物：不应纳入 SettingSync，避免启动期瞬时消失导致整轮报错
 const CONFIG_TEMP_ARTIFACT_RE = /(?:^|\/)(?:~\$|\.#)|(?:\.(?:tmp|temp|lock|swp|swo|part|crdownload|bak|orig|wal|shm)|-wal|-shm|~)$/i;
+
+// Better Plugins Manager 按设备生成的本地缓存与社区插件索引缓存（与 workspace.json 同属本机状态）
+const CONFIG_ROOT_EPHEMERAL_FILE_RE = /^better-plugins-manager-(?:device-[^/]+|community-plugins-cache)\.json$/i;
+
+function isDefaultExcludedPluginSubdirSegment(segment: string): boolean {
+    return (segment.length > 1 && segment.startsWith(".")) || segment.toLowerCase() === "conflict-backups";
+}
+
+function isDefaultExcludedPluginInternalPath(normalized: string, configRoot: string, isDir: boolean): boolean {
+    const prefix = configRoot + "/plugins/";
+    if (!normalized.startsWith(prefix)) return false;
+    const rest = normalized.slice(prefix.length);
+    const parts = rest.split("/");
+    const end = isDir ? parts.length : parts.length - 1;
+    for (let i = 1; i < end; i++) {
+        if (isDefaultExcludedPluginSubdirSegment(parts[i])) return true;
+    }
+    return false;
+}
 
 // 每路径静默自动重试计数（遇到插件并发写/瞬时文件锁时先自动退避重试，实在不行再报红提示）
 const transientConfigReadAttempts = new Map<string, number>();
@@ -108,6 +139,8 @@ export function hasPendingConfigUploadWait(plugin: FastSync): boolean {
 const expiredConfigWrites = new WeakMap<WebSocket, Set<string>>();
 
 function needsFreshConfigSocket(plugin: FastSync, path: string) {
+    // vNext servers echo clientOpId on every ACK, so a timed-out write never makes a later ACK ambiguous.
+    if (supportsClientOpId(plugin)) return false;
     const socket = plugin.websocket?.ws;
     if (!socket || !expiredConfigWrites.get(socket)?.has(path)) return false;
     plugin.smartSync?.retryTransfer(path, true);
@@ -244,7 +277,7 @@ function watchConfigWrite(plugin: FastSync, path: string, write: ConfigWrite) {
         if (!write.current()) return;
         dump(`[LiveAckWatchdog] SettingModifyAck timeout for ${path}; releasing slot`);
         const socket = plugin.websocket.ws;
-        if (socket) {
+        if (socket && !supportsClientOpId(plugin)) {
             let expired = expiredConfigWrites.get(socket);
             if (!expired) expiredConfigWrites.set(socket, expired = new Set());
             expired.add(path);
@@ -643,14 +676,40 @@ export const configModify = async function (path: string, plugin: FastSync, even
             return;
         }
 
+        const useCommit = useResourceCommit(plugin);
+        let commitBaseHash = "";
+        if (useCommit) {
+            const resolved = await resolveCommitBaseHash(plugin, "setting", normalizedPath, "modify", confirmedConfigHash(plugin, normalizedPath));
+            if (!valid()) {
+                write.slotHeld = false;
+                plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+                return;
+            }
+            commitBaseHash = resolved.baseHash;
+        }
+
         dropPendingConfigDeleteAck(plugin, normalizedPath);
         const clientOpId = newConfigClientOpId();
+        const wireHash = useCommit ? hashContent(contentStr) : contentHash;
         write.clientOpId = clientOpId;
-        write.snapshot = { hash: contentHash, mtime, size, digest };
-        plugin.pendingConfigModifies.set(normalizedPath, contentHash);
+        write.snapshot = { hash: wireHash, mtime, size, digest };
+        plugin.pendingConfigModifies.set(normalizedPath, wireHash);
         plugin.localStorageManager.savePending('pendingConfigModifies', plugin.pendingConfigModifies);
 
-        const sent = await plugin.websocket.SendMessage("SettingModify", { ...data, clientOpId }, () => !valid()).catch(() => false);
+        const payload = useCommit
+            ? {
+                vault: plugin.settings.vault,
+                path: normalizedPath,
+                pathHash: hashContent(normalizedPath),
+                content: contentStr,
+                contentHash: wireHash,
+                baseHash: commitBaseHash,
+                mtime: mtime > 0 ? mtime : Date.now(),
+                ctime: ctime > 0 ? ctime : (mtime > 0 ? mtime : Date.now()),
+                clientOpId,
+            }
+            : { ...data, clientOpId };
+        const sent = await plugin.websocket.SendMessage(useCommit ? "SettingCommit" : "SettingModify", payload, () => !valid()).catch(() => false);
         if (sent) {
             watchConfigWrite(plugin, normalizedPath, write);
         } else if (write.current()) {
@@ -716,15 +775,37 @@ export const configDelete = async function (path: string, plugin: FastSync, even
             return;
         }
 
+        const useCommit = useResourceCommit(plugin);
+        let commitBaseHash = "";
+        if (useCommit) {
+            const resolved = await resolveCommitBaseHash(plugin, "setting", normalizedPath, "delete", confirmedConfigHash(plugin, normalizedPath));
+            if (!valid()) return;
+            if (resolved.alreadyDeleted) {
+                if (plugin.configHashManager && plugin.configHashManager.isReady()) {
+                    plugin.configHashManager.removeFileHash(normalizedPath);
+                }
+                return;
+            }
+            commitBaseHash = resolved.baseHash;
+        }
+
         const clientOpId = newConfigClientOpId();
         const token = ++configDeleteOwnerSeq;
-        const data = {
-            vault: plugin.settings.vault,
-            path: normalizedPath,
-            pathHash: hashContent(normalizedPath),
-            clientOpId,
-        };
-        const sent = await plugin.websocket.SendMessage("SettingDelete", data, () => !valid(), () => {
+        const data = useCommit
+            ? {
+                vault: plugin.settings.vault,
+                path: normalizedPath,
+                oldPath: "",
+                baseHash: commitBaseHash,
+                clientOpId,
+            }
+            : {
+                vault: plugin.settings.vault,
+                path: normalizedPath,
+                pathHash: hashContent(normalizedPath),
+                clientOpId,
+            };
+        const sent = await plugin.websocket.SendMessage(useCommit ? "SettingCommitDelete" : "SettingDelete", data, () => !valid(), () => {
             // 消息真正写入 TCP 缓冲区后加入 pending set，等待 SettingDeleteAck 再删 hash
             plugin.pendingConfigDeleteAcks.add(normalizedPath);
             let owners = configDeleteAckOwners.get(plugin);
@@ -957,6 +1038,7 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
                         }
                         if (eligible()) {
                             if (keep) {
+                                applyOrInvalidateRevision(plugin, "setting", normalizedPath, data.revision);
                                 if (prior) await conflicts.drop(normalizedPath, true);
                                 if (!current()) return;
                                 if (queueRoundWinner(plugin, normalizedPath, localTime, data.context)) return;
@@ -977,6 +1059,7 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
                     }
                 }
                 if (!apply) {
+                    applyOrInvalidateRevision(plugin, "setting", normalizedPath, data.revision);
                     if (!conflicts) throw Error("此设备的设置有未同步的变化，已保留：" + normalizedPath);
                     await conflicts.recordConflict({
                         path: normalizedPath, localContent: value ?? prior?.localContent ?? "",
@@ -987,6 +1070,7 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
                 }
             }
             if (value === data.content) {
+                applyOrInvalidateRevision(plugin, "setting", normalizedPath, data.revision);
                 if (plugin.configHashManager && plugin.configHashManager.isReady()) {
                     const mtime = data.mtime || Date.now();
                     const size = data.content?.length || 0;
@@ -1018,6 +1102,7 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
                 plugin.configHashManager.confirm?.(normalizedPath, hash);
                 plugin.lastSyncMtime.set(normalizedPath, mtime);
             }
+            applyOrInvalidateRevision(plugin, "setting", normalizedPath, data.revision);
             if (!hasActiveConfigWrite(plugin, normalizedPath)) {
                 plugin.pendingConfigModifies.delete(normalizedPath);
                 plugin.localStorageManager.savePending('pendingConfigModifies', plugin.pendingConfigModifies);
@@ -1054,6 +1139,7 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
         const conflicts = plugin.configConflictManager;
         if (snapshot && local === remote && typeof data.content === "string") {
             const mtime = snapshot.mtime || data.mtime || 0;
+            applyOrInvalidateRevision(plugin, "setting", path, data.revision);
             if (plugin.configHashManager?.isReady()) {
                 plugin.configHashManager.setFileHash(path, snapshot.hash, mtime, snapshot.size);
                 plugin.configHashManager.confirm?.(path, snapshot.hash, snapshot.digest);
@@ -1112,6 +1198,7 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
                     canSettleConfig(plugin, path, snapshot.hash, pendingNow) && confirmedConfigHash(plugin, path) === base &&
                     canChooseLatest(plugin, snapshot.mtime, data.mtime) && prior === conflicts?.getLoaded?.(path)) {
                     if (localWins) {
+                        applyOrInvalidateRevision(plugin, "setting", path, data.revision);
                         if (prior) await conflicts.drop(path, true);
                         if (current() && !queueRoundWinner(plugin, path, snapshot.mtime, data.context)) keepLocalConfig(plugin, path);
                         return;
@@ -1124,6 +1211,7 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
         }
         if (!current()) return;
         if (conflict) {
+            applyOrInvalidateRevision(plugin, "setting", path, data.revision);
             if (!conflicts) {
                 plugin.configSyncTasks.failed++;
                 plugin.smartSync?.retryTransfer(path, true);
@@ -1177,6 +1265,7 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
             plugin.configHashManager.confirm?.(normalizedPath, data.contentHash, digest);
             plugin.lastSyncMtime.set(normalizedPath, effectiveMtime);
         }
+        applyOrInvalidateRevision(plugin, "setting", normalizedPath, data.revision);
 
         if (!hasActiveConfigWrite(plugin, normalizedPath)) {
             plugin.pendingConfigModifies.delete(normalizedPath);
@@ -1191,7 +1280,9 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
         if (!current()) return;
         dumpError("[writeConfigFile] error:", e);
         if (!checkAndNotifyCaseConflict(e, normalizedPath, plugin, 'ConfigModify')) {
-            SyncLogManager.getInstance().addLog('receive', 'ConfigModify', e instanceof Error ? e.message : String(e), 'error', normalizedPath);
+            const message = e instanceof Error ? e.message : String(e);
+            SyncLogManager.getInstance().addLog('receive', 'ConfigModify', message, 'error', normalizedPath);
+            notifySyncFailureOnce?.(plugin, data.path, message);
         }
         plugin.smartSync?.retryTransfer(normalizedPath, true);
         plugin.configSyncTasks.failed++;
@@ -1360,19 +1451,47 @@ async function uploadConfigSnapshot(data: ReceivePathMessage, plugin: FastSync, 
         plugin.recordSyncCompleted("setting", data.pageIndex, data.context ?? "");
         return;
     }
-    // 登记 NeedPush 驱动的配置上传路径，供 SettingModifyAck 精确归账（P2-3）
+    const useCommit = useResourceCommit(plugin);
+    let commitBaseHash = "";
+    if (useCommit) {
+        const resolved = await resolveCommitBaseHash(plugin, "setting", normalizedPath, "modify", confirmedConfigHash(plugin, normalizedPath));
+        if (!validUpload()) {
+            write.slotHeld = false;
+            plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+            if (plugin.settings.readonlySyncEnabled) markConfigUploadRefused(plugin, normalizedPath);
+            if (!current()) return;
+            plugin.recordSyncCompleted("setting", data.pageIndex, data.context ?? "");
+            return;
+        }
+        commitBaseHash = resolved.baseHash;
+    }
+    // 登记 NeedPush 驱动的配置上传路径，供 SettingModifyAck / SettingCommitAck 精确归账（P2-3）
     const clientOpId = newConfigClientOpId();
+    const wireHash = useCommit ? hashContent(contentStr) : contentHash;
     write.clientOpId = clientOpId;
-    write.snapshot = { hash: contentHash, mtime, size, digest };
+    write.snapshot = { hash: wireHash, mtime, size, digest };
     write.push = { pageIndex: data.pageIndex, context: data.context || plugin.syncState.activeSyncContext || undefined };
     plugin.syncState.pendingConfigPushPaths.add(normalizedPath);
     if (data.pageIndex !== undefined) {
         plugin.syncState.pendingConfigPushPageIndex.set(normalizedPath, data.pageIndex);
     }
-    plugin.pendingConfigModifies.set(normalizedPath, contentHash);
+    plugin.pendingConfigModifies.set(normalizedPath, wireHash);
     plugin.localStorageManager.savePending('pendingConfigModifies', plugin.pendingConfigModifies);
 
-    const sent = await plugin.websocket.SendMessage("SettingModify", { ...sendData, clientOpId }, () => !validUpload(), undefined, write.push.context).catch(() => false);
+    const uploadPayload = useCommit
+        ? {
+            vault: plugin.settings.vault,
+            path: normalizedPath,
+            pathHash: hashContent(normalizedPath),
+            content: contentStr,
+            contentHash: wireHash,
+            baseHash: commitBaseHash,
+            mtime: mtime > 0 ? mtime : Date.now(),
+            ctime: ctime > 0 ? ctime : (mtime > 0 ? mtime : Date.now()),
+            clientOpId,
+        }
+        : { ...sendData, clientOpId };
+    const sent = await plugin.websocket.SendMessage(useCommit ? "SettingCommit" : "SettingModify", uploadPayload, () => !validUpload(), undefined, write.push.context).catch(() => false);
     if (sent) {
         watchConfigWrite(plugin, normalizedPath, write);
     } else if (write.current()) {
@@ -1446,6 +1565,7 @@ export const receiveConfigSyncMtime = orderedConfigChange(async function (data: 
 
             plugin.configManager?.updateFileState(normalizedPath, effectiveMtime);
             plugin.lastSyncMtime.set(normalizedPath, effectiveMtime);
+            applyOrInvalidateRevision(plugin, "setting", normalizedPath, data.revision);
 
             if (plugin.configHashManager && plugin.configHashManager.isReady()) {
                 const hashToStore = plugin.configHashManager.getPathHash(normalizedPath);
@@ -1459,7 +1579,9 @@ export const receiveConfigSyncMtime = orderedConfigChange(async function (data: 
         if (!current()) return;
         dumpError("[updateConfigFileTime] error:", e);
         if (!checkAndNotifyCaseConflict(e, normalizedPath, plugin, 'ConfigMtime')) {
-            SyncLogManager.getInstance().addLog('receive', 'ConfigMtime', e instanceof Error ? e.message : String(e), 'error', normalizedPath);
+            const message = e instanceof Error ? e.message : String(e);
+            SyncLogManager.getInstance().addLog('receive', 'ConfigMtime', message, 'error', normalizedPath);
+            notifySyncFailureOnce?.(plugin, data.path, message);
         }
         plugin.smartSync?.retryTransfer(normalizedPath, true);
         plugin.configSyncTasks.failed++;
@@ -1504,6 +1626,7 @@ export const receiveConfigSyncDelete = orderedConfigChange(async function (data:
             const local = key !== null ? plugin.localStorageManager.getItemValue(key)
                 : (await configRead(normalizedPath, () => readFileSnapshot(plugin.app, normalizedPath, { includeContent: true }), 30000))?.text;
             if (!current()) return;
+            recordTombstoneOrInvalidate(plugin, "setting", normalizedPath, data.lastTime);
             await plugin.configConflictManager.recordConflict({
                 path: normalizedPath,
                 localContent: local ?? existingConflict.localContent,
@@ -1520,6 +1643,7 @@ export const receiveConfigSyncDelete = orderedConfigChange(async function (data:
             if (value !== null) {
                 if (hasActiveConfigWrite(plugin, normalizedPath) || plugin.pendingConfigModifies.has(normalizedPath) ||
                     !isConfigBaselineConfirmed(plugin, normalizedPath, hashContent(value))) {
+                    recordTombstoneOrInvalidate(plugin, "setting", normalizedPath, data.lastTime);
                     if (plugin.configConflictManager) {
                         await plugin.configConflictManager.recordConflict({
                             path: normalizedPath,
@@ -1551,6 +1675,7 @@ export const receiveConfigSyncDelete = orderedConfigChange(async function (data:
                 if (!current()) return;
                 if (!base || snapshot.hash !== base || snapshot.size > 10 * 1024 * 1024 ||
                     plugin.pendingConfigModifies.has(normalizedPath)) {
+                    recordTombstoneOrInvalidate(plugin, "setting", normalizedPath, data.lastTime);
                     if (plugin.configConflictManager) {
                         await plugin.configConflictManager.recordConflict({
                             path: normalizedPath,
@@ -1572,7 +1697,7 @@ export const receiveConfigSyncDelete = orderedConfigChange(async function (data:
                 ignored = true;
                 plugin.lastSyncPathDeleted.add(normalizedPath);
                 try {
-                    await plugin.app.vault.adapter.remove(normalizedPath);
+                    await adapterRemove(plugin.app.vault.adapter, normalizedPath);
                     deletedDisk = true;
                     if (data.context && current() && plugin.syncState.appliedConfig) plugin.syncState.appliedConfig.delete++;
                 } finally {
@@ -1583,6 +1708,7 @@ export const receiveConfigSyncDelete = orderedConfigChange(async function (data:
             }
         }
         if (!current()) return;
+        recordTombstoneOrInvalidate(plugin, "setting", normalizedPath, data.lastTime);
         if (plugin.configManager && !isVirtual) {
             plugin.configManager.removeFileState(normalizedPath);
         }
@@ -1596,7 +1722,9 @@ export const receiveConfigSyncDelete = orderedConfigChange(async function (data:
     } catch (e) {
         if (!current()) return;
         dumpError("[receiveConfigSyncDelete] error:", e);
-        SyncLogManager.getInstance().addLog('receive', 'ConfigDelete', e instanceof Error ? e.message : String(e), 'error', normalizedPath);
+        const message = e instanceof Error ? e.message : String(e);
+        SyncLogManager.getInstance().addLog('receive', 'ConfigDelete', message, 'error', normalizedPath);
+        notifySyncFailureOnce?.(plugin, data.path, message);
         plugin.smartSync?.retryTransfer(normalizedPath, true);
         plugin.configSyncTasks.failed++;
     } finally {
@@ -1651,12 +1779,17 @@ export const receiveConfigSyncClear = async function (_data: unknown, plugin: Fa
  * 收到 SettingModifyAck，将 pending hash 转移到正式 configHashManager
  * Receive SettingModifyAck, move pending hash to formal configHashManager
  */
-export const receiveConfigModifyAck = async function (data: { lastTime?: number; path?: string; clientOpId?: string }, plugin: FastSync) {
+export const receiveConfigModifyAck = async function (data: { lastTime?: number; path?: string; clientOpId?: string; revision?: string }, plugin: FastSync) {
     const isVirtual = !!data.path && data.path.startsWith(plugin.localStorageManager.syncPathPrefix);
     let normalizedPath = data.path ? (isVirtual ? data.path : normalizePath(data.path)) : "";
     const clientOpId = hasConfigClientOpId(data.clientOpId) ? data.clientOpId : "";
+    const directOpCorrelation = supportsClientOpId(plugin);
 
-    if (clientOpId) {
+    if (directOpCorrelation || clientOpId) {
+        if (!clientOpId) {
+            dump(`SettingModifyAck ignored (missing clientOpId on vNext server): ${normalizedPath}`);
+            return;
+        }
         // 带 opId 时只接受与当前 ConfigWrite 匹配的 ACK；其余安全忽略，绝不触碰新写入/槽位/基线。
         const writes = configWrites.get(plugin);
         let write = normalizedPath ? writes?.get(normalizedPath) : undefined;
@@ -1679,14 +1812,17 @@ export const receiveConfigModifyAck = async function (data: { lastTime?: number;
         }
     }
     if (!normalizedPath) return;
-    const socket = plugin.websocket?.ws;
-    if (socket && expiredConfigWrites.get(socket)?.delete(normalizedPath)) return;
+    if (!directOpCorrelation) {
+        const socket = plugin.websocket?.ws;
+        if (socket && expiredConfigWrites.get(socket)?.delete(normalizedPath)) return;
+    }
     const write = activeConfigWrite(plugin, normalizedPath);
     if (!write?.snapshot) return;
     if (clientOpId && write.clientOpId !== clientOpId) {
         dump(`SettingModifyAck ignored (opId no longer active): ${clientOpId}`);
         return;
     }
+    applyOrInvalidateRevision(plugin, "setting", normalizedPath, data.revision);
     const { hash, mtime, size } = write.snapshot;
     try {
         // The disk may already contain a successor. Never pair its stat with
@@ -1699,6 +1835,15 @@ export const receiveConfigModifyAck = async function (data: { lastTime?: number;
             plugin.pendingConfigModifies.delete(normalizedPath);
             plugin.localStorageManager.savePending('pendingConfigModifies', plugin.pendingConfigModifies);
             if (write.manual) plugin.configConflictManager?.handleModifyAck(normalizedPath, hash);
+        } else if (plugin.configHashManager?.isReady()) {
+            // PR #341: local config changed again while this upload was in flight;
+            // advance confirmed baseline to the acknowledged server version and invalidate stat cache (mtime: 0).
+            if (typeof plugin.configHashManager.setBaselineHash === "function") {
+                plugin.configHashManager.setBaselineHash(normalizedPath, hash, write.snapshot.digest);
+            } else {
+                plugin.configHashManager.setFileHash(normalizedPath, hash, 0, 0);
+                plugin.configHashManager.confirm?.(normalizedPath, hash, write.snapshot.digest);
+            }
         }
         completeConfigPush(plugin, normalizedPath, write, true);
     } finally {
@@ -1711,12 +1856,17 @@ export const receiveConfigModifyAck = async function (data: { lastTime?: number;
 /**
  * 收到 SettingDeleteAck，仅当路径仍在 pending set 中时才从 configHashManager 移除
  */
-export const receiveConfigDeleteAck = function (data: { lastTime?: number; path?: string; clientOpId?: string }, plugin: FastSync) {
+export const receiveConfigDeleteAck = function (data: { lastTime?: number; path?: string; clientOpId?: string; revision?: string }, plugin: FastSync) {
     const isVirtual = !!data.path && data.path.startsWith(plugin.localStorageManager.syncPathPrefix);
     let normalizedPath = data.path ? (isVirtual ? data.path : normalizePath(data.path)) : "";
     const clientOpId = hasConfigClientOpId(data.clientOpId) ? data.clientOpId : "";
+    const directOpCorrelation = supportsClientOpId(plugin);
 
-    if (clientOpId) {
+    if (directOpCorrelation || clientOpId) {
+        if (!clientOpId) {
+            dump(`SettingDeleteAck ignored (missing clientOpId on vNext server): ${normalizedPath}`);
+            return;
+        }
         const opIds = configDeleteOpIds.get(plugin);
         const pending = plugin.pendingConfigDeleteAcks;
         let matchedPath = "";
@@ -1738,6 +1888,11 @@ export const receiveConfigDeleteAck = function (data: { lastTime?: number; path?
         normalizedPath = matchedPath;
     }
     if (normalizedPath) {
+        if (data.revision) {
+            applyOrInvalidateRevision(plugin, "setting", normalizedPath, data.revision);
+        } else {
+            recordTombstoneOrInvalidate(plugin, "setting", normalizedPath, data.lastTime);
+        }
         clearConfigAckWatchdog(plugin, `delete:${normalizedPath}`);
         configDeleteAckOwners.get(plugin)?.delete(normalizedPath);
     }
@@ -1835,7 +1990,8 @@ export const configShouldSyncFile = function (path: string, plugin: FastSync): b
     const configRoot = normalizePath(plugin.app.vault.configDir);
     if (!normalized.startsWith(configRoot + '/')) return true;
     const relative = normalized.slice(configRoot.length + 1);
-    if (CONFIG_ROOT_FILES_EXCLUDE.includes(relative)) return false;
+    if (CONFIG_ROOT_FILES_EXCLUDE.includes(relative) || CONFIG_ROOT_EPHEMERAL_FILE_RE.test(relative)) return false;
+    if (isDefaultExcludedPluginInternalPath(normalized, configRoot, false)) return false;
     return CONFIG_TEXT_EXT_RE.test(relative);
 };
 
@@ -1995,13 +2151,18 @@ export const configAllPaths = async function (configDirs: string[], plugin: Fast
     const whitelistRules = parseRules(plugin.settings.syncExcludeWhitelist || "");
 
     const tracked = verify ? plugin.configHashManager?.getAllPaths() ?? [] : [];
+    const configRoot = normalizePath(plugin.app.vault.configDir);
     const roots = new Set(configDirs.map(normalizePath));
     const scan = async (rawDir: string): Promise<void> => {
         if (active && !active()) throw Error("Paused background inventory");
         const dir = normalizePath(rawDir);
         if (visited.has(dir) || dir.split('/').includes('.git')) return;
+        if (isDefaultExcludedPluginInternalPath(dir, configRoot, true) && !isSyncRulesAncestor(plugin, dir) && !couldWhitelistMatchDescendant(dir, whitelistRules)) {
+            dump('Config scan skipped excluded plugin internal folder:', dir);
+            return;
+        }
         visited.add(dir);
-        const required = verify && (dir === normalizePath(plugin.app.vault.configDir) ||
+        const required = verify && (dir === configRoot ||
             (roots.has(dir) && tracked.some(path => path.startsWith(dir + "/"))));
         if (required) await verifyConfigRoot(plugin, dir);
         else if (roots.has(dir) && !(await configRead(dir, () => adapter.exists(dir)))) return;
@@ -2020,7 +2181,8 @@ export const configAllPaths = async function (configDirs: string[], plugin: Fast
         // Skip descending into excluded folders unless an explicit whitelist rule could match a descendant
         for (const folder of result.folders) {
             const normalizedFolder = normalizePath(folder);
-            if (configIsPathExcluded(normalizedFolder, plugin) && !isSyncRulesAncestor(plugin, normalizedFolder) && !couldWhitelistMatchDescendant(normalizedFolder, whitelistRules)) {
+            const excludedFolder = isDefaultExcludedPluginInternalPath(normalizedFolder, configRoot, true) || configIsPathExcluded(normalizedFolder, plugin);
+            if (excludedFolder && !isSyncRulesAncestor(plugin, normalizedFolder) && !couldWhitelistMatchDescendant(normalizedFolder, whitelistRules)) {
                 dump('Config scan skipped excluded folder:', normalizedFolder);
                 continue;
             }

@@ -5941,6 +5941,7 @@ export const proto = $root.proto = (() => {
              * @property {number|Long|null} [ctime] NoteSyncModifyMessage ctime
              * @property {number|Long|null} [mtime] NoteSyncModifyMessage mtime
              * @property {number|Long|null} [lastTime] NoteSyncModifyMessage lastTime
+             * @property {string|null} [revision] NoteSyncModifyMessage revision
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -6029,6 +6030,14 @@ export const proto = $root.proto = (() => {
             NoteSyncModifyMessage.prototype.lastTime = $util.Long ? $util.Long.fromBits(0,0,false) : 0;
 
             /**
+             * NoteSyncModifyMessage revision.
+             * @member {string} revision
+             * @memberof proto.v1.NoteSyncModifyMessage
+             * @instance
+             */
+            NoteSyncModifyMessage.prototype.revision = "";
+
+            /**
              * Creates a new NoteSyncModifyMessage instance using the specified properties.
              * @function create
              * @memberof proto.v1.NoteSyncModifyMessage
@@ -6074,6 +6083,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 6, wireType 0 =*/48).int64(message.mtime);
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime") && (typeof message.lastTime === "object" ? message.lastTime.low || message.lastTime.high : message.lastTime !== 0))
                     writer.uint32(/* id 7, wireType 0 =*/56).int64(message.lastTime);
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision") && message.revision !== "")
+                    writer.uint32(/* id 8, wireType 2 =*/66).string(message.revision);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -6184,6 +6195,15 @@ export const proto = $root.proto = (() => {
                                 delete message.lastTime;
                             continue;
                         }
+                    case 8: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.revision = value;
+                            else
+                                delete message.revision;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -6248,6 +6268,9 @@ export const proto = $root.proto = (() => {
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime"))
                     if (!$util.isInteger(message.lastTime) && !(message.lastTime && $util.isInteger(message.lastTime.low) && $util.isInteger(message.lastTime.high)))
                         return "lastTime: integer|Long expected";
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    if (!$util.isString(message.revision))
+                        return "revision: string expected";
                 return null;
             };
 
@@ -6311,6 +6334,9 @@ export const proto = $root.proto = (() => {
                             message.lastTime = object.lastTime;
                         else if (typeof object.lastTime === "object")
                             message.lastTime = new $util.LongBits(object.lastTime.low >>> 0, object.lastTime.high >>> 0).toNumber();
+                if (object.revision != null)
+                    if (typeof object.revision !== "string" || object.revision.length)
+                        message.revision = $String(object.revision);
                 return message;
             };
 
@@ -6351,6 +6377,7 @@ export const proto = $root.proto = (() => {
                         object.lastTime = options.longs === $String ? long.toString() : options.longs === $Number ? long.toNumber() : typeof $BigInt !== "undefined" && options.longs === $BigInt ? long.toBigInt() : long;
                     } else
                         object.lastTime = options.longs === $String ? "0" : typeof $BigInt !== "undefined" && options.longs === $BigInt ? $BigInt("0") : 0;
+                    object.revision = "";
                 }
                 if (message.path != null && $Object.hasOwnProperty.call(message, "path"))
                     object.path = message.path;
@@ -6381,6 +6408,8 @@ export const proto = $root.proto = (() => {
                         object.lastTime = options.longs === $String ? $String(message.lastTime) : message.lastTime;
                     else
                         object.lastTime = options.longs === $String ? $util.Long.prototype.toString.call(message.lastTime) : options.longs === $Number ? new $util.LongBits(message.lastTime.low >>> 0, message.lastTime.high >>> 0).toNumber() : message.lastTime;
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    object.revision = message.revision;
                 return object;
             };
 
@@ -6896,6 +6925,7 @@ export const proto = $root.proto = (() => {
              * @property {string|null} [oldPath] NoteSyncRenameMessage oldPath
              * @property {string|null} [oldPathHash] NoteSyncRenameMessage oldPathHash
              * @property {number|Long|null} [lastTime] NoteSyncRenameMessage lastTime
+             * @property {string|null} [revision] NoteSyncRenameMessage revision
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -7000,6 +7030,14 @@ export const proto = $root.proto = (() => {
             NoteSyncRenameMessage.prototype.lastTime = $util.Long ? $util.Long.fromBits(0,0,false) : 0;
 
             /**
+             * NoteSyncRenameMessage revision.
+             * @member {string} revision
+             * @memberof proto.v1.NoteSyncRenameMessage
+             * @instance
+             */
+            NoteSyncRenameMessage.prototype.revision = "";
+
+            /**
              * Creates a new NoteSyncRenameMessage instance using the specified properties.
              * @function create
              * @memberof proto.v1.NoteSyncRenameMessage
@@ -7049,6 +7087,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 8, wireType 2 =*/66).string(message.oldPathHash);
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime") && (typeof message.lastTime === "object" ? message.lastTime.low || message.lastTime.high : message.lastTime !== 0))
                     writer.uint32(/* id 9, wireType 0 =*/72).int64(message.lastTime);
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision") && message.revision !== "")
+                    writer.uint32(/* id 10, wireType 2 =*/82).string(message.revision);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -7177,6 +7217,15 @@ export const proto = $root.proto = (() => {
                                 delete message.lastTime;
                             continue;
                         }
+                    case 10: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.revision = value;
+                            else
+                                delete message.revision;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -7247,6 +7296,9 @@ export const proto = $root.proto = (() => {
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime"))
                     if (!$util.isInteger(message.lastTime) && !(message.lastTime && $util.isInteger(message.lastTime.low) && $util.isInteger(message.lastTime.high)))
                         return "lastTime: integer|Long expected";
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    if (!$util.isString(message.revision))
+                        return "revision: string expected";
                 return null;
             };
 
@@ -7323,6 +7375,9 @@ export const proto = $root.proto = (() => {
                             message.lastTime = object.lastTime;
                         else if (typeof object.lastTime === "object")
                             message.lastTime = new $util.LongBits(object.lastTime.low >>> 0, object.lastTime.high >>> 0).toNumber();
+                if (object.revision != null)
+                    if (typeof object.revision !== "string" || object.revision.length)
+                        message.revision = $String(object.revision);
                 return message;
             };
 
@@ -7369,6 +7424,7 @@ export const proto = $root.proto = (() => {
                         object.lastTime = options.longs === $String ? long.toString() : options.longs === $Number ? long.toNumber() : typeof $BigInt !== "undefined" && options.longs === $BigInt ? long.toBigInt() : long;
                     } else
                         object.lastTime = options.longs === $String ? "0" : typeof $BigInt !== "undefined" && options.longs === $BigInt ? $BigInt("0") : 0;
+                    object.revision = "";
                 }
                 if (message.path != null && $Object.hasOwnProperty.call(message, "path"))
                     object.path = message.path;
@@ -7408,6 +7464,8 @@ export const proto = $root.proto = (() => {
                         object.lastTime = options.longs === $String ? $String(message.lastTime) : message.lastTime;
                     else
                         object.lastTime = options.longs === $String ? $util.Long.prototype.toString.call(message.lastTime) : options.longs === $Number ? new $util.LongBits(message.lastTime.low >>> 0, message.lastTime.high >>> 0).toNumber() : message.lastTime;
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    object.revision = message.revision;
                 return object;
             };
 
@@ -7448,6 +7506,7 @@ export const proto = $root.proto = (() => {
              * @property {number|Long|null} [ctime] NoteSyncMtimeMessage ctime
              * @property {number|Long|null} [mtime] NoteSyncMtimeMessage mtime
              * @property {number|Long|null} [lastTime] NoteSyncMtimeMessage lastTime
+             * @property {string|null} [revision] NoteSyncMtimeMessage revision
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -7512,6 +7571,14 @@ export const proto = $root.proto = (() => {
             NoteSyncMtimeMessage.prototype.lastTime = $util.Long ? $util.Long.fromBits(0,0,false) : 0;
 
             /**
+             * NoteSyncMtimeMessage revision.
+             * @member {string} revision
+             * @memberof proto.v1.NoteSyncMtimeMessage
+             * @instance
+             */
+            NoteSyncMtimeMessage.prototype.revision = "";
+
+            /**
              * Creates a new NoteSyncMtimeMessage instance using the specified properties.
              * @function create
              * @memberof proto.v1.NoteSyncMtimeMessage
@@ -7551,6 +7618,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 3, wireType 0 =*/24).int64(message.mtime);
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime") && (typeof message.lastTime === "object" ? message.lastTime.low || message.lastTime.high : message.lastTime !== 0))
                     writer.uint32(/* id 4, wireType 0 =*/32).int64(message.lastTime);
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision") && message.revision !== "")
+                    writer.uint32(/* id 5, wireType 2 =*/42).string(message.revision);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -7634,6 +7703,15 @@ export const proto = $root.proto = (() => {
                                 delete message.lastTime;
                             continue;
                         }
+                    case 5: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.revision = value;
+                            else
+                                delete message.revision;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -7689,6 +7767,9 @@ export const proto = $root.proto = (() => {
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime"))
                     if (!$util.isInteger(message.lastTime) && !(message.lastTime && $util.isInteger(message.lastTime.low) && $util.isInteger(message.lastTime.high)))
                         return "lastTime: integer|Long expected";
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    if (!$util.isString(message.revision))
+                        return "revision: string expected";
                 return null;
             };
 
@@ -7743,6 +7824,9 @@ export const proto = $root.proto = (() => {
                             message.lastTime = object.lastTime;
                         else if (typeof object.lastTime === "object")
                             message.lastTime = new $util.LongBits(object.lastTime.low >>> 0, object.lastTime.high >>> 0).toNumber();
+                if (object.revision != null)
+                    if (typeof object.revision !== "string" || object.revision.length)
+                        message.revision = $String(object.revision);
                 return message;
             };
 
@@ -7780,6 +7864,7 @@ export const proto = $root.proto = (() => {
                         object.lastTime = options.longs === $String ? long.toString() : options.longs === $Number ? long.toNumber() : typeof $BigInt !== "undefined" && options.longs === $BigInt ? long.toBigInt() : long;
                     } else
                         object.lastTime = options.longs === $String ? "0" : typeof $BigInt !== "undefined" && options.longs === $BigInt ? $BigInt("0") : 0;
+                    object.revision = "";
                 }
                 if (message.path != null && $Object.hasOwnProperty.call(message, "path"))
                     object.path = message.path;
@@ -7804,6 +7889,8 @@ export const proto = $root.proto = (() => {
                         object.lastTime = options.longs === $String ? $String(message.lastTime) : message.lastTime;
                     else
                         object.lastTime = options.longs === $String ? $util.Long.prototype.toString.call(message.lastTime) : options.longs === $Number ? new $util.LongBits(message.lastTime.low >>> 0, message.lastTime.high >>> 0).toNumber() : message.lastTime;
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    object.revision = message.revision;
                 return object;
             };
 
@@ -8678,6 +8765,7 @@ export const proto = $root.proto = (() => {
              * @property {string|null} [path] NoteModifyAckMessage path
              * @property {string|null} [pathHash] NoteModifyAckMessage pathHash
              * @property {string|null} [clientOpId] NoteModifyAckMessage clientOpId
+             * @property {string|null} [revision] NoteModifyAckMessage revision
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -8742,6 +8830,14 @@ export const proto = $root.proto = (() => {
             NoteModifyAckMessage.prototype.clientOpId = "";
 
             /**
+             * NoteModifyAckMessage revision.
+             * @member {string} revision
+             * @memberof proto.v1.NoteModifyAckMessage
+             * @instance
+             */
+            NoteModifyAckMessage.prototype.revision = "";
+
+            /**
              * Creates a new NoteModifyAckMessage instance using the specified properties.
              * @function create
              * @memberof proto.v1.NoteModifyAckMessage
@@ -8781,6 +8877,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 3, wireType 2 =*/26).string(message.pathHash);
                 if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId") && message.clientOpId !== "")
                     writer.uint32(/* id 4, wireType 2 =*/34).string(message.clientOpId);
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision") && message.revision !== "")
+                    writer.uint32(/* id 5, wireType 2 =*/42).string(message.revision);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -8864,6 +8962,15 @@ export const proto = $root.proto = (() => {
                                 delete message.clientOpId;
                             continue;
                         }
+                    case 5: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.revision = value;
+                            else
+                                delete message.revision;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -8919,6 +9026,9 @@ export const proto = $root.proto = (() => {
                 if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
                     if (!$util.isString(message.clientOpId))
                         return "clientOpId: string expected";
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    if (!$util.isString(message.revision))
+                        return "revision: string expected";
                 return null;
             };
 
@@ -8959,6 +9069,9 @@ export const proto = $root.proto = (() => {
                 if (object.clientOpId != null)
                     if (typeof object.clientOpId !== "string" || object.clientOpId.length)
                         message.clientOpId = $String(object.clientOpId);
+                if (object.revision != null)
+                    if (typeof object.revision !== "string" || object.revision.length)
+                        message.revision = $String(object.revision);
                 return message;
             };
 
@@ -8988,6 +9101,7 @@ export const proto = $root.proto = (() => {
                     object.path = "";
                     object.pathHash = "";
                     object.clientOpId = "";
+                    object.revision = "";
                 }
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime"))
                     if (typeof $BigInt !== "undefined" && options.longs === $BigInt)
@@ -9002,6 +9116,8 @@ export const proto = $root.proto = (() => {
                     object.pathHash = message.pathHash;
                 if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
                     object.clientOpId = message.clientOpId;
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    object.revision = message.revision;
                 return object;
             };
 
@@ -9042,6 +9158,7 @@ export const proto = $root.proto = (() => {
              * @property {string|null} [path] NoteRenameAckMessage path
              * @property {string|null} [pathHash] NoteRenameAckMessage pathHash
              * @property {string|null} [clientOpId] NoteRenameAckMessage clientOpId
+             * @property {string|null} [revision] NoteRenameAckMessage revision
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -9106,6 +9223,14 @@ export const proto = $root.proto = (() => {
             NoteRenameAckMessage.prototype.clientOpId = "";
 
             /**
+             * NoteRenameAckMessage revision.
+             * @member {string} revision
+             * @memberof proto.v1.NoteRenameAckMessage
+             * @instance
+             */
+            NoteRenameAckMessage.prototype.revision = "";
+
+            /**
              * Creates a new NoteRenameAckMessage instance using the specified properties.
              * @function create
              * @memberof proto.v1.NoteRenameAckMessage
@@ -9145,6 +9270,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 3, wireType 2 =*/26).string(message.pathHash);
                 if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId") && message.clientOpId !== "")
                     writer.uint32(/* id 4, wireType 2 =*/34).string(message.clientOpId);
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision") && message.revision !== "")
+                    writer.uint32(/* id 5, wireType 2 =*/42).string(message.revision);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -9228,6 +9355,15 @@ export const proto = $root.proto = (() => {
                                 delete message.clientOpId;
                             continue;
                         }
+                    case 5: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.revision = value;
+                            else
+                                delete message.revision;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -9283,6 +9419,9 @@ export const proto = $root.proto = (() => {
                 if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
                     if (!$util.isString(message.clientOpId))
                         return "clientOpId: string expected";
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    if (!$util.isString(message.revision))
+                        return "revision: string expected";
                 return null;
             };
 
@@ -9323,6 +9462,9 @@ export const proto = $root.proto = (() => {
                 if (object.clientOpId != null)
                     if (typeof object.clientOpId !== "string" || object.clientOpId.length)
                         message.clientOpId = $String(object.clientOpId);
+                if (object.revision != null)
+                    if (typeof object.revision !== "string" || object.revision.length)
+                        message.revision = $String(object.revision);
                 return message;
             };
 
@@ -9352,6 +9494,7 @@ export const proto = $root.proto = (() => {
                     object.path = "";
                     object.pathHash = "";
                     object.clientOpId = "";
+                    object.revision = "";
                 }
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime"))
                     if (typeof $BigInt !== "undefined" && options.longs === $BigInt)
@@ -9366,6 +9509,8 @@ export const proto = $root.proto = (() => {
                     object.pathHash = message.pathHash;
                 if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
                     object.clientOpId = message.clientOpId;
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    object.revision = message.revision;
                 return object;
             };
 
@@ -9406,6 +9551,7 @@ export const proto = $root.proto = (() => {
              * @property {string|null} [path] NoteDeleteAckMessage path
              * @property {string|null} [pathHash] NoteDeleteAckMessage pathHash
              * @property {string|null} [clientOpId] NoteDeleteAckMessage clientOpId
+             * @property {string|null} [revision] NoteDeleteAckMessage revision
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -9470,6 +9616,14 @@ export const proto = $root.proto = (() => {
             NoteDeleteAckMessage.prototype.clientOpId = "";
 
             /**
+             * NoteDeleteAckMessage revision.
+             * @member {string} revision
+             * @memberof proto.v1.NoteDeleteAckMessage
+             * @instance
+             */
+            NoteDeleteAckMessage.prototype.revision = "";
+
+            /**
              * Creates a new NoteDeleteAckMessage instance using the specified properties.
              * @function create
              * @memberof proto.v1.NoteDeleteAckMessage
@@ -9509,6 +9663,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 3, wireType 2 =*/26).string(message.pathHash);
                 if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId") && message.clientOpId !== "")
                     writer.uint32(/* id 4, wireType 2 =*/34).string(message.clientOpId);
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision") && message.revision !== "")
+                    writer.uint32(/* id 5, wireType 2 =*/42).string(message.revision);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -9592,6 +9748,15 @@ export const proto = $root.proto = (() => {
                                 delete message.clientOpId;
                             continue;
                         }
+                    case 5: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.revision = value;
+                            else
+                                delete message.revision;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -9647,6 +9812,9 @@ export const proto = $root.proto = (() => {
                 if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
                     if (!$util.isString(message.clientOpId))
                         return "clientOpId: string expected";
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    if (!$util.isString(message.revision))
+                        return "revision: string expected";
                 return null;
             };
 
@@ -9687,6 +9855,9 @@ export const proto = $root.proto = (() => {
                 if (object.clientOpId != null)
                     if (typeof object.clientOpId !== "string" || object.clientOpId.length)
                         message.clientOpId = $String(object.clientOpId);
+                if (object.revision != null)
+                    if (typeof object.revision !== "string" || object.revision.length)
+                        message.revision = $String(object.revision);
                 return message;
             };
 
@@ -9716,6 +9887,7 @@ export const proto = $root.proto = (() => {
                     object.path = "";
                     object.pathHash = "";
                     object.clientOpId = "";
+                    object.revision = "";
                 }
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime"))
                     if (typeof $BigInt !== "undefined" && options.longs === $BigInt)
@@ -9730,6 +9902,8 @@ export const proto = $root.proto = (() => {
                     object.pathHash = message.pathHash;
                 if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
                     object.clientOpId = message.clientOpId;
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    object.revision = message.revision;
                 return object;
             };
 
@@ -13231,6 +13405,7 @@ export const proto = $root.proto = (() => {
              * @property {number|Long|null} [ctime] FileSyncModifyMessage ctime
              * @property {number|Long|null} [mtime] FileSyncModifyMessage mtime
              * @property {number|Long|null} [lastTime] FileSyncModifyMessage lastTime
+             * @property {string|null} [revision] FileSyncModifyMessage revision
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -13319,6 +13494,14 @@ export const proto = $root.proto = (() => {
             FileSyncModifyMessage.prototype.lastTime = $util.Long ? $util.Long.fromBits(0,0,false) : 0;
 
             /**
+             * FileSyncModifyMessage revision.
+             * @member {string} revision
+             * @memberof proto.v1.FileSyncModifyMessage
+             * @instance
+             */
+            FileSyncModifyMessage.prototype.revision = "";
+
+            /**
              * Creates a new FileSyncModifyMessage instance using the specified properties.
              * @function create
              * @memberof proto.v1.FileSyncModifyMessage
@@ -13364,6 +13547,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 6, wireType 0 =*/48).int64(message.mtime);
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime") && (typeof message.lastTime === "object" ? message.lastTime.low || message.lastTime.high : message.lastTime !== 0))
                     writer.uint32(/* id 7, wireType 0 =*/56).int64(message.lastTime);
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision") && message.revision !== "")
+                    writer.uint32(/* id 8, wireType 2 =*/66).string(message.revision);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -13474,6 +13659,15 @@ export const proto = $root.proto = (() => {
                                 delete message.lastTime;
                             continue;
                         }
+                    case 8: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.revision = value;
+                            else
+                                delete message.revision;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -13538,6 +13732,9 @@ export const proto = $root.proto = (() => {
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime"))
                     if (!$util.isInteger(message.lastTime) && !(message.lastTime && $util.isInteger(message.lastTime.low) && $util.isInteger(message.lastTime.high)))
                         return "lastTime: integer|Long expected";
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    if (!$util.isString(message.revision))
+                        return "revision: string expected";
                 return null;
             };
 
@@ -13608,6 +13805,9 @@ export const proto = $root.proto = (() => {
                             message.lastTime = object.lastTime;
                         else if (typeof object.lastTime === "object")
                             message.lastTime = new $util.LongBits(object.lastTime.low >>> 0, object.lastTime.high >>> 0).toNumber();
+                if (object.revision != null)
+                    if (typeof object.revision !== "string" || object.revision.length)
+                        message.revision = $String(object.revision);
                 return message;
             };
 
@@ -13652,6 +13852,7 @@ export const proto = $root.proto = (() => {
                         object.lastTime = options.longs === $String ? long.toString() : options.longs === $Number ? long.toNumber() : typeof $BigInt !== "undefined" && options.longs === $BigInt ? long.toBigInt() : long;
                     } else
                         object.lastTime = options.longs === $String ? "0" : typeof $BigInt !== "undefined" && options.longs === $BigInt ? $BigInt("0") : 0;
+                    object.revision = "";
                 }
                 if (message.path != null && $Object.hasOwnProperty.call(message, "path"))
                     object.path = message.path;
@@ -13687,6 +13888,8 @@ export const proto = $root.proto = (() => {
                         object.lastTime = options.longs === $String ? $String(message.lastTime) : message.lastTime;
                     else
                         object.lastTime = options.longs === $String ? $util.Long.prototype.toString.call(message.lastTime) : options.longs === $Number ? new $util.LongBits(message.lastTime.low >>> 0, message.lastTime.high >>> 0).toNumber() : message.lastTime;
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    object.revision = message.revision;
                 return object;
             };
 
@@ -14202,6 +14405,7 @@ export const proto = $root.proto = (() => {
              * @property {number|Long|null} [lastTime] FileSyncRenameMessage lastTime
              * @property {string|null} [oldPath] FileSyncRenameMessage oldPath
              * @property {string|null} [oldPathHash] FileSyncRenameMessage oldPathHash
+             * @property {string|null} [revision] FileSyncRenameMessage revision
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -14306,6 +14510,14 @@ export const proto = $root.proto = (() => {
             FileSyncRenameMessage.prototype.oldPathHash = "";
 
             /**
+             * FileSyncRenameMessage revision.
+             * @member {string} revision
+             * @memberof proto.v1.FileSyncRenameMessage
+             * @instance
+             */
+            FileSyncRenameMessage.prototype.revision = "";
+
+            /**
              * Creates a new FileSyncRenameMessage instance using the specified properties.
              * @function create
              * @memberof proto.v1.FileSyncRenameMessage
@@ -14355,6 +14567,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 8, wireType 2 =*/66).string(message.oldPath);
                 if (message.oldPathHash != null && $Object.hasOwnProperty.call(message, "oldPathHash") && message.oldPathHash !== "")
                     writer.uint32(/* id 9, wireType 2 =*/74).string(message.oldPathHash);
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision") && message.revision !== "")
+                    writer.uint32(/* id 10, wireType 2 =*/82).string(message.revision);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -14483,6 +14697,15 @@ export const proto = $root.proto = (() => {
                                 delete message.oldPathHash;
                             continue;
                         }
+                    case 10: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.revision = value;
+                            else
+                                delete message.revision;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -14553,6 +14776,9 @@ export const proto = $root.proto = (() => {
                 if (message.oldPathHash != null && $Object.hasOwnProperty.call(message, "oldPathHash"))
                     if (!$util.isString(message.oldPathHash))
                         return "oldPathHash: string expected";
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    if (!$util.isString(message.revision))
+                        return "revision: string expected";
                 return null;
             };
 
@@ -14629,6 +14855,9 @@ export const proto = $root.proto = (() => {
                 if (object.oldPathHash != null)
                     if (typeof object.oldPathHash !== "string" || object.oldPathHash.length)
                         message.oldPathHash = $String(object.oldPathHash);
+                if (object.revision != null)
+                    if (typeof object.revision !== "string" || object.revision.length)
+                        message.revision = $String(object.revision);
                 return message;
             };
 
@@ -14675,6 +14904,7 @@ export const proto = $root.proto = (() => {
                         object.lastTime = options.longs === $String ? "0" : typeof $BigInt !== "undefined" && options.longs === $BigInt ? $BigInt("0") : 0;
                     object.oldPath = "";
                     object.oldPathHash = "";
+                    object.revision = "";
                 }
                 if (message.path != null && $Object.hasOwnProperty.call(message, "path"))
                     object.path = message.path;
@@ -14714,6 +14944,8 @@ export const proto = $root.proto = (() => {
                     object.oldPath = message.oldPath;
                 if (message.oldPathHash != null && $Object.hasOwnProperty.call(message, "oldPathHash"))
                     object.oldPathHash = message.oldPathHash;
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    object.revision = message.revision;
                 return object;
             };
 
@@ -14754,6 +14986,7 @@ export const proto = $root.proto = (() => {
              * @property {number|Long|null} [ctime] FileSyncMtimeMessage ctime
              * @property {number|Long|null} [mtime] FileSyncMtimeMessage mtime
              * @property {number|Long|null} [lastTime] FileSyncMtimeMessage lastTime
+             * @property {string|null} [revision] FileSyncMtimeMessage revision
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -14818,6 +15051,14 @@ export const proto = $root.proto = (() => {
             FileSyncMtimeMessage.prototype.lastTime = $util.Long ? $util.Long.fromBits(0,0,false) : 0;
 
             /**
+             * FileSyncMtimeMessage revision.
+             * @member {string} revision
+             * @memberof proto.v1.FileSyncMtimeMessage
+             * @instance
+             */
+            FileSyncMtimeMessage.prototype.revision = "";
+
+            /**
              * Creates a new FileSyncMtimeMessage instance using the specified properties.
              * @function create
              * @memberof proto.v1.FileSyncMtimeMessage
@@ -14857,6 +15098,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 3, wireType 0 =*/24).int64(message.mtime);
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime") && (typeof message.lastTime === "object" ? message.lastTime.low || message.lastTime.high : message.lastTime !== 0))
                     writer.uint32(/* id 4, wireType 0 =*/32).int64(message.lastTime);
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision") && message.revision !== "")
+                    writer.uint32(/* id 5, wireType 2 =*/42).string(message.revision);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -14940,6 +15183,15 @@ export const proto = $root.proto = (() => {
                                 delete message.lastTime;
                             continue;
                         }
+                    case 5: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.revision = value;
+                            else
+                                delete message.revision;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -14995,6 +15247,9 @@ export const proto = $root.proto = (() => {
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime"))
                     if (!$util.isInteger(message.lastTime) && !(message.lastTime && $util.isInteger(message.lastTime.low) && $util.isInteger(message.lastTime.high)))
                         return "lastTime: integer|Long expected";
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    if (!$util.isString(message.revision))
+                        return "revision: string expected";
                 return null;
             };
 
@@ -15049,6 +15304,9 @@ export const proto = $root.proto = (() => {
                             message.lastTime = object.lastTime;
                         else if (typeof object.lastTime === "object")
                             message.lastTime = new $util.LongBits(object.lastTime.low >>> 0, object.lastTime.high >>> 0).toNumber();
+                if (object.revision != null)
+                    if (typeof object.revision !== "string" || object.revision.length)
+                        message.revision = $String(object.revision);
                 return message;
             };
 
@@ -15086,6 +15344,7 @@ export const proto = $root.proto = (() => {
                         object.lastTime = options.longs === $String ? long.toString() : options.longs === $Number ? long.toNumber() : typeof $BigInt !== "undefined" && options.longs === $BigInt ? long.toBigInt() : long;
                     } else
                         object.lastTime = options.longs === $String ? "0" : typeof $BigInt !== "undefined" && options.longs === $BigInt ? $BigInt("0") : 0;
+                    object.revision = "";
                 }
                 if (message.path != null && $Object.hasOwnProperty.call(message, "path"))
                     object.path = message.path;
@@ -15110,6 +15369,8 @@ export const proto = $root.proto = (() => {
                         object.lastTime = options.longs === $String ? $String(message.lastTime) : message.lastTime;
                     else
                         object.lastTime = options.longs === $String ? $util.Long.prototype.toString.call(message.lastTime) : options.longs === $Number ? new $util.LongBits(message.lastTime.low >>> 0, message.lastTime.high >>> 0).toNumber() : message.lastTime;
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    object.revision = message.revision;
                 return object;
             };
 
@@ -16515,6 +16776,7 @@ export const proto = $root.proto = (() => {
              * @property {string|null} [path] FileRenameAckMessage path
              * @property {string|null} [pathHash] FileRenameAckMessage pathHash
              * @property {string|null} [clientOpId] FileRenameAckMessage clientOpId
+             * @property {string|null} [revision] FileRenameAckMessage revision
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -16579,6 +16841,14 @@ export const proto = $root.proto = (() => {
             FileRenameAckMessage.prototype.clientOpId = "";
 
             /**
+             * FileRenameAckMessage revision.
+             * @member {string} revision
+             * @memberof proto.v1.FileRenameAckMessage
+             * @instance
+             */
+            FileRenameAckMessage.prototype.revision = "";
+
+            /**
              * Creates a new FileRenameAckMessage instance using the specified properties.
              * @function create
              * @memberof proto.v1.FileRenameAckMessage
@@ -16618,6 +16888,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 3, wireType 2 =*/26).string(message.pathHash);
                 if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId") && message.clientOpId !== "")
                     writer.uint32(/* id 4, wireType 2 =*/34).string(message.clientOpId);
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision") && message.revision !== "")
+                    writer.uint32(/* id 5, wireType 2 =*/42).string(message.revision);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -16701,6 +16973,15 @@ export const proto = $root.proto = (() => {
                                 delete message.clientOpId;
                             continue;
                         }
+                    case 5: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.revision = value;
+                            else
+                                delete message.revision;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -16756,6 +17037,9 @@ export const proto = $root.proto = (() => {
                 if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
                     if (!$util.isString(message.clientOpId))
                         return "clientOpId: string expected";
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    if (!$util.isString(message.revision))
+                        return "revision: string expected";
                 return null;
             };
 
@@ -16796,6 +17080,9 @@ export const proto = $root.proto = (() => {
                 if (object.clientOpId != null)
                     if (typeof object.clientOpId !== "string" || object.clientOpId.length)
                         message.clientOpId = $String(object.clientOpId);
+                if (object.revision != null)
+                    if (typeof object.revision !== "string" || object.revision.length)
+                        message.revision = $String(object.revision);
                 return message;
             };
 
@@ -16825,6 +17112,7 @@ export const proto = $root.proto = (() => {
                     object.path = "";
                     object.pathHash = "";
                     object.clientOpId = "";
+                    object.revision = "";
                 }
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime"))
                     if (typeof $BigInt !== "undefined" && options.longs === $BigInt)
@@ -16839,6 +17127,8 @@ export const proto = $root.proto = (() => {
                     object.pathHash = message.pathHash;
                 if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
                     object.clientOpId = message.clientOpId;
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    object.revision = message.revision;
                 return object;
             };
 
@@ -16879,6 +17169,7 @@ export const proto = $root.proto = (() => {
              * @property {string|null} [path] FileUploadAckMessage path
              * @property {string|null} [pathHash] FileUploadAckMessage pathHash
              * @property {string|null} [clientOpId] FileUploadAckMessage clientOpId
+             * @property {string|null} [revision] FileUploadAckMessage revision
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -16943,6 +17234,14 @@ export const proto = $root.proto = (() => {
             FileUploadAckMessage.prototype.clientOpId = "";
 
             /**
+             * FileUploadAckMessage revision.
+             * @member {string} revision
+             * @memberof proto.v1.FileUploadAckMessage
+             * @instance
+             */
+            FileUploadAckMessage.prototype.revision = "";
+
+            /**
              * Creates a new FileUploadAckMessage instance using the specified properties.
              * @function create
              * @memberof proto.v1.FileUploadAckMessage
@@ -16982,6 +17281,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 3, wireType 2 =*/26).string(message.pathHash);
                 if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId") && message.clientOpId !== "")
                     writer.uint32(/* id 4, wireType 2 =*/34).string(message.clientOpId);
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision") && message.revision !== "")
+                    writer.uint32(/* id 5, wireType 2 =*/42).string(message.revision);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -17065,6 +17366,15 @@ export const proto = $root.proto = (() => {
                                 delete message.clientOpId;
                             continue;
                         }
+                    case 5: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.revision = value;
+                            else
+                                delete message.revision;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -17120,6 +17430,9 @@ export const proto = $root.proto = (() => {
                 if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
                     if (!$util.isString(message.clientOpId))
                         return "clientOpId: string expected";
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    if (!$util.isString(message.revision))
+                        return "revision: string expected";
                 return null;
             };
 
@@ -17160,6 +17473,9 @@ export const proto = $root.proto = (() => {
                 if (object.clientOpId != null)
                     if (typeof object.clientOpId !== "string" || object.clientOpId.length)
                         message.clientOpId = $String(object.clientOpId);
+                if (object.revision != null)
+                    if (typeof object.revision !== "string" || object.revision.length)
+                        message.revision = $String(object.revision);
                 return message;
             };
 
@@ -17189,6 +17505,7 @@ export const proto = $root.proto = (() => {
                     object.path = "";
                     object.pathHash = "";
                     object.clientOpId = "";
+                    object.revision = "";
                 }
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime"))
                     if (typeof $BigInt !== "undefined" && options.longs === $BigInt)
@@ -17203,6 +17520,8 @@ export const proto = $root.proto = (() => {
                     object.pathHash = message.pathHash;
                 if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
                     object.clientOpId = message.clientOpId;
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    object.revision = message.revision;
                 return object;
             };
 
@@ -17243,6 +17562,7 @@ export const proto = $root.proto = (() => {
              * @property {string|null} [path] FileDeleteAckMessage path
              * @property {string|null} [pathHash] FileDeleteAckMessage pathHash
              * @property {string|null} [clientOpId] FileDeleteAckMessage clientOpId
+             * @property {string|null} [revision] FileDeleteAckMessage revision
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -17307,6 +17627,14 @@ export const proto = $root.proto = (() => {
             FileDeleteAckMessage.prototype.clientOpId = "";
 
             /**
+             * FileDeleteAckMessage revision.
+             * @member {string} revision
+             * @memberof proto.v1.FileDeleteAckMessage
+             * @instance
+             */
+            FileDeleteAckMessage.prototype.revision = "";
+
+            /**
              * Creates a new FileDeleteAckMessage instance using the specified properties.
              * @function create
              * @memberof proto.v1.FileDeleteAckMessage
@@ -17346,6 +17674,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 3, wireType 2 =*/26).string(message.pathHash);
                 if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId") && message.clientOpId !== "")
                     writer.uint32(/* id 4, wireType 2 =*/34).string(message.clientOpId);
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision") && message.revision !== "")
+                    writer.uint32(/* id 5, wireType 2 =*/42).string(message.revision);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -17429,6 +17759,15 @@ export const proto = $root.proto = (() => {
                                 delete message.clientOpId;
                             continue;
                         }
+                    case 5: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.revision = value;
+                            else
+                                delete message.revision;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -17484,6 +17823,9 @@ export const proto = $root.proto = (() => {
                 if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
                     if (!$util.isString(message.clientOpId))
                         return "clientOpId: string expected";
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    if (!$util.isString(message.revision))
+                        return "revision: string expected";
                 return null;
             };
 
@@ -17524,6 +17866,9 @@ export const proto = $root.proto = (() => {
                 if (object.clientOpId != null)
                     if (typeof object.clientOpId !== "string" || object.clientOpId.length)
                         message.clientOpId = $String(object.clientOpId);
+                if (object.revision != null)
+                    if (typeof object.revision !== "string" || object.revision.length)
+                        message.revision = $String(object.revision);
                 return message;
             };
 
@@ -17553,6 +17898,7 @@ export const proto = $root.proto = (() => {
                     object.path = "";
                     object.pathHash = "";
                     object.clientOpId = "";
+                    object.revision = "";
                 }
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime"))
                     if (typeof $BigInt !== "undefined" && options.longs === $BigInt)
@@ -17567,6 +17913,8 @@ export const proto = $root.proto = (() => {
                     object.pathHash = message.pathHash;
                 if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
                     object.clientOpId = message.clientOpId;
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    object.revision = message.revision;
                 return object;
             };
 
@@ -20762,6 +21110,7 @@ export const proto = $root.proto = (() => {
              * @property {number|Long|null} [ctime] SettingSyncModifyMessage ctime
              * @property {number|Long|null} [mtime] SettingSyncModifyMessage mtime
              * @property {number|Long|null} [lastTime] SettingSyncModifyMessage lastTime
+             * @property {string|null} [revision] SettingSyncModifyMessage revision
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -20858,6 +21207,14 @@ export const proto = $root.proto = (() => {
             SettingSyncModifyMessage.prototype.lastTime = $util.Long ? $util.Long.fromBits(0,0,false) : 0;
 
             /**
+             * SettingSyncModifyMessage revision.
+             * @member {string} revision
+             * @memberof proto.v1.SettingSyncModifyMessage
+             * @instance
+             */
+            SettingSyncModifyMessage.prototype.revision = "";
+
+            /**
              * Creates a new SettingSyncModifyMessage instance using the specified properties.
              * @function create
              * @memberof proto.v1.SettingSyncModifyMessage
@@ -20905,6 +21262,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 7, wireType 0 =*/56).int64(message.mtime);
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime") && (typeof message.lastTime === "object" ? message.lastTime.low || message.lastTime.high : message.lastTime !== 0))
                     writer.uint32(/* id 8, wireType 0 =*/64).int64(message.lastTime);
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision") && message.revision !== "")
+                    writer.uint32(/* id 9, wireType 2 =*/74).string(message.revision);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -21024,6 +21383,15 @@ export const proto = $root.proto = (() => {
                                 delete message.lastTime;
                             continue;
                         }
+                    case 9: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.revision = value;
+                            else
+                                delete message.revision;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -21091,6 +21459,9 @@ export const proto = $root.proto = (() => {
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime"))
                     if (!$util.isInteger(message.lastTime) && !(message.lastTime && $util.isInteger(message.lastTime.low) && $util.isInteger(message.lastTime.high)))
                         return "lastTime: integer|Long expected";
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    if (!$util.isString(message.revision))
+                        return "revision: string expected";
                 return null;
             };
 
@@ -21157,6 +21528,9 @@ export const proto = $root.proto = (() => {
                             message.lastTime = object.lastTime;
                         else if (typeof object.lastTime === "object")
                             message.lastTime = new $util.LongBits(object.lastTime.low >>> 0, object.lastTime.high >>> 0).toNumber();
+                if (object.revision != null)
+                    if (typeof object.revision !== "string" || object.revision.length)
+                        message.revision = $String(object.revision);
                 return message;
             };
 
@@ -21198,6 +21572,7 @@ export const proto = $root.proto = (() => {
                         object.lastTime = options.longs === $String ? long.toString() : options.longs === $Number ? long.toNumber() : typeof $BigInt !== "undefined" && options.longs === $BigInt ? long.toBigInt() : long;
                     } else
                         object.lastTime = options.longs === $String ? "0" : typeof $BigInt !== "undefined" && options.longs === $BigInt ? $BigInt("0") : 0;
+                    object.revision = "";
                 }
                 if (message.vault != null && $Object.hasOwnProperty.call(message, "vault"))
                     object.vault = message.vault;
@@ -21230,6 +21605,8 @@ export const proto = $root.proto = (() => {
                         object.lastTime = options.longs === $String ? $String(message.lastTime) : message.lastTime;
                     else
                         object.lastTime = options.longs === $String ? $util.Long.prototype.toString.call(message.lastTime) : options.longs === $Number ? new $util.LongBits(message.lastTime.low >>> 0, message.lastTime.high >>> 0).toNumber() : message.lastTime;
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    object.revision = message.revision;
                 return object;
             };
 
@@ -21695,6 +22072,7 @@ export const proto = $root.proto = (() => {
              * @property {number|Long|null} [ctime] SettingSyncMtimeMessage ctime
              * @property {number|Long|null} [mtime] SettingSyncMtimeMessage mtime
              * @property {number|Long|null} [lastTime] SettingSyncMtimeMessage lastTime
+             * @property {string|null} [revision] SettingSyncMtimeMessage revision
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -21759,6 +22137,14 @@ export const proto = $root.proto = (() => {
             SettingSyncMtimeMessage.prototype.lastTime = $util.Long ? $util.Long.fromBits(0,0,false) : 0;
 
             /**
+             * SettingSyncMtimeMessage revision.
+             * @member {string} revision
+             * @memberof proto.v1.SettingSyncMtimeMessage
+             * @instance
+             */
+            SettingSyncMtimeMessage.prototype.revision = "";
+
+            /**
              * Creates a new SettingSyncMtimeMessage instance using the specified properties.
              * @function create
              * @memberof proto.v1.SettingSyncMtimeMessage
@@ -21798,6 +22184,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 3, wireType 0 =*/24).int64(message.mtime);
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime") && (typeof message.lastTime === "object" ? message.lastTime.low || message.lastTime.high : message.lastTime !== 0))
                     writer.uint32(/* id 4, wireType 0 =*/32).int64(message.lastTime);
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision") && message.revision !== "")
+                    writer.uint32(/* id 5, wireType 2 =*/42).string(message.revision);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -21881,6 +22269,15 @@ export const proto = $root.proto = (() => {
                                 delete message.lastTime;
                             continue;
                         }
+                    case 5: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.revision = value;
+                            else
+                                delete message.revision;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -21936,6 +22333,9 @@ export const proto = $root.proto = (() => {
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime"))
                     if (!$util.isInteger(message.lastTime) && !(message.lastTime && $util.isInteger(message.lastTime.low) && $util.isInteger(message.lastTime.high)))
                         return "lastTime: integer|Long expected";
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    if (!$util.isString(message.revision))
+                        return "revision: string expected";
                 return null;
             };
 
@@ -21990,6 +22390,9 @@ export const proto = $root.proto = (() => {
                             message.lastTime = object.lastTime;
                         else if (typeof object.lastTime === "object")
                             message.lastTime = new $util.LongBits(object.lastTime.low >>> 0, object.lastTime.high >>> 0).toNumber();
+                if (object.revision != null)
+                    if (typeof object.revision !== "string" || object.revision.length)
+                        message.revision = $String(object.revision);
                 return message;
             };
 
@@ -22027,6 +22430,7 @@ export const proto = $root.proto = (() => {
                         object.lastTime = options.longs === $String ? long.toString() : options.longs === $Number ? long.toNumber() : typeof $BigInt !== "undefined" && options.longs === $BigInt ? long.toBigInt() : long;
                     } else
                         object.lastTime = options.longs === $String ? "0" : typeof $BigInt !== "undefined" && options.longs === $BigInt ? $BigInt("0") : 0;
+                    object.revision = "";
                 }
                 if (message.path != null && $Object.hasOwnProperty.call(message, "path"))
                     object.path = message.path;
@@ -22051,6 +22455,8 @@ export const proto = $root.proto = (() => {
                         object.lastTime = options.longs === $String ? $String(message.lastTime) : message.lastTime;
                     else
                         object.lastTime = options.longs === $String ? $util.Long.prototype.toString.call(message.lastTime) : options.longs === $Number ? new $util.LongBits(message.lastTime.low >>> 0, message.lastTime.high >>> 0).toNumber() : message.lastTime;
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    object.revision = message.revision;
                 return object;
             };
 
@@ -22808,6 +23214,7 @@ export const proto = $root.proto = (() => {
              * @property {string|null} [path] SettingModifyAckMessage path
              * @property {string|null} [pathHash] SettingModifyAckMessage pathHash
              * @property {string|null} [clientOpId] SettingModifyAckMessage clientOpId
+             * @property {string|null} [revision] SettingModifyAckMessage revision
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -22872,6 +23279,14 @@ export const proto = $root.proto = (() => {
             SettingModifyAckMessage.prototype.clientOpId = "";
 
             /**
+             * SettingModifyAckMessage revision.
+             * @member {string} revision
+             * @memberof proto.v1.SettingModifyAckMessage
+             * @instance
+             */
+            SettingModifyAckMessage.prototype.revision = "";
+
+            /**
              * Creates a new SettingModifyAckMessage instance using the specified properties.
              * @function create
              * @memberof proto.v1.SettingModifyAckMessage
@@ -22911,6 +23326,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 3, wireType 2 =*/26).string(message.pathHash);
                 if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId") && message.clientOpId !== "")
                     writer.uint32(/* id 4, wireType 2 =*/34).string(message.clientOpId);
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision") && message.revision !== "")
+                    writer.uint32(/* id 5, wireType 2 =*/42).string(message.revision);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -22994,6 +23411,15 @@ export const proto = $root.proto = (() => {
                                 delete message.clientOpId;
                             continue;
                         }
+                    case 5: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.revision = value;
+                            else
+                                delete message.revision;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -23049,6 +23475,9 @@ export const proto = $root.proto = (() => {
                 if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
                     if (!$util.isString(message.clientOpId))
                         return "clientOpId: string expected";
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    if (!$util.isString(message.revision))
+                        return "revision: string expected";
                 return null;
             };
 
@@ -23089,6 +23518,9 @@ export const proto = $root.proto = (() => {
                 if (object.clientOpId != null)
                     if (typeof object.clientOpId !== "string" || object.clientOpId.length)
                         message.clientOpId = $String(object.clientOpId);
+                if (object.revision != null)
+                    if (typeof object.revision !== "string" || object.revision.length)
+                        message.revision = $String(object.revision);
                 return message;
             };
 
@@ -23118,6 +23550,7 @@ export const proto = $root.proto = (() => {
                     object.path = "";
                     object.pathHash = "";
                     object.clientOpId = "";
+                    object.revision = "";
                 }
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime"))
                     if (typeof $BigInt !== "undefined" && options.longs === $BigInt)
@@ -23132,6 +23565,8 @@ export const proto = $root.proto = (() => {
                     object.pathHash = message.pathHash;
                 if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
                     object.clientOpId = message.clientOpId;
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    object.revision = message.revision;
                 return object;
             };
 
@@ -23172,6 +23607,7 @@ export const proto = $root.proto = (() => {
              * @property {string|null} [path] SettingDeleteAckMessage path
              * @property {string|null} [pathHash] SettingDeleteAckMessage pathHash
              * @property {string|null} [clientOpId] SettingDeleteAckMessage clientOpId
+             * @property {string|null} [revision] SettingDeleteAckMessage revision
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -23236,6 +23672,14 @@ export const proto = $root.proto = (() => {
             SettingDeleteAckMessage.prototype.clientOpId = "";
 
             /**
+             * SettingDeleteAckMessage revision.
+             * @member {string} revision
+             * @memberof proto.v1.SettingDeleteAckMessage
+             * @instance
+             */
+            SettingDeleteAckMessage.prototype.revision = "";
+
+            /**
              * Creates a new SettingDeleteAckMessage instance using the specified properties.
              * @function create
              * @memberof proto.v1.SettingDeleteAckMessage
@@ -23275,6 +23719,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 3, wireType 2 =*/26).string(message.pathHash);
                 if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId") && message.clientOpId !== "")
                     writer.uint32(/* id 4, wireType 2 =*/34).string(message.clientOpId);
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision") && message.revision !== "")
+                    writer.uint32(/* id 5, wireType 2 =*/42).string(message.revision);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -23358,6 +23804,15 @@ export const proto = $root.proto = (() => {
                                 delete message.clientOpId;
                             continue;
                         }
+                    case 5: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.revision = value;
+                            else
+                                delete message.revision;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -23413,6 +23868,9 @@ export const proto = $root.proto = (() => {
                 if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
                     if (!$util.isString(message.clientOpId))
                         return "clientOpId: string expected";
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    if (!$util.isString(message.revision))
+                        return "revision: string expected";
                 return null;
             };
 
@@ -23453,6 +23911,9 @@ export const proto = $root.proto = (() => {
                 if (object.clientOpId != null)
                     if (typeof object.clientOpId !== "string" || object.clientOpId.length)
                         message.clientOpId = $String(object.clientOpId);
+                if (object.revision != null)
+                    if (typeof object.revision !== "string" || object.revision.length)
+                        message.revision = $String(object.revision);
                 return message;
             };
 
@@ -23482,6 +23943,7 @@ export const proto = $root.proto = (() => {
                     object.path = "";
                     object.pathHash = "";
                     object.clientOpId = "";
+                    object.revision = "";
                 }
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime"))
                     if (typeof $BigInt !== "undefined" && options.longs === $BigInt)
@@ -23496,6 +23958,8 @@ export const proto = $root.proto = (() => {
                     object.pathHash = message.pathHash;
                 if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
                     object.clientOpId = message.clientOpId;
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    object.revision = message.revision;
                 return object;
             };
 
@@ -25913,6 +26377,7 @@ export const proto = $root.proto = (() => {
              * @property {number|Long|null} [ctime] FolderSyncModifyMessage ctime
              * @property {number|Long|null} [mtime] FolderSyncModifyMessage mtime
              * @property {number|Long|null} [lastTime] FolderSyncModifyMessage lastTime
+             * @property {string|null} [revision] FolderSyncModifyMessage revision
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -25985,6 +26450,14 @@ export const proto = $root.proto = (() => {
             FolderSyncModifyMessage.prototype.lastTime = $util.Long ? $util.Long.fromBits(0,0,false) : 0;
 
             /**
+             * FolderSyncModifyMessage revision.
+             * @member {string} revision
+             * @memberof proto.v1.FolderSyncModifyMessage
+             * @instance
+             */
+            FolderSyncModifyMessage.prototype.revision = "";
+
+            /**
              * Creates a new FolderSyncModifyMessage instance using the specified properties.
              * @function create
              * @memberof proto.v1.FolderSyncModifyMessage
@@ -26026,6 +26499,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 4, wireType 0 =*/32).int64(message.mtime);
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime") && (typeof message.lastTime === "object" ? message.lastTime.low || message.lastTime.high : message.lastTime !== 0))
                     writer.uint32(/* id 5, wireType 0 =*/40).int64(message.lastTime);
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision") && message.revision !== "")
+                    writer.uint32(/* id 6, wireType 2 =*/50).string(message.revision);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -26118,6 +26593,15 @@ export const proto = $root.proto = (() => {
                                 delete message.lastTime;
                             continue;
                         }
+                    case 6: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.revision = value;
+                            else
+                                delete message.revision;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -26176,6 +26660,9 @@ export const proto = $root.proto = (() => {
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime"))
                     if (!$util.isInteger(message.lastTime) && !(message.lastTime && $util.isInteger(message.lastTime.low) && $util.isInteger(message.lastTime.high)))
                         return "lastTime: integer|Long expected";
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    if (!$util.isString(message.revision))
+                        return "revision: string expected";
                 return null;
             };
 
@@ -26233,6 +26720,9 @@ export const proto = $root.proto = (() => {
                             message.lastTime = object.lastTime;
                         else if (typeof object.lastTime === "object")
                             message.lastTime = new $util.LongBits(object.lastTime.low >>> 0, object.lastTime.high >>> 0).toNumber();
+                if (object.revision != null)
+                    if (typeof object.revision !== "string" || object.revision.length)
+                        message.revision = $String(object.revision);
                 return message;
             };
 
@@ -26271,6 +26761,7 @@ export const proto = $root.proto = (() => {
                         object.lastTime = options.longs === $String ? long.toString() : options.longs === $Number ? long.toNumber() : typeof $BigInt !== "undefined" && options.longs === $BigInt ? long.toBigInt() : long;
                     } else
                         object.lastTime = options.longs === $String ? "0" : typeof $BigInt !== "undefined" && options.longs === $BigInt ? $BigInt("0") : 0;
+                    object.revision = "";
                 }
                 if (message.path != null && $Object.hasOwnProperty.call(message, "path"))
                     object.path = message.path;
@@ -26297,6 +26788,8 @@ export const proto = $root.proto = (() => {
                         object.lastTime = options.longs === $String ? $String(message.lastTime) : message.lastTime;
                     else
                         object.lastTime = options.longs === $String ? $util.Long.prototype.toString.call(message.lastTime) : options.longs === $Number ? new $util.LongBits(message.lastTime.low >>> 0, message.lastTime.high >>> 0).toNumber() : message.lastTime;
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    object.revision = message.revision;
                 return object;
             };
 
@@ -26765,6 +27258,7 @@ export const proto = $root.proto = (() => {
              * @property {string|null} [oldPath] FolderSyncRenameMessage oldPath
              * @property {string|null} [oldPathHash] FolderSyncRenameMessage oldPathHash
              * @property {number|Long|null} [lastTime] FolderSyncRenameMessage lastTime
+             * @property {string|null} [revision] FolderSyncRenameMessage revision
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -26853,6 +27347,14 @@ export const proto = $root.proto = (() => {
             FolderSyncRenameMessage.prototype.lastTime = $util.Long ? $util.Long.fromBits(0,0,false) : 0;
 
             /**
+             * FolderSyncRenameMessage revision.
+             * @member {string} revision
+             * @memberof proto.v1.FolderSyncRenameMessage
+             * @instance
+             */
+            FolderSyncRenameMessage.prototype.revision = "";
+
+            /**
              * Creates a new FolderSyncRenameMessage instance using the specified properties.
              * @function create
              * @memberof proto.v1.FolderSyncRenameMessage
@@ -26898,6 +27400,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 6, wireType 2 =*/50).string(message.oldPathHash);
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime") && (typeof message.lastTime === "object" ? message.lastTime.low || message.lastTime.high : message.lastTime !== 0))
                     writer.uint32(/* id 7, wireType 0 =*/56).int64(message.lastTime);
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision") && message.revision !== "")
+                    writer.uint32(/* id 8, wireType 2 =*/66).string(message.revision);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -27008,6 +27512,15 @@ export const proto = $root.proto = (() => {
                                 delete message.lastTime;
                             continue;
                         }
+                    case 8: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.revision = value;
+                            else
+                                delete message.revision;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -27072,6 +27585,9 @@ export const proto = $root.proto = (() => {
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime"))
                     if (!$util.isInteger(message.lastTime) && !(message.lastTime && $util.isInteger(message.lastTime.low) && $util.isInteger(message.lastTime.high)))
                         return "lastTime: integer|Long expected";
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    if (!$util.isString(message.revision))
+                        return "revision: string expected";
                 return null;
             };
 
@@ -27135,6 +27651,9 @@ export const proto = $root.proto = (() => {
                             message.lastTime = object.lastTime;
                         else if (typeof object.lastTime === "object")
                             message.lastTime = new $util.LongBits(object.lastTime.low >>> 0, object.lastTime.high >>> 0).toNumber();
+                if (object.revision != null)
+                    if (typeof object.revision !== "string" || object.revision.length)
+                        message.revision = $String(object.revision);
                 return message;
             };
 
@@ -27175,6 +27694,7 @@ export const proto = $root.proto = (() => {
                         object.lastTime = options.longs === $String ? long.toString() : options.longs === $Number ? long.toNumber() : typeof $BigInt !== "undefined" && options.longs === $BigInt ? long.toBigInt() : long;
                     } else
                         object.lastTime = options.longs === $String ? "0" : typeof $BigInt !== "undefined" && options.longs === $BigInt ? $BigInt("0") : 0;
+                    object.revision = "";
                 }
                 if (message.path != null && $Object.hasOwnProperty.call(message, "path"))
                     object.path = message.path;
@@ -27205,6 +27725,8 @@ export const proto = $root.proto = (() => {
                         object.lastTime = options.longs === $String ? $String(message.lastTime) : message.lastTime;
                     else
                         object.lastTime = options.longs === $String ? $util.Long.prototype.toString.call(message.lastTime) : options.longs === $Number ? new $util.LongBits(message.lastTime.low >>> 0, message.lastTime.high >>> 0).toNumber() : message.lastTime;
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    object.revision = message.revision;
                 return object;
             };
 
@@ -27612,6 +28134,7 @@ export const proto = $root.proto = (() => {
              * @property {string|null} [path] FolderModifyAckMessage path
              * @property {string|null} [pathHash] FolderModifyAckMessage pathHash
              * @property {string|null} [clientOpId] FolderModifyAckMessage clientOpId
+             * @property {string|null} [revision] FolderModifyAckMessage revision
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -27676,6 +28199,14 @@ export const proto = $root.proto = (() => {
             FolderModifyAckMessage.prototype.clientOpId = "";
 
             /**
+             * FolderModifyAckMessage revision.
+             * @member {string} revision
+             * @memberof proto.v1.FolderModifyAckMessage
+             * @instance
+             */
+            FolderModifyAckMessage.prototype.revision = "";
+
+            /**
              * Creates a new FolderModifyAckMessage instance using the specified properties.
              * @function create
              * @memberof proto.v1.FolderModifyAckMessage
@@ -27715,6 +28246,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 3, wireType 2 =*/26).string(message.pathHash);
                 if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId") && message.clientOpId !== "")
                     writer.uint32(/* id 4, wireType 2 =*/34).string(message.clientOpId);
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision") && message.revision !== "")
+                    writer.uint32(/* id 5, wireType 2 =*/42).string(message.revision);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -27798,6 +28331,15 @@ export const proto = $root.proto = (() => {
                                 delete message.clientOpId;
                             continue;
                         }
+                    case 5: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.revision = value;
+                            else
+                                delete message.revision;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -27853,6 +28395,9 @@ export const proto = $root.proto = (() => {
                 if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
                     if (!$util.isString(message.clientOpId))
                         return "clientOpId: string expected";
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    if (!$util.isString(message.revision))
+                        return "revision: string expected";
                 return null;
             };
 
@@ -27893,6 +28438,9 @@ export const proto = $root.proto = (() => {
                 if (object.clientOpId != null)
                     if (typeof object.clientOpId !== "string" || object.clientOpId.length)
                         message.clientOpId = $String(object.clientOpId);
+                if (object.revision != null)
+                    if (typeof object.revision !== "string" || object.revision.length)
+                        message.revision = $String(object.revision);
                 return message;
             };
 
@@ -27922,6 +28470,7 @@ export const proto = $root.proto = (() => {
                     object.path = "";
                     object.pathHash = "";
                     object.clientOpId = "";
+                    object.revision = "";
                 }
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime"))
                     if (typeof $BigInt !== "undefined" && options.longs === $BigInt)
@@ -27936,6 +28485,8 @@ export const proto = $root.proto = (() => {
                     object.pathHash = message.pathHash;
                 if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
                     object.clientOpId = message.clientOpId;
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    object.revision = message.revision;
                 return object;
             };
 
@@ -27976,6 +28527,7 @@ export const proto = $root.proto = (() => {
              * @property {string|null} [path] FolderRenameAckMessage path
              * @property {string|null} [pathHash] FolderRenameAckMessage pathHash
              * @property {string|null} [clientOpId] FolderRenameAckMessage clientOpId
+             * @property {string|null} [revision] FolderRenameAckMessage revision
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -28040,6 +28592,14 @@ export const proto = $root.proto = (() => {
             FolderRenameAckMessage.prototype.clientOpId = "";
 
             /**
+             * FolderRenameAckMessage revision.
+             * @member {string} revision
+             * @memberof proto.v1.FolderRenameAckMessage
+             * @instance
+             */
+            FolderRenameAckMessage.prototype.revision = "";
+
+            /**
              * Creates a new FolderRenameAckMessage instance using the specified properties.
              * @function create
              * @memberof proto.v1.FolderRenameAckMessage
@@ -28079,6 +28639,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 3, wireType 2 =*/26).string(message.pathHash);
                 if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId") && message.clientOpId !== "")
                     writer.uint32(/* id 4, wireType 2 =*/34).string(message.clientOpId);
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision") && message.revision !== "")
+                    writer.uint32(/* id 5, wireType 2 =*/42).string(message.revision);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -28162,6 +28724,15 @@ export const proto = $root.proto = (() => {
                                 delete message.clientOpId;
                             continue;
                         }
+                    case 5: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.revision = value;
+                            else
+                                delete message.revision;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -28217,6 +28788,9 @@ export const proto = $root.proto = (() => {
                 if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
                     if (!$util.isString(message.clientOpId))
                         return "clientOpId: string expected";
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    if (!$util.isString(message.revision))
+                        return "revision: string expected";
                 return null;
             };
 
@@ -28257,6 +28831,9 @@ export const proto = $root.proto = (() => {
                 if (object.clientOpId != null)
                     if (typeof object.clientOpId !== "string" || object.clientOpId.length)
                         message.clientOpId = $String(object.clientOpId);
+                if (object.revision != null)
+                    if (typeof object.revision !== "string" || object.revision.length)
+                        message.revision = $String(object.revision);
                 return message;
             };
 
@@ -28286,6 +28863,7 @@ export const proto = $root.proto = (() => {
                     object.path = "";
                     object.pathHash = "";
                     object.clientOpId = "";
+                    object.revision = "";
                 }
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime"))
                     if (typeof $BigInt !== "undefined" && options.longs === $BigInt)
@@ -28300,6 +28878,8 @@ export const proto = $root.proto = (() => {
                     object.pathHash = message.pathHash;
                 if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
                     object.clientOpId = message.clientOpId;
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    object.revision = message.revision;
                 return object;
             };
 
@@ -28340,6 +28920,7 @@ export const proto = $root.proto = (() => {
              * @property {string|null} [path] FolderDeleteAckMessage path
              * @property {string|null} [pathHash] FolderDeleteAckMessage pathHash
              * @property {string|null} [clientOpId] FolderDeleteAckMessage clientOpId
+             * @property {string|null} [revision] FolderDeleteAckMessage revision
              * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
              */
 
@@ -28404,6 +28985,14 @@ export const proto = $root.proto = (() => {
             FolderDeleteAckMessage.prototype.clientOpId = "";
 
             /**
+             * FolderDeleteAckMessage revision.
+             * @member {string} revision
+             * @memberof proto.v1.FolderDeleteAckMessage
+             * @instance
+             */
+            FolderDeleteAckMessage.prototype.revision = "";
+
+            /**
              * Creates a new FolderDeleteAckMessage instance using the specified properties.
              * @function create
              * @memberof proto.v1.FolderDeleteAckMessage
@@ -28443,6 +29032,8 @@ export const proto = $root.proto = (() => {
                     writer.uint32(/* id 3, wireType 2 =*/26).string(message.pathHash);
                 if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId") && message.clientOpId !== "")
                     writer.uint32(/* id 4, wireType 2 =*/34).string(message.clientOpId);
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision") && message.revision !== "")
+                    writer.uint32(/* id 5, wireType 2 =*/42).string(message.revision);
                 if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
                     for (let i = 0; i < message.$unknowns.length; ++i)
                         writer.raw(message.$unknowns[i]);
@@ -28526,6 +29117,15 @@ export const proto = $root.proto = (() => {
                                 delete message.clientOpId;
                             continue;
                         }
+                    case 5: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.revision = value;
+                            else
+                                delete message.revision;
+                            continue;
+                        }
                     }
                     reader.skipType(wireType, _depth, tag);
                     if (!reader.discardUnknown) {
@@ -28581,6 +29181,9 @@ export const proto = $root.proto = (() => {
                 if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
                     if (!$util.isString(message.clientOpId))
                         return "clientOpId: string expected";
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    if (!$util.isString(message.revision))
+                        return "revision: string expected";
                 return null;
             };
 
@@ -28621,6 +29224,9 @@ export const proto = $root.proto = (() => {
                 if (object.clientOpId != null)
                     if (typeof object.clientOpId !== "string" || object.clientOpId.length)
                         message.clientOpId = $String(object.clientOpId);
+                if (object.revision != null)
+                    if (typeof object.revision !== "string" || object.revision.length)
+                        message.revision = $String(object.revision);
                 return message;
             };
 
@@ -28650,6 +29256,7 @@ export const proto = $root.proto = (() => {
                     object.path = "";
                     object.pathHash = "";
                     object.clientOpId = "";
+                    object.revision = "";
                 }
                 if (message.lastTime != null && $Object.hasOwnProperty.call(message, "lastTime"))
                     if (typeof $BigInt !== "undefined" && options.longs === $BigInt)
@@ -28664,6 +29271,8 @@ export const proto = $root.proto = (() => {
                     object.pathHash = message.pathHash;
                 if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
                     object.clientOpId = message.clientOpId;
+                if (message.revision != null && $Object.hasOwnProperty.call(message, "revision"))
+                    object.revision = message.revision;
                 return object;
             };
 
@@ -31361,6 +31970,441 @@ export const proto = $root.proto = (() => {
             };
 
             return FolderSyncPageAckRequest;
+        })();
+
+        v1.StructureCommitRequest = (function() {
+
+            /**
+             * Properties of a StructureCommitRequest.
+             * @typedef {Object} proto.v1.StructureCommitRequest.$Properties
+             * @property {string|null} [vault] StructureCommitRequest vault
+             * @property {string|null} [path] StructureCommitRequest path
+             * @property {string|null} [oldPath] StructureCommitRequest oldPath
+             * @property {string|null} [baseHash] StructureCommitRequest baseHash
+             * @property {string|null} [context] StructureCommitRequest context
+             * @property {string|null} [clientOpId] StructureCommitRequest clientOpId
+             * @property {string|null} [targetBaseHash] StructureCommitRequest targetBaseHash
+             * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+             */
+
+            /**
+             * Properties of a StructureCommitRequest.
+             * @memberof proto.v1
+             * @interface IStructureCommitRequest
+             * @augments proto.v1.StructureCommitRequest.$Properties
+             * @deprecated Use proto.v1.StructureCommitRequest.$Properties instead.
+             */
+
+            /**
+             * Shape of a StructureCommitRequest.
+             * @typedef {proto.v1.StructureCommitRequest.$Properties} proto.v1.StructureCommitRequest.$Shape
+             */
+
+            /**
+             * Constructs a new StructureCommitRequest.
+             * @memberof proto.v1
+             * @classdesc Represents a StructureCommitRequest.
+             * @constructor
+             * @param {proto.v1.StructureCommitRequest.$Properties=} [properties] Properties to set
+             * @property {Array.<Uint8Array>} [$unknowns] Unknown fields preserved while decoding when enabled
+             */
+            const StructureCommitRequest = function (properties) {
+                if (properties)
+                    for (let keys = $Object.keys(properties), i = 0; i < keys.length; ++i)
+                        if (properties[keys[i]] != null && keys[i] !== "__proto__")
+                            this[keys[i]] = properties[keys[i]];
+            };
+
+            /**
+             * StructureCommitRequest vault.
+             * @member {string} vault
+             * @memberof proto.v1.StructureCommitRequest
+             * @instance
+             */
+            StructureCommitRequest.prototype.vault = "";
+
+            /**
+             * StructureCommitRequest path.
+             * @member {string} path
+             * @memberof proto.v1.StructureCommitRequest
+             * @instance
+             */
+            StructureCommitRequest.prototype.path = "";
+
+            /**
+             * StructureCommitRequest oldPath.
+             * @member {string} oldPath
+             * @memberof proto.v1.StructureCommitRequest
+             * @instance
+             */
+            StructureCommitRequest.prototype.oldPath = "";
+
+            /**
+             * StructureCommitRequest baseHash.
+             * @member {string} baseHash
+             * @memberof proto.v1.StructureCommitRequest
+             * @instance
+             */
+            StructureCommitRequest.prototype.baseHash = "";
+
+            /**
+             * StructureCommitRequest context.
+             * @member {string} context
+             * @memberof proto.v1.StructureCommitRequest
+             * @instance
+             */
+            StructureCommitRequest.prototype.context = "";
+
+            /**
+             * StructureCommitRequest clientOpId.
+             * @member {string} clientOpId
+             * @memberof proto.v1.StructureCommitRequest
+             * @instance
+             */
+            StructureCommitRequest.prototype.clientOpId = "";
+
+            /**
+             * StructureCommitRequest targetBaseHash.
+             * @member {string} targetBaseHash
+             * @memberof proto.v1.StructureCommitRequest
+             * @instance
+             */
+            StructureCommitRequest.prototype.targetBaseHash = "";
+
+            /**
+             * Creates a new StructureCommitRequest instance using the specified properties.
+             * @function create
+             * @memberof proto.v1.StructureCommitRequest
+             * @static
+             * @param {proto.v1.StructureCommitRequest.$Properties=} [properties] Properties to set
+             * @returns {proto.v1.StructureCommitRequest} StructureCommitRequest instance
+             * @type {{
+             *   (properties: proto.v1.StructureCommitRequest.$Shape): proto.v1.StructureCommitRequest & proto.v1.StructureCommitRequest.$Shape;
+             *   (properties?: proto.v1.StructureCommitRequest.$Properties): proto.v1.StructureCommitRequest;
+             * }}
+             */
+            StructureCommitRequest.create = function(properties) {
+                return new StructureCommitRequest(properties);
+            };
+
+            /**
+             * Encodes the specified StructureCommitRequest message. Does not implicitly {@link proto.v1.StructureCommitRequest.verify|verify} messages.
+             * @function encode
+             * @memberof proto.v1.StructureCommitRequest
+             * @static
+             * @param {proto.v1.StructureCommitRequest.$Properties} message StructureCommitRequest message or plain object to encode
+             * @param {$protobuf.Writer} [writer] Writer to encode to
+             * @returns {$protobuf.Writer} Writer
+             */
+            StructureCommitRequest.encode = function (message, writer, _depth) {
+                if (!writer)
+                    writer = $Writer.create();
+                if (_depth === $undefined)
+                    _depth = 0;
+                if (_depth > $util.recursionLimit)
+                    throw $Error("max depth exceeded");
+                if (message.vault != null && $Object.hasOwnProperty.call(message, "vault") && message.vault !== "")
+                    writer.uint32(/* id 1, wireType 2 =*/10).string(message.vault);
+                if (message.path != null && $Object.hasOwnProperty.call(message, "path") && message.path !== "")
+                    writer.uint32(/* id 2, wireType 2 =*/18).string(message.path);
+                if (message.oldPath != null && $Object.hasOwnProperty.call(message, "oldPath") && message.oldPath !== "")
+                    writer.uint32(/* id 3, wireType 2 =*/26).string(message.oldPath);
+                if (message.baseHash != null && $Object.hasOwnProperty.call(message, "baseHash") && message.baseHash !== "")
+                    writer.uint32(/* id 4, wireType 2 =*/34).string(message.baseHash);
+                if (message.context != null && $Object.hasOwnProperty.call(message, "context") && message.context !== "")
+                    writer.uint32(/* id 5, wireType 2 =*/42).string(message.context);
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId") && message.clientOpId !== "")
+                    writer.uint32(/* id 6, wireType 2 =*/50).string(message.clientOpId);
+                if (message.targetBaseHash != null && $Object.hasOwnProperty.call(message, "targetBaseHash") && message.targetBaseHash !== "")
+                    writer.uint32(/* id 7, wireType 2 =*/58).string(message.targetBaseHash);
+                if (message.$unknowns != null && $Object.hasOwnProperty.call(message, "$unknowns"))
+                    for (let i = 0; i < message.$unknowns.length; ++i)
+                        writer.raw(message.$unknowns[i]);
+                return writer;
+            };
+
+            /**
+             * Encodes the specified StructureCommitRequest message, length delimited. Does not implicitly {@link proto.v1.StructureCommitRequest.verify|verify} messages.
+             * @function encodeDelimited
+             * @memberof proto.v1.StructureCommitRequest
+             * @static
+             * @param {proto.v1.StructureCommitRequest.$Properties} message StructureCommitRequest message or plain object to encode
+             * @param {$protobuf.Writer} [writer] Writer to encode to
+             * @returns {$protobuf.Writer} Writer
+             */
+            StructureCommitRequest.encodeDelimited = function(message, writer) {
+                return this.encode(message, (writer || $Writer.create()).fork()).ldelim();
+            };
+
+            /**
+             * Decodes a StructureCommitRequest message from the specified reader or buffer.
+             * @function decode
+             * @memberof proto.v1.StructureCommitRequest
+             * @static
+             * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+             * @param {number} [length] Message length if known beforehand
+             * @returns {proto.v1.StructureCommitRequest & proto.v1.StructureCommitRequest.$Shape} StructureCommitRequest
+             * @throws {Error} If the payload is not a reader or valid buffer
+             * @throws {$protobuf.util.ProtocolError} If required fields are missing
+             */
+            StructureCommitRequest.decode = function (reader, length, _end, _depth, _target) {
+                if (!(reader instanceof $Reader))
+                    reader = $Reader.create(reader);
+                if (_depth === $undefined)
+                    _depth = 0;
+                if (_depth > $Reader.recursionLimit)
+                    throw $Error("max depth exceeded");
+                let end = length === $undefined ? reader.len : reader.pos + length, message = _target || new $root.proto.v1.StructureCommitRequest(), value;
+                while (reader.pos < end) {
+                    let start = reader.pos;
+                    let tag = reader.tag();
+                    if (tag === _end) {
+                        _end = $undefined;
+                        break;
+                    }
+                    let wireType = tag & 7;
+                    switch (tag >>>= 3) {
+                    case 1: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.vault = value;
+                            else
+                                delete message.vault;
+                            continue;
+                        }
+                    case 2: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.path = value;
+                            else
+                                delete message.path;
+                            continue;
+                        }
+                    case 3: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.oldPath = value;
+                            else
+                                delete message.oldPath;
+                            continue;
+                        }
+                    case 4: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.baseHash = value;
+                            else
+                                delete message.baseHash;
+                            continue;
+                        }
+                    case 5: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.context = value;
+                            else
+                                delete message.context;
+                            continue;
+                        }
+                    case 6: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.clientOpId = value;
+                            else
+                                delete message.clientOpId;
+                            continue;
+                        }
+                    case 7: {
+                            if (wireType !== 2)
+                                break;
+                            if ((value = reader.stringVerify()).length)
+                                message.targetBaseHash = value;
+                            else
+                                delete message.targetBaseHash;
+                            continue;
+                        }
+                    }
+                    reader.skipType(wireType, _depth, tag);
+                    if (!reader.discardUnknown) {
+                        $util.makeProp(message, "$unknowns", false);
+                        (message.$unknowns || (message.$unknowns = [])).push(reader.raw(start, reader.pos));
+                    }
+                }
+                if (_end !== $undefined)
+                    throw $Error("missing end group");
+                return message;
+            };
+
+            /**
+             * Decodes a StructureCommitRequest message from the specified reader or buffer, length delimited.
+             * @function decodeDelimited
+             * @memberof proto.v1.StructureCommitRequest
+             * @static
+             * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+             * @returns {proto.v1.StructureCommitRequest & proto.v1.StructureCommitRequest.$Shape} StructureCommitRequest
+             * @throws {Error} If the payload is not a reader or valid buffer
+             * @throws {$protobuf.util.ProtocolError} If required fields are missing
+             */
+            StructureCommitRequest.decodeDelimited = function(reader) {
+                if (!(reader instanceof $Reader))
+                    reader = new $Reader(reader);
+                return this.decode(reader, reader.uint32());
+            };
+
+            /**
+             * Verifies a StructureCommitRequest message.
+             * @function verify
+             * @memberof proto.v1.StructureCommitRequest
+             * @static
+             * @param {Object.<string,*>} message Plain object to verify
+             * @returns {string|null} `null` if valid, otherwise the reason why it is not
+             */
+            StructureCommitRequest.verify = function (message, _depth) {
+                if (typeof message !== "object" || message === null)
+                    return "object expected";
+                if (_depth === $undefined)
+                    _depth = 0;
+                if (_depth > $util.recursionLimit)
+                    return "max depth exceeded";
+                if (message.vault != null && $Object.hasOwnProperty.call(message, "vault"))
+                    if (!$util.isString(message.vault))
+                        return "vault: string expected";
+                if (message.path != null && $Object.hasOwnProperty.call(message, "path"))
+                    if (!$util.isString(message.path))
+                        return "path: string expected";
+                if (message.oldPath != null && $Object.hasOwnProperty.call(message, "oldPath"))
+                    if (!$util.isString(message.oldPath))
+                        return "oldPath: string expected";
+                if (message.baseHash != null && $Object.hasOwnProperty.call(message, "baseHash"))
+                    if (!$util.isString(message.baseHash))
+                        return "baseHash: string expected";
+                if (message.context != null && $Object.hasOwnProperty.call(message, "context"))
+                    if (!$util.isString(message.context))
+                        return "context: string expected";
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    if (!$util.isString(message.clientOpId))
+                        return "clientOpId: string expected";
+                if (message.targetBaseHash != null && $Object.hasOwnProperty.call(message, "targetBaseHash"))
+                    if (!$util.isString(message.targetBaseHash))
+                        return "targetBaseHash: string expected";
+                return null;
+            };
+
+            /**
+             * Creates a StructureCommitRequest message from a plain object. Also converts values to their respective internal types.
+             * @function fromObject
+             * @memberof proto.v1.StructureCommitRequest
+             * @static
+             * @param {Object.<string,*>} object Plain object
+             * @returns {proto.v1.StructureCommitRequest} StructureCommitRequest
+             */
+            StructureCommitRequest.fromObject = function (object, _depth) {
+                if (object instanceof $root.proto.v1.StructureCommitRequest)
+                    return object;
+                if (!$util.isObject(object))
+                    throw $TypeError(".proto.v1.StructureCommitRequest: object expected");
+                if (_depth === $undefined)
+                    _depth = 0;
+                if (_depth > $util.recursionLimit)
+                    throw $Error("max depth exceeded");
+                let message = new $root.proto.v1.StructureCommitRequest();
+                if (object.vault != null)
+                    if (typeof object.vault !== "string" || object.vault.length)
+                        message.vault = $String(object.vault);
+                if (object.path != null)
+                    if (typeof object.path !== "string" || object.path.length)
+                        message.path = $String(object.path);
+                if (object.oldPath != null)
+                    if (typeof object.oldPath !== "string" || object.oldPath.length)
+                        message.oldPath = $String(object.oldPath);
+                if (object.baseHash != null)
+                    if (typeof object.baseHash !== "string" || object.baseHash.length)
+                        message.baseHash = $String(object.baseHash);
+                if (object.context != null)
+                    if (typeof object.context !== "string" || object.context.length)
+                        message.context = $String(object.context);
+                if (object.clientOpId != null)
+                    if (typeof object.clientOpId !== "string" || object.clientOpId.length)
+                        message.clientOpId = $String(object.clientOpId);
+                if (object.targetBaseHash != null)
+                    if (typeof object.targetBaseHash !== "string" || object.targetBaseHash.length)
+                        message.targetBaseHash = $String(object.targetBaseHash);
+                return message;
+            };
+
+            /**
+             * Creates a plain object from a StructureCommitRequest message. Also converts values to other types if specified.
+             * @function toObject
+             * @memberof proto.v1.StructureCommitRequest
+             * @static
+             * @param {proto.v1.StructureCommitRequest} message StructureCommitRequest
+             * @param {$protobuf.IConversionOptions} [options] Conversion options
+             * @returns {Object.<string,*>} Plain object
+             */
+            StructureCommitRequest.toObject = function (message, options, _depth) {
+                if (!options)
+                    options = {};
+                if (_depth === $undefined)
+                    _depth = 0;
+                if (_depth > $util.recursionLimit)
+                    throw $Error("max depth exceeded");
+                let object = {};
+                if (options.defaults) {
+                    object.vault = "";
+                    object.path = "";
+                    object.oldPath = "";
+                    object.baseHash = "";
+                    object.context = "";
+                    object.clientOpId = "";
+                    object.targetBaseHash = "";
+                }
+                if (message.vault != null && $Object.hasOwnProperty.call(message, "vault"))
+                    object.vault = message.vault;
+                if (message.path != null && $Object.hasOwnProperty.call(message, "path"))
+                    object.path = message.path;
+                if (message.oldPath != null && $Object.hasOwnProperty.call(message, "oldPath"))
+                    object.oldPath = message.oldPath;
+                if (message.baseHash != null && $Object.hasOwnProperty.call(message, "baseHash"))
+                    object.baseHash = message.baseHash;
+                if (message.context != null && $Object.hasOwnProperty.call(message, "context"))
+                    object.context = message.context;
+                if (message.clientOpId != null && $Object.hasOwnProperty.call(message, "clientOpId"))
+                    object.clientOpId = message.clientOpId;
+                if (message.targetBaseHash != null && $Object.hasOwnProperty.call(message, "targetBaseHash"))
+                    object.targetBaseHash = message.targetBaseHash;
+                return object;
+            };
+
+            /**
+             * Converts this StructureCommitRequest to JSON.
+             * @function toJSON
+             * @memberof proto.v1.StructureCommitRequest
+             * @instance
+             * @returns {Object.<string,*>} JSON object
+             */
+            StructureCommitRequest.prototype.toJSON = function() {
+                return StructureCommitRequest.toObject(this, $protobuf.util.toJSONOptions);
+            };
+
+            /**
+             * Gets the type url for StructureCommitRequest
+             * @function getTypeUrl
+             * @memberof proto.v1.StructureCommitRequest
+             * @static
+             * @param {string} [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+             * @returns {string} The type url
+             */
+            StructureCommitRequest.getTypeUrl = function(prefix) {
+                if (prefix === $undefined)
+                    prefix = "type.googleapis.com";
+                return prefix + "/proto.v1.StructureCommitRequest";
+            };
+
+            return StructureCommitRequest;
         })();
 
         return v1;

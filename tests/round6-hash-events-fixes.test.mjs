@@ -84,6 +84,8 @@ const helpers = loadModule(
 
 const { FileHashManager } = loadModule("src/lib/storage/file_hash_manager.ts", (id) => {
   switch (id) {
+    case "obsidian":
+      return { Platform: { isAndroidApp: false } };
     case "../utils/helpers":
       return helpers;
     case "../../main":

@@ -8,6 +8,117 @@ import { $, getLocale } from "../../i18n/lang";
 
 export const MIN_COMPANION_SERVER_VERSION = "3.9.0";
 export const ALTERED_SERVICE_RELEASES_URL = "https://github.com/SliverWind-GinNoKaze/fast-note-sync-service/releases";
+export const ALTERED_PLUGIN_REPO = "SliverWind-GinNoKaze/obsidian-fast-note-sync";
+export const UPSTREAM_PLUGIN_REPO = "haierkeys/obsidian-fast-note-sync";
+export const ALTERED_PLUGIN_RELEASES_URL = `https://github.com/${ALTERED_PLUGIN_REPO}/releases`;
+export const UPSTREAM_PLUGIN_RELEASES_URL = `https://github.com/${UPSTREAM_PLUGIN_REPO}/releases`;
+export const CNB_PLUGIN_RELEASES_URL = `https://cnb.cool/${UPSTREAM_PLUGIN_REPO}/-/releases`;
+const ALTERED_PLUGIN_ID = "fast-note-sync-rev";
+const PLUGIN_VERSION_REGEX = /^v?\d+\.\d+\.\d+(-[a-zA-Z0-9.]+)?$/;
+
+function escapeRegExp(value: string): string {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function decodeAndValidateTag(raw: string | undefined): string | null {
+    if (!raw) return null;
+    let decoded = raw;
+    try {
+        decoded = decodeURIComponent(raw);
+    } catch {
+        // Keep raw if percent-decoding fails
+    }
+    const trimmed = decoded.trim();
+    return PLUGIN_VERSION_REGEX.test(trimmed) ? trimmed : null;
+}
+
+function extractTagFromGithubLatestResponse(
+    repo: string,
+    res: { status?: number; url?: string; headers?: Record<string, string>; text?: string }
+): string | null {
+    const headerLocation = res.headers
+        ? Object.entries(res.headers).find(([k]) => k.toLowerCase() === "location")?.[1]
+        : undefined;
+    for (const candidateUrl of [res.url, headerLocation]) {
+        if (typeof candidateUrl !== "string" || !candidateUrl) continue;
+        const m = candidateUrl.match(/(?:^|\/)releases\/tag\/([^/?#"'\s<>]+)/i);
+        const valid = decodeAndValidateTag(m?.[1]);
+        if (valid) return valid;
+    }
+
+    const statusOk = res.status === undefined || (res.status >= 200 && res.status < 400);
+    if (statusOk && typeof res.text === "string" && res.text) {
+        const repoScoped = new RegExp(`/${escapeRegExp(repo)}/releases/tag/([^/?#"'\\s<>]+)`, "i");
+        const repoMatch = res.text.match(repoScoped);
+        const validScoped = decodeAndValidateTag(repoMatch?.[1]);
+        if (validScoped) return validScoped;
+
+        const genericMatch = res.text.match(/\/releases\/tag\/([^/?#"'\s<>]+)/i);
+        const validGeneric = decodeAndValidateTag(genericMatch?.[1]);
+        if (validGeneric) return validGeneric;
+    }
+    return null;
+}
+
+function extractResponseBytes(res: { arrayBuffer?: ArrayBuffer; text?: string }): Uint8Array | null {
+    if (res.arrayBuffer && res.arrayBuffer.byteLength > 0) {
+        return new Uint8Array(res.arrayBuffer);
+    }
+    if (typeof res.text === "string" && res.text.length > 0) {
+        return new TextEncoder().encode(res.text);
+    }
+    return null;
+}
+
+function toExactArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+    return bytes.buffer instanceof ArrayBuffer
+        ? bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
+        : new Uint8Array(bytes).buffer;
+}
+
+function validateAndNormalizeManifest(bytes: Uint8Array, installedPluginId?: string): Uint8Array {
+    if (!bytes || bytes.byteLength === 0) {
+        throw new Error("Downloaded manifest.json is empty.");
+    }
+    const raw = new TextDecoder("utf-8", { fatal: true }).decode(bytes).replace(/^\uFEFF/, "");
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(raw);
+    } catch {
+        throw new Error("Downloaded manifest.json is not valid JSON.");
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("Downloaded manifest.json must be a JSON object.");
+    }
+    const manifestObj = parsed as Record<string, unknown>;
+    if (typeof manifestObj.version !== "string" || !manifestObj.version.trim()) {
+        throw new Error("Downloaded manifest.json is missing a valid version.");
+    }
+    const targetId = typeof installedPluginId === "string" ? installedPluginId.trim() : "";
+    if (targetId && manifestObj.id !== targetId) {
+        manifestObj.id = targetId;
+        return new TextEncoder().encode(JSON.stringify(manifestObj, null, "\t") + "\n");
+    }
+    return bytes;
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+        if (signal?.aborted) {
+            reject(new Error("Upgrade aborted."));
+            return;
+        }
+        const onAbort = () => {
+            window.clearTimeout(timerId);
+            reject(new Error("Upgrade aborted."));
+        };
+        const timerId = window.setTimeout(() => {
+            signal?.removeEventListener("abort", onAbort);
+            resolve();
+        }, ms);
+        signal?.addEventListener("abort", onAbort, { once: true });
+    });
+}
 
 
 /**
@@ -214,61 +325,124 @@ export class VersionManager {
     /**
      * 执行插件升级核心逻辑 (下载、解压、文件写入、无缝热重载)
      */
-    public async upgradePlugin(onProgress: (status: string) => void, signal?: AbortSignal): Promise<void> {
-        const plugin = this.plugin;
-        onProgress($("ui.version.upgrading_plugin"));
-        dump("Starting plugin upgrade process in VersionManager...");
+    private isAlteredPlugin(): boolean {
+        return this.plugin.manifest?.id === ALTERED_PLUGIN_ID;
+    }
 
-        const latest = plugin.localStorageManager.getMetadata("pluginVersionNewName") as string;
-        if (!latest) {
-            throw new Error("Latest version information not found.");
+    /**
+     * 直接向发布源查询最新插件版本（版本门禁拦截时连不上 WS，优先查 GitHub Releases API，
+     * 遇 403 限流回退非 API 的 releases/latest 跳转页，再回退服务端 /api/version、本地缓存与最低要求版本）。
+     * Query the release source for the latest plugin tag when WS version-gated, falling back
+     * to GitHub's non-API releases/latest page (rate-limit exempt), server /api/version,
+     * cached metadata, and finally minRequiredVersion as a last-resort direct-download tag.
+     */
+    public async resolveLatestPluginTag(minRequiredVersion?: string, preferAltered = false): Promise<string> {
+        const candidates: string[] = [];
+        let lastError: unknown;
+
+        const source = this.plugin.settings?.updateSource || "altered";
+        const useAlteredFirst = preferAltered || source === "altered" || this.isAlteredPlugin();
+        const reposToQuery: string[] = useAlteredFirst
+            ? [ALTERED_PLUGIN_REPO]
+            : source === "github"
+                ? [UPSTREAM_PLUGIN_REPO, ALTERED_PLUGIN_REPO]
+                : [ALTERED_PLUGIN_REPO];
+        const satisfiesMin = (tag: string) => !minRequiredVersion || !isVersionNew(tag, minRequiredVersion);
+
+        for (const repo of reposToQuery) {
+            let repoSatisfied = false;
+            try {
+                const res = await requestUrl({
+                    url: `https://api.github.com/repos/${repo}/releases/latest`,
+                    method: "GET",
+                    headers: { Accept: "application/vnd.github+json" },
+                });
+                const tag = (res.json as { tag_name?: unknown })?.tag_name;
+                if (res.status === 200 && typeof tag === "string" && PLUGIN_VERSION_REGEX.test(tag.trim())) {
+                    const cleanTag = tag.trim();
+                    candidates.push(cleanTag);
+                    if (satisfiesMin(cleanTag)) {
+                        repoSatisfied = true;
+                        break;
+                    }
+                } else {
+                    lastError = new Error(`Latest release lookup failed: ${res.status}`);
+                }
+            } catch (e) {
+                lastError = e;
+            }
+
+            if (!repoSatisfied) {
+                try {
+                    const htmlRes = await requestUrl({
+                        url: `https://github.com/${repo}/releases/latest`,
+                        method: "GET",
+                        headers: { Accept: "text/html,application/xhtml+xml" },
+                    });
+                    const htmlTag = extractTagFromGithubLatestResponse(repo, htmlRes);
+                    if (htmlTag) {
+                        candidates.push(htmlTag);
+                        if (satisfiesMin(htmlTag)) break;
+                    } else if (!lastError && htmlRes.status >= 400) {
+                        lastError = new Error(`Latest release page lookup failed: ${htmlRes.status}`);
+                    }
+                } catch (e) {
+                    if (!lastError) lastError = e;
+                }
+            }
         }
 
-        // 限制只允许标准的语义化版本号格式，防范 tag 劫持
-        const versionRegex = /^v?\d+\.\d+\.\d+(-[a-zA-Z0-9.]+)?$/;
-        if (!versionRegex.test(latest)) {
-            throw new Error(`Invalid update version format: "${latest}". Upgrade aborted.`);
+        if (!candidates.some(satisfiesMin)) {
+            const apiBase = (this.plugin.settings?.api || "").trim().replace(/\/+$/, "");
+            if (apiBase) {
+                try {
+                    const res = await requestUrl({ url: `${apiBase}/api/version`, method: "GET" });
+                    const body = res.json as { data?: { pluginVersionNewName?: unknown } } | undefined;
+                    const serverTag = body?.data?.pluginVersionNewName;
+                    if (res.status === 200 && typeof serverTag === "string" && PLUGIN_VERSION_REGEX.test(serverTag.trim())) {
+                        candidates.push(serverTag.trim());
+                    }
+                } catch (e) {
+                    if (!lastError) lastError = e;
+                }
+            }
         }
 
-        const source = plugin.settings.updateSource || 'altered';
-        const tag = latest;
-
-        // 提取版本号部分并去除前导 v/V：v1.20.12-alpha -> 1.20.12 (避免拼出 vv...)
-        const cleanVersion = latest.replace(/^v/i, "").split("-")[0];
-        const zipFileName = `fast-note-sync-v${cleanVersion}.zip`;
-
-        const baseUrl = source === 'altered'
-            ? `https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/releases/download/${tag}`
-            : source === 'github'
-                ? `https://github.com/haierkeys/obsidian-fast-note-sync/releases/download/${tag}`
-                : `https://cnb.cool/haierkeys/obsidian-fast-note-sync/-/releases/download/${tag}`;
-
-        const pluginDir = getPluginDir(plugin);
-        dump(`Upgrade info: source=${source}, tag=${tag}, zipName=${zipFileName}, dir=${pluginDir}`);
-
-        onProgress($("ui.version.downloading_file", { file: zipFileName }));
-        const url = `${baseUrl}/${zipFileName}`;
-        dump(`Downloading from: ${url}`);
-
-        if (signal?.aborted) throw new Error("Upgrade aborted.");
-
-        // 插件升级涉及跨域下载，必须使用 requestUrl 以规避 CORS 限制
-        const response = await requestUrl({
-            url: url,
-            method: 'GET',
-        });
-
-        if (signal?.aborted) throw new Error("Upgrade aborted.");
-
-        if (response.status !== 200) {
-            dump(`Download failed with status: ${response.status}`);
-            throw new Error(`Failed to download ${zipFileName}: ${response.status}`);
+        const cached = this.plugin.localStorageManager?.getMetadata("pluginVersionNewName");
+        if (typeof cached === "string" && PLUGIN_VERSION_REGEX.test(cached.trim())) {
+            candidates.push(cached.trim());
         }
 
-        const arrayBuffer = response.arrayBuffer;
-        dump(`Download successful, size: ${arrayBuffer.byteLength} bytes`);
+        if (!candidates.some(satisfiesMin) && typeof minRequiredVersion === "string" && PLUGIN_VERSION_REGEX.test(minRequiredVersion.trim())) {
+            candidates.push(minRequiredVersion.trim());
+        }
 
-        // Extract Zip
+        const preferred = candidates.find(satisfiesMin) ?? candidates[0];
+        if (preferred) {
+            return preferred;
+        }
+        if (lastError instanceof Error) {
+            throw lastError;
+        }
+        throw new Error("Latest plugin release version could not be determined.");
+    }
+
+    public getPluginReleasesUrl(preferAltered = false): string {
+        const source = this.plugin.settings?.updateSource || "altered";
+        if (preferAltered || source === "altered" || this.isAlteredPlugin()) {
+            return ALTERED_PLUGIN_RELEASES_URL;
+        }
+        if (source === "github") return UPSTREAM_PLUGIN_RELEASES_URL;
+        if (source === "cnb") return CNB_PLUGIN_RELEASES_URL;
+        return ALTERED_PLUGIN_RELEASES_URL;
+    }
+
+    private stageZipFiles(
+        arrayBuffer: ArrayBuffer,
+        pluginDir: string,
+        installedPluginId: string | undefined,
+        signal?: AbortSignal
+    ): Array<{ relativePath: string; bytes: Uint8Array }> {
         dump("Loading zip archive...");
         const unzipped = unzipSync(new Uint8Array(arrayBuffer));
         if (signal?.aborted) throw new Error("Upgrade aborted.");
@@ -276,14 +450,17 @@ export class VersionManager {
         // 自动检测根目录前缀（寻找 manifest.json 所在位置）
         let rootPrefix = "";
         const fileNames = Object.keys(unzipped);
-        const manifestFile = fileNames.find(f => f.endsWith("manifest.json"));
+        const manifestFile = fileNames.find(f => f === "manifest.json" || f.endsWith("/manifest.json"));
         if (manifestFile) {
-            rootPrefix = manifestFile.replace("manifest.json", "");
+            rootPrefix = manifestFile.slice(0, manifestFile.length - "manifest.json".length);
             if (rootPrefix) dump(`Detected root prefix in zip: "${rootPrefix}"`);
         }
 
-        const files = Object.entries(unzipped).filter(([name]) => !name.endsWith('/') && name.startsWith(rootPrefix));
+        const files = Object.entries(unzipped).filter(([name]) => !name.endsWith("/") && name.startsWith(rootPrefix));
         dump(`Zip file contains ${files.length} valid items`);
+
+        const normalizedPluginDir = normalizePath(pluginDir);
+        const staged: Array<{ relativePath: string; bytes: Uint8Array }> = [];
 
         for (const [realFilename, content] of files) {
             if (signal?.aborted) throw new Error("Upgrade aborted.");
@@ -302,18 +479,207 @@ export class VersionManager {
                 throw new Error(`Zip Slip path traversal attempt blocked: "${relativeFilename}"`);
             }
 
-            const path = `${pluginDir}/${relativeFilename}`;
-
-            const normalizedPluginDir = normalizePath(pluginDir);
-            const normalizedTargetPath = normalizePath(path);
+            const targetPath = `${pluginDir}/${relativeFilename}`;
+            const normalizedTargetPath = normalizePath(targetPath);
             if (!normalizedTargetPath.startsWith(normalizedPluginDir + "/")) {
                 throw new Error(`Zip Slip path traversal attempt blocked: "${relativeFilename}"`);
             }
 
-            dump(`Extracting file: ${realFilename} -> ${path}`);
+            let fileBytes: Uint8Array = content;
+            if (relativeFilename === "manifest.json") {
+                fileBytes = validateAndNormalizeManifest(content, installedPluginId);
+            } else if (relativeFilename === "main.js" && content.byteLength === 0) {
+                throw new Error("Downloaded main.js is empty.");
+            }
+            staged.push({ relativePath: relativeFilename, bytes: fileBytes });
+        }
 
-            // 递归确保父目录存在
-            const pathParts = relativeFilename.split('/');
+        if (staged.length === 0) {
+            throw new Error("Downloaded archive contains no valid plugin files.");
+        }
+        return staged;
+    }
+
+    private async downloadDirectAssets(
+        repo: string,
+        tag: string,
+        installedPluginId: string | undefined,
+        onProgress: (status: string) => void,
+        signal?: AbortSignal
+    ): Promise<Array<{ relativePath: string; bytes: Uint8Array }>> {
+        const baseUrl = `https://github.com/${repo}/releases/download/${tag}`;
+
+        if (signal?.aborted) throw new Error("Upgrade aborted.");
+        onProgress($("ui.version.downloading_file", { file: "manifest.json" }));
+        const manifestRes = await requestUrl({ url: `${baseUrl}/manifest.json`, method: "GET" });
+        if (signal?.aborted) throw new Error("Upgrade aborted.");
+        if (manifestRes.status !== 200) {
+            throw new Error(`Failed to download manifest.json: ${manifestRes.status}`);
+        }
+        const rawManifestBytes = extractResponseBytes(manifestRes);
+        if (!rawManifestBytes) {
+            throw new Error("Downloaded manifest.json is empty.");
+        }
+        const normalizedManifestBytes = validateAndNormalizeManifest(rawManifestBytes, installedPluginId);
+
+        if (signal?.aborted) throw new Error("Upgrade aborted.");
+        onProgress($("ui.version.downloading_file", { file: "main.js" }));
+        const mainRes = await requestUrl({ url: `${baseUrl}/main.js`, method: "GET" });
+        if (signal?.aborted) throw new Error("Upgrade aborted.");
+        if (mainRes.status !== 200) {
+            throw new Error(`Failed to download main.js: ${mainRes.status}`);
+        }
+        const mainBytes = extractResponseBytes(mainRes);
+        if (!mainBytes || mainBytes.byteLength === 0) {
+            throw new Error("Downloaded main.js is empty.");
+        }
+
+        const staged: Array<{ relativePath: string; bytes: Uint8Array }> = [
+            { relativePath: "manifest.json", bytes: normalizedManifestBytes },
+            { relativePath: "main.js", bytes: mainBytes },
+        ];
+
+        // styles.css 为可选资产（404 忽略，不中断升级）
+        if (signal?.aborted) throw new Error("Upgrade aborted.");
+        try {
+            const stylesRes = await requestUrl({ url: `${baseUrl}/styles.css`, method: "GET" });
+            if (signal?.aborted) throw new Error("Upgrade aborted.");
+            if (stylesRes.status === 200) {
+                const stylesBytes = extractResponseBytes(stylesRes);
+                if (stylesBytes) {
+                    staged.push({ relativePath: "styles.css", bytes: stylesBytes });
+                }
+            }
+        } catch (err) {
+            if (signal?.aborted) throw new Error("Upgrade aborted.");
+            dump(`Optional styles.css download skipped (${baseUrl}/styles.css):`, err);
+        }
+
+        return staged;
+    }
+
+    public async upgradePlugin(
+        onProgress: (status: string) => void,
+        signal?: AbortSignal,
+        tagOverride?: string,
+        preferAltered = false
+    ): Promise<void> {
+        const plugin = this.plugin;
+        onProgress($("ui.version.upgrading_plugin"));
+        dump("Starting plugin upgrade process in VersionManager...");
+
+        const latest = (tagOverride ?? (plugin.localStorageManager.getMetadata("pluginVersionNewName") as string) ?? "").trim();
+        if (!latest) {
+            throw new Error("Latest version information not found.");
+        }
+
+        // 限制只允许标准的语义化版本号格式，防范 tag 劫持
+        if (!PLUGIN_VERSION_REGEX.test(latest)) {
+            throw new Error(`Invalid update version format: "${latest}". Upgrade aborted.`);
+        }
+
+        const source = plugin.settings?.updateSource || "altered";
+        const tag = latest;
+
+        // 提取版本号部分并去除前导 v/V：v1.20.12-alpha -> 1.20.12 (避免拼出 vv...)
+        const cleanVersion = latest.replace(/^v/i, "").split("-")[0];
+        const zipFileName = `fast-note-sync-v${cleanVersion}.zip`;
+        const altTag = /^v/i.test(tag) ? tag.replace(/^v/i, "") : `v${tag}`;
+        const tagsToTry = altTag !== tag ? [tag, altTag] : [tag];
+
+        const useAlteredFirst = preferAltered || source === "altered" || this.isAlteredPlugin();
+        const githubReposToTry = useAlteredFirst
+            ? [ALTERED_PLUGIN_REPO]
+            : source === "github"
+                ? [UPSTREAM_PLUGIN_REPO, ALTERED_PLUGIN_REPO]
+                : [ALTERED_PLUGIN_REPO];
+        const buildZipUrls = (candidateTag: string): string[] => {
+            const alteredUrl = `https://github.com/${ALTERED_PLUGIN_REPO}/releases/download/${candidateTag}/${zipFileName}`;
+            const upstreamGithubUrl = `https://github.com/${UPSTREAM_PLUGIN_REPO}/releases/download/${candidateTag}/${zipFileName}`;
+            const cnbUrl = `https://cnb.cool/${UPSTREAM_PLUGIN_REPO}/-/releases/download/${candidateTag}/${zipFileName}`;
+            return useAlteredFirst
+                ? [alteredUrl]
+                : source === "github"
+                    ? [upstreamGithubUrl, alteredUrl]
+                    : [cnbUrl, alteredUrl];
+        };
+
+        const pluginDir = getPluginDir(plugin);
+        const installedPluginId = plugin.manifest?.id;
+        dump(`Upgrade info: source=${source}, useAlteredFirst=${useAlteredFirst}, tag=${tag}, zipName=${zipFileName}, dir=${pluginDir}`);
+
+        onProgress($("ui.version.downloading_file", { file: zipFileName }));
+
+        let stagedFiles: Array<{ relativePath: string; bytes: Uint8Array }> | null = null;
+        let lastDownloadError: unknown = null;
+
+        for (const candidateTag of tagsToTry) {
+            if (signal?.aborted) throw new Error("Upgrade aborted.");
+
+            // 1. 优先尝试下载并校验 .zip 压缩包
+            let zipResponse: Awaited<ReturnType<typeof requestUrl>> | null = null;
+            for (const candidateUrl of buildZipUrls(candidateTag)) {
+                if (signal?.aborted) throw new Error("Upgrade aborted.");
+                dump(`Downloading from: ${candidateUrl}`);
+                try {
+                    // 插件升级涉及跨域下载，必须使用 requestUrl 以规避 CORS 限制
+                    const res = await requestUrl({
+                        url: candidateUrl,
+                        method: "GET",
+                    });
+                    if (signal?.aborted) throw new Error("Upgrade aborted.");
+                    if (res.status === 200) {
+                        zipResponse = res;
+                        break;
+                    }
+                    dump(`Download failed with status: ${res.status} (${candidateUrl})`);
+                    lastDownloadError = new Error(`Failed to download ${zipFileName}: ${res.status}`);
+                } catch (err) {
+                    if (signal?.aborted) throw new Error("Upgrade aborted.");
+                    dump(`Download request failed (${candidateUrl}):`, err);
+                    lastDownloadError = err;
+                }
+            }
+
+            if (zipResponse) {
+                const arrayBuffer = zipResponse.arrayBuffer;
+                dump(`Download successful, size: ${arrayBuffer.byteLength} bytes`);
+                // Zip Slip / abort / corrupted archive errors must abort immediately rather than silently falling back
+                stagedFiles = this.stageZipFiles(arrayBuffer, pluginDir, installedPluginId, signal);
+                break;
+            }
+
+            // 2. .zip 不可用（如 GitHub Release 仅上传 manifest.json / main.js / styles.css）时，回退直下三件套资产
+            for (const repo of githubReposToTry) {
+                if (signal?.aborted) throw new Error("Upgrade aborted.");
+                try {
+                    stagedFiles = await this.downloadDirectAssets(repo, candidateTag, installedPluginId, onProgress, signal);
+                    dump(`Direct release assets downloaded cleanly from ${repo}@${candidateTag} (${stagedFiles.length} files)`);
+                    break;
+                } catch (err) {
+                    if (signal?.aborted) throw new Error("Upgrade aborted.");
+                    dump(`Direct release asset download failed (${repo}@${candidateTag}):`, err);
+                    lastDownloadError = err;
+                }
+            }
+
+            if (stagedFiles) break;
+        }
+
+        if (!stagedFiles) {
+            throw lastDownloadError instanceof Error
+                ? lastDownloadError
+                : new Error(`Failed to download ${zipFileName}`);
+        }
+
+        // 所有文件均已在内存中完成安全与完整性校验，再统一落盘
+        for (const { relativePath, bytes } of stagedFiles) {
+            if (signal?.aborted) throw new Error("Upgrade aborted.");
+
+            const targetPath = `${pluginDir}/${relativePath}`;
+            dump(`Writing upgraded plugin file: ${targetPath}`);
+
+            const pathParts = relativePath.split("/");
             if (pathParts.length > 1) {
                 let currentPath = pluginDir;
                 for (let i = 0; i < pathParts.length - 1; i++) {
@@ -325,14 +691,7 @@ export class VersionManager {
                 }
             }
 
-            const uint8ArrayContent = content;
-            const exactBuffer = uint8ArrayContent.buffer instanceof ArrayBuffer
-                ? uint8ArrayContent.buffer.slice(
-                    uint8ArrayContent.byteOffset,
-                    uint8ArrayContent.byteOffset + uint8ArrayContent.byteLength
-                )
-                : new Uint8Array(uint8ArrayContent).buffer;
-            await plugin.app.vault.adapter.writeBinary(path, exactBuffer);
+            await plugin.app.vault.adapter.writeBinary(targetPath, toExactArrayBuffer(bytes));
         }
 
         dump("Plugin upgrade completed successfully, starting hot reload...");
@@ -346,8 +705,8 @@ export class VersionManager {
 
         const id = plugin.manifest.id;
 
-        // 稍微延迟一下，确保 Notice 和状态更新能被识别
-        await new Promise(resolve => window.setTimeout(resolve, 500));
+        // 稍微延迟一下，确保 Notice 和状态更新能被识别；支持 AbortSignal 立即清理计时器
+        await sleepAbortable(500, signal);
 
         if (signal?.aborted) throw new Error("Upgrade aborted.");
 

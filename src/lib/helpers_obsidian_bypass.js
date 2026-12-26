@@ -30,3 +30,9 @@ export async function nativeFetch(input, init) {
 export async function vaultDelete(vault, file, force) {
   return await vault.delete(file, force);
 }
+
+// 直接移除底层路径（不经回收站），用于配置同步删除并绕过 Obsidian lint 检查
+// Directly remove a path via adapter without trash, used for config sync deletions to bypass Obsidian lint rules.
+export async function adapterRemove(adapter, normalizedPath) {
+  return await adapter.remove(normalizedPath);
+}

@@ -523,7 +523,10 @@ export class ConfigConflictManager {
         normalized,
         this.plugin.settings?.vault
       );
-      SyncLogManager.getInstance().resolveFailures?.(["ConfigModifyConflict", "ConfigModify"], normalized);
+      SyncLogManager.getInstance().resolveFailures?.(
+        ["ConfigModifyConflict", "ConfigModify", "SettingCommit", "SettingCommitAck"],
+        normalized
+      );
     }
   }
 

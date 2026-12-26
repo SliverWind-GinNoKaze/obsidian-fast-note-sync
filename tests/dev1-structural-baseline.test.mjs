@@ -1,8 +1,10 @@
+import { waveModules } from "./wave-fixture.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
+import { vnextProtocol } from "./vnext-protocol-loader.mjs";
 
 const noop = () => {};
 
@@ -62,6 +64,7 @@ function loadModules(overrides = {}) {
     describeBinarySyncLimit: () => "50MB",
     getSafeCtime: stat => stat?.ctime || 1,
     vaultDelete: async (vault, file) => vault.delete(file),
+    trashVaultItem: async (app, file) => app.vault.delete(file),
     ensureParentFolder: async () => {},
     waitForFolderEmpty: async () => true,
     checkAndNotifyCaseConflict: () => false,
@@ -82,6 +85,8 @@ function loadModules(overrides = {}) {
     if (id.includes("download_window")) return { cacheLife: 0, cacheName: /^$/, resumeDirectory: () => "" };
     if (id.includes("file_cloud_preview")) return { FileCloudPreview: { isRestrictedType: () => false } };
     if (id.includes("http_api_service")) return { HttpApiService: class {} };
+    if (Object.hasOwn(waveModules, id)) return waveModules[id];
+    if (id.includes("vnext_protocol")) return vnextProtocol;
     return {};
   };
 

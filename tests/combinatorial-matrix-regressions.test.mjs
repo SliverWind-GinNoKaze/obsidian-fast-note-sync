@@ -4,6 +4,7 @@
 // 2. M9: receiveNoteSyncModify under ignoreTimeMerge/newTimeMerge must defer to smartSync.requestMerge()
 //        instead of immediately locking into manual conflictedPaths (which bypassed server 3-way merge
 //        when changeSequence=true replayed NoteSyncModify before NoteSync).
+import { waveModules } from "./wave-fixture.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import fs from "node:fs";
@@ -71,6 +72,7 @@ function loadTsModule(relPath, customStubs = {}) {
         }),
       },
     },
+    ...waveModules,
     ...customStubs,
   };
   const customRequire = (spec) => {

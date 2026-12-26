@@ -158,7 +158,7 @@ export class LocalStorageManager {
      * 将内存中的 pending Map 序列化写入 localStorage
      * Serialize in-memory pending Map to localStorage
      */
-    savePending(field: 'pendingNoteModifies' | 'pendingUploadHashes' | 'pendingConfigModifies', map: Map<string, string>): void {
+    savePending(field: 'pendingNoteModifies' | 'pendingUploadHashes' | 'pendingConfigModifies' | 'pendingDownloadCommits', map: Map<string, string>): void {
         try {
             this.write(this.getInternalKey(field), JSON.stringify(Object.fromEntries(map)));
         } catch (e) {
@@ -170,7 +170,7 @@ export class LocalStorageManager {
      * 从 localStorage 加载 pending Map，并过滤本地已不存在的路径
      * Load pending Map from localStorage, filtering out paths that no longer exist locally
      */
-    loadPending(field: 'pendingNoteModifies' | 'pendingUploadHashes' | 'pendingConfigModifies'): Map<string, string> {
+    loadPending(field: 'pendingNoteModifies' | 'pendingUploadHashes' | 'pendingConfigModifies' | 'pendingDownloadCommits'): Map<string, string> {
         try {
             const raw = this.readWithLegacyFallback(field);
             if (!raw) return new Map();
@@ -195,7 +195,7 @@ export class LocalStorageManager {
      * 清除 localStorage 中的 pending 持久化数据
      * Clear persisted pending data from localStorage
      */
-    clearPending(field: 'pendingNoteModifies' | 'pendingUploadHashes' | 'pendingConfigModifies'): void {
+    clearPending(field: 'pendingNoteModifies' | 'pendingUploadHashes' | 'pendingConfigModifies' | 'pendingDownloadCommits'): void {
         const key = this.getInternalKey(field);
         // An explicit empty map also masks legacy keys from the old destination.
         this.write(key, "{}");

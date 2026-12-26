@@ -25,9 +25,23 @@ function enSendDataPayload(action: WSAction.WSSendAction, payload: unknown): Uin
             const msg = proto.v1.NoteSyncRequest.create(properties);
             return proto.v1.NoteSyncRequest.encode(msg).finish();
         }
-        case WSAction.NoteReceiveModify: {
+        case WSAction.NoteReceiveModify:
+        case WSAction.NoteCommit:
+        case WSAction.SettingCommit:
+        case WSAction.FileCommit:
+        case WSAction.FolderCommit: {
             const msg = proto.v1.NoteModifyOrCreateRequest.create(properties);
             return proto.v1.NoteModifyOrCreateRequest.encode(msg).finish();
+        }
+        case WSAction.NoteCommitDelete:
+        case WSAction.NoteCommitRename:
+        case WSAction.SettingCommitDelete:
+        case WSAction.FileCommitDelete:
+        case WSAction.FileCommitRename:
+        case WSAction.FolderCommitDelete:
+        case WSAction.FolderCommitRename: {
+            const msg = proto.v1.StructureCommitRequest.create(properties);
+            return proto.v1.StructureCommitRequest.encode(msg).finish();
         }
         case WSAction.NoteReceiveCheck: {
             const msg = proto.v1.NoteUpdateCheckRequest.create(properties);
@@ -139,8 +153,26 @@ function enSendDataPayload(action: WSAction.WSSendAction, payload: unknown): Uin
  * 根据动作类型解码特定的 Protobuf 二进制消息。
  */
 function deReceiveProtobufToDTO(action: WSAction.WSReceiveAction, data: Uint8Array): unknown {
-    if (!data) {
-        return null;
+    if (!data || data.length === 0) {
+        // In Protobuf3, an all-zero *SyncEndMessage encodes to 0 bytes; return default zero counts instead of null.
+        // Protobuf3 中全 0 字段的 *SyncEndMessage 会编码为 0 字节；此处返回默认全 0 计数对象而非 null。
+        if (
+            action === WSAction.NoteSyncEnd ||
+            action === WSAction.FileSyncEnd ||
+            action === WSAction.SettingSyncEnd ||
+            action === WSAction.FolderSyncEnd
+        ) {
+            return {
+                lastTime: 0,
+                needUploadCount: 0,
+                needModifyCount: 0,
+                needSyncMtimeCount: 0,
+                needDeleteCount: 0,
+            };
+        }
+        if (!data) {
+            return null;
+        }
     }
     const tryJsonDecode = (): unknown => {
         if (data.length === 0) {
@@ -224,7 +256,8 @@ function deReceiveProtobufToDTO(action: WSAction.WSReceiveAction, data: Uint8Arr
                 return tryJsonDecode();
             }
         }
-        case WSAction.NoteModifyAck: {
+        case WSAction.NoteModifyAck:
+        case WSAction.NoteCommitAck: {
             try {
                 return proto.v1.NoteModifyAckMessage.toObject(
                     proto.v1.NoteModifyAckMessage.decode(data),
@@ -234,7 +267,8 @@ function deReceiveProtobufToDTO(action: WSAction.WSReceiveAction, data: Uint8Arr
                 return tryJsonDecode();
             }
         }
-        case WSAction.NoteRenameAck: {
+        case WSAction.NoteRenameAck:
+        case WSAction.NoteCommitRenameAck: {
             try {
                 return proto.v1.NoteRenameAckMessage.toObject(
                     proto.v1.NoteRenameAckMessage.decode(data),
@@ -244,7 +278,8 @@ function deReceiveProtobufToDTO(action: WSAction.WSReceiveAction, data: Uint8Arr
                 return tryJsonDecode();
             }
         }
-        case WSAction.NoteDeleteAck: {
+        case WSAction.NoteDeleteAck:
+        case WSAction.NoteCommitDeleteAck: {
             try {
                 return proto.v1.NoteDeleteAckMessage.toObject(
                     proto.v1.NoteDeleteAckMessage.decode(data),
@@ -340,7 +375,8 @@ function deReceiveProtobufToDTO(action: WSAction.WSReceiveAction, data: Uint8Arr
                 return tryJsonDecode();
             }
         }
-        case WSAction.FileRenameAck: {
+        case WSAction.FileRenameAck:
+        case WSAction.FileCommitRenameAck: {
             try {
                 return proto.v1.FileRenameAckMessage.toObject(
                     proto.v1.FileRenameAckMessage.decode(data),
@@ -350,7 +386,8 @@ function deReceiveProtobufToDTO(action: WSAction.WSReceiveAction, data: Uint8Arr
                 return tryJsonDecode();
             }
         }
-        case WSAction.FileUploadAck: {
+        case WSAction.FileUploadAck:
+        case WSAction.FileCommitAck: {
             try {
                 return proto.v1.FileUploadAckMessage.toObject(
                     proto.v1.FileUploadAckMessage.decode(data),
@@ -360,7 +397,8 @@ function deReceiveProtobufToDTO(action: WSAction.WSReceiveAction, data: Uint8Arr
                 return tryJsonDecode();
             }
         }
-        case WSAction.FileDeleteAck: {
+        case WSAction.FileDeleteAck:
+        case WSAction.FileCommitDeleteAck: {
             try {
                 return proto.v1.FileDeleteAckMessage.toObject(
                     proto.v1.FileDeleteAckMessage.decode(data),
@@ -420,7 +458,8 @@ function deReceiveProtobufToDTO(action: WSAction.WSReceiveAction, data: Uint8Arr
                 return tryJsonDecode();
             }
         }
-        case WSAction.SettingModifyAck: {
+        case WSAction.SettingModifyAck:
+        case WSAction.SettingCommitAck: {
             try {
                 return proto.v1.SettingModifyAckMessage.toObject(
                     proto.v1.SettingModifyAckMessage.decode(data),
@@ -430,7 +469,8 @@ function deReceiveProtobufToDTO(action: WSAction.WSReceiveAction, data: Uint8Arr
                 return tryJsonDecode();
             }
         }
-        case WSAction.SettingDeleteAck: {
+        case WSAction.SettingDeleteAck:
+        case WSAction.SettingCommitDeleteAck: {
             try {
                 return proto.v1.SettingDeleteAckMessage.toObject(
                     proto.v1.SettingDeleteAckMessage.decode(data),
@@ -483,7 +523,8 @@ function deReceiveProtobufToDTO(action: WSAction.WSReceiveAction, data: Uint8Arr
                 return tryJsonDecode();
             }
         }
-        case WSAction.FolderModifyAck: {
+        case WSAction.FolderModifyAck:
+        case WSAction.FolderCommitAck: {
             try {
                 return proto.v1.FolderModifyAckMessage.toObject(
                     proto.v1.FolderModifyAckMessage.decode(data),
@@ -493,7 +534,8 @@ function deReceiveProtobufToDTO(action: WSAction.WSReceiveAction, data: Uint8Arr
                 return tryJsonDecode();
             }
         }
-        case WSAction.FolderDeleteAck: {
+        case WSAction.FolderDeleteAck:
+        case WSAction.FolderCommitDeleteAck: {
             try {
                 return proto.v1.FolderDeleteAckMessage.toObject(
                     proto.v1.FolderDeleteAckMessage.decode(data),
@@ -503,7 +545,8 @@ function deReceiveProtobufToDTO(action: WSAction.WSReceiveAction, data: Uint8Arr
                 return tryJsonDecode();
             }
         }
-        case WSAction.FolderRenameAck: {
+        case WSAction.FolderRenameAck:
+        case WSAction.FolderCommitRenameAck: {
             try {
                 return proto.v1.FolderRenameAckMessage.toObject(
                     proto.v1.FolderRenameAckMessage.decode(data),
@@ -592,7 +635,19 @@ export function deReceivePacket(data: Uint8Array): DeserializedWSResponse {
 
     const wsResp = proto.v1.WSResponse.decode(wsMsg.data);
 
-    const dtoData = deReceiveProtobufToDTO(action, wsResp.data);
+    let dtoData: unknown;
+    // Structured error payloads (ConflictSnapshot, VersionGateError, etc.) are encoded by the
+    // server as UTF-8 JSON inside WSResponse.data with status === false. Decode them directly
+    // instead of attempting Protobuf decoding first and relying on decode-exception fallback.
+    if (!wsResp.status && wsResp.data && wsResp.data.length > 0 && wsResp.data[0] === 0x7b) {
+        try {
+            dtoData = JSON.parse(new TextDecoder().decode(wsResp.data)) as unknown;
+        } catch {
+            dtoData = deReceiveProtobufToDTO(action, wsResp.data);
+        }
+    } else {
+        dtoData = deReceiveProtobufToDTO(action, wsResp.data);
+    }
 
     return {
         action: action,

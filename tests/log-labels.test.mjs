@@ -1,3 +1,4 @@
+import { waveModules } from "./wave-fixture.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -5,7 +6,7 @@ import { runInNewContext } from "node:vm";
 import ts from "typescript";
 
 let locale = "zh-cn";
-const modules = {obsidian:{moment:{locale:() => locale}}, "../utils/helpers":{}};
+const modules = {...waveModules,obsidian:{moment:{locale:() => locale}}, "../utils/helpers":{}};
 function load(name) {
   if (modules[name]) return modules[name];
   const source = readFileSync(new URL("../"+name+".ts",import.meta.url),"utf8");

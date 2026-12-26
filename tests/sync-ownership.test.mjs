@@ -1,3 +1,4 @@
+import { waveModules } from "./wave-fixture.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
@@ -19,6 +20,7 @@ const hashes = text => "hash-" + text[0];
 const modules = {
   obsidian: { TFile, TFolder, Plugin: class {}, Platform: {}, normalizePath: p => p },
   "../../i18n/lang": { $: k => k },
+  ...waveModules,
   "./sync_log_manager": { SyncLogManager: { getInstance: () => ({ addOrUpdateLog: noop, addLog: noop }) } },
   "../utils/helpers": {
     dump: noop, dumpError: noop, logMemorySnapshot: noop, showSyncNotice: noop,
@@ -51,8 +53,8 @@ const { default: FastSync } = load("main");
 const note = modules["./operator_note"] = load("lib/sync/operator_note");
 const file = modules["./operator_file"] = load("lib/sync/operator_file");
 modules["./websocket_action"] = load("lib/sync/websocket_action");
-const { hashQueue, fullContentDigest, COMPLETE_SAMPLE_LIMIT } = load("lib/utils/helpers");
-Object.assign(modules["../utils/helpers"], { hashQueue, fullContentDigest, COMPLETE_SAMPLE_LIMIT });
+const { hashQueue, fullContentDigest, COMPLETE_SAMPLE_LIMIT, trashVaultItem } = load("lib/utils/helpers");
+Object.assign(modules["../utils/helpers"], { hashQueue, fullContentDigest, COMPLETE_SAMPLE_LIMIT, trashVaultItem });
 const op = load("lib/sync/operator");
 
 function setup(files = [], settings = {}) {
@@ -336,7 +338,7 @@ for (const removed of [true,false]) {
   p.localStorageManager.setConflictedPaths=noop;
   p.statusBarManager={updateConflictBadge:noop};
   const writes=[];
-  modules["../utils/helpers"].vaultDelete=async(_,f)=>writes.push(f.path);
+  p.app.fileManager = { trashFile: async f => writes.push(f.path) };
   p.app.vault.modify=async f=>writes.push(f.path);
   for (const f of files) p.fileHashManager.setFileHash(f.path,"hash-a",10,1);
   await note.receiveNoteSyncModify({path:"note.md",content:"c",contentHash:"hash-c"},p);

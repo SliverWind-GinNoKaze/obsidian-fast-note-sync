@@ -1,10 +1,12 @@
 import { prepareMirror } from "./mirror";
 import { TFolder, TFile, normalizePath } from "obsidian";
 
-import { fileModify, receiveFileUpload, receiveFileSyncUpdate, receiveFileSyncDelete, receiveFileSyncMtime, receiveFileSyncChunkDownload, receiveFileSyncEnd, checkAndUploadAttachments, receiveFileSyncRename, receiveFileRenameAck, receiveFileUploadAck, receiveFileDeleteAck, isPluginUnloading, resetFileDownloadSessions, failStalledFileDownloadSessions, clearUploadQueue, releasePendingFileOpSlots } from "./operator_file";
+import { fileModify, invalidateFileRevision, receiveFileUpload, receiveFileSyncUpdate, receiveFileSyncDelete, receiveFileSyncMtime, receiveFileSyncChunkDownload, receiveFileSyncEnd, checkAndUploadAttachments, receiveFileSyncRename, receiveFileRenameAck, receiveFileUploadAck, receiveFileDeleteAck, isPluginUnloading, resetFileDownloadSessions, failStalledFileDownloadSessions, clearUploadQueue, releasePendingFileOpSlots, hasPendingDownloadCommit, recoverInterruptedDownloads, resetDownloadCommitAttempts } from "./operator_file";
 import { attachmentVersionHash, COMPLETE_SAMPLE_LIMIT, hashQueue, hashContent, hashContentAsync, dump, dumpError, isPathExcluded, isFolderSyncPathExcluded, configIsPathExcluded, isPathInConfigSyncDirs, getConfigSyncCustomDirs, generateUUID, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, hashFileWithSize, readFileSnapshot, formatFileSize, yieldToMain, conflictDirectory, conflictBackupStem, sleep } from "../utils/helpers";
-import { configModify, receiveConfigSyncModify, receiveConfigUpload, receiveConfigSyncMtime, receiveConfigSyncDelete, receiveConfigSyncEnd, configRead, readStableConfigSnapshot, configAllPaths, configShouldSyncFile, receiveConfigSyncClear, receiveConfigModifyAck, receiveConfigDeleteAck, releasePendingConfigDeleteAckSlots, hasPendingConfigUploadWait, isConfigUploadRefused, hasRefusedConfigUpload, clearConfigUploadRefusals, liveConfigWriteSlotPaths, releaseRoundConfigWrites } from "./operator_config";
-import { noteModify, receiveNoteSyncModify, receiveNoteUpload, receiveNoteSyncMtime, receiveNoteSyncDelete, receiveNoteSyncEnd, receiveNoteSyncRename, receiveNoteModifyAck, receiveNoteRenameAck, receiveNoteDeleteAck, releasePendingNoteOpSlots, isPendingRenameConflictSource } from "./operator_note";
+import { configModify, invalidateConfigRevision, receiveConfigSyncModify, receiveConfigUpload, receiveConfigSyncMtime, receiveConfigSyncDelete, receiveConfigSyncEnd, configRead, readStableConfigSnapshot, configAllPaths, configShouldSyncFile, receiveConfigSyncClear, receiveConfigModifyAck, receiveConfigDeleteAck, releasePendingConfigDeleteAckSlots, hasPendingConfigUploadWait, isConfigUploadRefused, hasRefusedConfigUpload, clearConfigUploadRefusals, liveConfigWriteSlotPaths, releaseRoundConfigWrites } from "./operator_config";
+import { noteModify, invalidateNoteRevision, receiveNoteSyncModify, receiveNoteUpload, receiveNoteSyncMtime, receiveNoteSyncDelete, receiveNoteSyncEnd, receiveNoteSyncRename, receiveNoteModifyAck, receiveNoteRenameAck, receiveNoteDeleteAck, releasePendingNoteOpSlots, isPendingRenameConflictSource } from "./operator_note";
+import { probeEmptyNoteInsteadOfUpload } from "./empty_note_probe";
+import { useNoteCommit } from "./vnext_protocol";
 import { SyncMode, SnapFile, SnapFolder, SyncEndData, PathHashFile, NoteSyncData, FileSyncData, ConfigSyncData, FolderSyncData } from "../utils/types";
 import { receiveFolderSyncModify, receiveFolderSyncDelete, receiveFolderSyncRename, receiveFolderSyncEnd, receiveFolderModifyAck, receiveFolderRenameAck, receiveFolderDeleteAck, pendingFolderRenameAffects, pendingFolderDeleteAffects } from "./operator_folder";
 import { FileCloudPreview } from "../storage/file_cloud_preview";
@@ -140,16 +142,20 @@ async function requestSinglePull(plugin: FastSync, path: string, type: "note" | 
     plugin.syncPageStateMap.clear();
     plugin.progressTracker.reset([type]);
     plugin.progressTracker.finishSearch();
+    const strictNoteCommit = plugin.syncState?.serverCommitProtocol?.requireNoteCommit === true;
+    const strictResourceCommit = plugin.syncState?.serverCommitProtocol?.requireResourceCommit === true;
+    const strictPull = (type === "note" && strictNoteCommit) || ((type === "file" || type === "setting") && strictResourceCommit);
     const sent = await plugin.websocket.SendMessage(action, {
       ...payload, context, vault: plugin.settings.vault,
+      ...(strictPull ? { direction: "pull" } : {}),
       lastTime: Number(plugin.localStorageManager.getMetadata(timestamp)) || 0,
       batchIndex: 0, totalBatches: 1,
     });
     if (state.activeSyncContext !== context) return false;
-    if (!sent) throw new Error("未能发送单文件拉取请求");
+    if (!sent) throw new Error($("ui.retry.pull_request_failed"));
     plugin.isSyncRequesting = false;
     monitorRound(plugin, context);
-    showSyncNotice("已请求拉取 · " + path, 2500, { tone: "info" });
+    showSyncNotice($("ui.retry.pull_requested", { path }), 2500, { tone: "info" });
     return true;
   } catch (error) {
     if (state.activeSyncContext === context) finishSinglePull(plugin, false);
@@ -168,7 +174,14 @@ function finishSinglePull(plugin: FastSync, success: boolean) {
   if (pull && success) {
     plugin.smartSync?.resetPathRetry?.(pull.path);
     SyncLogManager.getInstance().resolveFailures?.(
-      ["TransferRetry", "ScanRetry", "IndexRecovery", "ConfigModify", "FileDownload", "NoteModify"], pull.path
+      [
+        "TransferRetry", "ScanRetry", "IndexRecovery",
+        "ConfigModify", "SettingCommit", "SettingCommitAck", "SettingCommitDelete", "SettingCommitDeleteAck", "ConfigModifyConflict",
+        "FileDownload", "FileUpload", "FileCommit", "FileCommitAck", "FileCommitRename", "FileCommitRenameAck", "FileCommitDelete", "FileCommitDeleteAck",
+        "NoteModify", "NoteCommit", "NoteCommitAck", "NoteCommitRename", "NoteCommitRenameAck", "NoteCommitDelete", "NoteCommitDeleteAck", "NoteDeleteConflict",
+        "FolderCommit", "FolderCommitAck", "FolderCommitRename", "FolderCommitRenameAck", "FolderCommitDelete", "FolderCommitDeleteAck",
+      ],
+      pull.path
     );
   }
   plugin.updateStatusBar($(success ? "ui.status.completed" : "ui.status.failed"));
@@ -193,11 +206,11 @@ export const retrySingleFile = async (
     : plugin.menuManager?.ribbonIconStatus;
   if (!connected) {
     plugin.websocket?.triggerReconnect?.();
-    showSyncNotice($("ui.menu.reconnecting") || "正在重连同步服务…", 2500, { tone: "warning" });
+    showSyncNotice($("ui.menu.reconnecting"), 2500, { tone: "warning" });
     return false;
   }
   if (plugin.isSyncing) {
-    showSyncNotice("当前正在同步，请等待本轮同步完成后再重试", 2500, { tone: "info" });
+    showSyncNotice($("ui.retry.sync_in_progress"), 2500, { tone: "info" });
     return false;
   }
 
@@ -206,7 +219,7 @@ export const retrySingleFile = async (
   const isNote = !isConfig && (category === "note" || normalizedPath.toLowerCase().endsWith(".md"));
 
   if (!isConfig && isNote && plugin.syncState?.conflictedPaths?.has(normalizedPath)) {
-    showSyncNotice(`该笔记存在未解决冲突，请先在冲突列表中处理 · ${shortName}`, 3000, { tone: "warning" });
+    showSyncNotice($("ui.retry.note_has_conflict", { name: shortName }), 3000, { tone: "warning" });
     return false;
   }
 
@@ -214,22 +227,23 @@ export const retrySingleFile = async (
     let sent = false;
     if (isConfig) {
       if (!plugin.settings.configSyncEnabled) {
-        showSyncNotice("未开启配置同步", 2500, { tone: "warning" });
+        showSyncNotice($("ui.retry.config_sync_disabled"), 2500, { tone: "warning" });
         return false;
       }
       const exists = await configRead(normalizedPath, () => plugin.app.vault.adapter.exists(normalizedPath));
       if (exists) {
         if (plugin.settings.readonlySyncEnabled) {
-          showSyncNotice(`当前处于只读模式，无法上传本地更改 · ${shortName}`, 2500, { tone: "warning" });
+          showSyncNotice($("ui.retry.readonly_cannot_upload", { name: shortName }), 2500, { tone: "warning" });
           return false;
         }
+        invalidateConfigRevision?.(plugin, normalizedPath);
         sent = await configModify(normalizedPath, plugin, false) === true;
       } else {
         return await requestSinglePull(plugin, normalizedPath, "setting");
       }
     } else {
       if (!plugin.settings.syncEnabled) {
-        showSyncNotice("未开启同步", 2500, { tone: "warning" });
+        showSyncNotice($("ui.retry.sync_disabled"), 2500, { tone: "warning" });
         return false;
       }
       if (plugin.fileHashManager?.awaitingRepair?.(normalizedPath)) {
@@ -242,12 +256,14 @@ export const retrySingleFile = async (
       const abstractFile = plugin.app.vault.getAbstractFileByPath(normalizedPath);
       if (abstractFile instanceof TFile) {
         if (plugin.settings.readonlySyncEnabled) {
-          showSyncNotice(`当前处于只读模式，无法上传本地更改 · ${shortName}`, 2500, { tone: "warning" });
+          showSyncNotice($("ui.retry.readonly_cannot_upload", { name: shortName }), 2500, { tone: "warning" });
           return false;
         }
         if (isNote) {
+          invalidateNoteRevision?.(plugin, normalizedPath);
           sent = await noteModify(abstractFile, plugin, false) === true;
         } else {
+          invalidateFileRevision?.(plugin, normalizedPath);
           sent = await fileModify(abstractFile, plugin, false) === true;
         }
       } else {
@@ -258,15 +274,15 @@ export const retrySingleFile = async (
     // 发送不等于同步完成，收到 ACK 后才清除失败日志。
     // Only a matching ACK can resolve a failed upload.
     if (!sent) {
-      showSyncNotice(`未发送重试请求 · ${shortName}`, 3000, { tone: "warning" });
+      showSyncNotice($("ui.retry.request_not_sent", { name: shortName }), 3000, { tone: "warning" });
       return false;
     }
     plugin.smartSync?.resetPathRetry?.(normalizedPath);
-    showSyncNotice(`已提交重试请求 · ${shortName}`, 2500, { tone: "info" });
+    showSyncNotice($("ui.retry.request_submitted", { name: shortName }), 2500, { tone: "info" });
     return true;
   } catch (error) {
     dumpError(`[RetrySingleFile] Failed for ${normalizedPath}:`, error);
-    showSyncNotice(`重试失败 · ${shortName} · ${error instanceof Error ? error.message : String(error)}`, 4000, { tone: "error" });
+    showSyncNotice($("ui.retry.failed", { name: shortName, error: error instanceof Error ? error.message : String(error) }), 4000, { tone: "error" });
     return false;
   }
 };
@@ -274,6 +290,8 @@ export const retrySingleFile = async (
 export const resetSettingSyncTime = async (plugin: FastSync, silent = false) => {
   plugin.configConflictManager?.clearAll?.();
   plugin.localStorageManager.clearSyncTime();
+  // PR #315: 保留中断标记以防残缺文件上传，但立即清零重试计数以便重新触发恢复下载
+  resetDownloadCommitAttempts?.(plugin);
   if (!silent) {
     showSyncNotice($("setting.debug.clear_time_success"), 2500, { tone: "success" });
   }
@@ -523,6 +541,140 @@ export function cancelDisabledRound(plugin: FastSync): boolean {
   return true;
 }
 
+// PR #285 / 147d413: Paged-sync stall watchdog & bounded auto-restart.
+// When server paged download cache expires or evicts before the final page arrives,
+// never advance last*SyncTime; end the round (preserving pending local edits) and
+// restart after 5s up to MAX_STALLED_SYNC_RESTARTS consecutive rounds.
+export const SYNC_STALL_RESTART_MS = 300000;
+export const MAX_STALLED_SYNC_RESTARTS = 3;
+
+interface SyncStallTracker {
+  context?: string;
+  signature: string;
+  lastProgressAt: number;
+  restartCount: number;
+  restartTimer?: number;
+}
+
+const syncStallStates = new WeakMap<FastSync, SyncStallTracker>();
+
+function getSyncStallState(plugin: FastSync): SyncStallTracker {
+  let state = syncStallStates.get(plugin);
+  if (!state) {
+    state = { signature: "", lastProgressAt: 0, restartCount: 0 };
+    syncStallStates.set(plugin, state);
+  }
+  return state;
+}
+
+export function resetStalledSyncState(plugin: FastSync, resetCounter = true): void {
+  const state = syncStallStates.get(plugin);
+  if (!state) return;
+  if (state.restartTimer !== undefined) {
+    window.clearTimeout(state.restartTimer);
+    state.restartTimer = undefined;
+  }
+  state.context = undefined;
+  state.signature = "";
+  state.lastProgressAt = 0;
+  if (resetCounter) {
+    state.restartCount = 0;
+  }
+}
+
+export function isSyncStalled(plugin: FastSync, ownerContext: string | undefined, now = Date.now()): boolean {
+  if (!ownerContext || plugin.syncState.direction || plugin.syncState.singlePull || plugin.websocket?.oneWayPending) {
+    return false;
+  }
+  const phase = plugin.progressTracker?.getPhase?.();
+  if (phase && phase !== "download") return false;
+  const state = getSyncStallState(plugin);
+  const signature = JSON.stringify([
+    plugin.noteSyncTasks.completed, plugin.fileSyncTasks.completed,
+    plugin.folderSyncTasks.completed, plugin.configSyncTasks.completed,
+    plugin.noteSyncTasks.failed, plugin.fileSyncTasks.failed,
+    plugin.uploadedChunksCount, plugin.downloadedChunksCount,
+    plugin.progressTracker.getOverallPct(),
+  ]);
+  if (state.context !== ownerContext || state.signature !== signature) {
+    state.context = ownerContext;
+    state.signature = signature;
+    state.lastProgressAt = now;
+    return false;
+  }
+  const limiter = plugin.concurrencyLimiter as unknown as { activeKeys?: { size: number }; queue?: unknown[] } | undefined;
+  const activeCount = limiter?.activeKeys?.size ?? 0;
+  const queueLen = limiter?.queue?.length ?? 0;
+  const idle = activeCount === 0 && queueLen === 0
+    && plugin.fileDownloadSessions.size === 0 && !plugin.isSyncRequesting;
+  return idle && now - state.lastProgressAt > SYNC_STALL_RESTART_MS;
+}
+
+export function restartStalledSync(plugin: FastSync, intervalId?: number): boolean {
+  const state = getSyncStallState(plugin);
+  if (state.restartCount >= MAX_STALLED_SYNC_RESTARTS) {
+    dump(`[Sync] Stalled sync auto-restart budget exhausted (${state.restartCount}/${MAX_STALLED_SYNC_RESTARTS}); stopping auto-restart.`);
+    return false;
+  }
+  state.restartCount++;
+  if (state.restartTimer !== undefined) {
+    window.clearTimeout(state.restartTimer);
+    state.restartTimer = undefined;
+  }
+  if (intervalId) {
+    window.clearInterval(intervalId);
+    if (plugin.syncState.progressCheckIntervalId === intervalId) {
+      plugin.syncState.progressCheckIntervalId = null;
+    }
+  }
+  const stalledContext = plugin.syncState.activeSyncContext;
+  dump(`Sync stalled waiting for server pages; restarting (attempt ${state.restartCount}/${MAX_STALLED_SYNC_RESTARTS}). Tasks: note=${JSON.stringify(plugin.noteSyncTasks)}, file=${JSON.stringify(plugin.fileSyncTasks)}`);
+  SyncLogManager.getInstance().addOrUpdateLog({
+    id: `summary-${Date.now()}`,
+    type: 'info',
+    action: 'SyncSummary',
+    status: 'error',
+    message: JSON.stringify({ syncType: plugin.syncState.currentSyncType, hasChanges: false, stalled: true }),
+    timestamp: Date.now()
+  });
+  plugin.syncState.activeSyncContext = null;
+  plugin.syncTypeCompleteCount = 0;
+  resetFileDownloadSessions(plugin);
+  settleAllBatchSendSessionsOnClose();
+  releaseRoundConcurrency(plugin);
+  plugin.smartSync?.abortRound?.(stalledContext ?? undefined);
+  plugin.resetSyncTasks();
+  plugin.syncPageStateMap.clear();
+  plugin.syncState.pendingNotePushPageIndex.clear();
+  plugin.syncState.pendingFilePushPageIndex.clear();
+  plugin.syncState.pendingConfigPushPageIndex.clear();
+  plugin.syncState.pendingNotePushPaths?.clear?.();
+  plugin.syncState.pendingFilePushPaths?.clear?.();
+  plugin.syncState.pendingConfigPushPaths?.clear?.();
+  clearRoundSendSnapshots(plugin);
+  plugin.syncState.pendingSyncEndTimestamps = {};
+  plugin.totalFilesToDownload = 0;
+  plugin.downloadedFilesCount = 0;
+  plugin.totalChunksToDownload = 0;
+  plugin.downloadedChunksCount = 0;
+  plugin.totalChunksToUpload = 0;
+  plugin.uploadedChunksCount = 0;
+  plugin.isSyncing = false;
+  plugin.isSyncRequesting = false;
+  plugin.progressTracker.forceComplete(false);
+  plugin.updateStatusBar($("ui.status.stalled_restarting"));
+  state.context = undefined;
+  state.signature = "";
+  state.lastProgressAt = 0;
+  state.restartTimer = window.setTimeout(() => {
+    state.restartTimer = undefined;
+    if (!plugin.unloaded && plugin.websocket?.isOpen && plugin.websocket?.isAuth && !plugin.isSyncing && !plugin.syncState.activeSyncContext) {
+      void handleSync(plugin, Boolean(plugin.localStorageManager?.getMetadata("isInitSync")));
+    }
+  }, 5000);
+  return true;
+}
+
 /**
  * 检查同步是否完成
  */
@@ -557,6 +709,13 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
 
   // 等待用户决定的时间不计入响应或无进展超时。 / Human decisions have no network deadline.
   if (plugin.syncState.offlineGuard) return;
+
+  // PR #285: 服务端分页下载缓存过期导致本地空闲停滞时，有界自动重启新一轮（保留本地待传编辑）
+  if (ownerContext && isSyncStalled(plugin, ownerContext, now)) {
+    if (restartStalledSync(plugin, intervalId)) {
+      return;
+    }
+  }
 
   const ws = plugin.websocket.ws;
   const bufferedAmount = ws && ws.readyState === WebSocket.OPEN ? ws.bufferedAmount : 0;
@@ -864,6 +1023,7 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
     }
 
     plugin.syncState.activeSyncContext = null; // 同步完成，清空活跃的上下文 / Sync completed, reset the active context
+    resetStalledSyncState(plugin, true);
     plugin.isSyncing = false;
     plugin.isSyncRequesting = false;
     plugin.syncTypeCompleteCount = 0;
@@ -919,9 +1079,16 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
       storage.setMetadata("lastSyncSuccessTime", successTime);
     }
 
-    // 如果开启了云预览，在首次同步后检查所有附件在服务端的状态
-    if (!direction && plugin.settings.cloudPreviewEnabled) {
-      void checkAndUploadAttachments(plugin);
+    // PR #315: 同步一轮结束后先恢复上次写盘被打断的附件，再按需执行云预览检查
+    if (!direction) {
+      const recovery = typeof recoverInterruptedDownloads === "function"
+        ? recoverInterruptedDownloads(plugin).catch(e => dumpError("[Sync] Interrupted download recovery failed", e))
+        : Promise.resolve();
+      void recovery.finally(() => {
+        if (plugin.settings.cloudPreviewEnabled) {
+          void checkAndUploadAttachments(plugin);
+        }
+      });
     }
 
     // 同步完成后刷新分享指示器状态
@@ -963,9 +1130,12 @@ export const receiveOperators: Map<WSAction.WSReceiveAction, OperatorHandler> = 
   [WSAction.NoteSyncMtime, receiveNoteSyncMtime],
   [WSAction.NoteSyncDelete, receiveNoteSyncDelete],
   [WSAction.NoteSyncRename, receiveNoteSyncRename],
-  [WSAction.NoteModifyAck, (data, plugin) => receiveNoteModifyAck(data as { lastTime?: number; path?: string }, plugin)],
-  [WSAction.NoteRenameAck, (data, plugin) => receiveNoteRenameAck(data as { lastTime?: number; path?: string }, plugin)],
-  [WSAction.NoteDeleteAck, (data, plugin) => receiveNoteDeleteAck(data as { lastTime?: number; path?: string }, plugin)],
+  [WSAction.NoteModifyAck, (data, plugin) => receiveNoteModifyAck(data as { lastTime?: number; path?: string; clientOpId?: string; revision?: string }, plugin)],
+  [WSAction.NoteRenameAck, (data, plugin) => receiveNoteRenameAck(data as { lastTime?: number; path?: string; clientOpId?: string; revision?: string }, plugin)],
+  [WSAction.NoteDeleteAck, (data, plugin) => receiveNoteDeleteAck(data as { lastTime?: number; path?: string; clientOpId?: string; revision?: string }, plugin)],
+  [WSAction.NoteCommitAck, (data, plugin) => receiveNoteModifyAck(data as { lastTime?: number; path?: string; clientOpId?: string; revision?: string }, plugin)],
+  [WSAction.NoteCommitRenameAck, (data, plugin) => receiveNoteRenameAck(data as { lastTime?: number; path?: string; clientOpId?: string; revision?: string }, plugin)],
+  [WSAction.NoteCommitDeleteAck, (data, plugin) => receiveNoteDeleteAck(data as { lastTime?: number; path?: string; clientOpId?: string; revision?: string }, plugin)],
   [WSAction.NoteSyncEnd, (data, plugin) => receiveSyncEndWrapper(data, plugin, "note")],
   [WSAction.FileUpload, receiveFileUpload],
   [WSAction.FileSyncUpdate, receiveFileSyncUpdate],
@@ -976,7 +1146,10 @@ export const receiveOperators: Map<WSAction.WSReceiveAction, OperatorHandler> = 
   [WSAction.FileSyncEnd, (data, plugin) => receiveSyncEndWrapper(data, plugin, "file")],
   [WSAction.FileRenameAck, receiveFileRenameAck],
   [WSAction.FileUploadAck, receiveFileUploadAck],
-  [WSAction.FileDeleteAck, (data, plugin) => receiveFileDeleteAck(data as { lastTime?: number; path?: string }, plugin)],
+  [WSAction.FileDeleteAck, (data, plugin) => receiveFileDeleteAck(data as { lastTime?: number; path?: string; clientOpId?: string; revision?: string }, plugin)],
+  [WSAction.FileCommitRenameAck, receiveFileRenameAck],
+  [WSAction.FileCommitAck, receiveFileUploadAck],
+  [WSAction.FileCommitDeleteAck, (data, plugin) => receiveFileDeleteAck(data as { lastTime?: number; path?: string; clientOpId?: string; revision?: string }, plugin)],
   [WSAction.SettingSyncModify, receiveConfigSyncModify],
   [WSAction.SettingSyncNeedUpload, receiveConfigUpload],
   [WSAction.SettingSyncMtime, receiveConfigSyncMtime],
@@ -985,12 +1158,17 @@ export const receiveOperators: Map<WSAction.WSReceiveAction, OperatorHandler> = 
   [WSAction.SettingSyncClear, receiveConfigSyncClear],
   [WSAction.SettingModifyAck, receiveConfigModifyAck],
   [WSAction.SettingDeleteAck, receiveConfigDeleteAck],
+  [WSAction.SettingCommitAck, receiveConfigModifyAck],
+  [WSAction.SettingCommitDeleteAck, receiveConfigDeleteAck],
   [WSAction.FolderSyncModify, receiveFolderSyncModify],
   [WSAction.FolderSyncDelete, receiveFolderSyncDelete],
   [WSAction.FolderSyncRename, receiveFolderSyncRename],
-  [WSAction.FolderModifyAck, (data, plugin) => receiveFolderModifyAck(data as { lastTime?: number; path?: string }, plugin)],
-  [WSAction.FolderRenameAck, (data, plugin) => receiveFolderRenameAck(data as { lastTime?: number; path?: string }, plugin)],
-  [WSAction.FolderDeleteAck, (data, plugin) => receiveFolderDeleteAck(data as { lastTime?: number; path?: string }, plugin)],
+  [WSAction.FolderModifyAck, (data, plugin) => receiveFolderModifyAck(data as { lastTime?: number; path?: string; clientOpId?: string; revision?: string }, plugin)],
+  [WSAction.FolderRenameAck, (data, plugin) => receiveFolderRenameAck(data as { lastTime?: number; path?: string; clientOpId?: string; revision?: string }, plugin)],
+  [WSAction.FolderDeleteAck, (data, plugin) => receiveFolderDeleteAck(data as { lastTime?: number; path?: string; clientOpId?: string; revision?: string }, plugin)],
+  [WSAction.FolderCommitAck, (data, plugin) => receiveFolderModifyAck(data as { lastTime?: number; path?: string; clientOpId?: string; revision?: string }, plugin)],
+  [WSAction.FolderCommitRenameAck, (data, plugin) => receiveFolderRenameAck(data as { lastTime?: number; path?: string; clientOpId?: string; revision?: string }, plugin)],
+  [WSAction.FolderCommitDeleteAck, (data, plugin) => receiveFolderDeleteAck(data as { lastTime?: number; path?: string; clientOpId?: string; revision?: string }, plugin)],
   [WSAction.FolderSyncEnd, (data, plugin) => receiveSyncEndWrapper(data, plugin, "folder")],
   // --- 分批同步确认 BatchAck handlers ---
   // Each handler emits the event on the websocket bus so sendInBatches can unblock the await.
@@ -1070,7 +1248,7 @@ function receiveShareSyncRefresh(_data: unknown, plugin: FastSync): void {
  * 统一处理 SyncEnd 消息的装饰器
  */
 async function receiveSyncEndWrapper(data: unknown, plugin: FastSync, type: "note" | "file" | "config" | "folder") {
-  const syncData = data as SyncEndData;
+  const syncData = (data && typeof data === "object" ? data : {}) as SyncEndData;
   dump(`Receive ${type} sync end (wrapper):`, syncData.context, syncData);
 
   if (!syncData.context || plugin.syncState.activeSyncContext !== syncData.context) {
@@ -1079,6 +1257,48 @@ async function receiveSyncEndWrapper(data: unknown, plugin: FastSync, type: "not
   }
 
   const trackerType: SyncType = type === "config" ? "setting" : type;
+
+  // 147d413 + PR #492 cross-end fallback guard:
+  // Detect duplicate all-zero fallback SyncEnd emitted by the server on paged download cache miss (!ok).
+  // Must run BEFORE receivedSyncEnds.has(trackerType), never advancing last*SyncTime or clobbering pending edits.
+  const alreadyEnded =
+    Boolean(plugin.syncState.receivedSyncEnds?.has(trackerType)) ||
+    (type === "note"
+      ? Boolean(plugin.noteSyncEnd)
+      : type === "file"
+        ? Boolean(plugin.fileSyncEnd)
+        : type === "config"
+          ? Boolean(plugin.configSyncEnd)
+          : Boolean(plugin.folderSyncEnd));
+  const isEmptyFallback =
+    !(syncData.lastTime || 0) &&
+    !(syncData.needUploadCount || 0) &&
+    !(syncData.needModifyCount || 0) &&
+    !(syncData.needSyncMtimeCount || 0) &&
+    !(syncData.needDeleteCount || 0);
+  if (alreadyEnded && isEmptyFallback) {
+    plugin.progressTracker?.clearStagnationTimer?.(trackerType);
+    const allPagesReceived =
+      typeof plugin.progressTracker?.hasReceivedAllPages === "function"
+        ? plugin.progressTracker.hasReceivedAllPages(trackerType)
+        : true;
+    if (allPagesReceived) {
+      dump(`[Sync] Ignoring late empty fallback SyncEnd for ${type}; all pages already received.`);
+      return;
+    }
+    dump(`[Sync] Received empty fallback SyncEnd for ${type} before final page; restarting sync round.`);
+    if (
+      plugin.isSyncing &&
+      plugin.syncState.activeSyncContext &&
+      !plugin.syncState.direction &&
+      !plugin.syncState.singlePull &&
+      !plugin.websocket?.oneWayPending
+    ) {
+      restartStalledSync(plugin, plugin.syncState.progressCheckIntervalId ?? undefined);
+    }
+    return;
+  }
+
   if (plugin.syncState.receivedSyncEnds?.has(trackerType)) return;
   plugin.syncState.receivedSyncEnds?.add(trackerType);
 
@@ -1720,6 +1940,21 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
                 continue;
               }
 
+              // #326 legacy-server scan guard: on pre-vNext servers without NoteCommit, probe
+              // never-synced 0-byte notes before reporting them in NoteSync so an auto-created
+              // empty daily note never overwrites remote content.
+              if (
+                !useNoteCommit(plugin) &&
+                !direction &&
+                !plugin.settings.readonlySyncEnabled &&
+                !plugin.settings.manualSyncEnabled &&
+                file.stat.size === 0 &&
+                plugin.fileHashManager.getPathHash(file.path) === null &&
+                probeEmptyNoteInsteadOfUpload(plugin, file.path, "", null)
+              ) {
+                continue;
+              }
+
               if (cachedNoteHash !== null) {
                 const baseHash = plugin.fileHashManager.getPathHash(file.path);
                 notes.push({
@@ -1785,6 +2020,8 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
                 recovery.excluded("file", file.path, describeBinarySyncLimit(plugin));
                 continue;
               }
+              // PR #315: 上次下载写盘被打断，本地文件可能残缺：本轮不上传，同步结束后重新下载
+              if (hasPendingDownloadCommit?.(plugin, file.path)) continue;
               const skipSync = plugin.settings.cloudPreviewEnabled && (!plugin.settings.cloudPreviewTypeRestricted || FileCloudPreview.isRestrictedType("." + file.extension));
               if (skipSync) continue;
 
@@ -1936,6 +2173,8 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
           }
           if (localPathsSet.has(path) || isPathExcluded(path, plugin)) continue;
           const isNote = path.toLowerCase().endsWith(".md");
+          // PR #315: 写盘被打断时本地文件可能不存在，这不是用户删除，不上报
+          if (!isNote && hasPendingDownloadCommit?.(plugin, path)) continue;
           if (isNote && (plugin.syncState?.conflictedPaths?.has(path) || isPendingRenameConflictSource?.(plugin, path))) continue;
           if (!isNote && plugin.settings?.cloudPreviewEnabled) {
             const dot = path.lastIndexOf(".");
@@ -2574,6 +2813,7 @@ export function cancelSync(plugin: FastSync, silent = false, preservePending = f
   }
 
   plugin.progressTracker.forceComplete();
+  resetStalledSyncState(plugin, true);
   plugin.isSyncing = false;
   if (reason !== "scope") queuePullChangeHints(plugin, pullChanges);
   if (reason !== "scope" && (!silent || reason === "failure")) flushAfterInterruptedRound(plugin);
@@ -2994,6 +3234,24 @@ async function sendSyncInBatches<T1, T2, T3>(
   return session.promise;
 }
 
+function folderPathDepth(path: string): number {
+  const normalized = typeof normalizePath === "function"
+    ? normalizePath(path)
+    : path.replace(/\\/g, "/").replace(/\/+/g, "/").replace(/^\/+|\/+$/g, "");
+  if (!normalized) return 0;
+  let depth = 1;
+  for (let i = 0; i < normalized.length; i++) {
+    if (normalized.charCodeAt(i) === 47) depth++;
+  }
+  return depth;
+}
+
+function compareFolderPathsTopDown(a: { path: string }, b: { path: string }): number {
+  const depthDiff = folderPathDepth(a.path) - folderPathDepth(b.path);
+  if (depthDiff !== 0) return depthDiff;
+  return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
+}
+
 /**
  * 发送同步请求
  * folder/note/file/setting 四类清单并发发出（不再串行等待 folder 屏障）；
@@ -3016,29 +3274,40 @@ export const handleRequestSend = async function (
 
   const jobs: Promise<void>[] = [];
 
+  const strictNoteCommit = plugin.syncState?.serverCommitProtocol?.requireNoteCommit === true;
+  const strictResourceCommit = plugin.syncState?.serverCommitProtocol?.requireResourceCommit === true;
+
   if (plugin.settings.syncEnabled && shouldSyncNotes) {
     // 并发分批发送 FolderSync / NoteSync / FileSync
     // Snapshot the round once so every batch uses the same direction. Omit it for two-way sync.
+    // In vNext strict commit mode, NoteSync/FileSync/FolderSync carry direction: "pull" on the wire.
     const { direction } = plugin.syncState;
-    const syncOptions = direction ? { direction } : {};
+    const noteSyncOptions = direction ? { direction } : (strictNoteCommit ? { direction: "pull" as const } : {});
+    const resourceSyncOptions = direction ? { direction } : (strictResourceCommit ? { direction: "pull" as const } : {});
+    const sendNoteDeletions = canSendDeletions(plugin) && !strictNoteCommit;
+    const sendResourceDeletions = canSendDeletions(plugin) && !strictResourceCommit;
     dump(`[Sync] Starting batch send: ${folderData.folders.length} folders, ${noteData.notes.length} notes, ${fileData.files.length} files`);
+    // Ensure parents always precede descendants across single and multi-batch FolderSync uploads.
+    const orderedFolders = plugin.settings.readonlySyncEnabled
+      ? []
+      : [...folderData.folders].sort(compareFolderPathsTopDown);
     jobs.push(sendSyncInBatches(
       plugin,
       "FolderSync",
       "FolderSyncBatchAck",
       folderData.context,
-      plugin.settings.readonlySyncEnabled ? [] : folderData.folders,
-      canSendDeletions(plugin) ? folderData.delFolders : [],
+      orderedFolders,
+      sendResourceDeletions ? folderData.delFolders : [],
       folderData.missingFolders,
       (mainChunk, delChunk, missingChunk, batchIndex, totalBatches) => ({
         vault: plugin.settings.vault,
         lastTime: folderData.lastTime,
-        ...syncOptions,
+        ...resourceSyncOptions,
         folders: mainChunk,
         context: folderData.context,
         batchIndex,
         totalBatches,
-        ...(canSendDeletions(plugin) ? { delFolders: delChunk } : {}),
+        ...(sendResourceDeletions ? { delFolders: delChunk } : {}),
         ...(missingChunk.length > 0 ? { missingFolders: missingChunk } : {}),
       }),
       () => {
@@ -3058,17 +3327,17 @@ export const handleRequestSend = async function (
       "NoteSyncBatchAck",
       noteData.context,
       noteData.notes,
-      canSendDeletions(plugin) ? noteData.delNotes : [],
+      sendNoteDeletions ? noteData.delNotes : [],
       noteData.missingNotes,
       (mainChunk, delChunk, missingChunk, batchIndex, totalBatches) => ({
         vault: plugin.settings.vault,
         lastTime: noteData.lastTime,
-        ...syncOptions,
+        ...noteSyncOptions,
         notes: mainChunk,
         context: noteData.context,
         batchIndex,
         totalBatches,
-        ...(canSendDeletions(plugin) ? { delNotes: delChunk } : {}),
+        ...(sendNoteDeletions ? { delNotes: delChunk } : {}),
         ...(missingChunk.length > 0 ? { missingNotes: missingChunk } : {}),
       })
     ));
@@ -3081,17 +3350,17 @@ export const handleRequestSend = async function (
         "FileSyncBatchAck",
         fileData.context,
         fileData.files,
-        canSendDeletions(plugin) ? fileData.delFiles : [],
+        sendResourceDeletions ? fileData.delFiles : [],
         fileData.missingFiles,
         (mainChunk, delChunk, missingChunk, batchIndex, totalBatches) => ({
           vault: plugin.settings.vault,
           lastTime: fileData.lastTime,
-          ...syncOptions,
+          ...resourceSyncOptions,
           files: mainChunk,
           context: fileData.context,
           batchIndex,
           totalBatches,
-          ...(canSendDeletions(plugin) ? { delFiles: delChunk } : {}),
+          ...(sendResourceDeletions ? { delFiles: delChunk } : {}),
           ...(missingChunk.length > 0 ? { missingFiles: missingChunk } : {}),
         })
       ));
@@ -3100,13 +3369,14 @@ export const handleRequestSend = async function (
 
   if (plugin.settings.configSyncEnabled && shouldSyncConfigs) {
     const isCover = Number(plugin.localStorageManager.getMetadata("lastConfigSyncTime")) === 0;
+    const sendSettingDeletions = canSendDeletions(plugin) && !strictResourceCommit;
     jobs.push(sendSyncInBatches(
       plugin,
       "SettingSync",
       "SettingSyncBatchAck",
       configData.context,
       configData.configs,
-      canSendDeletions(plugin) ? configData.delConfigs : [],
+      sendSettingDeletions ? configData.delConfigs : [],
       configData.missingConfigs,
       (mainChunk, delChunk, missingChunk, batchIndex, totalBatches) => ({
         vault: plugin.settings.vault,
@@ -3116,7 +3386,7 @@ export const handleRequestSend = async function (
         context: configData.context,
         batchIndex,
         totalBatches,
-        ...(canSendDeletions(plugin) ? { delSettings: delChunk } : {}),
+        ...(sendSettingDeletions ? { delSettings: delChunk } : {}),
         ...(missingChunk.length > 0 ? { missingSettings: missingChunk } : {}),
       })
     ));

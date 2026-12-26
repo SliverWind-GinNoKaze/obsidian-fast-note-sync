@@ -1,5 +1,5 @@
 import { oneWayLabel } from "./sync_labels";
-import { Menu, MenuItem, setIcon, Platform, WorkspaceLeaf } from 'obsidian';
+import { Menu, MenuItem, setIcon, Platform, WorkspaceLeaf, normalizePath } from 'obsidian';
 
 import { ConfirmModal } from "../../views/confirm-modal";
 import { startupSync, startupFullSync, startupInventorySync, resetSettingSyncTime, rebuildAllHashes, clearAllHashes, cancelSync } from '../sync/operator';
@@ -17,6 +17,7 @@ import FastSync from "../../main";
 import { StatusBarManager } from './status_bar_manager';
 import { isStatusBarIconEnabled } from './status_bar_icons';
 import { loadConflictData } from './conflict_resolution';
+import { clearRenameConflictSourceByNewPath } from '../sync/operator_note';
 
 
 
@@ -922,6 +923,16 @@ export class MenuManager {
     }
   }
 
+  removeConflictedPath(path: string): void {
+    const normalizedPath = normalizePath(path);
+    this.plugin.syncState.dropConflict(
+      normalizedPath,
+      () => this.plugin.localStorageManager.setConflictedPaths(this.plugin.syncState.conflictedPaths),
+      () => this.plugin.statusBarManager?.updateConflictBadge()
+    );
+    clearRenameConflictSourceByNewPath?.(this.plugin, normalizedPath);
+  }
+
   async openConflictResolverForPath(path: string) {
     const normalizedPath = normalizeConfigConflictPath(this.plugin, path);
     if (ConflictResolveModal.activePaths.has(normalizedPath)) {
@@ -952,7 +963,7 @@ export class MenuManager {
           ).open();
           opened = true;
         } catch (e) {
-          showSyncNotice($("ui.conflict.action_failed"), 2500, { tone: "error" });
+          showSyncNotice($("ui.conflict.open_failed", { path: normalizedPath }) || $("ui.conflict.action_failed"), 4000, { tone: "error" });
           console.error("Failed to open config conflict resolver for path:", e);
         }
         return;
@@ -964,12 +975,14 @@ export class MenuManager {
       try {
         const data = await loadConflictData(this.plugin, normalizedPath);
         if (!data) {
-          this.plugin.syncState.dropConflict(
-            normalizedPath,
-            () => this.plugin.localStorageManager.setConflictedPaths(this.plugin.syncState.conflictedPaths),
-            () => this.plugin.statusBarManager?.updateConflictBadge()
+          // PR #334: 本地笔记已不存在时，清理失效冲突记录并打开服务端历史供用户恢复
+          this.removeConflictedPath(normalizedPath);
+          showSyncNotice(
+            $("ui.conflict.missing_local", { path: normalizedPath }) || $("ui.conflict.file_missing"),
+            6000,
+            { tone: "warning" },
           );
-          showSyncNotice($("ui.conflict.file_missing"), 2500, { tone: "warning" });
+          new NoteHistoryModal(this.plugin.app, this.plugin, normalizedPath).open();
           return;
         }
         new ConflictResolveModal(
@@ -988,7 +1001,7 @@ export class MenuManager {
         ).open();
         opened = true;
       } catch (e) {
-        showSyncNotice($("ui.conflict.action_failed"), 2500, { tone: "error" });
+        showSyncNotice($("ui.conflict.open_failed", { path: normalizedPath }) || $("ui.conflict.action_failed"), 4000, { tone: "error" });
         console.error("Failed to open conflict resolver for path:", e);
       }
     } finally {

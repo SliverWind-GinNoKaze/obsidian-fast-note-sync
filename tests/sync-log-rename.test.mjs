@@ -1,3 +1,4 @@
+import { waveModules } from "./wave-fixture.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -97,6 +98,7 @@ assert.equal(helpers.needsPortableFileNameFix("folder/slash/ok.md"), false);
 // 2. SyncLogManager.replaceLogPath / 日志路径迁移
 // ---------------------------------------------------------------------------
 const logManagerModule = loadModule("src/lib/sync/sync_log_manager.ts", (id) => {
+  if (Object.hasOwn(waveModules, id)) return waveModules[id];
   switch (id) {
     case "obsidian":
       return { moment: () => ({ format: () => "2026-01-01 00:00:00" }) };

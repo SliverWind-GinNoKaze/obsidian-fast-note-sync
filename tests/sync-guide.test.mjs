@@ -135,6 +135,7 @@ test("defaults use the vault config dir and leave hotkeys, appearance and app se
   const h=harness();
   const paths=h.defaultExclusions(".custom");
   assert.ok(paths.includes(".custom/workspace-mobile.json"));
+  assert.ok(paths.includes("node_modules"));
   assert.ok(!paths.some(p=>/hotkeys|appearance|app\.json/.test(p)));
   assert.throws(()=>h.endpoint("http://sync.example",true));
   assert.throws(()=>h.endpoint("https://token@ai.example"));

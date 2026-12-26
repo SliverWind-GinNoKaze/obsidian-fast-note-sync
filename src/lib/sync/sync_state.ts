@@ -1,6 +1,7 @@
 import type { captureRename } from "../utils/helpers";
 import { normalizePath } from "obsidian";
 import type { FileDownloadSession, SyncMode } from "../utils/types";
+import type { ServerCommitProtocol, VersionBlockedState } from "./vnext_protocol";
 
 /**
  * Stats for a single sync type (notes / files / configs / folders).
@@ -32,6 +33,10 @@ interface UploadSnapshot {
   context?: string;
   /** Client operation ID attached to the request and echoed by the matching ACK. */
   clientOpId?: string;
+  /** vNext commit baseHash sent with this upload (e.g. "absent" for brand-new creates). */
+  commitBaseHash?: string;
+  /** Whether the sent note content was empty (""), enabling silent 1-RTT auto-fill on already_exists. */
+  sentEmpty?: boolean;
 }
 
 /**
@@ -57,6 +62,32 @@ export class SyncState {
   pipelineWindowDown = 0;
   /** 本次连接是否已完成 pv2 协商（auth 响应携带协商块）/ Whether this connection completed pv2 negotiation (auth response carried a negotiation block) */
   negotiated = false;
+
+  // ─── vNext server capabilities (negotiated on Authorization ACK) ───────────
+  /** 服务端协商协议版本（vNext 为 3，旧版默认为 0）/ Server negotiated protocol version */
+  serverProtocolVersion = 0;
+  /** 服务端是否原生支持 clientOpId 关联与回显 / Whether server natively supports clientOpId */
+  serverSupportsClientOpId = false;
+  /** 服务端是否支持结构化 ConflictSnapshot / Whether server sends structured ConflictSnapshot */
+  serverSupportsConflictSnapshot = false;
+  /** 服务端是否支持按需 ResourceHeads 批量查询 / Whether server supports lazy ResourceHeads queries */
+  serverSupportsResourceHeads = false;
+  /** 服务端条件提交协议能力块 / Server conditional commit protocol capability block */
+  serverCommitProtocol: ServerCommitProtocol | null = null;
+  /** 版本门控安全阻断状态（code 316 / close 4426）：断连后保留，直至改配或手动重试 / Safe version gate blocked state */
+  versionBlocked: VersionBlockedState | null = null;
+
+  /**
+   * 重置连接级服务端能力协商状态（保留 versionBlocked，直至用户修改配置或手动重试）
+   * Reset connection-scoped server capabilities (intentionally preserves versionBlocked).
+   */
+  resetServerCapabilities(): void {
+    this.serverProtocolVersion = 0;
+    this.serverSupportsClientOpId = false;
+    this.serverSupportsConflictSnapshot = false;
+    this.serverSupportsResourceHeads = false;
+    this.serverCommitProtocol = null;
+  }
 
   // ─── C3 多页在途归属：completed 计数的 pageIndex 透传通道 ─────────────────────
   /**

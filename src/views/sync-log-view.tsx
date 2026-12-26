@@ -15,6 +15,7 @@ import { LucideIcon } from "./note-history/lucide-icon";
 import { NoteHistoryModal, SettingHistoryModal } from "./note-history/history-modal";
 import { ConfirmModal } from "./confirm-modal";
 import { FixRenameModal } from "./fix-rename-modal";
+import { AddLogRuleModal } from "./add-log-rule-modal";
 import { dumpError, needsPortableFileNameFix, showSyncNotice } from "../lib/utils/helpers";
 import FastSync from "../main";
 
@@ -65,6 +66,7 @@ interface SyncSummaryStats {
     direction?: "push" | "pull";
     syncType?: string;
     hasChanges?: boolean;
+    stalled?: boolean;
     failed?: number;
     foldersDeleted?: number;
     note?: { upload: number; modify: number; delete: number };
@@ -130,20 +132,21 @@ function LogActionIcon({ log }: { log: SyncLog }) {
 }
 
 /**
- * 日志卡片底部的文件操作（历史版本 / 放回收站）
- * File actions at the bottom-left of each log card (version history / move to trash)
+ * 日志卡片底部的文件/路径操作（历史版本 / 重命名 / 加入规则 / 放回收站）
+ * File/path actions at the bottom-left of each log card (version history / rename / add to rules / move to trash)
  */
 const LogFileFooter = ({ log, plugin }: { log: SyncLog; plugin: FastSync }) => {
-    const isFileLog = !!log.path && ["note", "attachment", "config"].includes(log.category);
-    if (!isFileLog) return <LogDevice log={log} />;
+    const rawPath = log.path?.trim() || "";
+    if (!rawPath) return <LogDevice log={log} />;
 
-    const path = normalizePath(log.path || "");
+    const isFileLog = ["note", "attachment", "config"].includes(log.category);
+    const path = normalizePath(rawPath);
     const isMarkdown = path.toLowerCase().endsWith(".md");
     const isConfig = log.category === "config";
     const isDeleteAction = log.action.toLowerCase().includes("delete");
-    const canHistory = isConfig || isMarkdown;
-    const canTrash = log.category === "note" || log.category === "attachment";
-    const canRename = (log.category === "note" || log.category === "attachment") && !isDeleteAction;
+    const canHistory = isFileLog && (isConfig || isMarkdown);
+    const canTrash = isFileLog && (log.category === "note" || log.category === "attachment");
+    const canRename = isFileLog && (log.category === "note" || log.category === "attachment") && !isDeleteAction;
     const needsFixRename = canRename && needsPortableFileNameFix(path);
 
     const openHistory = (event: React.MouseEvent) => {
@@ -196,6 +199,11 @@ const LogFileFooter = ({ log, plugin }: { log: SyncLog; plugin: FastSync }) => {
         ).open();
     };
 
+    const openAddRule = (event: React.MouseEvent) => {
+        event.stopPropagation();
+        new AddLogRuleModal(plugin, rawPath, log.category).open();
+    };
+
     return (
         <div className="fns-sync-log-footer">
             <div className="fns-sync-log-actions">
@@ -221,6 +229,15 @@ const LogFileFooter = ({ log, plugin }: { log: SyncLog; plugin: FastSync }) => {
                         <LucideIcon icon={needsFixRename ? "wrench" : "pencil"} size={12} />
                     </button>
                 )}
+                <button
+                    type="button"
+                    className="fns-sync-log-action-btn"
+                    title={$("ui.log.action_add_rule")}
+                    aria-label={$("ui.log.action_add_rule")}
+                    onClick={openAddRule}
+                >
+                    <LucideIcon icon="list-plus" size={12} />
+                </button>
                 {canTrash && (
                     <button
                         type="button"
@@ -253,7 +270,8 @@ const SyncSummaryCard = ({ log }: { log: SyncLog }) => {
         note = { upload: 0, modify: 0, delete: 0 },
         file = { upload: 0, modify: 0, delete: 0 },
         config = { upload: 0, modify: 0, delete: 0 },
-        hasChanges
+        hasChanges,
+        stalled
     } = stats;
 
     // 辅助渲染每一行，如果该类别没有任何变更，则不显示它（符合“只展示有变化的行”）
@@ -299,10 +317,15 @@ const SyncSummaryCard = ({ log }: { log: SyncLog }) => {
     };
 
     const timeStr = safeMoment(log.timestamp).format("HH:mm:ss");
-    const isCancelled = log.status === 'cancelled';
-    const isFailed = log.status === "error" || !!stats.failed;
+    const isStalled = stalled === true;
+    const isCancelled = log.status === 'cancelled' || isStalled;
+    const isFailed = !isStalled && (log.status === "error" || !!stats.failed);
     const failureText = stats.failed ? $("ui.log.failed_count", {count: String(stats.failed)}) : $("ui.status.failed");
-    const titleText = isCancelled
+    const titleText = isStalled
+        ? (syncType === 'full'
+            ? $("ui.log.summary.title_stalled_full")
+            : $("ui.log.summary.title_stalled_inc"))
+        : isCancelled
         ? (syncType === 'full' 
             ? ($("ui.log.summary.title_cancelled_full") || "同步已取消 (全量)") 
             : ($("ui.log.summary.title_cancelled_inc") || "同步已取消 (增量)"))

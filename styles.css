@@ -328,42 +328,53 @@
   box-sizing: border-box;
 }
 
-/* 手机端及平板端强制设置项垂直排列，但排除开关按钮（保持在右侧） */
-/* Force vertical layout on mobile/tablet, excluding toggles (keep them on the right) */
-.is-mobile .fns-setting-tab-content .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox) {
+/* 手机端及平板端强制设置项垂直排列，但排除开关按钮与自定义全宽块（保持在右侧） */
+/* Force vertical layout on mobile/tablet, excluding toggles and custom blocks (keep them on the right) */
+.is-mobile .fns-setting-tab-content .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox, .fns-setting-custom-block),
+.is-mobile .fns-declarative-tab-group .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox, .fns-setting-custom-block) {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
 }
-.is-mobile .fns-setting-tab-content .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox) .setting-item-info {
+.is-mobile .fns-setting-tab-content .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox, .fns-setting-custom-block) .setting-item-info,
+.is-mobile .fns-declarative-tab-group .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox, .fns-setting-custom-block) .setting-item-info {
   width: 100%;
   margin-bottom: 8px;
 }
-.is-mobile .fns-setting-tab-content .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox) .setting-item-control {
+.is-mobile .fns-setting-tab-content .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox, .fns-setting-custom-block) .setting-item-control,
+.is-mobile .fns-declarative-tab-group .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox, .fns-setting-custom-block) .setting-item-control {
   width: 100%;
   max-width: 100%;
   justify-content: flex-start;
   padding: 0;
 }
-.is-mobile .fns-setting-tab-content .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox) .setting-item-control button:not(.fns-status-bar-icon-toggle, .fns-floating-section-toggle, .fns-floating-section-preview),
-.is-mobile .fns-setting-tab-content .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox) .setting-item-control input[type=text],
-.is-mobile .fns-setting-tab-content .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox) .setting-item-control input[type=number],
-.is-mobile .fns-setting-tab-content .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox) .setting-item-control textarea,
-.is-mobile .fns-setting-tab-content .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox) .setting-item-control select {
+.is-mobile .fns-setting-tab-content .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox, .fns-setting-custom-block) .setting-item-control button:not(.fns-status-bar-icon-toggle, .fns-floating-section-toggle, .fns-floating-section-preview),
+.is-mobile .fns-setting-tab-content .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox, .fns-setting-custom-block) .setting-item-control input[type=text],
+.is-mobile .fns-setting-tab-content .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox, .fns-setting-custom-block) .setting-item-control input[type=number],
+.is-mobile .fns-setting-tab-content .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox, .fns-setting-custom-block) .setting-item-control textarea,
+.is-mobile .fns-setting-tab-content .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox, .fns-setting-custom-block) .setting-item-control select,
+.is-mobile .fns-declarative-tab-group .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox, .fns-setting-custom-block) .setting-item-control button:not(.fns-status-bar-icon-toggle, .fns-floating-section-toggle, .fns-floating-section-preview),
+.is-mobile .fns-declarative-tab-group .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox, .fns-setting-custom-block) .setting-item-control input[type=text],
+.is-mobile .fns-declarative-tab-group .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox, .fns-setting-custom-block) .setting-item-control input[type=number],
+.is-mobile .fns-declarative-tab-group .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox, .fns-setting-custom-block) .setting-item-control textarea,
+.is-mobile .fns-declarative-tab-group .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox, .fns-setting-custom-block) .setting-item-control select {
   width: 100%;
 }
 
 @media (width <= 720px) {
-  .fns-setting-tab-content .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox) {
+  .fns-setting-tab-content .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox, .fns-setting-custom-block),
+  .fns-declarative-tab-group .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox, .fns-setting-custom-block) {
     display: flex;
     flex-direction: column;
     align-items: flex-start;
   }
-  .fns-setting-tab-content .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox) .setting-item-info {
+  .fns-setting-tab-content .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox, .fns-setting-custom-block) .setting-item-info,
+  .fns-declarative-tab-group .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox, .fns-setting-custom-block) .setting-item-info {
     width: 100%;
     margin-bottom: 8px;
   }
-  .fns-setting-tab-content .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox) .setting-item-control {
+  .fns-setting-tab-content .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox, .fns-setting-custom-block) .setting-item-control,
+  .fns-declarative-tab-group .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox, .fns-setting-custom-block) .setting-item-control {
     width: 100%;
     max-width: 100%;
     justify-content: flex-start;
@@ -371,16 +382,16 @@
   }
 }
 @container fns-settings (width <= 600px) {
-  .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox) {
+  .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox, .fns-setting-custom-block) {
     display: flex;
     flex-direction: column;
     align-items: flex-start;
   }
-  .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox) .setting-item-info {
+  .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox, .fns-setting-custom-block) .setting-item-info {
     width: 100%;
     margin-bottom: 8px;
   }
-  .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox) .setting-item-control {
+  .setting-item:not(.setting-item-heading, .fns-setting-item-checkbox, .fns-setting-custom-block) .setting-item-control {
     width: 100%;
     max-width: 100%;
     justify-content: flex-start;
@@ -3905,6 +3916,9 @@ body .suggestion-container {
 .fns-action-group .fns-paste-toast {
   flex-basis: 100%;
 }
+.fns-action-group .fns-manual-paste-panel {
+  flex-basis: 100%;
+}
 
 .fns-status-pill, .fns-status-account {
   display: flex;
@@ -3946,7 +3960,75 @@ body .suggestion-container {
   border: 1px dashed var(--interactive-accent);
   animation: fns-pop-in 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275);
 }
+.fns-paste-toast.is-error {
+  color: var(--text-error);
+  background-color: var(--background-secondary);
+  border-color: var(--text-error);
+}
 
+.fns-manual-paste-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  background-color: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 10px;
+}
+
+.fns-manual-paste-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+}
+
+.fns-manual-paste-hint {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
+.fns-manual-paste-textarea {
+  width: 100%;
+  min-height: 92px;
+  box-sizing: border-box;
+  resize: vertical;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--background-modifier-border);
+  background-color: var(--background-primary);
+  color: var(--text-normal);
+  font-family: var(--font-monospace);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.fns-manual-paste-textarea:focus {
+  outline: none;
+  border-color: var(--interactive-accent);
+}
+
+.fns-manual-paste-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.fns-manual-paste-btn {
+  cursor: pointer;
+}
+
+@media (width <= 600px) {
+  .fns-manual-paste-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .fns-manual-paste-actions .fns-manual-paste-btn {
+    width: 100%;
+  }
+}
 @keyframes fns-breathing {
   0% {
     opacity: 0.6;
@@ -5010,6 +5092,28 @@ body .suggestion-container {
   background: var(--background-modifier-hover);
   border-radius: 12px;
   font-weight: 500;
+}
+
+.fns-conflict-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.fns-conflict-remove-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px;
+  color: var(--text-muted);
+  background: transparent;
+  box-shadow: none;
+}
+
+.fns-conflict-remove-btn:hover {
+  color: var(--text-error);
+  background: var(--background-modifier-hover);
 }
 
 .fns-ws-clients-item-bottom {
@@ -9003,4 +9107,400 @@ input.fns-cleanup-search {
   display: block;
   width: 100%;
   margin-block: var(--size-4-2);
+}
+
+.fns-add-rule-modal .fns-add-rule-source {
+  margin-bottom: var(--size-4-3);
+  padding: 8px 10px;
+  border-radius: var(--radius-s);
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+}
+.fns-add-rule-modal .fns-add-rule-source-path {
+  display: block;
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
+  line-height: 1.5;
+  color: var(--text-muted);
+  background: transparent;
+  padding: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.fns-add-rule-modal .fns-add-rule-path-leaf {
+  color: var(--text-normal);
+  font-weight: 600;
+}
+.fns-add-rule-modal .fns-add-rule-stepper {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: var(--size-4-3);
+  font-size: var(--font-ui-smaller);
+}
+.fns-add-rule-modal .fns-add-rule-step {
+  padding: 2px 8px;
+  height: auto;
+  border-radius: var(--radius-s);
+  background: var(--background-secondary);
+  color: var(--text-muted);
+  border: 1px solid transparent;
+  box-shadow: none;
+  font-size: inherit;
+  line-height: 1.5;
+}
+.fns-add-rule-modal .fns-add-rule-step.is-active {
+  color: var(--text-accent);
+  border-color: var(--interactive-accent);
+  font-weight: 600;
+}
+.fns-add-rule-modal .fns-add-rule-step.is-done {
+  cursor: pointer;
+}
+.fns-add-rule-modal .fns-add-rule-step.is-done:hover {
+  color: var(--text-normal);
+  background: var(--background-modifier-hover);
+}
+.fns-add-rule-modal .fns-add-rule-step-sep {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-faint);
+}
+.fns-add-rule-modal .fns-add-rule-step-sep svg {
+  width: 14px;
+  height: 14px;
+}
+.fns-add-rule-modal .fns-add-rule-type-list,
+.fns-add-rule-modal .fns-add-rule-scope-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.fns-add-rule-modal .fns-add-rule-scope-list {
+  max-height: 46vh;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.fns-add-rule-modal button.fns-add-rule-type-card {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 10px;
+  width: 100%;
+  height: auto;
+  min-height: 48px;
+  padding: 10px 12px;
+  text-align: start;
+  white-space: normal;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  background: var(--background-primary);
+  box-shadow: none;
+  cursor: pointer;
+}
+.fns-add-rule-modal button.fns-add-rule-type-card.is-primary {
+  border-color: var(--interactive-accent);
+}
+.fns-add-rule-modal button.fns-add-rule-type-card:hover:not(:disabled) {
+  background: var(--background-modifier-hover);
+}
+.fns-add-rule-modal button.fns-add-rule-type-card.is-disabled, .fns-add-rule-modal button.fns-add-rule-type-card:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.fns-add-rule-modal button.fns-add-rule-type-card:focus-visible {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: 2px;
+}
+.fns-add-rule-modal .fns-add-rule-type-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  overflow: hidden;
+  border-radius: var(--radius-s);
+  background: var(--background-secondary);
+  color: var(--text-muted);
+}
+.fns-add-rule-modal .fns-add-rule-type-icon svg {
+  width: 16px;
+  height: 16px;
+  max-width: 16px;
+  max-height: 16px;
+  flex: none;
+}
+.fns-add-rule-modal button.fns-add-rule-type-card.is-primary .fns-add-rule-type-icon {
+  color: var(--text-accent);
+}
+.fns-add-rule-modal .fns-add-rule-type-body {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.fns-add-rule-modal .fns-add-rule-type-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.fns-add-rule-modal .fns-add-rule-type-title {
+  font-weight: 600;
+  color: var(--text-normal);
+}
+.fns-add-rule-modal .fns-add-rule-chip,
+.fns-add-rule-modal .fns-add-rule-scope-tag,
+.fns-add-rule-modal .fns-add-rule-exists-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--radius-s);
+  font-size: var(--font-ui-smaller);
+  line-height: 1.4;
+}
+.fns-add-rule-modal .fns-add-rule-chip,
+.fns-add-rule-modal .fns-add-rule-scope-tag {
+  background: var(--background-secondary-alt);
+  color: var(--text-muted);
+  font-weight: 600;
+}
+.fns-add-rule-modal .fns-add-rule-exists-tag {
+  background: color-mix(in srgb, var(--color-orange) 18%, var(--background-primary));
+  color: var(--text-warning);
+}
+.fns-add-rule-modal .fns-add-rule-type-desc {
+  margin-top: 2px;
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.fns-add-rule-modal .fns-add-rule-type-arrow {
+  display: inline-flex;
+  flex: none;
+  color: var(--text-faint);
+}
+.fns-add-rule-modal .fns-add-rule-type-arrow svg {
+  width: 16px;
+  height: 16px;
+}
+.fns-add-rule-modal button.fns-add-rule-scope-item {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 4px;
+  width: 100%;
+  height: auto;
+  min-height: 44px;
+  padding: 9px 12px;
+  text-align: start;
+  white-space: normal;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  background: var(--background-primary);
+  box-shadow: none;
+  cursor: pointer;
+}
+.fns-add-rule-modal button.fns-add-rule-scope-item:hover:not(:disabled) {
+  background: var(--background-modifier-hover);
+}
+.fns-add-rule-modal button.fns-add-rule-scope-item.is-selected {
+  border-color: var(--interactive-accent);
+  background: color-mix(in srgb, var(--interactive-accent) 10%, var(--background-primary));
+}
+.fns-add-rule-modal button.fns-add-rule-scope-item.is-selected .fns-add-rule-scope-tag {
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+}
+.fns-add-rule-modal button.fns-add-rule-scope-item:focus-visible {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: 2px;
+}
+.fns-add-rule-modal .fns-add-rule-scope-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.fns-add-rule-modal .fns-add-rule-scope-path {
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
+  line-height: 1.5;
+  color: var(--text-muted);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.fns-add-rule-modal .fns-add-rule-preview {
+  margin-top: var(--size-4-3);
+  padding: 8px 10px;
+  border-radius: var(--radius-s);
+  background: var(--background-secondary);
+  border: 1px dashed var(--background-modifier-border);
+}
+.fns-add-rule-modal .fns-add-rule-preview-label {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+.fns-add-rule-modal .fns-add-rule-preview-code {
+  display: block;
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
+  line-height: 1.5;
+  color: var(--text-normal);
+  background: transparent;
+  padding: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.fns-add-rule-modal .fns-add-rule-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: var(--size-4-4);
+}
+.fns-add-rule-modal .fns-add-rule-footer-spacer {
+  flex: 1 1 auto;
+}
+
+/* Obsidian 1.13+ declarative shell & horizontal tab compatibility styles */
+/* Obsidian 1.13+ 声明式外壳与横向选项卡兼容样式 */
+.vertical-tab-content .setting-group.fns-declarative-shell-header {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+}
+.vertical-tab-content .setting-group.fns-declarative-shell-header > .setting-items {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+}
+.vertical-tab-content .setting-group.fns-declarative-shell-header > .setting-items > .setting-item.fns-setting-custom-block.fns-declarative-shell-row {
+  display: block;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+}
+.vertical-tab-content .setting-group.fns-declarative-shell-header > .setting-items > .setting-item.fns-setting-custom-block.fns-declarative-shell-row > .setting-item-info.fns-hidden,
+.vertical-tab-content .setting-group.fns-declarative-shell-header > .setting-items > .setting-item.fns-setting-custom-block.fns-declarative-shell-row > .setting-item-control.fns-hidden {
+  display: none;
+}
+
+.fns-declarative-shell-container {
+  width: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+.vertical-tab-content .setting-group.fns-declarative-tab-group {
+  margin-top: 0;
+  margin-inline: 0;
+  padding-inline: 0;
+  touch-action: pan-y;
+  container-type: inline-size;
+  container-name: fns-settings;
+}
+
+.vertical-tab-content .setting-group.fns-declarative-item-group {
+  margin-bottom: 12px;
+}
+.vertical-tab-content .setting-group.fns-declarative-item-group > .setting-items {
+  margin-inline: 0;
+}
+
+.vertical-tab-content .setting-group.fns-declarative-bare-group {
+  margin: 0 0 12px;
+  padding: 0;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+}
+.vertical-tab-content .setting-group.fns-declarative-bare-group > .setting-items {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+}
+.vertical-tab-content .setting-group.fns-declarative-bare-group > .setting-items > .setting-item.fns-setting-custom-block {
+  display: block;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+}
+.vertical-tab-content .setting-group.fns-declarative-bare-group > .setting-items > .setting-item.fns-setting-custom-block > .setting-item-info.fns-hidden,
+.vertical-tab-content .setting-group.fns-declarative-bare-group > .setting-items > .setting-item.fns-setting-custom-block > .setting-item-control.fns-hidden {
+  display: none;
+}
+.vertical-tab-content .setting-group.fns-declarative-bare-group > .setting-items > .setting-item.fns-setting-custom-block > .fns-custom-block-body {
+  width: 100%;
+  margin: 0;
+  padding: 0;
+}
+.vertical-tab-content .setting-group.fns-declarative-bare-group > .setting-items > .setting-item.fns-setting-custom-block > .fns-custom-block-body .fns-supporters-list-card {
+  margin-bottom: 0;
+}
+.vertical-tab-content .setting-group.fns-declarative-bare-group > .setting-items > .setting-item.fns-setting-custom-block > .setting-item.fast-note-sync-settings-tag {
+  width: 100%;
+  margin: 16px 0 12px;
+  padding: 0 0 8px;
+  background: transparent;
+  border-radius: 0;
+  box-shadow: none;
+}
+.vertical-tab-content .setting-group.fns-declarative-bare-group > .setting-items > .setting-item.fns-setting-custom-block > .setting-item:not(.fast-note-sync-settings-tag, .fast-note-sync-settings-tag-desc) {
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.vertical-tab-content .setting-group.fns-declarative-tab-group.fns-tab-inactive {
+  display: none;
+}
+
+.setting-item.fns-search-hidden {
+  display: none;
+}
+
+/* Fallback custom-block reset for legacy display() on Obsidian < 1.13.0 */
+/* 旧版 Obsidian (< 1.13.0) display() 回退模式下的自定义块样式 */
+.fns-setting-tab-content > .setting-item.fns-setting-custom-block {
+  display: block;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+}
+.fns-setting-tab-content > .setting-item.fns-setting-custom-block > .setting-item-info.fns-hidden,
+.fns-setting-tab-content > .setting-item.fns-setting-custom-block > .setting-item-control.fns-hidden {
+  display: none;
+}
+.fns-setting-tab-content > .setting-item.fns-setting-custom-block > .fns-custom-block-body {
+  width: 100%;
+  margin: 0;
+  padding: 0;
 }

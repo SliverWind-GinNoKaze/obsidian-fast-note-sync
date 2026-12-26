@@ -2,7 +2,7 @@ import { SyncGuide, defaultExclusions, tr } from "./views/sync-guide";
 import { Plugin, Platform, addIcon, normalizePath } from "obsidian";
 
 import { dump, dumpError, checkAndNotifyCaseConflict, setLogEnabled, isPathOrSubPathMatch, clearRegexCache, parseRules, stringifyRules, getPluginDir, getSyncRulesFilePath, showSyncNotice, loadApiToken, saveApiToken, loadApiUrl, saveApiUrl, loadVault, saveVault, loadAutoRedirect, saveAutoRedirect, loadWsPreProbe, saveWsPreProbe, obfuscateToken } from "./lib/utils/helpers";
-import { clearAllTempChunks, abortAllFileOperations, resetFileOperations, resetFileDownloadSessions, clearAllFileAckWatchdogs } from "./lib/sync/operator_file";
+import { clearAllTempChunks, abortAllFileOperations, resetFileOperations, resetFileDownloadSessions, clearAllFileAckWatchdogs, clearAllDownloadCommits } from "./lib/sync/operator_file";
 import { clearAllNoteAckWatchdogs } from "./lib/sync/operator_note";
 import { SettingTab, PluginSettings, DEFAULT_SETTINGS } from "./setting";
 import { SyncLogView, SYNC_LOG_VIEW_TYPE } from "./views/sync-log-view";
@@ -19,6 +19,8 @@ import { DebugLogManager } from "./lib/utils/debug_log_manager";
 import { installDashboard, Dashboard, DASHBOARD } from "./views/dashboard";
 import { SyncLogManager, type LogFilterRequest } from "./lib/sync/sync_log_manager";
 import { DebugLogModal } from "./views/debug-log-modal";
+import { setDiagnosticRedactionContext } from "./lib/utils/redact_log";
+import { recordStartupState, copySyncDiagnostics } from "./lib/sync/sync_diagnostics";
 import { VersionManager } from "./lib/utils/version_manager";
 import { ConfigManager } from "./lib/sync/config_manager";
 import { EventManager } from "./lib/utils/events_manager";
@@ -93,6 +95,7 @@ export default class FastSync extends Plugin {
   private isUnloaded = false                      // 插件卸载标记，阻断异步回调复活 / Unload guard to prevent post-unload resurrection
   private activityTimer: number | null = null     // 活动指示器定时器 / Activity indicator timer
   private applyingExternalSettings = false        // 防止 onExternalSettingsChange 重入保存循环 / Re-entrancy guard
+  private externalSettingsDirty = false           // #324: 重载期间收到新的外部配置变更时标记再跑一轮 / Re-run once if external settings changed mid-apply
   private ignoredFileCounts = new Map<string, number>()        // 文件忽略引用计数 / Ref-counted ignored files
   private ignoredConfigFileCounts = new Map<string, number>()  // 配置忽略引用计数 / Ref-counted ignored configs
 
@@ -100,6 +103,9 @@ export default class FastSync extends Plugin {
   /** 同步会话运行时状态 / Sync-session runtime state */
   manualLogRound = false
   readonly syncState = new SyncState()
+  clearDownloadCommits() {
+    clearAllDownloadCommits(this);
+  }
   reportRepairFailure(paths: string[]) {
     SyncLogManager.getInstance().addPathFailures(
       "IndexRecovery", "未能确认同步基准，请先备份并核对两端版本。\n", paths)
@@ -484,6 +490,26 @@ export default class FastSync extends Plugin {
     if (window.sessionStorage.getItem("fast-note-sync:paused:" + this.app.vault.getName())) this.websocket.isRegister = false
 
     await this.loadSettings()
+
+    // PR #335: 注册诊断日志脱敏上下文（每次脱敏时现取，支持运行期改设置立即生效）
+    setDiagnosticRedactionContext(() => {
+      let vaultPath = "";
+      try {
+        const adapter = this.app.vault.adapter as unknown as { getBasePath?: () => string };
+        vaultPath = typeof adapter.getBasePath === "function" ? adapter.getBasePath() : "";
+      } catch {
+        vaultPath = "";
+      }
+      const debugRemoteUrls = typeof this.settings?.debugRemoteUrls === "string"
+        ? this.settings.debugRemoteUrls.split(/\r?\n/)
+        : [];
+      return {
+        vaultPath,
+        vaultName: this.settings?.vault || this.app.vault.getName(),
+        serverHosts: [this.settings?.api || "", this.runApi || "", this.runWsApi || "", ...debugRemoteUrls],
+      };
+    });
+
     this.updateAttachmentPolicy()
 
     if (this.importedConnection) {
@@ -759,6 +785,20 @@ export default class FastSync extends Plugin {
         },
       });
 
+      this.addCommand({
+        id: "copy-sync-diagnostics",
+        name: $("setting.support.copy_diagnostics"),
+        callback: () => {
+          void copySyncDiagnostics(this).then(ok => {
+            showSyncNotice(
+              ok ? $("ui.history.copied") : $("setting.support.copy_diagnostics_failed"),
+              2500,
+              { tone: ok ? "success" : "error" },
+            );
+          });
+        },
+      });
+
       // 3. 初始化 UI 管理器（ribbon 已在 onLayoutReady 之前创建，这里只完成其余初始化）
       // UI manager: ribbon was already created before onLayoutReady; finish the rest here
       this.menuManager.init()
@@ -898,9 +938,12 @@ export default class FastSync extends Plugin {
         dump(`[Conflict] Pruned ${prunedConflicts.length} missing conflict path(s) on startup`)
       }
       this.statusBarManager?.updateConflictBadge()
+      // PR #335: 在恢复并清理失效冲突记录后采集本次启动诊断快照
+      recordStartupState(this)
   }
 
   onunload() {
+    setDiagnosticRedactionContext(null)
     this.isUnloaded = true
     this.settingTab?.cancelRemoteSave()
     this.smartSync.stop()
@@ -1162,47 +1205,57 @@ export default class FastSync extends Plugin {
   }
 
   async onExternalSettingsChange() {
-    if (this.applyingExternalSettings || this.isUnloaded || this.waitingForDevice || this.acceptingDevice) return
+    if (this.isUnloaded || this.waitingForDevice || this.acceptingDevice) return
+    if (this.applyingExternalSettings) {
+      this.externalSettingsDirty = true
+      return
+    }
     this.applyingExternalSettings = true
     try {
-      dump("onExternalSettingsChange")
-      // 仅重载设置（若发生格式迁移 loadSettings 会按需落盘），不再无条件回写 data.json 避免死循环
-      // Reload only (loadSettings persists only when migration is needed); avoid unconditional rewrite loops
-      const previous = this.settings
-      await this.loadSettings()
-      if (this.isUnloaded) return
-      this.updateAttachmentPolicy()
-      if (this.importedConnection) {
-        // Keep the pending-verification guard active while the imported device awaits acceptance.
-        // 导入设备等待确认期间保持重入/导入守卫生效。
-        this.waitingForDevice = true;
-        this.websocket.unRegister();
-        this.registerDeviceVerification();
-        this.openDeviceVerification();
-      } else {
-        const connectionChanged = previous.api !== this.settings.api || previous.vault !== this.settings.vault ||
-          previous.apiToken !== this.settings.apiToken
-        const controlsChanged = SYNC_CONTROL_KEYS.some(key => previous[key] !== this.settings[key])
-        if (connectionChanged) {
-          // Cancel any round still bound to the old destination before clearing its state,
-          // then reset the remote scope exactly once before reloading services.
-          // 先取消仍绑定旧目标的同步轮次，再在重载服务前清空一次远端范围。
-          if (this.syncState.activeSyncContext) cancelSync(this, true, true, "scope")
-          resetRemoteSyncState(this)
+      do {
+        this.externalSettingsDirty = false
+        if (this.isUnloaded || this.waitingForDevice || this.acceptingDevice) return
+        dump("onExternalSettingsChange")
+        // 仅重载设置（若发生格式迁移 loadSettings 会按需落盘），不再无条件回写 data.json 避免死循环
+        // Reload only (loadSettings persists only when migration is needed); avoid unconditional rewrite loops
+        const previous = this.settings
+        await this.loadSettings()
+        if (this.isUnloaded) return
+        this.updateAttachmentPolicy()
+        if (this.importedConnection) {
+          // Keep the pending-verification guard active while the imported device awaits acceptance.
+          // 导入设备等待确认期间保持重入/导入守卫生效。
+          this.waitingForDevice = true;
+          this.websocket.unRegister();
+          this.registerDeviceVerification();
+          this.openDeviceVerification();
+          break;
+        } else {
+          const connectionChanged = previous.api !== this.settings.api || previous.vault !== this.settings.vault ||
+            previous.apiToken !== this.settings.apiToken
+          const controlsChanged = SYNC_CONTROL_KEYS.some(key => previous[key] !== this.settings[key])
+          if (connectionChanged) {
+            // Cancel any round still bound to the old destination before clearing its state,
+            // then reset the remote scope exactly once before reloading services.
+            // 先取消仍绑定旧目标的同步轮次，再在重载服务前清空一次远端范围。
+            if (this.syncState.activeSyncContext) cancelSync(this, true, true, "scope")
+            resetRemoteSyncState(this)
+          }
+          if (connectionChanged || controlsChanged || previous.cloudPreviewEnabled !== this.settings.cloudPreviewEnabled ||
+              previous.cloudPreviewTypeRestricted !== this.settings.cloudPreviewTypeRestricted) {
+            this.smartSync.invalidateIfPolicyChanged()
+            this.reloadServices(true, connectionChanged ? "api" : "configSyncEnabled")
+            if (previous.offlineSyncStrategy !== this.settings.offlineSyncStrategy) this.websocket?.sendClientInfo()
+            this.app.workspace.trigger("fns:settings-change")
+          }
         }
-        if (connectionChanged || controlsChanged || previous.cloudPreviewEnabled !== this.settings.cloudPreviewEnabled ||
-            previous.cloudPreviewTypeRestricted !== this.settings.cloudPreviewTypeRestricted) {
-          this.smartSync.invalidateIfPolicyChanged()
-          this.reloadServices(true, connectionChanged ? "api" : "configSyncEnabled")
-          if (previous.offlineSyncStrategy !== this.settings.offlineSyncStrategy) this.websocket?.sendClientInfo()
-          this.app.workspace.trigger("fns:settings-change")
-        }
-      }
-      setLogEnabled(this.settings.logEnabled || "off")
-      this.applyMobileToastTop()
-      this.menuManager?.refreshStatusBarIcons()
+        setLogEnabled(this.settings.logEnabled || "off")
+        this.applyMobileToastTop()
+        this.menuManager?.refreshStatusBarIcons()
+      } while (this.externalSettingsDirty)
     } finally {
       this.applyingExternalSettings = false
+      this.externalSettingsDirty = false
     }
   }
 

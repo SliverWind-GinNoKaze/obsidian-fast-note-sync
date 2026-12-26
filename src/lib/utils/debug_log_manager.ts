@@ -1,14 +1,8 @@
-import { safeStringify } from "./helpers";
+import { formatDiagnostic } from "./redact_log";
 
 function formatLogTimestamp(date: Date): string {
     const pad = (n: number, len = 2) => String(n).padStart(len, "0");
     return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}.${pad(date.getMilliseconds(), 3)}`;
-}
-
-function redactSensitiveText(text: string): string {
-    return text
-        .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer <REDACTED>")
-        .replace(/("?(?:apiToken|token|authorization|password)"?\s*[:=]\s*"?)([^",\s&}]+)/gi, "$1<REDACTED>");
 }
 
 export class DebugLogManager {
@@ -26,9 +20,13 @@ export class DebugLogManager {
         return DebugLogManager.instance;
     }
 
+    /**
+     * 写入日志时即脱敏：token / Bearer / JWT 等凭据会被替换，笔记正文与二进制被省略，
+     * Error 的 name / message / stack 保留。任何读取日志的出口（含复制）默认安全。
+     */
     public addLog(...message: unknown[]) {
         const timestamp = formatLogTimestamp(new Date());
-        const msg = redactSensitiveText(message.map(m => safeStringify(m)).join(' '));
+        const msg = message.map(m => formatDiagnostic(m)).join(' ');
         
         this.logs.push(`[${timestamp}] ${msg}`);
         if (this.logs.length > this.MAX_LOGS) {
@@ -39,6 +37,11 @@ export class DebugLogManager {
 
     public getLogs(): string[] {
         return [...this.logs];
+    }
+
+    /** 供导出/复制使用：即便写入时已脱敏，也在出口再返回一份脱敏快照。 */
+    public getRedactedLogs(): string[] {
+        return this.logs.map(log => formatDiagnostic(log));
     }
 
     public getErrorLogs(): string[] {

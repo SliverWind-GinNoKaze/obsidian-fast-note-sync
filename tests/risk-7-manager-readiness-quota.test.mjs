@@ -1,9 +1,11 @@
+import { waveModules } from "./wave-fixture.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 import ts from "typescript";
+import { vnextProtocol } from "./vnext-protocol-loader.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
 
@@ -134,6 +136,11 @@ function loadWebSocketEnv() {
         return { CLIENT_TYPE: "ObsidianPlugin" };
       case "../../i18n/lang":
         return { $: (key) => key };
+      case "../../views/version-blocked-modal": return { VersionBlockedModal: class { open() {} } };
+      case "./empty_note_probe":
+        return waveModules[id];
+      case "./vnext_protocol":
+        return vnextProtocol;
       default:
         throw new Error(`Unexpected require in websocket_manager: ${id}`);
     }
@@ -242,6 +249,7 @@ function loadFileHashEnv() {
   const fhmMod = { exports: {} };
   vm.runInNewContext(transpile("src/lib/storage/file_hash_manager.ts"), {
     require: (id) => {
+      if (id === "obsidian") return { Platform: { isAndroidApp: false } };
       if (id === "../utils/helpers") return helpers;
       if (id === "../../main") return {};
       throw new Error(`Unexpected require in file_hash_manager: ${id}`);

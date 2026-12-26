@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { createHash, webcrypto } from "node:crypto";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
+import { vnextProtocol } from "./vnext-protocol-loader.mjs";
 
 const noop = () => {};
 class TFile {
@@ -14,9 +15,15 @@ class TFile {
   }
 }
 const modules = {
-  obsidian: { TFile, normalizePath: path => path, Platform: { isMobile: false } },
-  "../helpers_obsidian_bypass": { dump: noop, dumpError: noop },
+  obsidian: { TFile, TFolder: class {}, Notice: class {}, normalizePath: path => path, Platform: { isMobile: false } },
+  "../helpers_obsidian_bypass": {
+    dump: noop,
+    dumpError: noop,
+    vaultDelete: vault => vault.delete(),
+    adapterRemove: (adapter, p) => adapter.remove(p),
+  },
   "./sync_log_manager": { SyncLogManager: { getInstance: () => ({ addLog: noop, addOrUpdateLog: noop }) } },
+  "./vnext_protocol": vnextProtocol,
   "../../i18n/lang": { $: noop }
 };
 function load(name) {
@@ -31,9 +38,14 @@ function load(name) {
 const helpers = modules["../utils/helpers"] = {
   ...load("utils/helpers"), isPathExcluded: () => false, logMemorySnapshot: noop, sleep: noop,
   debounce: () => noop, LocalStateFileMirror: class {}, checkAndNotifyCaseConflict: () => false,
-  vaultDelete: vault => vault.delete(), showSyncNotice: noop, conflictDirectory: () => "backup",
+  vaultDelete: vault => vault.delete(),
+  trashVaultItem: async (app, file) => app.fileManager?.trashFile ? app.fileManager.trashFile(file) : app.vault.delete(file),
+  adapterRemove: (adapter, p) => adapter.remove(p),
+  showSyncNotice: noop, conflictDirectory: () => "backup",
   ensureConflictDirectory: noop, conflictBackupStem: path => path
 };
+modules["./remote_path_guard"] = load("sync/remote_path_guard");
+modules["./empty_note_probe"] = load("sync/empty_note_probe");
 const { SyncState } = load("sync/sync_state");
 const { FileHashManager } = load("storage/file_hash_manager");
 const { noteRename, receiveNoteRenameAck, receiveNoteSyncModify, receiveNoteSyncDelete } = load("sync/operator_note");

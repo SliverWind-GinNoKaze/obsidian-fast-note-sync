@@ -1,8 +1,8 @@
 import { normalizePath, TFile } from "obsidian";
 import type FastSync from "../../main";
-import { conflictDirectory, conflictScope, conflictBackupStem, hashContent, hashContentAsync, vaultDelete, generateClientOpId } from "../utils/helpers";
+import { conflictDirectory, conflictScope, conflictBackupStem, hashContent, hashContentAsync, trashVaultItem, generateClientOpId } from "../utils/helpers";
 import { SyncLogManager } from "../sync/sync_log_manager";
-import { scheduleNoteAckWatchdog, noteDeleteByPath, clearRenameConflictSource, clearRenameConflictSourceByNewPath, clearPendingNoteDeleteAck } from "../sync/operator_note";
+import { scheduleNoteAckWatchdog, noteDeleteByPath, clearRenameConflictSource, clearRenameConflictSourceByNewPath, clearPendingNoteDeleteAck, resolveConflictCommitAction } from "../sync/operator_note";
 
 let localConflictClientOpSeq = 0;
 function newConflictClientOpId(): string {
@@ -18,6 +18,7 @@ export interface ConflictData {
   serverContent: string;
   baseContent: string;
   serverHash: string;
+  serverRevision?: string;
   remoteMtime?: number;
   remoteDeleted?: boolean;
   oldPath?: string;
@@ -63,6 +64,7 @@ export async function loadConflictData(plugin: FastSync, path: string): Promise<
   let baseContent: string | undefined;
   let serverContent: string | undefined;
   let serverHash = "";
+  let serverRevision = "";
   let remoteMtime = 0;
   let remoteDeleted = false;
   let oldPath = "";
@@ -89,6 +91,9 @@ export async function loadConflictData(plugin: FastSync, path: string): Promise<
         serverHash = meta.serverHash;
       } else if (typeof meta.serverHash === "number") {
         serverHash = String(meta.serverHash);
+      }
+      if (typeof meta.serverRevision === "string" && meta.serverRevision) {
+        serverRevision = meta.serverRevision;
       }
     } catch {
       // Ignore corrupt meta JSON and fall back to SyncLogManager
@@ -119,6 +124,7 @@ export async function loadConflictData(plugin: FastSync, path: string): Promise<
         baseContent = conflictData.baseContent;
       }
       if (conflictData.remoteDeleted === true) remoteDeleted = true;
+      if (!serverRevision && typeof conflictData.serverRevision === "string") serverRevision = conflictData.serverRevision;
       if (!oldPath && typeof conflictData.oldPath === "string") oldPath = normalizePath(conflictData.oldPath);
     } catch {
       // Ignore JSON parse error
@@ -142,7 +148,7 @@ export async function loadConflictData(plugin: FastSync, path: string): Promise<
   if (scope !== conflictScope(plugin)) throw new Error("Remote changed");
   return {
     scope, path: normalizedPath, file, localContent, serverContent, baseContent: baseContent ?? "",
-    serverHash, remoteMtime, remoteDeleted, oldPath: oldPath || undefined,
+    serverHash, ...(serverRevision ? { serverRevision } : {}), remoteMtime, remoteDeleted, oldPath: oldPath || undefined,
     remoteUnavailable: remoteUnavailable || undefined,
     localSourceContent,
   };
@@ -260,7 +266,7 @@ async function cleanupRenameSource(plugin: FastSync, oldPath: string, expectedCo
   plugin.addIgnoredFile(normalized);
   plugin.lastSyncPathDeleted.add(normalized);
   try {
-    await vaultDelete(plugin.app.vault, source);
+    await trashVaultItem(plugin.app, source);
     plugin.pendingNoteModifies.delete(normalized);
     plugin.localStorageManager.savePending("pendingNoteModifies", plugin.pendingNoteModifies);
     plugin.syncState.pendingNoteSendSnapshots?.delete(normalized);
@@ -321,7 +327,7 @@ export async function resolveConflictWithContent(
           // instead of silently deleting the note.
           plugin.lastSyncPathDeleted.add(filePath);
           try {
-            await vaultDelete(plugin.app.vault, data.file);
+            await trashVaultItem(plugin.app, data.file);
             plugin.pendingNoteModifies.delete(filePath);
             plugin.localStorageManager.savePending("pendingNoteModifies", plugin.pendingNoteModifies);
             clearPendingNoteDeleteAck?.(plugin, filePath);
@@ -335,7 +341,7 @@ export async function resolveConflictWithContent(
               () => plugin.localStorageManager.setConflictedPaths(plugin.syncState.conflictedPaths),
               () => plugin.statusBarManager?.updateConflictBadge());
             clearRenameConflictSourceByNewPath?.(plugin, filePath);
-            SyncLogManager.getInstance().resolveFailures?.(["NoteManualMergeConflict","NoteModifyConflict","NoteDeleteConflict","NoteRenameConflict"],filePath);
+            SyncLogManager.getInstance().resolveFailures?.(["NoteManualMergeConflict","NoteModifyConflict","NoteDeleteConflict","NoteRenameConflict","NoteCommit","NoteCommitAck","NoteCommitRename","NoteCommitRenameAck"],filePath);
             void cleanupConflictBackups(plugin, filePath);
             return "sent";
           } finally {
@@ -349,18 +355,35 @@ export async function resolveConflictWithContent(
 
         if (!canResolve()) return "locked";
         const clientOpId = newConflictClientOpId();
-        const payload = {
-          vault: plugin.settings.vault,
-          path: filePath,
-          pathHash: hashContent(filePath),
-          baseHash: data.serverHash,
-          content: finalContent,
-          contentHash,
-          ctime: data.file.stat.ctime,
-          mtime: data.file.stat.mtime,
-          isConflictResolved: true,
-          clientOpId,
-        };
+        const commitTarget = typeof resolveConflictCommitAction === "function"
+          ? await resolveConflictCommitAction(plugin, filePath, data.serverRevision, data.serverHash)
+          : { action: "NoteModify" as const };
+        if (!canResolve()) return "locked";
+        const useCommit = commitTarget.action === "NoteCommit" && !!commitTarget.baseHash;
+        const payload = useCommit
+          ? {
+              vault: plugin.settings.vault,
+              path: filePath,
+              pathHash: hashContent(filePath),
+              baseHash: commitTarget.baseHash,
+              content: finalContent,
+              contentHash,
+              ctime: data.file.stat.ctime > 0 ? data.file.stat.ctime : (data.file.stat.mtime || Date.now()),
+              mtime: data.file.stat.mtime > 0 ? data.file.stat.mtime : Date.now(),
+              clientOpId,
+            }
+          : {
+              vault: plugin.settings.vault,
+              path: filePath,
+              pathHash: hashContent(filePath),
+              baseHash: data.serverHash,
+              content: finalContent,
+              contentHash,
+              ctime: data.file.stat.ctime,
+              mtime: data.file.stat.mtime,
+              isConflictResolved: true,
+              clientOpId,
+            };
 
         plugin.pendingNoteModifies.set(filePath, contentHash);
         plugin.localStorageManager.savePending("pendingNoteModifies", plugin.pendingNoteModifies);
@@ -374,7 +397,7 @@ export async function resolveConflictWithContent(
             plugin.syncState.dropConflict(filePath,
               () => plugin.localStorageManager.setConflictedPaths(plugin.syncState.conflictedPaths),
               () => plugin.statusBarManager?.updateConflictBadge());
-            SyncLogManager.getInstance().resolveFailures?.(["NoteManualMergeConflict","NoteModifyConflict","NoteDeleteConflict","NoteRenameConflict"],filePath);
+            SyncLogManager.getInstance().resolveFailures?.(["NoteManualMergeConflict","NoteModifyConflict","NoteDeleteConflict","NoteRenameConflict","NoteCommit","NoteCommitAck","NoteCommitRename","NoteCommitRenameAck"],filePath);
             void cleanupConflictBackups(plugin, filePath);
             if (data.oldPath && data.oldPath !== filePath) {
               if (data.remoteUnavailable) {
@@ -389,7 +412,7 @@ export async function resolveConflictWithContent(
           },
         };
         plugin.syncState.pendingNoteSendSnapshots.set(filePath, sentSnapshot);
-        sent = await plugin.websocket.SendMessage("NoteModify", payload);
+        sent = await plugin.websocket.SendMessage(useCommit ? "NoteCommit" : "NoteModify", payload);
         if (sent) {
           scheduleNoteAckWatchdog(plugin, filePath, sentSnapshot);
         }

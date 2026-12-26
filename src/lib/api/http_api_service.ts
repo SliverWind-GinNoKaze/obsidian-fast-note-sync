@@ -253,12 +253,27 @@ export interface FileInfoResponse {
     mtime: number;
     contentHash: string;
     isRecycle: boolean;
+    action?: string;
     updatedAt: string;
+}
+
+export class ApiRequestError extends Error {
+    status?: number;
+    code?: number;
+    details?: unknown;
+    constructor(message: string, status?: number, code?: number, details?: unknown) {
+        super(message);
+        this.name = "ApiRequestError";
+        this.status = status;
+        this.code = code;
+        this.details = details;
+    }
 }
 
 export interface ApiResponse<T = unknown> {
     code: number;
     message?: string;
+    details?: unknown;
     data: T;
 }
 
@@ -809,7 +824,7 @@ export class HttpApiService {
      * 获取服务端文件信息
      * 用于在删除本地文件前核对状态
      */
-    async getFileInfo(path: string): Promise<FileInfoResponse> {
+    async getFileInfo(path: string, signal?: AbortSignal): Promise<FileInfoResponse> {
         const params = new URLSearchParams({
             vault: this.plugin.settings.vault,
             path: path,
@@ -820,12 +835,18 @@ export class HttpApiService {
         const endpoint = `/api/file/info?${params.toString()}`;
 
         const { status, json } = await this.request(endpoint, {
-            method: "GET"
+            method: "GET",
+            signal
         });
 
         if (status !== 200 || !this.isSuccess(json)) {
             const res = json as ApiResponse<unknown>;
-            throw new Error(res?.message || `HTTP ${status}: Failed to fetch file info`);
+            throw new ApiRequestError(
+                res?.message || `HTTP ${status}: Failed to fetch file info`,
+                status,
+                typeof res?.code === "number" ? res.code : undefined,
+                res?.details
+            );
         }
 
         const res = json as ApiResponse<FileInfoResponse>;

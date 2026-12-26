@@ -1,3 +1,4 @@
+import { waveModules } from "./wave-fixture.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
@@ -13,7 +14,7 @@ function load(name, stubs={}) {
   const src=readFileSync(new URL("../src/lib/sync/"+name+".ts",import.meta.url),"utf8");
   const js=ts.transpileModule(src,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText;
   runInNewContext(js,{exports,setTimeout,crypto:webcrypto,TextEncoder,TextDecoder,performance,Blob,Uint8Array,ArrayBuffer,DataView,
-    window:{setTimeout:name==="../utils/helpers"?setTimeout:noop},document:{hidden:false},require:()=>stubs});
+    window:{setTimeout:name==="../utils/helpers"?setTimeout:noop},document:{hidden:false},require:id=>waveModules[id] ?? stubs});
   return exports;
 }
 const mod = load("download_window");
@@ -21,7 +22,7 @@ const { fullContentDigest, COMPLETE_SAMPLE_LIMIT } = load("../utils/helpers");
 const fileApi = (hashArrayBuffer) => load("operator_file",{...mod, fullContentDigest, COMPLETE_SAMPLE_LIMIT, normalizePath:s=>s, dump:noop,dumpError:(...a)=>errors.push(a),
   getPluginDir:()=>"plugin", isPathExcluded:()=>false,isLargeBinarySyncRisk:()=>false,
   Platform:{isMobile:true},TFile:class{},checkAndNotifyCaseConflict:()=>false,
-  ensureParentFolder:noop,hashArrayBuffer,SyncLogManager:{getInstance:()=>({addOrUpdateLog:noop})}});
+  ensureParentFolder:noop,hashArrayBuffer,SyncLogManager:{getInstance:()=>({addOrUpdateLog:noop,addLog:noop})}});
 const api=fileApi(sha);
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 
@@ -84,7 +85,7 @@ function fixture(privateChunks) {
     fileDownloadSessions:new Map(),syncState:{pendingNoteSendSnapshots:new Map(),pendingFileSendSnapshots:new Map()},
     websocket:{isConnected:()=>true,requestChunk:(id,i,hash)=>{if(i>=0)requests.push({id,i,hash});return true;}},
     progressTracker:{touchActivity:noop},lockManager:{withLock:(_,fn)=>fn()},concurrencyLimiter:{releaseSlot:noop},
-    addIgnoredFile:noop,fileHashManager:{setFileHash:noop},lastSyncMtime:new Map(),pendingUploadHashes:new Map(),
+    addIgnoredFile:noop,fileHashManager:{setFileHash:noop,removeFileHash:noop},lastSyncMtime:new Map(),pendingUploadHashes:new Map(),
     localStorageManager:{savePending:noop},fileSyncTasks:{failed:0},recordSyncCompleted:noop,
     downloadedFilesCount:0,downloadedChunksCount:0,totalChunksToDownload:0
   };

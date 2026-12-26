@@ -1,3 +1,4 @@
+import { waveModules } from "./wave-fixture.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -99,13 +100,14 @@ const helpers = loadModule("src/lib/utils/helpers.ts", (id) => helperStubs[id] ?
 });
 
 const moduleStubs = {
+  ...waveModules,
   obsidian: helperStubs.obsidian,
   "../../i18n/lang": helperStubs["../../i18n/lang"],
   "../../main": {},
   "../utils/helpers": helpers,
   "./sync_log_manager": SyncLogManagerStub,
   "../sync/sync_log_manager": SyncLogManagerStub,
-  "./operator_file": new Proxy({ isPluginUnloading: false, resetFileDownloadSessions: noop, failStalledFileDownloadSessions: noop, failWindowDownload: noop, checkAndUploadAttachments: async () => {} }, { get: (target, key) => key in target ? target[key] : noop }),
+  "./operator_file": new Proxy({ isPluginUnloading: false, recoverInterruptedDownloads: async () => {}, resetFileDownloadSessions: noop, failStalledFileDownloadSessions: noop, failWindowDownload: noop, checkAndUploadAttachments: async () => {} }, { get: (target, key) => key in target ? target[key] : noop }),
   "./operator_note": new Proxy({}, { get: () => noop }),
   "./operator_folder": null,
   "./operator_config": null,

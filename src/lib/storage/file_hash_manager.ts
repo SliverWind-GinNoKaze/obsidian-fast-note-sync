@@ -1,3 +1,4 @@
+import { Platform } from "obsidian";
 import { isCloudPreviewOnly, getPluginDir, hashQueue, hashContentAsync, dump, isPathExcluded, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, logMemorySnapshot, readFileSnapshot, debounce, LocalStateFileMirror } from "../utils/helpers";
 import type FastSync from "../../main";
 
@@ -681,7 +682,12 @@ export class FileHashManager {
     // Only the legacy single-map format contained an implicit remote baseline.
     if (!hasRestoredSync) {
       if (this.migratedLegacy) {
-        for (const [path, cache] of this.hashMap) this.syncHashMap.set(path, cache.hash);
+        for (const [path, cache] of this.hashMap) {
+          // #326: 0-byte empty files have no trusted sync baseline; skip them during migration
+          // so a fabricated baseline never bypasses empty-note protection.
+          if (cache.size === 0) continue;
+          this.syncHashMap.set(path, cache.hash);
+        }
       }
       this.saveSyncToStorage();
     }
@@ -839,10 +845,10 @@ export class FileHashManager {
     return this.getValidHashEntry(path, mtime, size)?.hash ?? null;
   }
 
-  // 部分 Android 文件系统对个别文件报 stat.size=0 但内容可读；同一 mtime 且缓存记录了真实大小视为有效
+  // 部分 Android 文件系统对个别文件报 stat.size=0 但内容可读；仅在 Android 平台下同一 mtime 且缓存记录了真实大小时视为有效，避免桌面/iOS 同毫秒真实清空为 0 字节时误命中旧缓存
   getValidHashEntry(path: string, mtime: number, size: number): HashCache | null {
     const cache = this.hashMap.get(path);
-    if (cache && cache.mtime === mtime && (cache.size === size || (size === 0 && cache.size > 0))) {
+    if (cache && cache.mtime === mtime && (cache.size === size || (Boolean(Platform?.isAndroidApp) && size === 0 && cache.size > 0))) {
       return cache;
     }
     return null;

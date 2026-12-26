@@ -4,6 +4,7 @@ import { setIcon } from 'obsidian';
 import type FastSync from '../../main';
 import { $, getLocale } from '../../i18n/lang';
 import { isStatusBarIconEnabled } from './status_bar_icons';
+import { VersionBlockedModal } from '../../views/version-blocked-modal';
 
 type ProgressPhase = 'hash' | 'upload' | 'download' | 'idle';
 type StatusState = 'hidden' | 'syncing' | 'completed' | 'failed' | 'cancelled' | 'timeout' | 'message';
@@ -81,6 +82,11 @@ export class StatusBarManager {
     this.statusBarItem.setAttribute("tabindex", "0");
     this.statusBarItem.setAttribute("title", $("ui.log.view_log"));
     const activate = () => {
+      const blocked = this.plugin.syncState?.versionBlocked;
+      if (blocked) {
+        new VersionBlockedModal(this.plugin.app, this.plugin, blocked).open();
+        return;
+      }
       void this.plugin.activateLogView();
     };
     this.statusBarItem.addEventListener("click", activate);
@@ -269,7 +275,15 @@ export class StatusBarManager {
     const trimmed = text.trim();
     const lower = trimmed.toLowerCase();
     const failed = $("ui.status.failed");
-    if (trimmed === failed || trimmed.startsWith(failed) || lower === "sync failed" || lower.startsWith("sync failed")) {
+    const versionBlocked = $("ui.status.version_blocked");
+    if (
+      trimmed === failed ||
+      trimmed.startsWith(failed) ||
+      trimmed === versionBlocked ||
+      lower === "sync failed" ||
+      lower.startsWith("sync failed") ||
+      lower === "plugin update required"
+    ) {
       return 'failed';
     }
     const cancelled = $("ui.status.cancelled");
@@ -326,6 +340,10 @@ export class StatusBarManager {
     // Completed state shows the check-circle icon only, without a text label.
     // 完成状态只显示圆圈对勾图标，不显示文字标签。
     this.setPctText(tone === 'completed' ? "" : text);
+    this.statusBarItem.setAttribute(
+      "title",
+      this.plugin.syncState?.versionBlocked ? $("ui.version_blocked.title") : $("ui.log.view_log")
+    );
     this.refreshItemAria();
   }
 

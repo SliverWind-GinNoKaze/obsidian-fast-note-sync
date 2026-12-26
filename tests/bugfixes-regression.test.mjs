@@ -1,8 +1,10 @@
+import { waveModules } from "./wave-fixture.mjs";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
+import { vnextProtocol } from "./vnext-protocol-loader.mjs";
 import ts from "typescript";
 import { proto } from "../src/pb/v1/sync.js";
 
@@ -43,7 +45,7 @@ function loadModule(relPath, requireStub, extraGlobals = {}) {
   vm.runInNewContext(
     transpile(relPath),
     {
-      require: requireStub,
+      require: id => waveModules[id] ?? requireStub(id),
       module,
       exports: module.exports,
       console,
@@ -338,6 +340,8 @@ const helpers = loadModule("src/lib/utils/helpers.ts", helpersRequireStub, {
         return {};
       case "./operator":
         return { handleSync: () => undefined };
+      case "./vnext_protocol":
+        return vnextProtocol;
       default:
         throw new Error(`Unexpected require in operator_config: ${id}`);
     }
@@ -549,6 +553,8 @@ const helpers = loadModule("src/lib/utils/helpers.ts", helpersRequireStub, {
         return { SyncLogManager: { getInstance: () => ({ addLog: () => undefined }) } };
       case "../../i18n/lang":
         return { $: (k) => k };
+      case "./vnext_protocol":
+        return vnextProtocol;
       default:
         throw new Error(`Unexpected require in operator_note: ${id}`);
     }

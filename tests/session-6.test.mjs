@@ -31,6 +31,9 @@ function round(currentSyncType = 'incremental') {
   let reconnects = 0;
   const ws = { readyState: 1, bufferedAmount: 0 };
   const plugin = {
+    noteSyncTasks: { completed: 0, failed: 0 }, fileSyncTasks: { completed: 0, failed: 0 },
+    folderSyncTasks: { completed: 0, failed: 0 }, configSyncTasks: { completed: 0, failed: 0 },
+    uploadedChunksCount: 0, downloadedChunksCount: 0,
     currentSyncType, syncState: { activeSyncContext: 'active', currentSyncType },
     settings: { syncEnabled: true }, progressTracker: tracker,
     websocket: { ws, forceReconnectStalledSync() { reconnects++; } },

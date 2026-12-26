@@ -133,6 +133,31 @@ function interpolate(str: string, params: Record<string, unknown>): string {
 }
 
 
+const COMMIT_ACTION_ALIASES: Record<string, string> = {
+    NoteCommit: "NoteModify",
+    NoteCommitAck: "NoteModifyAck",
+    NoteCommitDelete: "NoteDelete",
+    NoteCommitDeleteAck: "NoteDeleteAck",
+    NoteCommitRename: "NoteRename",
+    NoteCommitRenameAck: "NoteRenameAck",
+    FileCommit: "FileModify",
+    FileCommitAck: "FileUploadAck",
+    FileCommitDelete: "FileDelete",
+    FileCommitDeleteAck: "FileDeleteAck",
+    FileCommitRename: "FileRename",
+    FileCommitRenameAck: "FileRenameAck",
+    SettingCommit: "SettingModify",
+    SettingCommitAck: "SettingModifyAck",
+    SettingCommitDelete: "SettingDelete",
+    SettingCommitDeleteAck: "SettingDeleteAck",
+    FolderCommit: "FolderModify",
+    FolderCommitAck: "FolderModifyAck",
+    FolderCommitDelete: "FolderDelete",
+    FolderCommitDeleteAck: "FolderDeleteAck",
+    FolderCommitRename: "FolderRename",
+    FolderCommitRenameAck: "FolderRenameAck",
+};
+
 export function logActionLabel(action: string, developer: boolean): string {
     const name = action.replace(/^ui\.log\.(?:action|technical)\./, "");
     const locale = resolveLocale();
@@ -141,10 +166,12 @@ export function logActionLabel(action: string, developer: boolean): string {
         if (original) return original;
     }
     const page = /^(?:Note|File|Folder|Setting)(SyncPageAck|SyncPage|SyncBatchAck)$/.exec(name);
-    const key = `ui.log.action.${page?.[1] ?? name}` as keyof typeof en;
+    const aliased = COMMIT_ACTION_ALIASES[name];
+    const key = `ui.log.action.${page?.[1] ?? (developer ? name : (aliased ?? name))}` as keyof typeof en;
     const title = locale[key] || en[key];
     if (title && title !== key) return title;
-    const fallback = $("ui.log.action.Other");
+    const aliasedKey = aliased ? (`ui.log.action.${aliased}` as keyof typeof en) : null;
+    const fallback = (aliasedKey && (locale[aliasedKey] || en[aliasedKey])) || $("ui.log.action.Other");
     return developer && /^[A-Za-z][A-Za-z0-9_]*$/.test(name) ? fallback + " · " + name : fallback;
 }
 

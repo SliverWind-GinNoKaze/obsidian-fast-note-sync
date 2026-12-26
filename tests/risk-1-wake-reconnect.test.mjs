@@ -1,9 +1,11 @@
+import { waveModules } from "./wave-fixture.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 import ts from "typescript";
+import { vnextProtocol } from "./vnext-protocol-loader.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
 
@@ -224,6 +226,7 @@ function createHarness() {
       case "./operator":
         return {
           cancelSync: noop,
+          resetStalledSyncState: noop,
           handleSync: noop,
           receiveOperators: new Map(),
           startupSync: noop,
@@ -259,6 +262,11 @@ function createHarness() {
         return { CLIENT_TYPE: "ObsidianPlugin" };
       case "../../i18n/lang":
         return { $: (k) => k, logMessageLabel: (k) => k };
+      case "../../views/version-blocked-modal": return { VersionBlockedModal: class { open() {} } };
+      case "./empty_note_probe":
+        return waveModules[id];
+      case "./vnext_protocol":
+        return vnextProtocol;
       default:
         throw new Error(`Unexpected require in websocket_manager: ${id}`);
     }

@@ -1,10 +1,35 @@
+import { blockAliasedRemoteMutation } from "./remote_path_guard";
+import {
+  probeEmptyNoteInsteadOfUpload,
+  consumeEmptyNoteProbe,
+  isEmptyNoteProbePending,
+  markEmptyNoteConfirmedAbsent,
+  clearEmptyNoteConfirmedAbsent,
+  consumeEmptyNoteAutoFill,
+} from "./empty_note_probe";
 import { TFile, TAbstractFile, normalizePath } from "obsidian";
 
 import { ReceiveMessage, ReceiveMtimeMessage, ReceivePathMessage, SyncEndData } from "../utils/types";
-import { captureRename, conflictScope, getPluginDir, latestTimeIsDecisive, hashContent, hashContentAsync, dump, dumpError, isPathExcluded, getSafeCtime, vaultDelete, checkAndNotifyCaseConflict, conflictDirectory, ensureConflictDirectory, conflictBackupStem, ensureParentFolder, showSyncNotice, generateClientOpId } from "../utils/helpers";
+import { captureRename, conflictScope, getPluginDir, latestTimeIsDecisive, hashContent, hashContentAsync, dump, dumpError, isPathExcluded, getSafeCtime, trashVaultItem, checkAndNotifyCaseConflict, notifySyncFailureOnce, conflictDirectory, ensureConflictDirectory, conflictBackupStem, ensureParentFolder, showSyncNotice, generateClientOpId } from "../utils/helpers";
 import { SyncLogManager } from "./sync_log_manager";
+import {
+  supportsClientOpId,
+  useNoteCommit,
+  applyOrInvalidateRevision,
+  deleteCachedRevision,
+  recordTombstoneOrInvalidate,
+  moveCachedRevision,
+  resolveCommitBaseHash,
+  resolveRenameTargetBaseHash,
+  getCachedRevision,
+  isValidRevisionToken,
+} from "./vnext_protocol";
 import type FastSync from "../../main";
 import { $ } from "../../i18n/lang";
+
+export function invalidateNoteRevision(plugin: FastSync, path: string): void {
+  deleteCachedRevision(plugin, "note", path);
+}
 
 // Classify before async reads so disk latency cannot disguise an import burst.
 // A short gap restores interactive admission even if earlier sends still await ACKs.
@@ -70,6 +95,8 @@ function pruneRetiredNoteDeleteAcks(state: NoteDeleteAckState, path: string): Re
 }
 
 function markNoteDeleteAckRetired(plugin: FastSync, path: string, clientOpId?: string): void {
+  // vNext servers correlate ACKs directly via clientOpId; skip retired-ACK tombstone bookkeeping.
+  if (supportsClientOpId(plugin)) return;
   const state = noteDeleteAckState(plugin);
   const entries = pruneRetiredNoteDeleteAcks(state, path);
   entries.push({ at: Date.now(), ...(clientOpId ? { clientOpId } : {}) });
@@ -112,6 +139,8 @@ function pruneRetiredNoteUploadAcks(plugin: FastSync, path: string): RetiredAckE
 }
 
 function markNoteModifyAckRetired(plugin: FastSync, path: string, clientOpId?: string): void {
+  // vNext servers correlate ACKs directly via clientOpId; skip retired-ACK tombstone bookkeeping.
+  if (supportsClientOpId(plugin)) return;
   const entries = pruneRetiredNoteUploadAcks(plugin, path);
   entries.push({ at: Date.now(), ...(clientOpId ? { clientOpId } : {}) });
   noteUploadAckStates.get(plugin)?.set(path, entries.slice(-8));
@@ -556,7 +585,7 @@ async function quarantineRenameConflictSource(
   plugin.addIgnoredFile(normalized);
   plugin.lastSyncPathDeleted.add(normalized);
   try {
-    await vaultDelete(plugin.app.vault, latest);
+    await trashVaultItem(plugin.app, latest);
     if (plugin.app.vault.getFileByPath(normalized) === latest) return false;
     plugin.pendingNoteModifies.delete(normalized);
     plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
@@ -706,17 +735,17 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
         return;
       }
 
-      const data = {
-        vault: plugin.settings.vault,
-        ctime: getSafeCtime(latestFile.stat),
-        mtime: finalMtime,
-        path: normalizedPath,
-        pathHash: hashContent(normalizedPath),
-        content: content,
-        contentHash: contentHash,
-        // 始终传递 baseHash 信息，如果不可用则标记 baseHashMissing
-        ...(baseHash !== null ? { baseHash } : { baseHashMissing: true }),
-      };
+      const useCommit = useNoteCommit(plugin);
+      // #326 legacy-server guard: when connected to a pre-vNext server without NoteCommit,
+      // probe with NoteRePush before uploading an unsynced empty note.
+      if (!useCommit && probeEmptyNoteInsteadOfUpload(plugin, normalizedPath, content, baseHash)) {
+        return;
+      }
+      const commitBase = useCommit
+        ? await resolveCommitBaseHash(plugin, "note", normalizedPath, "modify", baseHash)
+        : null;
+      const safeCtime = getSafeCtime(latestFile.stat) || Date.now();
+      const safeMtime = finalMtime > 0 ? finalMtime : Date.now();
 
       const earlier = plugin.syncState.pendingNoteSendSnapshots.get(normalizedPath);
       if (earlier) {
@@ -725,7 +754,30 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
         return;
       }
       const clientOpId = newNoteClientOpId();
-      const sendData = { ...data, clientOpId };
+      const sendData = useCommit
+        ? {
+            vault: plugin.settings.vault,
+            ctime: safeCtime,
+            mtime: safeMtime,
+            path: normalizedPath,
+            pathHash: hashContent(normalizedPath),
+            content: content,
+            contentHash: contentHash,
+            baseHash: commitBase!.baseHash,
+            clientOpId,
+          }
+        : {
+            vault: plugin.settings.vault,
+            ctime: getSafeCtime(latestFile.stat),
+            mtime: finalMtime,
+            path: normalizedPath,
+            pathHash: hashContent(normalizedPath),
+            content: content,
+            contentHash: contentHash,
+            clientOpId,
+            // 始终传递 baseHash 信息，如果不可用则标记 baseHashMissing
+            ...(baseHash !== null ? { baseHash } : { baseHashMissing: true }),
+          };
       if (contentHash !== baseHash) {
         // 新建操作覆盖删除意图，清除 pending 防止晚到的 Ack 错误删除新文件 hash
         dropPendingNoteDeleteReservation(plugin, normalizedPath, { markRetired: true });
@@ -737,12 +789,13 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
         mtime: finalMtime,
         size: finalSize,
         clientOpId,
+        ...(useCommit && commitBase ? { commitBaseHash: commitBase.baseHash, sentEmpty: content === "" } : {}),
       };
       plugin.syncState.pendingNoteSendSnapshots.set(normalizedPath, sentSnapshot);
 
       let sent;
       try {
-        sent = await plugin.websocket.SendMessage("NoteModify", sendData);
+        sent = await plugin.websocket.SendMessage(useCommit ? "NoteCommit" : "NoteModify", sendData);
       } catch (error) {
         plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
         throw error;
@@ -792,7 +845,8 @@ export const noteDelete = async function (file: TAbstractFile, plugin: FastSync,
     const obsolete = () => !!plugin.app.vault.getFileByPath?.(normalizedPath) ||
       plugin.syncState.conflictedPaths.has(normalizedPath) || plugin.settings.readonlySyncEnabled || !plugin.settings.syncEnabled;
     if (obsolete()) return;
-    // 清理可能存在的待确认上传记录，避免 pending map 内存泄漏
+    // 清理可能存在的待确认上传记录与滞留的空白探测标记（f34626a），避免 pending map 内存泄漏
+    clearEmptyNoteConfirmedAbsent(plugin, normalizedPath);
     plugin.pendingNoteModifies.delete(normalizedPath);
     retireNoteUploadSnapshot(plugin, normalizedPath);
     clearNoteAckWatchdog(plugin, normalizedPath, false);
@@ -806,15 +860,41 @@ export const noteDelete = async function (file: TAbstractFile, plugin: FastSync,
       return;
     }
 
+    const useCommit = useNoteCommit(plugin);
+    let commitBaseHash = "";
+    if (useCommit) {
+      const resolved = await resolveCommitBaseHash(plugin, "note", normalizedPath, "delete", plugin.fileHashManager.getPathHash(normalizedPath));
+      if (obsolete()) {
+        plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+        return;
+      }
+      if (resolved.alreadyDeleted) {
+        plugin.fileHashManager?.removeFileHash?.(normalizedPath);
+        plugin.lastSyncMtime?.delete?.(normalizedPath);
+        plugin.smartSync?.ackStructural?.(normalizedPath);
+        plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+        return;
+      }
+      commitBaseHash = resolved.baseHash;
+    }
+
     const clientOpId = newNoteClientOpId();
-    const data = {
-      vault: plugin.settings.vault,
-      path: normalizedPath,
-      pathHash: hashContent(normalizedPath),
-      clientOpId,
-    };
+    const data = useCommit
+      ? {
+          vault: plugin.settings.vault,
+          path: normalizedPath,
+          oldPath: "",
+          baseHash: commitBaseHash,
+          clientOpId,
+        }
+      : {
+          vault: plugin.settings.vault,
+          path: normalizedPath,
+          pathHash: hashContent(normalizedPath),
+          clientOpId,
+        };
     const deleteToken = ++noteDeleteAckOwnerSeq;
-    const sent = await plugin.websocket.SendMessage("NoteDelete", data, obsolete, () => {
+    const sent = await plugin.websocket.SendMessage(useCommit ? "NoteCommitDelete" : "NoteDelete", data, obsolete, () => {
       // 消息真正写入 TCP 缓冲区后加入 pending set，等待 NoteDeleteAck 再删 hash
       plugin.pendingNoteDeleteAcks.add(normalizedPath);
       setNoteDeleteOwner(plugin, normalizedPath, deleteToken, clientOpId);
@@ -868,7 +948,8 @@ export const noteDeleteByPath = async function (filePath: string, plugin: FastSy
     const obsolete = () => !!plugin.app.vault.getFileByPath?.(normalizedPath) ||
       plugin.syncState.conflictedPaths.has(normalizedPath) || plugin.settings.readonlySyncEnabled || !plugin.settings.syncEnabled;
     if (obsolete()) return;
-    // 清理可能存在的待确认上传记录，避免 pending map 内存泄漏
+    // 清理可能存在的待确认上传记录与滞留的空白探测标记（f34626a），避免 pending map 内存泄漏
+    clearEmptyNoteConfirmedAbsent(plugin, normalizedPath);
     plugin.pendingNoteModifies.delete(normalizedPath);
     retireNoteUploadSnapshot(plugin, normalizedPath);
     clearNoteAckWatchdog(plugin, normalizedPath, false);
@@ -881,17 +962,48 @@ export const noteDeleteByPath = async function (filePath: string, plugin: FastSy
       return;
     }
 
+    const useCommit = useNoteCommit(plugin);
+    let commitBaseHash = "";
+    if (useCommit) {
+      const resolved = await resolveCommitBaseHash(plugin, "note", normalizedPath, "delete", plugin.fileHashManager.getPathHash(normalizedPath));
+      if (obsolete()) {
+        plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+        return;
+      }
+      if (resolved.alreadyDeleted) {
+        plugin.fileHashManager?.removeFileHash?.(normalizedPath);
+        plugin.lastSyncMtime?.delete?.(normalizedPath);
+        plugin.smartSync?.ackStructural?.(normalizedPath);
+        plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+        return;
+      }
+      commitBaseHash = resolved.baseHash;
+    }
+
     const deleteToken = ++noteDeleteAckOwnerSeq;
     const clientOpId = newNoteClientOpId();
-    const sent = await plugin.websocket.SendMessage("NoteDelete", {
-      vault: plugin.settings.vault,
-      path: normalizedPath,
-      pathHash: hashContent(normalizedPath),
-      clientOpId,
-    }, obsolete, () => {
-      plugin.pendingNoteDeleteAcks.add(normalizedPath);
-      setNoteDeleteOwner(plugin, normalizedPath, deleteToken, clientOpId);
-    });
+    const sent = await plugin.websocket.SendMessage(
+      useCommit ? "NoteCommitDelete" : "NoteDelete",
+      useCommit
+        ? {
+            vault: plugin.settings.vault,
+            path: normalizedPath,
+            oldPath: "",
+            baseHash: commitBaseHash,
+            clientOpId,
+          }
+        : {
+            vault: plugin.settings.vault,
+            path: normalizedPath,
+            pathHash: hashContent(normalizedPath),
+            clientOpId,
+          },
+      obsolete,
+      () => {
+        plugin.pendingNoteDeleteAcks.add(normalizedPath);
+        setNoteDeleteOwner(plugin, normalizedPath, deleteToken, clientOpId);
+      }
+    );
     if (!sent) {
       if (noteDeleteAckStates.get(plugin)?.owners.get(normalizedPath) === deleteToken) {
         noteDeleteAckStates.get(plugin)?.owners.delete(normalizedPath);
@@ -973,6 +1085,8 @@ export const noteRename = async function (file: TAbstractFile, oldfile: string, 
     : plugin.lockManager.withLock(normalizedNewPath, fn, { maxRetries: 5, retryInterval: 50 });
   await runLocked(async () => {
     if (!pendingRename.current() || plugin.pendingNoteRenames.has(normalizedNewPath)) return;
+    clearEmptyNoteConfirmedAbsent(plugin, normalizedOldPath);
+    clearEmptyNoteConfirmedAbsent(plugin, normalizedNewPath);
     if (blocked()) return;
     const clientOpId = newNoteClientOpId();
     const data = {
@@ -995,10 +1109,31 @@ export const noteRename = async function (file: TAbstractFile, oldfile: string, 
       return;
     }
 
+    const useCommit = useNoteCommit(plugin);
+    let renamePayload: Record<string, unknown>;
+    if (useCommit) {
+      const resolved = await resolveCommitBaseHash(plugin, "note", normalizedOldPath, "rename", plugin.fileHashManager.getPathHash(normalizedOldPath));
+      if (obsolete()) {
+        plugin.concurrencyLimiter.releaseSlot(normalizedNewPath, "note");
+        return;
+      }
+      const targetBaseHash = resolveRenameTargetBaseHash(plugin, "note", normalizedNewPath);
+      renamePayload = {
+        vault: plugin.settings.vault,
+        path: normalizedNewPath,
+        oldPath: normalizedOldPath,
+        baseHash: resolved.baseHash,
+        ...(targetBaseHash ? { targetBaseHash } : {}),
+        clientOpId,
+      };
+    } else {
+      renamePayload = data;
+    }
+
     (pendingRename as PendingNoteRename).clientOpId = clientOpId;
     // 将重命名信息存入 Map（key 为 newPath），等待服务端 NoteRenameAck 按 path 精确匹配后再更新 hashManager
     plugin.pendingNoteRenames.set(normalizedNewPath, pendingRename);
-    const sent = await plugin.websocket.SendMessage("NoteRename", data, obsolete);
+    const sent = await plugin.websocket.SendMessage(useCommit ? "NoteCommitRename" : "NoteRename", renamePayload, obsolete);
     if (!sent) {
       plugin.pendingNoteRenames.delete(normalizedNewPath);
       plugin.concurrencyLimiter.releaseSlot(normalizedNewPath, "note");
@@ -1068,7 +1203,10 @@ function clearResolvedNote(plugin: FastSync, path: string) {
     () => plugin.localStorageManager.setConflictedPaths(plugin.syncState.conflictedPaths),
     () => plugin.statusBarManager.updateConflictBadge());
   clearRenameConflictSourceByNewPath(plugin, path);
-  SyncLogManager.getInstance().resolveFailures?.(["NoteManualMergeConflict","NoteModifyConflict","NoteModify"], path);
+  SyncLogManager.getInstance().resolveFailures?.(
+    ["NoteManualMergeConflict", "NoteModifyConflict", "NoteDeleteConflict", "NoteModify", "NoteCommit", "NoteCommitAck"],
+    path
+  );
   autoMergeRequested.get(plugin)?.delete(path);
 }
 
@@ -1094,9 +1232,24 @@ async function sendLatestNote(plugin: FastSync, file: TFile, content: string, ha
       plugin.syncState.pendingNotePushPaths.add(path);
       if (data.pageIndex !== undefined) plugin.syncState.pendingNotePushPageIndex.set(path, data.pageIndex);
     }
-    sent = await plugin.websocket.SendMessage("NoteModify", {
+    const useCommit = useNoteCommit(plugin);
+    let commitBaseHash: string | undefined;
+    if (useCommit) {
+      if (isValidRevisionToken(data.revision)) {
+        commitBaseHash = data.revision;
+      } else {
+        deleteCachedRevision(plugin, "note", path);
+        commitBaseHash = (await resolveCommitBaseHash(plugin, "note", path, "modify", data.contentHash)).baseHash;
+      }
+      if (!valid()) throw Error("Note changed before upload");
+    }
+    sent = await plugin.websocket.SendMessage(useCommit ? "NoteCommit" : "NoteModify", {
       vault: plugin.settings.vault, path, pathHash: hashContent(path),
-      content, contentHash: hash, baseHash: data.contentHash, mtime: snapshot.mtime, ctime: getSafeCtime(file.stat), clientOpId,
+      content, contentHash: hash,
+      baseHash: useCommit ? commitBaseHash : data.contentHash,
+      mtime: snapshot.mtime > 0 ? snapshot.mtime : Date.now(),
+      ctime: getSafeCtime(file.stat) || Date.now(),
+      clientOpId,
     }, () => !valid() || snapshots.get(path) !== snapshot, undefined, context);
     if (!sent) throw Error("Latest note upload deferred");
     if (!context && snapshots.get(path) === snapshot) scheduleNoteAckWatchdog(plugin, path, snapshot);
@@ -1123,6 +1276,9 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
     return;
   }
   let completionOwnedByAck = false;
+  const wasEmptyProbeOrAutoFill =
+    consumeEmptyNoteProbe(plugin, normalizedPath) ||
+    consumeEmptyNoteAutoFill(plugin, normalizedPath);
   dump(`Receive note modify:`, normalizedPath, data.contentHash, data.mtime, data.pathHash);
 
   try {
@@ -1143,13 +1299,20 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
           const hasPendingLocalEdit = plugin.pendingNoteModifies.has(normalizedPath) ||
             plugin.syncState.pendingNoteSendSnapshots.has(normalizedPath) ||
             plugin.fileHashManager?.requiresVerification?.(normalizedPath);
+          const allowSilentEmptyFill =
+            wasEmptyProbeOrAutoFill &&
+            localContent === "" &&
+            plugin.fileHashManager.getPathHash(normalizedPath) === null &&
+            !hasPendingLocalEdit &&
+            !plugin.syncState.conflictedPaths.has(normalizedPath);
 
-          if (twoWay && (hasPendingLocalEdit || plugin.syncState.conflictedPaths.has(normalizedPath) ||
+          if (twoWay && !allowSilentEmptyFill && (hasPendingLocalEdit || plugin.syncState.conflictedPaths.has(normalizedPath) ||
               localHash !== plugin.fileHashManager.getPathHash(normalizedPath))) {
             if (localHash !== undefined && (!data.contentHash || localHash === data.contentHash) && localContent === data.content) {
               dump(`[FastSync] Local note already matches server hash, converging cleanly: ${normalizedPath}`);
               plugin.fileHashManager.setFileHash(normalizedPath, localHash, file.stat.mtime, file.stat.size);
               plugin.lastSyncMtime.set(normalizedPath, data.mtime || file.stat.mtime);
+              applyOrInvalidateRevision(plugin, "note", normalizedPath, data.revision);
               plugin.pendingNoteModifies.delete(normalizedPath);
               plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
               cleanupRetiredNoteOperations(plugin, normalizedPath);
@@ -1217,9 +1380,11 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
               }
 
               dump(`[FastSync] Skip overwrite, local unsynced edit detected: ${normalizedPath}`);
+              applyOrInvalidateRevision(plugin, "note", normalizedPath, data.revision);
 
               await persistNoteConflictSnapshot(plugin, normalizedPath, localContent, data.content || "",
-                data.contentHash || await hashContentAsync(data.content || ""), { remoteMtime: data.mtime || 0 }, current);
+                data.contentHash || await hashContentAsync(data.content || ""),
+                { remoteMtime: data.mtime || 0, ...(data.revision ? { serverRevision: data.revision } : {}) }, current);
               if (!current()) return;
               // 保持在冲突列表中并刷新状态栏
               const wasConflicted = plugin.syncState.conflictedPaths.has(normalizedPath);
@@ -1252,14 +1417,21 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
         }
         const updatedFile = plugin.app.vault.getFileByPath(normalizedPath);
         plugin.fileHashManager.setFileHash(normalizedPath, data.contentHash, data.mtime, updatedFile?.stat.size || 0);
+        applyOrInvalidateRevision(plugin, "note", normalizedPath, data.revision);
         // 记录同步后的 mtime 用于拦截
         plugin.lastSyncMtime.set(normalizedPath, data.mtime);
         // 服务端版本已覆盖本地，清理 pending 避免增量过滤器旁路导致该笔记无限重传
         plugin.pendingNoteModifies.delete(normalizedPath);
         plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
-        // 服务端推送新内容说明该路径已被创建/更新，清理残留的上传快照与 deleteAck pending 并释放其槽位
+        // 服务端推送新内容说明该路径已被创建/更新，清理残留的上传快照、空笔记缺失标记与 deleteAck pending 并释放其槽位
+        clearEmptyNoteConfirmedAbsent(plugin, normalizedPath);
         cleanupRetiredNoteOperations(plugin, normalizedPath);
-        SyncLogManager.getInstance().resolveFailures?.(["NoteModify","NoteSyncModify"],normalizedPath,plugin.settings.vault,"receive");
+        SyncLogManager.getInstance().resolveFailures?.(
+          ["NoteModify", "NoteSyncModify", "NoteCommit", "NoteCommitAck", "NoteDeleteConflict"],
+          normalizedPath,
+          plugin.settings.vault,
+          "receive"
+        );
         if (plugin.syncState.conflictedPaths.has(normalizedPath)) clearResolvedNote(plugin, normalizedPath);
         plugin.websocket?.confirmApplied?.(data.receipt);
       } finally {
@@ -1272,7 +1444,9 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
     if (!current()) return;
     dumpError(`[FastSync] Failed to receiveNoteSyncModify: ${normalizedPath}`, e);
     if (!checkAndNotifyCaseConflict(e, normalizedPath, plugin, 'NoteModify')) {
-      SyncLogManager.getInstance().addLog('receive', 'NoteModify', e instanceof Error ? e.message : String(e), 'error', normalizedPath);
+      const message = e instanceof Error ? e.message : String(e);
+      SyncLogManager.getInstance().addLog('receive', 'NoteModify', message, 'error', normalizedPath);
+      notifySyncFailureOnce?.(plugin, data.path, message);
     }
     plugin.smartSync?.retryTransfer(normalizedPath);
     plugin.noteSyncTasks.failed++;
@@ -1328,19 +1502,40 @@ async function uploadLockedNote(data: ReceivePathMessage, plugin: FastSync) {
     const sendMtime = readMtime;
     const sendSize = readSize;
     const clientOpId = newNoteClientOpId();
+    const useCommit = useNoteCommit(plugin);
+    if (!useCommit && probeEmptyNoteInsteadOfUpload(plugin, normalizedPath, content, baseHash)) {
+      plugin.syncState.pendingNotePushPageIndex.delete(normalizedPath);
+      plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
+      return;
+    }
+    const commitBase = useCommit
+      ? await resolveCommitBaseHash(plugin, "note", normalizedPath, "modify", baseHash)
+      : null;
 
-    const sendData = {
-      vault: plugin.settings.vault,
-      ctime: getSafeCtime(file.stat),
-      mtime: sendMtime,
-      path: normalizedPath,
-      pathHash: hashContent(normalizedPath),
-      content: content,
-      contentHash: contentHash,
-      clientOpId,
-      // 始终传递 baseHash 信息，如果不可用则标记 baseHashMissing
-      ...(baseHash !== null ? { baseHash } : { baseHashMissing: true }),
-    };
+    const sendData = useCommit
+      ? {
+          vault: plugin.settings.vault,
+          ctime: getSafeCtime(file.stat) || Date.now(),
+          mtime: sendMtime > 0 ? sendMtime : Date.now(),
+          path: normalizedPath,
+          pathHash: hashContent(normalizedPath),
+          content: content,
+          contentHash: contentHash,
+          baseHash: commitBase!.baseHash,
+          clientOpId,
+        }
+      : {
+          vault: plugin.settings.vault,
+          ctime: getSafeCtime(file.stat),
+          mtime: sendMtime,
+          path: normalizedPath,
+          pathHash: hashContent(normalizedPath),
+          content: content,
+          contentHash: contentHash,
+          clientOpId,
+          // 始终传递 baseHash 信息，如果不可用则标记 baseHashMissing
+          ...(baseHash !== null ? { baseHash } : { baseHashMissing: true }),
+        };
 
     const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedPath);
     if (!acquired) {
@@ -1382,10 +1577,11 @@ async function uploadLockedNote(data: ReceivePathMessage, plugin: FastSync) {
       size: sendSize,
       context: data.context,
       clientOpId,
+      ...(useCommit && commitBase ? { commitBaseHash: commitBase.baseHash, sentEmpty: content === "" } : {}),
     });
 
     const pushContext = (data as ReceivePathMessage & { context?: string }).context || plugin.syncState.activeSyncContext || undefined;
-    const sent = await plugin.websocket.SendMessage("NoteModify", sendData, stale, undefined, pushContext);
+    const sent = await plugin.websocket.SendMessage(useCommit ? "NoteCommit" : "NoteModify", sendData, stale, undefined, pushContext);
     if (!sent) {
       plugin.concurrencyLimiter.releaseSlot(normalizedPath);
       slotAcquired = false;
@@ -1458,6 +1654,7 @@ export const receiveNoteSyncMtime = async function (data: ReceiveMtimeMessage & 
         if (!stable()) return;
         plugin.lastSyncMtime.set(normalizedPath, data.mtime);
         plugin.fileHashManager.setFileHash(normalizedPath, expected, data.mtime, file.stat.size);
+        applyOrInvalidateRevision(plugin, "note", normalizedPath, data.revision);
         if (owns) {
           snapshot.onAccepted?.();
           plugin.pendingNoteModifies.delete(normalizedPath);
@@ -1471,7 +1668,9 @@ export const receiveNoteSyncMtime = async function (data: ReceiveMtimeMessage & 
   } catch (e) {
     dumpError(`[FastSync] Failed to receiveNoteSyncMtime: ${normalizedPath}`, e);
     if (!checkAndNotifyCaseConflict(e, normalizedPath, plugin, 'NoteMtime')) {
-      SyncLogManager.getInstance().addLog('receive', 'NoteMtime', e instanceof Error ? e.message : String(e), 'error', normalizedPath);
+      const message = e instanceof Error ? e.message : String(e);
+      SyncLogManager.getInstance().addLog('receive', 'NoteMtime', message, 'error', normalizedPath);
+      notifySyncFailureOnce?.(plugin, data.path, message);
     }
     plugin.smartSync?.retryTransfer(normalizedPath);
     plugin.noteSyncTasks.failed++;
@@ -1503,12 +1702,23 @@ export const receiveNoteSyncDelete = async function (data: ReceiveMessage, plugi
     return;
   }
   dump(`Receive note delete:`, normalizedPath, data.mtime, data.pathHash);
+  let keptLocal: TFile | null = null;
+  const wasEmptyNoteProbing = isEmptyNoteProbePending(plugin, normalizedPath);
+  if (wasEmptyNoteProbing) {
+    consumeEmptyNoteProbe(plugin, normalizedPath);
+    markEmptyNoteConfirmedAbsent(plugin, normalizedPath);
+  }
 
   try {
     await plugin.lockManager.withLock(normalizedPath, async () => {
       if (!current()) return;
       const file = plugin.app.vault.getFileByPath(normalizedPath);
       if (file instanceof TFile) {
+        if (blockAliasedRemoteMutation(plugin, file, data.path, "NoteDelete")) return;
+        if (wasEmptyNoteProbing && !plugin.settings.readonlySyncEnabled) {
+          keptLocal = file;
+          return;
+        }
         if (plugin.smartSync?.holdRepair?.(normalizedPath)) return;
         const pending = () => plugin.syncState.conflictedPaths.has(normalizedPath) ||
           plugin.pendingNoteModifies.has(normalizedPath) || plugin.syncState.pendingNoteSendSnapshots?.has(normalizedPath) ||
@@ -1526,6 +1736,7 @@ export const receiveNoteSyncDelete = async function (data: ReceiveMessage, plugi
         if (!current()) return;
         if (pending() || diverged) {
           dump(`[FastSync] Protect local note from remote delete (unsynced edits/conflict): ${normalizedPath}`);
+          const tombRev = recordTombstoneOrInvalidate(plugin, "note", normalizedPath, data.lastTime);
           if (localContent === undefined) {
             try { localContent = await plugin.app.vault.read(file); } catch { /* ignore */ }
           }
@@ -1537,7 +1748,7 @@ export const receiveNoteSyncDelete = async function (data: ReceiveMessage, plugi
             localContent,
             "",
             emptyHash,
-            { remoteMtime: data.mtime || 0, remoteDeleted: true, reason: "delete" },
+            { remoteMtime: data.mtime || 0, remoteDeleted: true, reason: "delete", ...(tombRev ? { serverRevision: tombRev } : {}) },
             current
           );
           if (!current()) return;
@@ -1554,12 +1765,13 @@ export const receiveNoteSyncDelete = async function (data: ReceiveMessage, plugi
         // 记录待删除路径，用于拦截本地删除事件
         plugin.lastSyncPathDeleted.add(normalizedPath);
         try {
-          await vaultDelete(plugin.app.vault, file);
+          await trashVaultItem(plugin.app, file);
           if (!current()) return;
           if (data.context && data.context === plugin.syncState.activeSyncContext && plugin.syncState.appliedNote) {
             plugin.syncState.appliedNote.delete++;
           }
-          // 服务端推送删除，从哈希表中移除
+          // 服务端推送删除，从哈希表中移除并记录墓碑 revision
+          recordTombstoneOrInvalidate(plugin, "note", normalizedPath, data.lastTime);
           plugin.fileHashManager.removeFileHash(normalizedPath);
           plugin.lastSyncMtime.delete(normalizedPath);
           plugin.pendingNoteModifies.delete(normalizedPath);
@@ -1574,6 +1786,7 @@ export const receiveNoteSyncDelete = async function (data: ReceiveMessage, plugi
           }, 500);
         }
       } else {
+        recordTombstoneOrInvalidate(plugin, "note", normalizedPath, data.lastTime);
         plugin.fileHashManager.removeFileHash(normalizedPath);
         plugin.lastSyncMtime.delete(normalizedPath);
         plugin.pendingNoteModifies.delete(normalizedPath);
@@ -1585,12 +1798,15 @@ export const receiveNoteSyncDelete = async function (data: ReceiveMessage, plugi
   } catch (e) {
     if (!current()) return;
     dumpError(`[FastSync] Failed to receiveNoteSyncDelete: ${normalizedPath}`, e);
-    SyncLogManager.getInstance().addLog('receive', 'NoteDelete', e instanceof Error ? e.message : String(e), 'error', normalizedPath);
+    const message = e instanceof Error ? e.message : String(e);
+    SyncLogManager.getInstance().addLog('receive', 'NoteDelete', message, 'error', normalizedPath);
+    notifySyncFailureOnce?.(plugin, data.path, message);
     plugin.smartSync?.retryTransfer(normalizedPath);
     plugin.noteSyncTasks.failed++;
   } finally {
     if (current()) plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
   }
+  if (keptLocal) void noteModify(keptLocal, plugin);
 };
 
 /**
@@ -1613,7 +1829,7 @@ export const receiveNoteSyncEnd = async function (data: unknown, plugin: FastSyn
 /**
  * 接收服务端笔记重命名通知
  */
-export const receiveNoteSyncRename = async function (data: { path: string, oldPath: string, contentHash: string, mtime?: number, ctime?: number, lastTime?: number, pathHash?: string, pageIndex?: number; context?: string }, plugin: FastSync) {
+export const receiveNoteSyncRename = async function (data: { path: string, oldPath: string, contentHash: string, mtime?: number, ctime?: number, lastTime?: number, revision?: string, pathHash?: string, pageIndex?: number; context?: string }, plugin: FastSync) {
   if (plugin.settings.syncEnabled == false) return;
   const current = noteDeliveryGuard(plugin, data);
   if (!current()) return;
@@ -1642,6 +1858,8 @@ export const receiveNoteSyncRename = async function (data: { path: string, oldPa
       if (!current()) return;
       const file = plugin.app.vault.getFileByPath(normalizedOldPath);
       if (file instanceof TFile) {
+        if (blockAliasedRemoteMutation(plugin, file, data.oldPath, "NoteRename")) return;
+        if (blockAliasedRemoteMutation(plugin, plugin.app.vault.getFileByPath(normalizedNewPath), data.path, "NoteRename")) return;
         if (plugin.syncState.conflictedPaths.has(normalizedOldPath) ||
             plugin.syncState.conflictedPaths.has(normalizedNewPath)) {
           throw new Error(`笔记存在未解决冲突，已保留原路径并跳过重命名：${normalizedOldPath} -> ${normalizedNewPath}`);
@@ -1760,7 +1978,7 @@ export const receiveNoteSyncRename = async function (data: { path: string, oldPa
               throw new Error("目标笔记尚未核对，已阻止重命名覆盖：" + normalizedNewPath);
             }
             checkSource();
-            await vaultDelete(plugin.app.vault, targetFile);
+            await trashVaultItem(plugin.app, targetFile);
           }
 
           await ensureParentFolder(plugin, normalizedNewPath);
@@ -1787,12 +2005,14 @@ export const receiveNoteSyncRename = async function (data: { path: string, oldPa
             const nextMtime = renamedFile instanceof TFile ? renamedFile.stat.mtime : (data.mtime || 0);
             const nextSize = renamedFile instanceof TFile ? renamedFile.stat.size : 0;
             plugin.fileHashManager.setFileHash(normalizedNewPath, data.contentHash, nextMtime, nextSize);
+            moveCachedRevision(plugin, "note", normalizedOldPath, normalizedNewPath, data.revision, data.lastTime);
             if (nextMtime > 0) plugin.lastSyncMtime.set(normalizedNewPath, nextMtime);
             plugin.smartSync?.ackStructural?.(normalizedOldPath, normalizedNewPath);
           } else {
             // 未经内容核实或存在本地未同步改动时，严禁把远端哈希登记为本地哈希；
             // 同时迁移旧路径待同步状态到新路径，确保后续远端删除/修改仍能触发冲突保护。
             plugin.fileHashManager.removeFileHash(normalizedNewPath);
+            moveCachedRevision(plugin, "note", normalizedOldPath, normalizedNewPath, undefined, data.lastTime);
             plugin.pendingNoteModifies.delete(normalizedOldPath);
             const pendingToMigrate = oldPendingHash ?? sourceLocalHash;
             if (pendingToMigrate) {
@@ -1824,6 +2044,7 @@ export const receiveNoteSyncRename = async function (data: { path: string, oldPa
             dump(`Target file already exists and matches hash, skipping rename: ${normalizedNewPath}`);
             plugin.fileHashManager.removeFileHash(normalizedOldPath);
             plugin.fileHashManager.setFileHash(normalizedNewPath, data.contentHash, targetFile.stat.mtime, targetFile.stat.size);
+            moveCachedRevision(plugin, "note", normalizedOldPath, normalizedNewPath, data.revision, data.lastTime);
             plugin.smartSync?.ackStructural?.(normalizedOldPath, normalizedNewPath);
             return;
           }
@@ -1832,6 +2053,7 @@ export const receiveNoteSyncRename = async function (data: { path: string, oldPa
         // P0-4: 请求 NoteRePush 时绝不提前写入 setFileHash，等服务端推送 NoteSyncModify 写盘成功后再写入
         dump(`Local file not found for rename, requesting RePush: ${normalizedOldPath} -> ${normalizedNewPath}`);
         plugin.fileHashManager.removeFileHash(normalizedOldPath);
+        moveCachedRevision(plugin, "note", normalizedOldPath, normalizedNewPath, undefined, data.lastTime);
         const rePushData = {
           vault: plugin.settings.vault,
           path: normalizedNewPath,
@@ -1850,7 +2072,9 @@ export const receiveNoteSyncRename = async function (data: { path: string, oldPa
   } catch (e) {
     dumpError(`[FastSync] Failed to receiveNoteSyncRename: ${normalizedOldPath} -> ${normalizedNewPath}`, e);
     if (!checkAndNotifyCaseConflict(e, normalizedNewPath, plugin, 'NoteRename')) {
-      SyncLogManager.getInstance().addLog('receive', 'NoteRename', e instanceof Error ? e.message : String(e), 'error', normalizedNewPath);
+      const message = e instanceof Error ? e.message : String(e);
+      SyncLogManager.getInstance().addLog('receive', 'NoteRename', message, 'error', normalizedNewPath);
+      notifySyncFailureOnce?.(plugin, data.path, message);
     }
     plugin.smartSync?.retryTransfer(normalizedOldPath);
     plugin.smartSync?.retryTransfer(normalizedNewPath);
@@ -1860,14 +2084,36 @@ export const receiveNoteSyncRename = async function (data: { path: string, oldPa
   }
 };
 
-// 收到 NoteModifyAck，将 pending hash 转移到正式 hashManager
-export const receiveNoteModifyAck = function (data: { lastTime?: number; path?: string; clientOpId?: string }, plugin: FastSync) {
+// 收到 NoteModifyAck / NoteCommitAck，将 pending hash 转移到正式 hashManager 并更新权威 revision
+export const receiveNoteModifyAck = function (data: { lastTime?: number; path?: string; clientOpId?: string; revision?: string }, plugin: FastSync) {
   let normalizedPath = data.path ? normalizePath(data.path) : "";
   const clientOpId = hasClientOpId(data.clientOpId) ? data.clientOpId : "";
-  if (clientOpId) {
-    // With an opId, accept only the current matching upload; never let a retired
-    // tombstone or path heuristic confirm a different snapshot.
-    // 带 opId 时只接受与当前上传快照匹配的 ACK，绝不让墓碑或路径启发式误确认其他快照。
+  const directOpCorrelation = supportsClientOpId(plugin);
+  if (directOpCorrelation) {
+    // vNext fast path: server guarantees clientOpId echo; correlate directly without retired-ACK tombstones or path-only guessing.
+    if (!clientOpId) {
+      dump(`NoteModifyAck ignored (missing clientOpId on vNext server): ${normalizedPath}`);
+      return;
+    }
+    let snapshot = normalizedPath ? plugin.syncState.pendingNoteSendSnapshots.get(normalizedPath) : undefined;
+    if (!snapshot || snapshot.clientOpId !== clientOpId) {
+      snapshot = undefined;
+      let matchedPath = "";
+      for (const [candidatePath, candidate] of plugin.syncState.pendingNoteSendSnapshots) {
+        if (candidate.clientOpId === clientOpId) {
+          matchedPath = candidatePath;
+          snapshot = candidate;
+          break;
+        }
+      }
+      if (!snapshot) {
+        dump(`NoteModifyAck ignored (unknown/stale clientOpId): ${clientOpId}`);
+        return;
+      }
+      normalizedPath = matchedPath;
+    }
+  } else if (clientOpId) {
+    // Legacy server with partial clientOpId support
     let snapshot = normalizedPath ? plugin.syncState.pendingNoteSendSnapshots.get(normalizedPath) : undefined;
     if (!snapshot || snapshot.clientOpId !== clientOpId) {
       snapshot = undefined;
@@ -1905,6 +2151,7 @@ export const receiveNoteModifyAck = function (data: { lastTime?: number; path?: 
     return;
   }
   if (normalizedPath) {
+    applyOrInvalidateRevision(plugin, "note", normalizedPath, data.revision);
     clearNoteAckWatchdog(plugin, normalizedPath, true);
   }
 
@@ -1982,12 +2229,17 @@ export const receiveNoteModifyAck = function (data: { lastTime?: number; path?: 
   }
 };
 
-// 收到 NoteRenameAck，按 data.path 精确匹配待确认条目并更新 hashManager；老服务端不下发 path 时回退 FIFO
-export const receiveNoteRenameAck = function (data: { lastTime?: number; path?: string; clientOpId?: string }, plugin: FastSync) {
+// 收到 NoteRenameAck / NoteCommitRenameAck，vNext 下直接按 clientOpId 精确关联；旧服务端兼容 path/FIFO 回退
+export const receiveNoteRenameAck = function (data: { lastTime?: number; path?: string; clientOpId?: string; revision?: string }, plugin: FastSync) {
   const normalizedPath = data.path ? normalizePath(data.path) : "";
   const clientOpId = hasClientOpId(data.clientOpId) ? data.clientOpId : "";
+  const directOpCorrelation = supportsClientOpId(plugin);
   let pending: ReturnType<typeof captureRename> | undefined;
-  if (clientOpId) {
+  if (directOpCorrelation || clientOpId) {
+    if (!clientOpId) {
+      dump(`NoteRenameAck ignored (missing clientOpId on vNext server): ${normalizedPath}`);
+      return;
+    }
     let matchedKey = "";
     if (normalizedPath) {
       const candidate = plugin.pendingNoteRenames.get(normalizedPath);
@@ -2021,18 +2273,40 @@ export const receiveNoteRenameAck = function (data: { lastTime?: number; path?: 
     }
   }
   if (pending) {
+    moveCachedRevision(plugin, "note", pending.oldPath, pending.newPath, data.revision);
     clearNoteOpAckWatchdog(plugin, `rename:${normalizePath(pending.newPath)}`);
     pending.acknowledge();
     plugin.concurrencyLimiter.releaseSlot(pending.newPath, "note");
   }
 };
 
-// 收到 NoteDeleteAck，仅当路径仍由当前删除操作拥有时才清理其预留与槽位
-export const receiveNoteDeleteAck = function (data: { lastTime?: number; path?: string; clientOpId?: string }, plugin: FastSync) {
+// 收到 NoteDeleteAck / NoteCommitDeleteAck，vNext 下直接按 clientOpId 关联并记录墓碑 revision
+export const receiveNoteDeleteAck = function (data: { lastTime?: number; path?: string; clientOpId?: string; revision?: string }, plugin: FastSync) {
   let normalizedPath = data.path ? normalizePath(data.path) : "";
   const clientOpId = hasClientOpId(data.clientOpId) ? data.clientOpId : "";
   const state = noteDeleteAckStates.get(plugin);
-  if (clientOpId) {
+  const directOpCorrelation = supportsClientOpId(plugin);
+  if (directOpCorrelation) {
+    if (!clientOpId) {
+      dump(`NoteDeleteAck ignored (missing clientOpId on vNext server): ${normalizedPath}`);
+      return;
+    }
+    let matchedPath = "";
+    if (state && normalizedPath && state.opIds.get(normalizedPath) === clientOpId) matchedPath = normalizedPath;
+    if (!matchedPath && state) {
+      for (const [candidatePath, candidateOpId] of state.opIds) {
+        if (candidateOpId === clientOpId) {
+          matchedPath = candidatePath;
+          break;
+        }
+      }
+    }
+    if (!matchedPath) {
+      dump(`NoteDeleteAck ignored (unknown/stale clientOpId): ${clientOpId}`);
+      return;
+    }
+    normalizedPath = matchedPath;
+  } else if (clientOpId) {
     let matchedPath = "";
     if (state && normalizedPath && state.opIds.get(normalizedPath) === clientOpId) matchedPath = normalizedPath;
     if (!matchedPath && state) {
@@ -2060,6 +2334,11 @@ export const receiveNoteDeleteAck = function (data: { lastTime?: number; path?: 
     normalizedPath = matchedPath;
   }
   if (!normalizedPath) return;
+  if (data.revision) {
+    applyOrInvalidateRevision(plugin, "note", normalizedPath, data.revision);
+  } else {
+    recordTombstoneOrInvalidate(plugin, "note", normalizedPath, data.lastTime);
+  }
   const hasPending = plugin.pendingNoteDeleteAcks?.has?.(normalizedPath) === true;
   const owner = state?.owners.get(normalizedPath);
   if (!state || owner === undefined) {
@@ -2173,4 +2452,29 @@ export function acceptNoteClientOpError(plugin: FastSync, action: string, path: 
     plugin.concurrencyLimiter?.releaseSlot?.(matchedPath);
   }
   return true;
+}
+
+/**
+ * Helper for ConflictResolution UI: decides whether to resolve via vNext NoteCommit
+ * (with authoritative remote revision as baseHash, without isConflictResolved) or legacy NoteModify.
+ */
+export async function resolveConflictCommitAction(
+  plugin: FastSync,
+  filePath: string,
+  knownRevision?: string,
+  knownBaseHash?: string | null
+): Promise<{ action: "NoteCommit" | "NoteModify"; baseHash?: string }> {
+  if (!useNoteCommit(plugin)) {
+    return { action: "NoteModify" };
+  }
+  const normalized = normalizePath(filePath);
+  if (knownRevision && isValidRevisionToken(knownRevision)) {
+    return { action: "NoteCommit", baseHash: knownRevision };
+  }
+  const cached = getCachedRevision(plugin, "note", normalized);
+  if (cached && isValidRevisionToken(cached)) {
+    return { action: "NoteCommit", baseHash: cached };
+  }
+  const resolved = await resolveCommitBaseHash(plugin, "note", normalized, "modify", knownBaseHash);
+  return { action: "NoteCommit", baseHash: resolved.baseHash };
 }

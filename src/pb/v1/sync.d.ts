@@ -2028,6 +2028,9 @@ export namespace proto {
             /** NoteSyncModifyMessage lastTime. */
             lastTime: (number|Long);
 
+            /** NoteSyncModifyMessage revision. */
+            revision: string;
+
             /**
              * Creates a new NoteSyncModifyMessage instance using the specified properties.
              * @param [properties] Properties to set
@@ -2132,6 +2135,9 @@ export namespace proto {
 
                 /** NoteSyncModifyMessage lastTime */
                 lastTime?: (number|Long|null);
+
+                /** NoteSyncModifyMessage revision */
+                revision?: (string|null);
 
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
@@ -2332,6 +2338,9 @@ export namespace proto {
             /** NoteSyncRenameMessage lastTime. */
             lastTime: (number|Long);
 
+            /** NoteSyncRenameMessage revision. */
+            revision: string;
+
             /**
              * Creates a new NoteSyncRenameMessage instance using the specified properties.
              * @param [properties] Properties to set
@@ -2443,6 +2452,9 @@ export namespace proto {
                 /** NoteSyncRenameMessage lastTime */
                 lastTime?: (number|Long|null);
 
+                /** NoteSyncRenameMessage revision */
+                revision?: (string|null);
+
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
             }
@@ -2480,6 +2492,9 @@ export namespace proto {
 
             /** NoteSyncMtimeMessage lastTime. */
             lastTime: (number|Long);
+
+            /** NoteSyncMtimeMessage revision. */
+            revision: string;
 
             /**
              * Creates a new NoteSyncMtimeMessage instance using the specified properties.
@@ -2576,6 +2591,9 @@ export namespace proto {
 
                 /** NoteSyncMtimeMessage lastTime */
                 lastTime?: (number|Long|null);
+
+                /** NoteSyncMtimeMessage revision */
+                revision?: (string|null);
 
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
@@ -2895,6 +2913,9 @@ export namespace proto {
             /** NoteModifyAckMessage clientOpId. */
             clientOpId: string;
 
+            /** NoteModifyAckMessage revision. */
+            revision: string;
+
             /**
              * Creates a new NoteModifyAckMessage instance using the specified properties.
              * @param [properties] Properties to set
@@ -2991,6 +3012,9 @@ export namespace proto {
                 /** NoteModifyAckMessage clientOpId */
                 clientOpId?: (string|null);
 
+                /** NoteModifyAckMessage revision */
+                revision?: (string|null);
+
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
             }
@@ -3028,6 +3052,9 @@ export namespace proto {
 
             /** NoteRenameAckMessage clientOpId. */
             clientOpId: string;
+
+            /** NoteRenameAckMessage revision. */
+            revision: string;
 
             /**
              * Creates a new NoteRenameAckMessage instance using the specified properties.
@@ -3125,6 +3152,9 @@ export namespace proto {
                 /** NoteRenameAckMessage clientOpId */
                 clientOpId?: (string|null);
 
+                /** NoteRenameAckMessage revision */
+                revision?: (string|null);
+
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
             }
@@ -3162,6 +3192,9 @@ export namespace proto {
 
             /** NoteDeleteAckMessage clientOpId. */
             clientOpId: string;
+
+            /** NoteDeleteAckMessage revision. */
+            revision: string;
 
             /**
              * Creates a new NoteDeleteAckMessage instance using the specified properties.
@@ -3258,6 +3291,9 @@ export namespace proto {
 
                 /** NoteDeleteAckMessage clientOpId */
                 clientOpId?: (string|null);
+
+                /** NoteDeleteAckMessage revision */
+                revision?: (string|null);
 
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
@@ -4480,6 +4516,9 @@ export namespace proto {
             /** FileSyncModifyMessage lastTime. */
             lastTime: (number|Long);
 
+            /** FileSyncModifyMessage revision. */
+            revision: string;
+
             /**
              * Creates a new FileSyncModifyMessage instance using the specified properties.
              * @param [properties] Properties to set
@@ -4584,6 +4623,9 @@ export namespace proto {
 
                 /** FileSyncModifyMessage lastTime */
                 lastTime?: (number|Long|null);
+
+                /** FileSyncModifyMessage revision */
+                revision?: (string|null);
 
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
@@ -4784,6 +4826,9 @@ export namespace proto {
             /** FileSyncRenameMessage oldPathHash. */
             oldPathHash: string;
 
+            /** FileSyncRenameMessage revision. */
+            revision: string;
+
             /**
              * Creates a new FileSyncRenameMessage instance using the specified properties.
              * @param [properties] Properties to set
@@ -4895,6 +4940,9 @@ export namespace proto {
                 /** FileSyncRenameMessage oldPathHash */
                 oldPathHash?: (string|null);
 
+                /** FileSyncRenameMessage revision */
+                revision?: (string|null);
+
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
             }
@@ -4932,6 +4980,9 @@ export namespace proto {
 
             /** FileSyncMtimeMessage lastTime. */
             lastTime: (number|Long);
+
+            /** FileSyncMtimeMessage revision. */
+            revision: string;
 
             /**
              * Creates a new FileSyncMtimeMessage instance using the specified properties.
@@ -5028,6 +5079,9 @@ export namespace proto {
 
                 /** FileSyncMtimeMessage lastTime */
                 lastTime?: (number|Long|null);
+
+                /** FileSyncMtimeMessage revision */
+                revision?: (string|null);
 
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
@@ -5499,6 +5553,9 @@ export namespace proto {
             /** FileRenameAckMessage clientOpId. */
             clientOpId: string;
 
+            /** FileRenameAckMessage revision. */
+            revision: string;
+
             /**
              * Creates a new FileRenameAckMessage instance using the specified properties.
              * @param [properties] Properties to set
@@ -5595,6 +5652,9 @@ export namespace proto {
                 /** FileRenameAckMessage clientOpId */
                 clientOpId?: (string|null);
 
+                /** FileRenameAckMessage revision */
+                revision?: (string|null);
+
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
             }
@@ -5632,6 +5692,9 @@ export namespace proto {
 
             /** FileUploadAckMessage clientOpId. */
             clientOpId: string;
+
+            /** FileUploadAckMessage revision. */
+            revision: string;
 
             /**
              * Creates a new FileUploadAckMessage instance using the specified properties.
@@ -5729,6 +5792,9 @@ export namespace proto {
                 /** FileUploadAckMessage clientOpId */
                 clientOpId?: (string|null);
 
+                /** FileUploadAckMessage revision */
+                revision?: (string|null);
+
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
             }
@@ -5766,6 +5832,9 @@ export namespace proto {
 
             /** FileDeleteAckMessage clientOpId. */
             clientOpId: string;
+
+            /** FileDeleteAckMessage revision. */
+            revision: string;
 
             /**
              * Creates a new FileDeleteAckMessage instance using the specified properties.
@@ -5862,6 +5931,9 @@ export namespace proto {
 
                 /** FileDeleteAckMessage clientOpId */
                 clientOpId?: (string|null);
+
+                /** FileDeleteAckMessage revision */
+                revision?: (string|null);
 
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
@@ -7027,6 +7099,9 @@ export namespace proto {
             /** SettingSyncModifyMessage lastTime. */
             lastTime: (number|Long);
 
+            /** SettingSyncModifyMessage revision. */
+            revision: string;
+
             /**
              * Creates a new SettingSyncModifyMessage instance using the specified properties.
              * @param [properties] Properties to set
@@ -7134,6 +7209,9 @@ export namespace proto {
 
                 /** SettingSyncModifyMessage lastTime */
                 lastTime?: (number|Long|null);
+
+                /** SettingSyncModifyMessage revision */
+                revision?: (string|null);
 
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
@@ -7313,6 +7391,9 @@ export namespace proto {
             /** SettingSyncMtimeMessage lastTime. */
             lastTime: (number|Long);
 
+            /** SettingSyncMtimeMessage revision. */
+            revision: string;
+
             /**
              * Creates a new SettingSyncMtimeMessage instance using the specified properties.
              * @param [properties] Properties to set
@@ -7408,6 +7489,9 @@ export namespace proto {
 
                 /** SettingSyncMtimeMessage lastTime */
                 lastTime?: (number|Long|null);
+
+                /** SettingSyncMtimeMessage revision */
+                revision?: (string|null);
 
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
@@ -7703,6 +7787,9 @@ export namespace proto {
             /** SettingModifyAckMessage clientOpId. */
             clientOpId: string;
 
+            /** SettingModifyAckMessage revision. */
+            revision: string;
+
             /**
              * Creates a new SettingModifyAckMessage instance using the specified properties.
              * @param [properties] Properties to set
@@ -7799,6 +7886,9 @@ export namespace proto {
                 /** SettingModifyAckMessage clientOpId */
                 clientOpId?: (string|null);
 
+                /** SettingModifyAckMessage revision */
+                revision?: (string|null);
+
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
             }
@@ -7836,6 +7926,9 @@ export namespace proto {
 
             /** SettingDeleteAckMessage clientOpId. */
             clientOpId: string;
+
+            /** SettingDeleteAckMessage revision. */
+            revision: string;
 
             /**
              * Creates a new SettingDeleteAckMessage instance using the specified properties.
@@ -7932,6 +8025,9 @@ export namespace proto {
 
                 /** SettingDeleteAckMessage clientOpId */
                 clientOpId?: (string|null);
+
+                /** SettingDeleteAckMessage revision */
+                revision?: (string|null);
 
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
@@ -8820,6 +8916,9 @@ export namespace proto {
             /** FolderSyncModifyMessage lastTime. */
             lastTime: (number|Long);
 
+            /** FolderSyncModifyMessage revision. */
+            revision: string;
+
             /**
              * Creates a new FolderSyncModifyMessage instance using the specified properties.
              * @param [properties] Properties to set
@@ -8918,6 +9017,9 @@ export namespace proto {
 
                 /** FolderSyncModifyMessage lastTime */
                 lastTime?: (number|Long|null);
+
+                /** FolderSyncModifyMessage revision */
+                revision?: (string|null);
 
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
@@ -9106,6 +9208,9 @@ export namespace proto {
             /** FolderSyncRenameMessage lastTime. */
             lastTime: (number|Long);
 
+            /** FolderSyncRenameMessage revision. */
+            revision: string;
+
             /**
              * Creates a new FolderSyncRenameMessage instance using the specified properties.
              * @param [properties] Properties to set
@@ -9210,6 +9315,9 @@ export namespace proto {
 
                 /** FolderSyncRenameMessage lastTime */
                 lastTime?: (number|Long|null);
+
+                /** FolderSyncRenameMessage revision */
+                revision?: (string|null);
 
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
@@ -9377,6 +9485,9 @@ export namespace proto {
             /** FolderModifyAckMessage clientOpId. */
             clientOpId: string;
 
+            /** FolderModifyAckMessage revision. */
+            revision: string;
+
             /**
              * Creates a new FolderModifyAckMessage instance using the specified properties.
              * @param [properties] Properties to set
@@ -9473,6 +9584,9 @@ export namespace proto {
                 /** FolderModifyAckMessage clientOpId */
                 clientOpId?: (string|null);
 
+                /** FolderModifyAckMessage revision */
+                revision?: (string|null);
+
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
             }
@@ -9510,6 +9624,9 @@ export namespace proto {
 
             /** FolderRenameAckMessage clientOpId. */
             clientOpId: string;
+
+            /** FolderRenameAckMessage revision. */
+            revision: string;
 
             /**
              * Creates a new FolderRenameAckMessage instance using the specified properties.
@@ -9607,6 +9724,9 @@ export namespace proto {
                 /** FolderRenameAckMessage clientOpId */
                 clientOpId?: (string|null);
 
+                /** FolderRenameAckMessage revision */
+                revision?: (string|null);
+
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
             }
@@ -9644,6 +9764,9 @@ export namespace proto {
 
             /** FolderDeleteAckMessage clientOpId. */
             clientOpId: string;
+
+            /** FolderDeleteAckMessage revision. */
+            revision: string;
 
             /**
              * Creates a new FolderDeleteAckMessage instance using the specified properties.
@@ -9740,6 +9863,9 @@ export namespace proto {
 
                 /** FolderDeleteAckMessage clientOpId */
                 clientOpId?: (string|null);
+
+                /** FolderDeleteAckMessage revision */
+                revision?: (string|null);
 
                 /** Unknown fields preserved while decoding when enabled */
                 $unknowns?: Uint8Array[];
@@ -10795,6 +10921,158 @@ export namespace proto {
 
             /** Shape of a FolderSyncPageAckRequest. */
             type $Shape = proto.v1.FolderSyncPageAckRequest.$Properties;
+        }
+
+        /**
+         * Properties of a StructureCommitRequest.
+         * @deprecated Use proto.v1.StructureCommitRequest.$Properties instead.
+         */
+        type IStructureCommitRequest = proto.v1.StructureCommitRequest.$Properties;
+
+        /** Represents a StructureCommitRequest. */
+        class StructureCommitRequest {
+
+            /**
+             * Constructs a new StructureCommitRequest.
+             * @param [properties] Properties to set
+             */
+            constructor(properties?: proto.v1.StructureCommitRequest.$Properties);
+
+            /** Unknown fields preserved while decoding when enabled */
+            $unknowns?: Uint8Array[];
+
+            /** StructureCommitRequest vault. */
+            vault: string;
+
+            /** StructureCommitRequest path. */
+            path: string;
+
+            /** StructureCommitRequest oldPath. */
+            oldPath: string;
+
+            /** StructureCommitRequest baseHash. */
+            baseHash: string;
+
+            /** StructureCommitRequest context. */
+            context: string;
+
+            /** StructureCommitRequest clientOpId. */
+            clientOpId: string;
+
+            /** StructureCommitRequest targetBaseHash. */
+            targetBaseHash: string;
+
+            /**
+             * Creates a new StructureCommitRequest instance using the specified properties.
+             * @param [properties] Properties to set
+             * @returns StructureCommitRequest instance
+             */
+            static create(properties: proto.v1.StructureCommitRequest.$Shape): proto.v1.StructureCommitRequest & proto.v1.StructureCommitRequest.$Shape;
+            static create(properties?: proto.v1.StructureCommitRequest.$Properties): proto.v1.StructureCommitRequest;
+
+            /**
+             * Encodes the specified StructureCommitRequest message. Does not implicitly {@link proto.v1.StructureCommitRequest.verify|verify} messages.
+             * @param message StructureCommitRequest message or plain object to encode
+             * @param [writer] Writer to encode to
+             * @returns Writer
+             */
+            static encode(message: proto.v1.StructureCommitRequest.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+            /**
+             * Encodes the specified StructureCommitRequest message, length delimited. Does not implicitly {@link proto.v1.StructureCommitRequest.verify|verify} messages.
+             * @param message StructureCommitRequest message or plain object to encode
+             * @param [writer] Writer to encode to
+             * @returns Writer
+             */
+            static encodeDelimited(message: proto.v1.StructureCommitRequest.$Properties, writer?: $protobuf.Writer): $protobuf.Writer;
+
+            /**
+             * Decodes a StructureCommitRequest message from the specified reader or buffer.
+             * @param reader Reader or buffer to decode from
+             * @param [length] Message length if known beforehand
+             * @returns {proto.v1.StructureCommitRequest & proto.v1.StructureCommitRequest.$Shape} StructureCommitRequest
+             * @throws {Error} If the payload is not a reader or valid buffer
+             * @throws {$protobuf.util.ProtocolError} If required fields are missing
+             */
+            static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): proto.v1.StructureCommitRequest & proto.v1.StructureCommitRequest.$Shape;
+
+            /**
+             * Decodes a StructureCommitRequest message from the specified reader or buffer, length delimited.
+             * @param reader Reader or buffer to decode from
+             * @returns {proto.v1.StructureCommitRequest & proto.v1.StructureCommitRequest.$Shape} StructureCommitRequest
+             * @throws {Error} If the payload is not a reader or valid buffer
+             * @throws {$protobuf.util.ProtocolError} If required fields are missing
+             */
+            static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): proto.v1.StructureCommitRequest & proto.v1.StructureCommitRequest.$Shape;
+
+            /**
+             * Verifies a StructureCommitRequest message.
+             * @param message Plain object to verify
+             * @returns `null` if valid, otherwise the reason why it is not
+             */
+            static verify(message: { [k: string]: unknown }): (string|null);
+
+            /**
+             * Creates a StructureCommitRequest message from a plain object. Also converts values to their respective internal types.
+             * @param object Plain object
+             * @returns StructureCommitRequest
+             */
+            static fromObject(object: { [k: string]: unknown }): proto.v1.StructureCommitRequest;
+
+            /**
+             * Creates a plain object from a StructureCommitRequest message. Also converts values to other types if specified.
+             * @param message StructureCommitRequest
+             * @param [options] Conversion options
+             * @returns Plain object
+             */
+            static toObject(message: proto.v1.StructureCommitRequest, options?: $protobuf.IConversionOptions): { [k: string]: unknown };
+
+            /**
+             * Converts this StructureCommitRequest to JSON.
+             * @returns JSON object
+             */
+            toJSON(): { [k: string]: unknown };
+
+            /**
+             * Gets the type url for StructureCommitRequest
+             * @param [prefix] Custom type url prefix, defaults to `"type.googleapis.com"`
+             * @returns The type url
+             */
+            static getTypeUrl(prefix?: string): string;
+        }
+
+        namespace StructureCommitRequest {
+
+            /** Properties of a StructureCommitRequest. */
+            interface $Properties {
+
+                /** StructureCommitRequest vault */
+                vault?: (string|null);
+
+                /** StructureCommitRequest path */
+                path?: (string|null);
+
+                /** StructureCommitRequest oldPath */
+                oldPath?: (string|null);
+
+                /** StructureCommitRequest baseHash */
+                baseHash?: (string|null);
+
+                /** StructureCommitRequest context */
+                context?: (string|null);
+
+                /** StructureCommitRequest clientOpId */
+                clientOpId?: (string|null);
+
+                /** StructureCommitRequest targetBaseHash */
+                targetBaseHash?: (string|null);
+
+                /** Unknown fields preserved while decoding when enabled */
+                $unknowns?: Uint8Array[];
+            }
+
+            /** Shape of a StructureCommitRequest. */
+            type $Shape = proto.v1.StructureCommitRequest.$Properties;
         }
     }
 }

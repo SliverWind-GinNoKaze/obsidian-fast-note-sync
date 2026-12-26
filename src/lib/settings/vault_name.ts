@@ -29,17 +29,19 @@ interface VaultNameSettingsOwner {
     newConflictedPathsThisRound: ClearableCollection
     direction?: "pull" | "push"
     activeSyncContext?: string | null
+    versionBlocked?: unknown
   }
   // Implemented by the plugin to cancel an active directional round before destination reset.
   // 由插件实现：目标重置前取消活跃的单向同步轮次。
   cancelActiveSyncRoundForDestinationChange?(): void
+  clearDownloadCommits?(): void
   statusBarManager?: { updateConflictBadge(): void }
   configConflictManager?: { clearAll(): void }
   localStorageManager: {
     clearSyncTime(options?: { overrideDirectionGuard?: boolean }): void
     getMetadata?(field: TrackedMetadataField): unknown
     setMetadata?(field: TrackedMetadataField, value: unknown, options?: { overrideDirectionGuard?: boolean }): void
-    clearPending?(field: "pendingNoteModifies" | "pendingUploadHashes" | "pendingConfigModifies"): void
+    clearPending?(field: "pendingNoteModifies" | "pendingUploadHashes" | "pendingConfigModifies" | "pendingDownloadCommits"): void
   }
   fileHashManager?: { clearAll(): void }
   configHashManager?: { clearAll(): void }
@@ -393,12 +395,26 @@ export function resetRemoteSyncState(plugin: VaultNameSettingsOwner): void {
   plugin.localStorageManager.setMetadata?.("lastFileSyncSuccessTime", 0, overrideGuard)
   plugin.syncState?.conflictedPaths.clear()
   plugin.syncState?.newConflictedPathsThisRound.clear()
+  if (plugin.syncState && "versionBlocked" in plugin.syncState) {
+    plugin.syncState.versionBlocked = null
+  }
+  if (typeof plugin.app?.saveLocalStorage === "function") {
+    for (const kind of ["note", "file", "setting", "folder"]) {
+      try {
+        plugin.app.saveLocalStorage(`fns-vnext-revs-${kind}`, null)
+      } catch {
+        // Ignore storage errors during destination reset
+      }
+    }
+  }
   plugin.configConflictManager?.clearAll()
   plugin.statusBarManager?.updateConflictBadge()
   plugin.localStorageManager.clearSyncTime(overrideGuard)
+  plugin.clearDownloadCommits?.()
   plugin.localStorageManager.clearPending?.("pendingNoteModifies")
   plugin.localStorageManager.clearPending?.("pendingUploadHashes")
   plugin.localStorageManager.clearPending?.("pendingConfigModifies")
+  plugin.localStorageManager.clearPending?.("pendingDownloadCommits")
 
   if (plugin.pendingFileRenames) {
     if ("clear" in plugin.pendingFileRenames && typeof plugin.pendingFileRenames.clear === "function") {
