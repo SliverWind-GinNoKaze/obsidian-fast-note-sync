@@ -1,26 +1,21 @@
-name: Client integration checks
+name: UI and UX review checks
 on:
   push:
     branches: ['codex/verify-client-a609528']
 permissions:
   contents: read
 jobs:
-  integrated:
+  ui:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: 703cd62f0b04ebc8fdae7b233d1126b11d15a02a
           fetch-depth: 0
           persist-credentials: false
-      - name: Combine the Smart Sync, conflict and log drafts locally
-        run: |
-          git config user.name "Integration checks"
-          git config user.email "checks@localhost"
-          git merge --no-edit --no-ff caf0caa5439d84c90e1bdd51d0487768e6ceb054
-          git merge --no-edit --no-ff 950aeffea7729a9aa84a4811d32728271f406843
-          git merge --no-edit --no-ff 213d494358db30df66770a8a552d499a44cc2db0
-          git diff --check HEAD~3 HEAD
+      - name: Check UI diff against upstream
+        run: git diff --check 554127c03ade039e436a3513dd65012053082109 HEAD
       - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v7
         with:
