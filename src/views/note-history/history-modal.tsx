@@ -11,7 +11,7 @@ import { $ } from "../../i18n/lang";
 export class NoteHistoryModal extends Modal {
     private root: Root | null = null;
 
-    constructor(app: App, private plugin: FastSync, private filePath = "") {
+    constructor(app: App, private plugin: FastSync, private filePath = "", private initialFolder?: string) {
         super(app);
     }
 
@@ -51,7 +51,7 @@ export class NoteHistoryModal extends Modal {
         }
         this.root = createRoot(contentEl);
         this.root.render(
-            this.filePath ? <HistoryView plugin={this.plugin} filePath={this.filePath} kind={kind} /> : <HistoryPicker plugin={this.plugin} />
+            this.filePath ? <HistoryView plugin={this.plugin} filePath={this.filePath} kind={kind} /> : <HistoryPicker plugin={this.plugin} initialFolder={this.initialFolder} />
         );
     }
 }

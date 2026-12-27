@@ -102,3 +102,50 @@ test('remote cleanup excludes queued downloads and repair paths and forgets only
   assert.equal((await plan.remove(await plan.scan())).deleted,1);
   assert.deepEqual(forgotten,[path]);
 });
+
+test("#349 mtime-only events refresh local cache without taking a slot, but forced checks still send", async t => {
+  const f = new TFile(path, "abc", 200), p = fixture(t, [f]);
+  const bytes = new TextEncoder().encode(f.content).buffer;
+  const base = await helpers.hashArrayBuffer(bytes);
+  const updates = [];
+  let slots = 0;
+  p.app.vault.adapter.stat = async () => ({ ...f.stat, type: "file" });
+  p.app.vault.adapter.readBinary = async () => bytes;
+  p.fileHashManager.getPathHash = () => base;
+  p.fileHashManager.setLocalHashCache = (...args) => updates.push(args);
+  p.fileHashManager.setFileHash = () => assert.fail("mtime does not acknowledge content");
+  p.lastSyncMtime.set(path, 100);
+  p.concurrencyLimiter.waitForSlot = async () => { slots++; return true; };
+  await file.fileModify(f, p, true);
+  assert.deepEqual(updates, [[path, base, 200, 3]]);
+  assert.equal(p.lastSyncMtime.get(path), 200);
+  assert.equal(p.sent.length, 0);
+  assert.equal(slots, 0);
+  assert.equal(p.pendingUploadHashes.has(path), false);
+  assert.equal(await file.fileModify(f, p, false, "force"), true);
+  assert.equal(slots, 1);
+  assert.equal(p.sent.length, 1);
+  assert.equal(p.sent[0].data.contentHash, base);
+});
+
+test("#348 page upload with changed same-size bytes sends no frame and queues a recheck", async t => {
+  const f = new TFile(path, "new", 200), p = fixture(t, [f]);
+  const old = new TextEncoder().encode("old").buffer;
+  const latest = new TextEncoder().encode("new").buffer;
+  const pages = [], retries = [], invalidated = [], frames = [];
+  p.activeSyncContext = "round";
+  p.app.vault.readBinary = async () => latest;
+  p.declaredFileSnapshots.set(path, { size: 3, contentHash: await helpers.hashArrayBuffer(old) });
+  p.fileHashManager.setLocalHashCache = (...args) => invalidated.push(args);
+  p.smartSync.retryTransfer = name => retries.push(name);
+  p.recordSyncCompleted = (kind, page) => pages.push([kind, page]);
+  p.websocket.SendBinary = async frame => { frames.push(frame); return "sent"; };
+  await file.receiveFileUpload({ path, chunkSize: 3, sessionId: "a".repeat(36), context: "round", pageIndex: 4 }, p);
+  for (let i = 0; i < 50 && !pages.length && !frames.length; i++) await new Promise(r => setTimeout(r, 5));
+  assert.deepEqual(frames, []);
+  assert.deepEqual(retries, [path]);
+  assert.deepEqual(pages, [["file", 4]]);
+  assert.deepEqual(invalidated, [[path, await helpers.hashArrayBuffer(latest), -1, 3]]);
+  assert.equal(p.pendingFileSendSnapshots.has(path), false);
+  assert.equal(p.fileSyncTasks.failed, 1);
+});

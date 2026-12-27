@@ -63,3 +63,18 @@ test("closing during section loading cancels without publishing a partial model"
   controller.abort();
   assert.equal(await loading, undefined);
 });
+
+test("repartitioning a merged draft keeps extra blocks and allows restoring either source", async () => {
+  const local = "a".repeat(2047) + "🌙\r\nL";
+  const remote = local + "R";
+  const blocks = await ConflictBlocks.create(local, remote);
+  const draft = "b".repeat(2047) + "\r\n" + "月🌙".repeat(3000);
+  blocks.setDraft(local, remote, draft);
+  assert.equal(blocks.join(), draft);
+  assert.ok(blocks.changes.length > 3);
+  for (const part of blocks.parts) for (const text of Object.values(part)) assert.ok(text.isWellFormed() && !text.endsWith("\r"));
+  blocks.reset(false);
+  assert.equal(blocks.join(), local);
+  blocks.reset(true);
+  assert.equal(blocks.join(), remote);
+});

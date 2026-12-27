@@ -423,3 +423,71 @@ test("indexed restart dispatches all domains with no foreground enumeration or c
   assert.deepEqual(p.sent.map(m=>m.action).sort(),["FileSync","FolderSync","NoteSync","SettingSync"]);
   next.stop();
 });
+
+test("#347 new folders report once despite a server clock far ahead of local time", async t => {
+  const files = [new TFolder("Existing"), new TFolder("New")];
+  const p = makePlugin(files);
+  t.after(() => p.progressTracker.dispose());
+  const ahead = Date.now() + 86400000;
+  p.metadata.set("lastFolderSyncTime", ahead);
+  p.folderSnapshotManager.setFolderMtime("Existing", ahead);
+  assert.equal(p.folderSnapshotManager.getMtime("New"), null);
+  for (const expected of [["New"], []]) {
+    p.sent.length = 0;
+    await op.handleSync(p, true);
+    const folders = p.sent.find(m => m.action === "FolderSync").data.folders;
+    assert.deepEqual(Array.from(folders, f => f.path), expected);
+    const context = p.activeSyncContext;
+    await op.receiveOperators.get("FolderSyncEnd")({ context, lastTime: ahead + 50 }, p);
+    p.progressTracker.reset([]);
+    p.isSyncRequesting = false;
+    await op.checkSyncCompletion(p, undefined, Date.now(), context);
+    assert.equal(p.folderSnapshotManager.getMtime("New"), ahead + 50);
+  }
+});
+
+test("#350 an unfinished or failed attachment round cannot commit the server cursor", async t => {
+  for (const outcome of ["cut-off", "failed", "success"]) {
+    const p = makePlugin([]);
+    t.after(() => p.progressTracker.dispose());
+    p.sendSyncPageAck = noop;
+    p.metadata.set("lastFileSyncTime", 120);
+    await op.handleSync(p, true);
+    const context = p.activeSyncContext;
+    await op.receiveOperators.get("FileSyncEnd")({ context, lastTime: 500, needModifyCount: 2 }, p);
+    assert.equal(p.metadata.get("lastFileSyncTime"), 120);
+    assert.equal(p.pendingSyncEndTimestamps.file, 500);
+    if (outcome === "cut-off") {
+      p.resetSyncTasks();
+      assert.equal(p.pendingSyncEndTimestamps.file, undefined);
+    } else {
+      p.fileSyncTasks.failed = outcome === "failed" ? 1 : 0;
+      p.progressTracker.reset([]);
+      p.isSyncRequesting = false;
+      await op.checkSyncCompletion(p, undefined, Date.now(), context);
+    }
+    assert.equal(p.metadata.get("lastFileSyncTime"), outcome === "success" ? 500 : 120);
+  }
+});
+
+test("a failed round preserves per-category errors separately from applied counts", async t => {
+  const p = makePlugin([]);
+  t.after(() => p.progressTracker.dispose());
+  await op.handleSync(p, true);
+  const context = p.activeSyncContext;
+  p.noteSyncTasks.failed = 1;
+  p.fileSyncTasks.failed = 2;
+  p.folderSyncTasks.failed = 3;
+  p.configSyncTasks.failed = 4;
+  p.progressTracker.reset([]);
+  p.isSyncRequesting = false;
+  const first = logEntries.length;
+  await op.checkSyncCompletion(p, undefined, Date.now(), context);
+  const entry = logEntries.slice(first).find(l => l.action === "SyncSummary").entry;
+  assert.equal(entry.status, "error");
+  const stats = JSON.parse(entry.message);
+  assert.deepEqual(stats.failedByCategory, {note: 1, attachment: 2, folder: 3, config: 4});
+  assert.equal(stats.failed, 10);
+  assert.equal(stats.hasChanges, false);
+  assert.equal(stats.file.modify, 0);
+});

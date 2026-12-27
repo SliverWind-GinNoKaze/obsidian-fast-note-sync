@@ -40,7 +40,7 @@ function formatErrorCodeMessage(code: number): string {
 }
 
 
-function failedHttp(message?: string) {
+export function failedHttp(message?: string) {
     return /\bHTTP(?:\/\d(?:\.\d)?)?\s*[:：]?\s*(?:305|[45]\d\d)\b/i.test(message ?? "");
 }
 
@@ -50,6 +50,8 @@ export type LogStatus = 'success' | 'error' | 'pending' | 'cancelled';
 export type LogCategory = 'note' | 'attachment' | 'config' | 'folder' | 'summary' | 'other';
 
 export interface SyncLog {
+    code?: number;
+    cause?: string;
     automatic?: boolean;
     resolvedAt?: number;
     failureIds?: readonly string[];
@@ -76,7 +78,14 @@ export interface LogFilterRequest {
     onlyAbnormal?: boolean;
 }
 
-interface SyncSummaryStats {
+export type SummaryCategory = "note" | "attachment" | "config" | "folder";
+
+export interface SyncSummaryStats {
+    direction?: "push" | "pull";
+    hasChanges?: boolean;
+    failed?: number;
+    failedByCategory?: Partial<Record<SummaryCategory, number>>;
+    foldersDeleted?: number;
     syncType?: string;
     stalled?: boolean;
     note?: { upload: number; modify: number; delete: number };
@@ -278,6 +287,7 @@ export class SyncLogManager {
             const newLog: SyncLog = {
                 id: log.id,
                 failureIds: log.failureIds,
+                code: log.code, cause: log.cause,
                 timestamp: log.timestamp || Date.now(),
                 automatic: log.automatic ?? !(this.plugin?.isSyncing && this.plugin.manualLogRound),
                 type: log.type,
@@ -591,7 +601,7 @@ export class SyncLogManager {
         }
     }
 
-    public addLog(type: LogType, action: string, message?: string, status: LogStatus = 'success', path?: string, vault?: string, opts?: { skipPersist?: boolean; clientName?: string }) {
+    public addLog(type: LogType, action: string, message?: string, status: LogStatus = 'success', path?: string, vault?: string, opts?: { skipPersist?: boolean; clientName?: string; code?: number; cause?: string }) {
         const id = Math.random().toString(36).substring(2, 11);
         this.addOrUpdateLog({
             id,
@@ -602,6 +612,7 @@ export class SyncLogManager {
             path,
             vault,
             clientName: opts?.clientName,
+            code: opts?.code, cause: opts?.cause,
             timestamp: Date.now()
         }, opts);
         return id;
@@ -662,7 +673,7 @@ export class SyncLogManager {
             const raw = msgData.message;
             const message = typeof raw === "string" && raw.includes("ui.") ? logMessageLabel(raw) : raw;
             this.addLog("receive", logAction, [reason, message !== reason && message].filter(Boolean).join(" · "),
-                "error", logPath, logVault, {clientName});
+                "error", logPath, logVault, {clientName,code});
             return;
         }
         if (sessionId) {
@@ -924,9 +935,15 @@ export class SyncLogManager {
                 if (stats.note) parts.push(`Note(up:${stats.note.upload},recv:${stats.note.modify},del:${stats.note.delete})`);
                 if (stats.file) parts.push(`Attachment(up:${stats.file.upload},recv:${stats.file.modify},del:${stats.file.delete})`);
                 if (stats.config) parts.push(`Config(up:${stats.config.upload},recv:${stats.config.modify},del:${stats.config.delete})`);
+                if (stats.foldersDeleted) parts.push(`Folder(del:${stats.foldersDeleted})`);
+                for (const [category, count] of Object.entries(stats.failedByCategory ?? {})) {
+                    if (count > 0) parts.push(`${category}(failed:${count})`);
+                }
                 const kind = stats.syncType === 'full' ? 'Full' : 'Incremental';
                 msgStr = stats.stalled
                     ? ` [Msg: Sync stalled, restarted (${kind})]`
+                    : stats.failed
+                    ? ` [Msg: Sync failed (${kind}, ${stats.failed}): ${parts.join(', ')}]`
                     : ` [Msg: Sync completed (${kind}): ${parts.join(', ')}]`;
             } catch {
                 // 解析失败时使用默认逻辑

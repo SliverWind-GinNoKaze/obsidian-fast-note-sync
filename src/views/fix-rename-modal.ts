@@ -1,4 +1,4 @@
-import { Modal, TFile, normalizePath, setIcon } from "obsidian";
+import { Modal, TFile, TFolder, normalizePath, setIcon } from "obsidian";
 
 import { $ } from "../i18n/lang";
 import {
@@ -12,7 +12,7 @@ import {
 import { SyncLogManager } from "../lib/sync/sync_log_manager";
 import type FastSync from "../main";
 
-type RenameCategory = "note" | "attachment";
+type RenameCategory = "note" | "attachment" | "folder";
 export type RenameMode = "fix" | "rename";
 
 /**
@@ -31,7 +31,8 @@ export class FixRenameModal extends Modal {
         private plugin: FastSync,
         private filePath: string,
         private category: RenameCategory,
-        private mode: RenameMode = "fix"
+        private mode: RenameMode = "fix",
+        private localOnly = false
     ) {
         super(plugin.app);
     }
@@ -132,7 +133,7 @@ export class FixRenameModal extends Modal {
                 input.focus();
                 return;
             }
-            const localFile = this.app.vault.getFileByPath(this.filePath);
+            const localFile = this.category === "folder" ? this.app.vault.getFolderByPath(this.filePath) : this.app.vault.getFileByPath(this.filePath);
             const existing = this.app.vault.getAbstractFileByPath(newPath);
             // 仅大小写不同的重命名在大小写不敏感文件系统上可能命中同一个 TFile，不能误判为“目标已存在”
             // A case-only rename may resolve to the same TFile on case-insensitive file systems
@@ -147,9 +148,10 @@ export class FixRenameModal extends Modal {
             confirmBtn.disabled = true;
             setError("");
             try {
-                if (localFile instanceof TFile) {
+                if (localFile instanceof TFile || (localFile instanceof TFolder && !localFile.isRoot())) {
                     await this.app.fileManager.renameFile(localFile, newPath);
                 } else {
+                    if (this.localOnly || this.category === "folder") { setError($("ui.log.file_not_found")); return; }
                     const errorMessage = await this.plugin.api.renameRemote(this.category, this.filePath, newPath);
                     if (errorMessage) {
                         const message = $("ui.log.rename_failed", { message: errorMessage });

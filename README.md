@@ -55,6 +55,14 @@ Fast Note Sync Altered focuses on four everyday goals: **fast startup, smooth ty
 
 ---
 
+## What's new in 3.3.6
+
+- **Sync log workflow**: Sync summary cards now show per-category failure capsules and jump straight into filtered logs with a sticky filter return bar below the search box (restoring prior filters, query, page, and scroll position on back); fixed *Only failed* combined with category filters; added contextual error recovery actions and always-visible path jump buttons.
+- **Conflict resolution & config merge**: Added structured config merge tools (*Merge all* / *Selective merge*) and a *Future exclude* shortcut directly from conflict views, plus a unified find bar.
+- **File history file manager**: Added a segmented *List / File Manager* toggle (with arrow-key navigation) and right-aligned modification timestamps per row.
+- **Mobile UI/UX audit & consistency**: Converted Share Manager rows to mobile cards; prevented narrow sync-log titles from collapsing and constrained the mobile filter drawer height; prevented short/landscape squashing in Add Rule modals; added landscape compaction and a two-tier button scale for conflict modals; fixed history table tooltip overflow, file-manager chevron sizing, settings rule textarea clipping, and sync-indicator preview offset; aligned mobile history modal width, button radii, and touch targets.
+- **Attachment sampling & reliability**: Improved streamed attachment range sampling and mirror-restore edge cases with regression test coverage.
+
 ## What's new in 3.3.5
 
 - **Mobile layout pass**: Recycle bin, conflict list/comparison, history list/detail, About/update panels, dashboard stat cards and action buttons were reworked for narrow screens with consistent rounded corners and touch-friendly controls.

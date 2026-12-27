@@ -236,7 +236,6 @@ for (const [size, editing, expected] of [[1,false,4],[8,false,2],[20,false,1],[1
   await manager.initialize();
   assert.equal(manager.getPathHash("gone.md"),null);
 }
-console.log("file-mirror-restore.test.mjs: all scenarios passed");
 
 // Fault injection: retain an old mirror, tear a valid local row or cut power
 // between the first mutation and its debounced flush. Healthy shards survive.
@@ -533,3 +532,64 @@ console.log("file-mirror-restore.test.mjs: all scenarios passed");
   assert.deepEqual(notices,[]);
   helpers.showSyncNotice=oldNotice;
 }
+
+// Single-map stores: only a valid newer snapshot may override a usable copy.
+// 单表存储仅允许校验通过的较新副本覆盖可用副本。
+{
+  const ls = new Map(), disk = new Map(), plugin = makeFakePlugin(ls, disk);
+  const manager = new FileHashManager(plugin);
+  await manager.initialize();
+  const snapshots = [
+    ["fns-fileHashMap", MIRROR_PATH],
+    ["fns-syncHashMap", MIRROR_PATH.replace("fileHashMap", "syncHashMap")],
+  ];
+  manager.setFileHash("one.md", "old", 1, 1);
+  manager.flush();
+  await sleep(25);
+  const oldLocal = new Map(ls), oldDisk = new Map(disk);
+
+  // Both local writes fail. Also reject write-back during the first restart.
+  // 两次本地写入均因配额失败，首次重启仍无法回写。
+  const save = plugin.app.saveLocalStorage;
+  const notice = helpers.showSyncNotice;
+  helpers.showSyncNotice = () => {};
+  plugin.app.saveLocalStorage = (key, value) => {
+    if (snapshots.some(([name]) => name === key)) throw new Error("quota exceeded");
+    save(key, value);
+  };
+  try {
+    manager.setFileHash("one.md", "latest", 2, 2);
+    manager.flush();
+    await sleep(25);
+    for (const [key, file] of snapshots) {
+      assert.equal(ls.get(key), oldLocal.get(key));
+      assert.ok(JSON.parse(disk.get(file)).generation > JSON.parse(ls.get(key)).generation);
+    }
+    const blocked = new FileHashManager(plugin);
+    await blocked.initialize();
+    assert.equal(blocked.getPathHash("one.md"), "latest");
+    assert.equal(blocked.getValidHash("one.md", 2, 2), "latest");
+  } finally {
+    plugin.app.saveLocalStorage = save;
+    helpers.showSyncNotice = notice;
+  }
+
+  const repaired = new FileHashManager(plugin);
+  await repaired.initialize();
+  for (const [key, file] of snapshots) assert.equal(ls.get(key), disk.get(file));
+  const ahead = new FileHashManager(makeFakePlugin(ls, oldDisk));
+  await ahead.initialize();
+  assert.equal(ahead.getPathHash("one.md"), "latest");
+  assert.equal(ahead.getValidHash("one.md", 2, 2), "latest");
+
+  for (const [, file] of snapshots) {
+    const broken = JSON.parse(disk.get(file));
+    broken.rows = broken.rows.replace("latest", "tampered");
+    disk.set(file, JSON.stringify(broken));
+  }
+  const intact = new FileHashManager(makeFakePlugin(oldLocal, disk));
+  await intact.initialize();
+  assert.equal(intact.getPathHash("one.md"), "old");
+  assert.equal(intact.getValidHash("one.md", 1, 1), "old");
+}
+console.log("file-mirror-restore.test.mjs: all scenarios passed");

@@ -922,3 +922,49 @@ test("Wave2 i18n: all 15 new keys exist in all 5 locales and en.ts has zero Chin
     }
   }
 });
+
+test("#344 download commits at the renamed path before or after receiving the session ID", async () => {
+  const { opFile } = loadOperatorFile();
+  for (const beforeReply of [true, false]) {
+    const fx = makeFilePlugin();
+    const sid = "32323232-2222-4222-8222-222222222222";
+    const oldPath = "media/old.bin", path = "media/new.bin";
+    const info = { path: oldPath, pathHash: "ph", contentHash: "ab:3", size: 3, mtime: 9000, ctime: 8000 };
+    const rename = () => opFile.receiveFileSyncRename({ oldPath, path, contentHash: info.contentHash }, fx.plugin);
+    await opFile.receiveFileSyncUpdate(info, fx.plugin);
+    if (beforeReply) await rename();
+    await opFile.receiveFileSyncChunkDownload({ ...info, sessionId: sid, chunkSize: 3, totalChunks: 1, window: false }, fx.plugin);
+    if (!beforeReply) await rename();
+    await opFile.handleFileChunkDownload(makeBinaryFrame(sid, 0, Uint8Array.of(7, 8, 9)), fx.plugin);
+    assert.deepEqual([...fx.files.get(path).bytes], [7, 8, 9]);
+    assert.equal(fx.files.has(oldPath), false);
+    assert.equal(fx.hashMap.has(oldPath), false);
+    assert.equal(fx.hashMap.get(path)?.hash, info.contentHash);
+    assert.equal(fx.plugin.fileDownloadSessions.size, 0);
+  }
+});
+
+test("#346 a second write interruption preserves the recovery budget only for the same version", async () => {
+  const { opFile } = loadOperatorFile();
+  const path = "media/retry.bin", chunkSize = 3 * 1024 * 1024;
+  const sessionId = "44444444-2222-4222-8222-222222222222";
+  const version = { size: chunkSize * 2, mtime: 8000, ctime: 7000, contentHash: "srv" };
+  for (const same of [true, false]) {
+    const fx = makeFilePlugin({ failAppendAtChunk: 1 });
+    const previous = { ...version, attempts: 3, lastAttemptAt: Date.now(), startedAt: 30 };
+    if (!same) previous.contentHash = "older";
+    fx.pendingStore.set("pendingDownloadCommits", new Map([[path, JSON.stringify(previous)]]));
+    await opFile.receiveFileSyncUpdate({ ...version, path, pathHash: "ph" }, fx.plugin);
+    await opFile.receiveFileSyncChunkDownload({ ...version, path, sessionId, chunkSize, totalChunks: 2, window: false }, fx.plugin);
+    for (let i = 0; i < 2; i++) {
+      await opFile.handleFileChunkDownload(makeBinaryFrame(sessionId, i, new Uint8Array(chunkSize).fill(i + 1)), fx.plugin);
+    }
+    assert.equal(fx.files.get(path).bytes.byteLength, chunkSize);
+    const marker = JSON.parse(fx.pendingStore.get("pendingDownloadCommits").get(path));
+    assert.equal(marker.contentHash, version.contentHash);
+    assert.equal(marker.attempts, same ? 3 : undefined);
+    assert.equal(marker.lastAttemptAt, same ? previous.lastAttemptAt : undefined);
+    assert.equal(await opFile.recoverInterruptedDownloads(fx.plugin), same ? 0 : 1);
+    opFile.resetFileDownloadSessions(fx.plugin, false);
+  }
+});

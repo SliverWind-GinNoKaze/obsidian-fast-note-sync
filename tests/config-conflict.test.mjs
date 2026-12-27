@@ -711,3 +711,20 @@ test("startup auto-resolve keeps the snapshot until config hash manager is ready
   assert.ok(writes.some(entry => entry[0] === "set" && entry[1] === ".obsidian/app.json"));
   assert.ok(writes.some(entry => entry[0] === "confirm" && entry[1] === ".obsidian/app.json"));
 });
+
+test("post-resolution exclusion waits for the exact ACK and records how the conflict ended", async () => {
+  const { manager, plugin, calls, hash } = loadManager();
+  const path = ".obsidian/app.json";
+  const localContent = '{"one":1}', remoteContent = '{"two":2}', merged = '{"one":1,"two":2}';
+  await plugin.app.vault.adapter.write(path, localContent);
+  await manager.recordConflict({ path, localContent, remoteContent, remoteHash: hash(remoteContent) });
+  let applications = 0;
+  assert.equal(await manager.resolve(path, merged, "content", manager.getLoaded(path), () => applications++), "sent");
+  manager.handleModifyAck(path, hash(localContent));
+  assert.equal(applications, 0);
+  manager.handleModifyAck(path, hash(merged));
+  manager.handleModifyAck(path, hash(merged));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(applications, 1);
+  assert.ok(calls.logs.some(args => args[2] === "ui.log.config_merged" && args[3] === "success"));
+});

@@ -1,3 +1,5 @@
+import { conflictExclusion } from "./conflict-exclusion";
+import { configMergeTools } from "./config-merge-tools";
 import { App, Component, MarkdownRenderer, Modal, moment, Platform, setIcon, TFile } from "obsidian";
 import { EditorState, RangeSetBuilder, StateEffect, StateField } from "@codemirror/state";
 import { Decoration, type DecorationSet, drawSelection, EditorView, highlightActiveLine, highlightActiveLineGutter, lineNumbers } from "@codemirror/view";
@@ -345,6 +347,7 @@ export class ConflictResolveModal extends Modal {
 
     // Top unified toolbar: Hunk Navigator + View Mode Switcher (Diff vs Markdown / Code)
     const toolbar = container.createDiv({ cls: "conflict-resolve-toolbar" });
+    if (this.configConflict && !this.history) toolbar.addClass("fns-config-conflict-toolbar");
     const navGroup = toolbar.createDiv({ cls: "conflict-hunk-nav" });
 
     const prevBtn = navGroup.createEl("button", {
@@ -386,7 +389,7 @@ export class ConflictResolveModal extends Modal {
       });
     }
 
-    const mergeGroup = !this.history && !Platform.isMobile ? toolbar.createDiv({ cls: "conflict-merge-tools" }) : null;
+    const mergeGroup = !this.history && (!Platform.isMobile || this.configConflict) ? toolbar.createDiv({ cls: "conflict-merge-tools" }) : null;
     let activateDiff = () => {};
     let setActiveTab: (idx: number) => void = () => {};
     if (this.configConflict) {
@@ -430,6 +433,9 @@ export class ConflictResolveModal extends Modal {
       diffModeBtn.addEventListener("click", activateDiff);
       renderModeBtn.addEventListener("click", () => setPreviewMode("rendered"));
     }
+
+    const exclusion = this.history ? undefined : conflictExclusion(toolbar, this.plugin, this.path,
+      this.conflictScope, this.configConflict?.reason === "localStorage");
 
     // Mobile & narrow-desktop tab bar
     const tabBar = container.createDiv({
@@ -565,7 +571,7 @@ export class ConflictResolveModal extends Modal {
 
       try {
         const finalContent = this.getMergedContent();
-        if (this.blocks && /\.json$/i.test(this.path) &&
+        if ((this.blocks || this.configConflict) && /\.json$/i.test(this.path) &&
             finalContent !== this.localContent && finalContent !== this.serverContent) {
           try { JSON.parse(finalContent); }
           catch {
@@ -576,7 +582,7 @@ export class ConflictResolveModal extends Modal {
         }
         let outcome: string;
         if (this.configConflict) {
-          outcome = await resolveConfigConflict(this.plugin, this.path, finalContent, "content", this.configConflict);
+          outcome = await resolveConfigConflict(this.plugin, this.path, finalContent, "content", this.configConflict, exclusion?.());
         } else {
           if (!this.file) throw new Error("Conflict file is unavailable");
           outcome = await resolveConflictWithContent(this.plugin, {
@@ -589,7 +595,7 @@ export class ConflictResolveModal extends Modal {
             serverHash: this.serverHash,
             remoteDeleted: this.remoteDeleted,
             oldPath: this.oldPath,
-          }, finalContent, { intent: this.resolveIntent });
+          }, finalContent, { intent: this.resolveIntent, onResolved: exclusion?.() });
         }
 
         if (outcome !== "sent") {
@@ -624,7 +630,7 @@ export class ConflictResolveModal extends Modal {
       try {
         let outcome: string;
         if (this.configConflict) {
-          outcome = await resolveConfigConflict(this.plugin, this.path, "", "acceptRemoteDelete", this.configConflict);
+          outcome = await resolveConfigConflict(this.plugin, this.path, "", "acceptRemoteDelete", this.configConflict, exclusion?.());
         } else {
           if (!this.file) throw new Error("Conflict file is unavailable");
           outcome = await resolveConflictWithContent(this.plugin, {
@@ -637,7 +643,7 @@ export class ConflictResolveModal extends Modal {
             serverHash: this.serverHash,
             remoteDeleted: true,
             oldPath: this.oldPath,
-          }, this.serverContent, { intent: "remote", acceptRemoteDelete: true });
+          }, this.serverContent, { intent: "remote", acceptRemoteDelete: true, onResolved: exclusion?.() });
         }
         if (outcome !== "sent") {
           showSyncNotice(outcome === "offline" ? $("ui.conflict.offline_error") : $("ui.conflict.action_failed"), 4000, { tone: "error" });
@@ -670,6 +676,12 @@ export class ConflictResolveModal extends Modal {
   }
 
   private setupMergeTools(group: HTMLElement, activateDiff: () => void) {
+    if (this.configConflict && !this.configConflict.remoteDeleted) {
+      group.addClass("is-config");
+      configMergeTools(this.app, group, this.localContent, this.serverContent, /\.json$/i.test(this.path),
+        (content, review) => this.replaceDraft(content, "merged", review));
+      return;
+    }
     if (this.blocks || this.configConflict || this.remoteDeleted || !this.isMarkdown ||
         [this.localContent, this.serverContent, this.baseContent].some(text => text.split(/\r\n|\r|\n/).length > 1000)) {
       group.createSpan({ text: this.blocks ? $("ui.compare.section_only") : $("ui.compare.manual_only") });
@@ -701,7 +713,7 @@ export class ConflictResolveModal extends Modal {
       this.setMergedContent(content, true, intent);
       const warnings: string[] = [];
       if (intent === "merged" && !this.baseContent) warnings.push($("ui.compare.no_base"));
-      if (reviewLines.length) warnings.push($("ui.compare.review", { count: reviewLines.length }) + " " + reviewLines.join(", "));
+      if (reviewLines.length) warnings.push($("ui.compare.review", { count: reviewLines.length }) + " " + reviewLines.slice(0, 6).join(", ") + (reviewLines.length > 6 ? "…" : ""));
       this.mergeWarning?.setText(warnings.join(" · "));
     };
     if (this.editedDraft && (this.blocks || content !== this.mergedContent)) {
@@ -724,7 +736,14 @@ export class ConflictResolveModal extends Modal {
   private setMergedContent(content: string, flash = false, intent: ConflictResolveIntent = "merged"): void {
     this.setIntent(intent);
     if (this.blocks) {
-      this.blocks.reset(intent === "remote");
+      if (intent === "merged") {
+        this.blocks.setDraft(this.localContent, this.serverContent, content);
+        this.hunks = this.blocks.changes.map(i => ({
+          localLine: i + 1, remoteLine: i + 1, localDiffIdx: 0, remoteDiffIdx: 0,
+        }));
+        this.activeHunkIdx = 0;
+        this.updateHunkLabel();
+      } else this.blocks.reset(intent === "remote");
       this.renderBlock();
       if (flash) this.triggerFlashEffect();
       return;
@@ -1947,6 +1966,24 @@ export class ConflictBlocks {
   /** Map CodeMirror's normalized editor text back onto exact original EOLs. */
   applyEditorValue(edited: string): void {
     this.value = restoreLineEndings(this.value, edited);
+  }
+
+  // A merged document may be longer than either input. Repartition all three without cutting CRLF or surrogate pairs.
+  // 合并稿长度独立于两侧原文，重新分段时同时避开三份内容中的换行对和代理对。
+  setDraft(local: string, remote: string, draft: string) {
+    this.before = this.after = "";
+    this.parts.length = this.changes.length = 0;
+    const limit = Math.max(local.length, remote.length, draft.length);
+    let pos = 0;
+    do {
+      let end = Math.min(pos + 2048, limit);
+      while (end < limit && (splitPair(local, end) || splitPair(remote, end) || splitPair(draft, end))) end++;
+      const part = {local: local.slice(pos, end), remote: remote.slice(pos, end), merged: draft.slice(pos, end)};
+      if (part.local !== part.remote || part.merged !== part.local) this.changes.push(this.parts.length);
+      this.parts.push(part);
+      pos = end;
+    } while (pos < limit);
+    this.index = this.changes[0] ?? 0;
   }
 
   reset(remote: boolean) {

@@ -56,6 +56,8 @@ const INDEX_DELAY_MS = 350;
 const NOTICE_DURATION_MS = 8000;
 
 interface PendingResolution {
+  onResolved?: () => void;
+  method: "local" | "merged";
   record: ConfigConflictRecord;
   hash: string;
   timer?: number;
@@ -361,7 +363,7 @@ export class ConfigConflictManager {
       !this.plugin.unloaded && conflictScope(this.plugin) === record.scope;
     await this.confirmCopy(record, current);
     if (!current()) return false;
-    await this.drop(path, true);
+    await this.drop(path, true, "same");
     return true;
   }
 
@@ -402,7 +404,8 @@ export class ConfigConflictManager {
     path: string,
     finalContent: string,
     action: ConfigConflictResolveAction = "content",
-    displayed?: ConfigConflictRecord
+    displayed?: ConfigConflictRecord,
+    onResolved?: () => void
   ): Promise<ConfigConflictResolveOutcome> {
     const plugin = this.plugin;
     const normalized = normalizeConfigConflictPath(plugin, path);
@@ -448,7 +451,7 @@ export class ConfigConflictManager {
         if (deleting || takingRemote) {
           await this.applyRemoteToLocal(record, finalHash, current);
           if (!current()) return "locked";
-          await this.drop(normalized, true);
+          await this.drop(normalized, true, deleting ? "deleted" : "remote", onResolved);
           if (isSyncRulesFilePath(plugin, normalized)) await plugin.reloadSyncRulesFromFile();
           showSyncNotice($("ui.conflict.resolved_notice"), 3000, { tone: "success" });
           return "sent";
@@ -462,7 +465,7 @@ export class ConfigConflictManager {
         if (!available()) return "locked";
         if (!online()) return "offline";
         plugin.configHashManager?.removeFileHash?.(normalized);
-        const pending: PendingResolution = { record, hash: finalHash };
+        const pending: PendingResolution = { record, hash: finalHash, onResolved, method: finalContent === record.localContent ? "local" : "merged" };
         this.pendingResolutions.set(normalized, pending);
         const valid = (content: string) => content === finalContent && current() &&
           this.pendingResolutions.get(normalized) === pending;
@@ -504,12 +507,14 @@ export class ConfigConflictManager {
     this.releaseResolution(normalized, pending);
     if (this.conflicts.get(normalized) !== pending.record || this.plugin.unloaded ||
         conflictScope(this.plugin) !== pending.record.scope) return;
-    void this.drop(normalized, true);
+    void this.drop(normalized, true, pending.method, pending.onResolved);
   }
 
   /** Remove a conflict record and its backup snapshot. */
-  async drop(path: string, logResolved = false): Promise<void> {
+  async drop(path: string, logResolved = false,
+    method: "same" | "deleted" | "remote" | "local" | "merged" | "done" = "done", onResolved?: () => void): Promise<void> {
     const normalized = normalizeConfigConflictPath(this.plugin, path);
+    const clientName = this.conflicts.get(normalized)?.remoteClientName;
     const existed = this.conflicts.delete(normalized) || this.unreadable.delete(normalized);
     const pending = this.pendingResolutions.get(normalized);
     if (pending) this.releaseResolution(normalized, pending);
@@ -520,17 +525,19 @@ export class ConfigConflictManager {
     await this.enqueueBackup(async () => {
       if (scope === conflictScope(this.plugin) && !this.has(normalized)) await this.removeRecordFile(normalized);
     });
-    if (this.conflicts.has(normalized)) return;
+    if (this.conflicts.has(normalized) || this.plugin.unloaded || scope !== conflictScope(this.plugin)) return;
     this.plugin.smartSync?.resetPathRetry?.(normalized);
     if (logResolved) {
       SyncLogManager.getInstance().addLog(
         "receive",
         "ConfigModifyConflict",
-        `配置冲突已解决: ${normalized}`,
+        $(`ui.log.config_${method}` as const),
         "success",
         normalized,
-        this.plugin.settings?.vault
+        this.plugin.settings?.vault,
+        {clientName}
       );
+      onResolved?.();
       SyncLogManager.getInstance().resolveFailures?.(
         ["ConfigModifyConflict", "ConfigModify", "SettingCommit", "SettingCommitAck"],
         normalized
@@ -777,8 +784,9 @@ export async function resolveConfigConflict(
   path: string,
   finalContent: string,
   action: ConfigConflictResolveAction = "content",
-  displayed?: ConfigConflictRecord
+  displayed?: ConfigConflictRecord,
+  onResolved?: () => void
 ): Promise<ConfigConflictResolveOutcome> {
   if (!plugin.configConflictManager) return "locked";
-  return plugin.configConflictManager.resolve(path, finalContent, action, displayed);
+  return plugin.configConflictManager.resolve(path, finalContent, action, displayed, onResolved);
 }

@@ -95,14 +95,15 @@ export class AddLogRuleModal extends Modal {
   constructor(
     private plugin: FastSync,
     private rawPath: string,
-    private category?: LogCategory
+    private category?: LogCategory,
+    private excludePicker?: { selected?: LogRuleScopeOption; choose: (scope?: LogRuleScopeOption) => void }
   ) {
     super(plugin.app);
   }
 
   onOpen(): void {
     this.modalEl.addClass("fns-add-rule-modal");
-    this.titleEl.setText($("ui.log.rule_modal_title"));
+    this.titleEl.setText($(this.excludePicker ? "ui.compare.exclude" : "ui.log.rule_modal_title"));
 
     const abstractFile = this.plugin.app?.vault?.getAbstractFileByPath?.(this.rawPath);
     const isExistingFolder = typeof TFolder !== "undefined" && abstractFile instanceof TFolder;
@@ -120,9 +121,9 @@ export class AddLogRuleModal extends Modal {
     }
 
     this.typeOptions = buildLogRuleTypeOptions(this.target);
-    this.step = 1;
+    this.step = this.excludePicker ? 2 : 1;
     this.selectedType = "exclude";
-    this.selectedScopeId = "";
+    this.selectedScopeId = this.excludePicker?.selected?.id ?? this.getActiveScope()?.id ?? "";
     this.saving = false;
     this.render();
   }
@@ -156,6 +157,11 @@ export class AddLogRuleModal extends Modal {
     const scope = this.getActiveScope();
     if (!typeOpt || !scope) return;
 
+    if (this.excludePicker) {
+      this.excludePicker.choose(scope);
+      this.close();
+      return;
+    }
     this.saving = true;
     this.render();
     try {
@@ -189,6 +195,12 @@ export class AddLogRuleModal extends Modal {
     const sourceBox = contentEl.createDiv({ cls: "fns-add-rule-source" });
     const sourcePathEl = sourceBox.createEl("code", { cls: "fns-add-rule-source-path" });
     renderFullWrappablePath(sourcePathEl, target.normalizedPath);
+
+    if (this.excludePicker) {
+      contentEl.createEl("p", { cls: "setting-item-description", text: $("ui.compare.exclude_hint") });
+      this.renderStepScope(contentEl);
+      return;
+    }
 
     // 两步进度指示栏
     const stepper = contentEl.createDiv({ cls: "fns-add-rule-stepper" });
@@ -265,7 +277,7 @@ export class AddLogRuleModal extends Modal {
     if (!typeOpt || !activeScope) return;
 
     const existingRules = parseRules(this.plugin.settings[typeOpt.settingKey] || "");
-    const list = container.createDiv({ cls: "fns-add-rule-scope-list", attr: { role: "radiogroup" } });
+    const list = container.createDiv({ cls: "fns-add-rule-scope-list", attr: { role: "radiogroup", "aria-label": getRuleTypeLabel(typeOpt.type) } });
 
     for (const scope of typeOpt.scopes) {
       const isSelected = scope.id === activeScope.id;
@@ -298,10 +310,20 @@ export class AddLogRuleModal extends Modal {
       const pathEl = itemBtn.createDiv({ cls: "fns-add-rule-scope-path" });
       renderFullWrappablePath(pathEl, scope.targetPath);
 
-      itemBtn.addEventListener("click", () => {
-        if (this.saving || this.selectedScopeId === scope.id) return;
-        this.selectedScopeId = scope.id;
+      itemBtn.tabIndex = isSelected ? 0 : -1;
+      const choose = (id: string) => {
+        if (this.saving || this.selectedScopeId === id) return;
+        this.selectedScopeId = id;
         this.render();
+        this.contentEl.querySelector<HTMLElement>(".fns-add-rule-scope-item.is-selected")?.focus();
+      };
+      itemBtn.addEventListener("click", () => choose(scope.id));
+      itemBtn.addEventListener("keydown", event => {
+        if (!["ArrowDown", "ArrowRight", "ArrowUp", "ArrowLeft"].includes(event.key)) return;
+        event.preventDefault();
+        const delta = event.key === "ArrowDown" || event.key === "ArrowRight" ? 1 : -1;
+        const scopes = typeOpt.scopes;
+        choose(scopes[(scopes.indexOf(scope) + delta + scopes.length) % scopes.length].id);
       });
     }
 
@@ -317,13 +339,23 @@ export class AddLogRuleModal extends Modal {
     });
 
     const footer = container.createDiv({ cls: "fns-add-rule-footer" });
-    const backBtn = footer.createEl("button", { type: "button", text: $("ui.log.rule_back") });
-    backBtn.disabled = this.saving;
-    backBtn.addEventListener("click", () => {
-      if (this.saving) return;
-      this.step = 1;
-      this.render();
-    });
+    if (this.excludePicker) {
+      if (this.excludePicker.selected) {
+        const reset = footer.createEl("button", { type: "button", text: $("ui.compare.exclude_clear") });
+        reset.addEventListener("click", () => {
+          this.excludePicker?.choose();
+          this.close();
+        });
+      }
+    } else {
+      const backBtn = footer.createEl("button", { type: "button", text: $("ui.log.rule_back") });
+      backBtn.disabled = this.saving;
+      backBtn.addEventListener("click", () => {
+        if (this.saving) return;
+        this.step = 1;
+        this.render();
+      });
+    }
 
     const spacer = footer.createDiv({ cls: "fns-add-rule-footer-spacer" });
     spacer.setAttribute("aria-hidden", "true");
@@ -335,9 +367,9 @@ export class AddLogRuleModal extends Modal {
     const confirmBtn = footer.createEl("button", {
       type: "button",
       cls: "mod-cta",
-      text: activeIsDup ? $("ui.log.rule_exists_badge") : $("ui.log.rule_confirm"),
+      text: activeIsDup ? $("ui.log.rule_exists_badge") : $(this.excludePicker ? "ui.button.confirm" : "ui.log.rule_confirm"),
     });
-    confirmBtn.disabled = this.saving;
+    confirmBtn.disabled = this.saving || (activeIsDup && !!this.excludePicker);
     confirmBtn.addEventListener("click", () => {
       void this.confirmAddRule();
     });

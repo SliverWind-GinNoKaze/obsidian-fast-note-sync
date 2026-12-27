@@ -34,6 +34,7 @@ export type ConflictBatchMode = "local" | "remote" | "larger" | "smaller";
 export type ConflictResolveIntent = "local" | "remote" | "merged";
 
 export interface ConflictResolveOptions {
+  onResolved?: () => void;
   /** Explicit side/user intent; deletion of a remoteDeleted conflict requires "remote". */
   intent?: ConflictResolveIntent;
   /** Explicit "accept remote delete" action from the conflict modal. */
@@ -354,6 +355,7 @@ export async function resolveConflictWithContent(
             clearRenameConflictSourceByNewPath?.(plugin, filePath);
             SyncLogManager.getInstance().resolveFailures?.(["NoteManualMergeConflict","NoteModifyConflict","NoteDeleteConflict","NoteRenameConflict","NoteCommit","NoteCommitAck","NoteCommitRename","NoteCommitRenameAck"],filePath);
             void cleanupConflictBackups(plugin, filePath);
+            options.onResolved?.();
             return "sent";
           } finally {
             window.setTimeout(() => plugin.lastSyncPathDeleted.delete(filePath), 500);
@@ -410,6 +412,7 @@ export async function resolveConflictWithContent(
               () => plugin.statusBarManager?.updateConflictBadge());
             SyncLogManager.getInstance().resolveFailures?.(["NoteManualMergeConflict","NoteModifyConflict","NoteDeleteConflict","NoteRenameConflict","NoteCommit","NoteCommitAck","NoteCommitRename","NoteCommitRenameAck"],filePath);
             void cleanupConflictBackups(plugin, filePath);
+            options.onResolved?.();
             if (data.oldPath && data.oldPath !== filePath) {
               if (data.remoteUnavailable) {
                 // The local source holds the user's diverged edits: lift suppression

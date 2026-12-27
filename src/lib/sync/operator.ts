@@ -962,8 +962,14 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
     // Deferred pull paths never entered the transfer queue. Keep them as a
     // separate informational count; they are retried/handed off, not failures.
     const deferred = direction === "pull" ? plugin.syncState.mirror?.deferred?.size ?? 0 : 0;
-    const vaultFailed = plugin.noteSyncTasks.failed + plugin.fileSyncTasks.failed + plugin.folderSyncTasks.failed;
-    const configFailed = plugin.configSyncTasks.failed;
+    const failedByCategory = {
+      note: plugin.noteSyncTasks.failed,
+      attachment: plugin.fileSyncTasks.failed,
+      folder: plugin.folderSyncTasks.failed,
+      config: plugin.configSyncTasks.failed,
+    };
+    const vaultFailed = failedByCategory.note + failedByCategory.attachment + failedByCategory.folder;
+    const configFailed = failedByCategory.config;
     const totalFailed = vaultFailed + configFailed;
 
     const summaryMessage = JSON.stringify({
@@ -973,7 +979,7 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
       note: noteStats,
       file: fileStats,
       config: configStats,
-      failed: totalFailed, deferred
+      failed: totalFailed, failedByCategory, deferred
     });
 
     SyncLogManager.getInstance().addOrUpdateLog({

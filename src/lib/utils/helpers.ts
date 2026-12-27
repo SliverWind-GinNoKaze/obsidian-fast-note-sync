@@ -799,37 +799,64 @@ async function computeAttachmentHash(view: Uint8Array, expectedHash?: string): P
 }
 
 /**
- * 内部工具函数：使用 fetch + Range 协议读取文件的指定范围 (Internal helper: Read file range using fetch + Range)
+ * A WebView may ignore Range. In that case consume its full response once,
+ * copying each chunk's intersections with all three (possibly overlapping) samples.
+ * WebView 忽略 Range 时只读取一次响应流，将每块数据复制到所有重叠的采样段。
  */
-async function readRange(app: App, path: string, offset: number, length: number): Promise<ArrayBuffer> {
+async function readAttachmentSamples(app: App, path: string, size: number): Promise<Uint8Array> {
   const url = app.vault.adapter.getResourcePath(path)
-
-  const controller = new AbortController()
-  const timeoutId = window.setTimeout(() => controller.abort(), 5000) // 5 秒超时
-
-  try {
-    const response = await nativeFetch(url, {
-      headers: {
-        'Range': `bytes=${offset}-${offset + length - 1}`
-      },
-      signal: controller.signal
-    })
-
-    if (response.status === 206) {
-      const buffer = await response.arrayBuffer()
-      if (buffer.byteLength !== length) throw new Error("Unexpected Range response length")
-      return buffer
+  const length = FILE_HASH_SLICE_SIZE
+  const offsets = [0, computeMidSliceStart(size), size - length]
+  const samples = new Uint8Array(length * offsets.length)
+  for (const [index, start] of offsets.entries()) {
+    const controller = new AbortController()
+    const abort = () => controller.abort()
+    let timer = window.setTimeout(abort, 5000)
+    try {
+      const end = start + length - 1
+      const response = await nativeFetch(url, {
+        headers: { Range: "bytes=" + start + "-" + end },
+        signal: controller.signal
+      })
+      if (response.status === 206) {
+        const range = response.headers.get("Content-Range")
+        if (range && range !== "bytes " + start + "-" + end + "/" + size) throw new Error("Unexpected Content-Range")
+        const bytes = await response.arrayBuffer()
+        if (bytes.byteLength !== length) throw new Error("Unexpected Range response length")
+        samples.set(new Uint8Array(bytes), index * length)
+        continue
+      }
+      if (response.status !== 200 || !response.body) throw new Error("Range stream unavailable")
+      const reader = response.body.getReader()
+      let position = 0
+      try {
+        for (;;) {
+          // Bound stalls, not the total duration of a large stream.
+          // 限制无数据等待时间，避免大文件持续传输时误超时。
+          window.clearTimeout(timer)
+          timer = window.setTimeout(abort, 30000)
+          const { done, value } = await reader.read()
+          if (done) break
+          const next = position + value.length
+          if (next > size) throw new Error("File grew during sampling")
+          for (const [slot, offset] of offsets.entries()) {
+            const from = Math.max(position, offset)
+            const to = Math.min(next, offset + length)
+            if (to > from) samples.set(value.subarray(from - position, to - position), slot * length + from - offset)
+          }
+          position = next
+        }
+      } finally {
+        reader.releaseLock()
+      }
+      if (position !== size) throw new Error("Incomplete file stream")
+      return samples
+    } finally {
+      window.clearTimeout(timer)
+      controller.abort()
     }
-    // 200 表示服务端/WebView 忽略了 Range 请求并返回了全量文件；主动抛错让调用方回退单次 readBinary，避免 3 倍全量读取导致 OOM 与哈希错误
-    throw new Error(`Range request not supported (HTTP ${response.status})`)
-  } catch (error) {
-    if (error instanceof Error && error.name === 'AbortError') {
-      throw new Error(`Read file range timeout (5s) for: ${path}`)
-    }
-    throw error
-  } finally {
-    window.clearTimeout(timeoutId)
   }
+  return samples
 }
 
 /**
@@ -865,24 +892,10 @@ export const hashFileWithSize = async function (app: App, path: string, expected
     view = fullViewOf(new Uint8Array(buffer))
   } else {
     // 大文件优化：优先使用 fetch + Range 仅读取前 5MB、中间 5MB 和后 5MB (Large file optimization: try fetch head/middle/tail 5MB)
-    const midOffset = computeMidSliceStart(size)
     try {
-      const head = await readRange(app, path, 0, FILE_HASH_SLICE_SIZE)
-      const mid = await readRange(app, path, midOffset, Math.min(FILE_HASH_SLICE_SIZE, size - midOffset))
-      const tailOffset = Math.max(0, size - FILE_HASH_SLICE_SIZE)
-      const tail = await readRange(app, path, tailOffset, FILE_HASH_SLICE_SIZE)
-
-      view = new Uint8Array(FILE_HASH_SLICE_SIZE * 3)
-      const headUint8 = new Uint8Array(head)
-      const midUint8 = new Uint8Array(mid)
-      const tailUint8 = new Uint8Array(tail)
-
-      // 强制截断至标准切片大小，防止 Uint8Array.set 越界 (Force slice to standard size to prevent RangeError)
-      view.set(headUint8.subarray(0, Math.min(headUint8.length, FILE_HASH_SLICE_SIZE)), 0)
-      view.set(midUint8.subarray(0, Math.min(midUint8.length, FILE_HASH_SLICE_SIZE)), FILE_HASH_SLICE_SIZE)
-      view.set(tailUint8.subarray(0, Math.min(tailUint8.length, FILE_HASH_SLICE_SIZE)), FILE_HASH_SLICE_SIZE * 2)
+      view = await readAttachmentSamples(app, path, size)
     } catch (e) {
-      dump(`hashFileAsync: readRange failed or timeout, falling back to full read for ${path}: ${(e as Error).message}`);
+      dump(`hashFileAsync: sample read failed or timeout, falling back to full read for ${path}: ${(e as Error).message}`);
       // 兜底方案：加载完整文件内容 (Fallback: read full file)
       const buffer = await app.vault.adapter.readBinary(path)
       view = fullViewOf(new Uint8Array(buffer))

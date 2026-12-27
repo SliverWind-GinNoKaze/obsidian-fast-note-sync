@@ -1941,7 +1941,7 @@ export class WebSocketManager {
           this.plugin.localStorageManager?.savePending?.("pendingUploadHashes", this.plugin.pendingUploadHashes);
         }
         dump("[vNext] Divergent attachment conflict:", { path, cause: conflict.cause, revision: conflict.revision });
-        SyncLogManager.getInstance().addLog("receive", msgAction, $("ui.log.conflict.attachment_changed"), "error", path, this.plugin.settings.vault);
+        SyncLogManager.getInstance().addLog("receive", msgAction, $("ui.log.conflict.attachment_changed"), "error", path, this.plugin.settings.vault, {cause: "attachment_changed"});
         showSyncNotice($("ui.status.conflict", { path }), 10000, { tone: "warning" });
         recordFailureIfPush();
         return;
@@ -1982,7 +1982,7 @@ export class WebSocketManager {
           $("ui.log.conflict.remote_deleted"),
           "error",
           path,
-          this.plugin.settings.vault
+          this.plugin.settings.vault, {cause: "remote_deleted"}
         );
         showSyncNotice($("ui.status.conflict_protected_delete", { path }), 10000, { tone: "warning" });
       }
@@ -2063,7 +2063,7 @@ export class WebSocketManager {
       $(conflictCauseMessageKey(conflict.cause)),
       "error",
       path || undefined,
-      this.plugin.settings.vault
+      this.plugin.settings.vault, {cause: conflict.cause}
     );
     recordFailureIfPush();
   }

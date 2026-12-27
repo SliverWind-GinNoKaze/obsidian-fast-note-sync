@@ -32,8 +32,9 @@ export class RecycleBinModal extends Modal {
     private selectedPathHashes: Map<string, string> = new Map();
     private abortController: AbortController | null = null;
 
-    constructor(app: App, plugin: FastSync) {
+    constructor(app: App, plugin: FastSync, initialTab: "note" | "file" = "note") {
         super(app);
+        this.activeTab = initialTab;
         this.plugin = plugin;
         this.api = new HttpApiService(plugin);
     }

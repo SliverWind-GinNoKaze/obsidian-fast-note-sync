@@ -153,28 +153,28 @@ export class ShareManageModal extends Modal {
         const itemDiv = container.createDiv("fns-share-manage-item");
         itemDiv.addClass("fns-flex-between", "fns-padding-8-10", "fns-border-b");
 
-        const leftDiv = itemDiv.createDiv();
+        const leftDiv = itemDiv.createDiv("fns-share-manage-left");
         leftDiv.addClass("fns-flex", "fns-items-center", "fns-gap-8", "fns-overflow-hidden", "fns-flex-1");
 
-        const iconDiv = leftDiv.createDiv();
+        const iconDiv = leftDiv.createDiv("fns-share-manage-icon");
         setIcon(iconDiv, "file-text");
 
-        const infoDiv = leftDiv.createDiv();
+        const infoDiv = leftDiv.createDiv("fns-share-manage-info");
         infoDiv.addClass("fns-flex", "fns-flex-col", "fns-overflow-hidden", "fns-flex-1");
 
-        const nameEl = infoDiv.createDiv();
+        const nameEl = infoDiv.createDiv("fns-share-manage-name");
         nameEl.innerText = item.notePath || item.title;
         nameEl.addClass("fns-font-bold", "fns-no-wrap", "fns-overflow-hidden", "fns-text-ellipsis");
         nameEl.title = item.notePath || item.title;
 
-        const metaEl = infoDiv.createDiv();
+        const metaEl = infoDiv.createDiv("fns-share-manage-meta");
         metaEl.addClass("fns-font-sm", "fns-muted-text");
         const isCancelled = item.status === 2;
         const statusText = isCancelled ? $("ui.share_manage.status_cancelled") : $("ui.share_manage.status_active");
         const pwdText = item.isPassword ? $("ui.share_manage.has_password") : $("ui.share_manage.no_password");
         metaEl.innerText = `${statusText}  |  ${pwdText}  |  ${$("ui.share.expire.current")}: ${formatExpiresAt(item.expiresAt)}`;
 
-        const rightDiv = itemDiv.createDiv();
+        const rightDiv = itemDiv.createDiv("fns-share-manage-actions");
         rightDiv.addClass("fns-flex", "fns-gap-5");
 
         const shareUrl = `${this.resolveItemBaseUrl(item.baseUrl)}${item.url || ""}`;

@@ -1,3 +1,5 @@
+import { historyFolder } from "../lib/ui/history_browser";
+import { FindBar } from "./find-bar";
 import { eventIcon, oneWayLabel } from "../lib/ui/sync_labels";
 import { ItemView, WorkspaceLeaf, moment, Platform, MenuItem, Menu, TFile, FileView, normalizePath } from "obsidian";
 import { createRoot, Root } from "react-dom/client";
@@ -5,8 +7,9 @@ import * as React from "react";
 
 const safeMoment = moment as unknown as (inp?: unknown) => { format(format: string): string };
 
-import { SyncLogManager, SyncLog, type LogFilterRequest } from "../lib/sync/sync_log_manager";
-import { retrySingleFile } from "../lib/sync/operator";
+import { SyncLogManager, SyncLog, type LogFilterRequest, type SyncSummaryStats, type SummaryCategory } from "../lib/sync/sync_log_manager";
+import { LogRecoveryButton, recoveryFor } from "./log-recovery";
+import { displayLogMessage } from "../lib/ui/log_recovery";
 import { MenuItemWithDom, MenuItemWithInternal } from "../lib/utils/types";
 import { MenuToggleController } from "../lib/ui/menu_toggle";
 import { countSyncedFiles, groupAutomatic, LogGroup, logFilterCounts, logRows, pinRealtimeGroup } from "../lib/ui/log_rows";
@@ -77,18 +80,6 @@ function FilterGroupLabel({ label, count }: { label: string; count: number }) {
     </div>;
 }
 
-interface SyncSummaryStats {
-    direction?: "push" | "pull";
-    syncType?: string;
-    hasChanges?: boolean;
-    stalled?: boolean;
-    failed?: number;
-    foldersDeleted?: number;
-    note?: { upload: number; modify: number; delete: number };
-    file?: { upload: number; modify: number; delete: number };
-    config?: { upload: number; modify: number; delete: number };
-}
-
 const LocalClientName = React.createContext("");
 
 type LogBehavior = "upload" | "download" | "delete" | "rename" | "conflict";
@@ -137,19 +128,48 @@ function LogDevice({ log }: { log: SyncLog }) {
     </div>;
 }
 
+function LogPath({ plugin, log, openFile }: { plugin: FastSync; log: SyncLog; openFile: (path: string) => Promise<void> }) {
+    const path = log.path;
+    if (!path) return null;
+    const deleted = /delete/i.test(log.action);
+    const canOpen = !deleted && (log.category === "note" || log.category === "attachment");
+    const action = canOpen ? $("ui.log.open_path") : $("ui.history.copy");
+    const showDirectory = () => {
+        const folder = historyFolder(path, !deleted && (log.category === "folder" || !!plugin.app.vault.getFolderByPath(path)));
+        new NoteHistoryModal(plugin.app, plugin, "", folder).open();
+    };
+    const activate = () => {
+        if (canOpen) {
+            void openFile(normalizePath(path));
+            return;
+        }
+        void navigator.clipboard.writeText(path).then(() => {
+            showSyncNotice($("ui.log.path_copied"), 2500, { tone: "success" });
+        }).catch(err => dumpError("Failed to copy log path", err));
+    };
+    const jump = <LucideIcon icon="external-link" size={13} className="fns-path-open-icon" />;
+    return <div className="fns-sync-log-path">
+        <button type="button" className="fns-path-text" onClick={activate} title={action} aria-label={action + " · " + path}>
+            <LucideIcon icon="folder" size={14} />
+            <bdi>{path}</bdi>
+            {canOpen && jump}
+        </button>
+        {!canOpen && <button type="button" className="fns-path-jump" onClick={showDirectory}
+            title={$("ui.log.show_directory")} aria-label={$("ui.log.show_directory") + " · " + path}>{jump}</button>}
+    </div>;
+}
+
 function LogTime({ timestamp }: { timestamp: number }) {
     return <time className="fns-sync-log-time">{safeMoment(timestamp).format("HH:mm:ss")}</time>;
 }
 
-type SummaryCategory = "note" | "attachment" | "config" | "folder";
-
 function SummaryLabel({ category }: { category: SummaryCategory }) {
-    return <div className="fns-summary-label">
+    return <span className="fns-summary-label">
         <span aria-hidden="true" className={`fns-summary-icon is-${category}`}>
             <LucideIcon icon={CATEGORY_ICONS[category]} size={14} />
         </span>
         <span>{$(`ui.log.category_${category}`)}</span>
-    </div>;
+    </span>;
 }
 
 function TimelineMarker({ log }: { log: SyncLog }) {
@@ -170,14 +190,16 @@ const LogFileFooter = ({ log, plugin }: { log: SyncLog; plugin: FastSync }) => {
     const rawPath = log.path?.trim() || "";
     if (!rawPath) return <LogDevice log={log} />;
 
+    const recovery = recoveryFor(plugin, log);
+    const protectedRow = log.status === "error" || log.status === "cancelled";
     const isFileLog = ["note", "attachment", "config"].includes(log.category);
     const path = normalizePath(rawPath);
     const isMarkdown = path.toLowerCase().endsWith(".md");
     const isConfig = log.category === "config";
     const isDeleteAction = log.action.toLowerCase().includes("delete");
-    const canHistory = isFileLog && (isConfig || isMarkdown);
-    const canTrash = isFileLog && (log.category === "note" || log.category === "attachment");
-    const canRename = isFileLog && (log.category === "note" || log.category === "attachment") && !isDeleteAction;
+    const canHistory = recovery !== "history" && isFileLog && (isConfig || isMarkdown);
+    const canTrash = !protectedRow && !isDeleteAction && !!plugin.app.vault.getFileByPath(path) && isFileLog && (log.category === "note" || log.category === "attachment");
+    const canRename = !protectedRow && isFileLog && (log.category === "note" || log.category === "attachment") && !isDeleteAction;
     const needsFixRename = canRename && needsPortableFileNameFix(path);
 
     const openHistory = (event: React.MouseEvent) => {
@@ -286,7 +308,17 @@ const LogFileFooter = ({ log, plugin }: { log: SyncLog; plugin: FastSync }) => {
     );
 };
 
-const SyncSummaryCard = ({ log }: { log: SyncLog }) => {
+type LogJump = (filters: LogFilterRequest) => void;
+interface LogPosition {
+    filters: LogFilterRequest;
+    page: number;
+    scroll: number;
+    query: string;
+    target?: string;
+    expanded: Record<string, number>;
+}
+
+const SyncSummaryCard = ({ log, jump }: { log: SyncLog; jump: LogJump }) => {
     let stats: SyncSummaryStats | null = null;
     try {
         stats = JSON.parse(log.message || '{}') as SyncSummaryStats;
@@ -308,37 +340,29 @@ const SyncSummaryCard = ({ log }: { log: SyncLog }) => {
     // 辅助渲染每一行，如果该类别没有任何变更，则不显示它（符合“只展示有变化的行”）
     // Helper to render each row. If there are no changes in the category, do not display it (matching "only show changed rows")
     const renderRow = (category: SummaryCategory, counts: { upload: number; modify: number; delete: number }) => {
-        const total = counts.upload + counts.modify + counts.delete;
-        if (total === 0) return null;
-
+        const failed = stats.failedByCategory?.[category] ?? 0;
+        if (!failed && !counts.upload && !counts.modify && !counts.delete) return null;
+        const name = $(`ui.log.category_${category}`);
+        const badge = (kind: "error" | "upload" | "modify" | "delete", count: number, icon: string) => {
+            if (!count) return null;
+            const behavior = kind === "modify" ? "download" : kind;
+            const action = behavior === "error" ? $("ui.log.filter_only_failed") : $(`ui.log.behavior_${behavior}`);
+            const label = [name, action, count].join(" · ");
+            return <button type="button" className={`fns-summary-badge badge-${kind}`} title={label} aria-label={label}
+                onClick={() => jump(behavior === "error" ? {category, onlyFailed: true} : {category, behavior})}>
+                <LucideIcon icon={icon} size={13} />{count}
+            </button>;
+        };
         return (
             <div className="fns-summary-row">
-                <SummaryLabel category={category} />
+                <button type="button" className="fns-summary-link" onClick={() => jump({category})}>
+                    <SummaryLabel category={category} />
+                </button>
                 <div className="fns-summary-badges">
-                    {counts.upload > 0 && (
-                        <span 
-                            className="fns-summary-badge badge-upload"
-                            title={`${$("ui.log.upload")}: ${counts.upload}`}
-                        >
-                            <LucideIcon icon="cloud-upload" size={12} />{counts.upload}
-                        </span>
-                    )}
-                    {counts.modify > 0 && (
-                        <span 
-                            className="fns-summary-badge badge-modify"
-                            title={`${$("ui.log.download")}: ${counts.modify}`}
-                        >
-                            <LucideIcon icon="cloud-download" size={12} />{counts.modify}
-                        </span>
-                    )}
-                    {counts.delete > 0 && (
-                        <span 
-                            className="fns-summary-badge badge-delete"
-                            title={`${($("ui.history.deleted") || $("ui.button.delete"))}: ${counts.delete}`}
-                        >
-                            <LucideIcon icon="trash-2" size={12} />{counts.delete}
-                        </span>
-                    )}
+                    {badge("error", failed, "circle-x")}
+                    {badge("upload", counts.upload, "cloud-upload")}
+                    {badge("modify", counts.modify, "cloud-download")}
+                    {badge("delete", counts.delete, "trash-2")}
                 </div>
             </div>
         );
@@ -347,6 +371,7 @@ const SyncSummaryCard = ({ log }: { log: SyncLog }) => {
     const isStalled = stalled === true;
     const isCancelled = log.status === 'cancelled' || isStalled;
     const isFailed = !isStalled && (log.status === "error" || !!stats.failed);
+    const showRows = !isCancelled && (hasChanges || Object.values(stats.failedByCategory ?? {}).some(n => n > 0));
     const failureText = stats.failed ? $("ui.log.failed_count", {count: String(stats.failed)}) : $("ui.status.failed");
     const titleText = isStalled
         ? (syncType === 'full'
@@ -361,12 +386,13 @@ const SyncSummaryCard = ({ log }: { log: SyncLog }) => {
             : ($("ui.log.summary.title_inc") || "同步完成 (增量)"));
 
     return (
-        <div data-log-id={log.id} className={`fns-sync-summary-card ${isFailed ? 'is-failed-card' : ''} ${isCancelled ? 'is-cancelled-card' : ''} ${(!hasChanges || isCancelled) ? 'no-changes-card' : ''}`}>
-            <div className={`fns-summary-header ${(hasChanges && !isCancelled) ? 'has-border' : ''}`}>
+        <div data-log-id={log.id} className={`fns-sync-summary-card ${isFailed ? 'is-failed-card' : ''} ${isCancelled ? 'is-cancelled-card' : ''} ${!showRows ? 'no-changes-card' : ''}`}>
+            <div className={`fns-summary-header ${showRows ? 'has-border' : ''}`}>
                 <TimelineMarker log={log} />
                 <LogTime timestamp={log.timestamp} />
                 <div className="fns-summary-title">
-                    <span>{isFailed ? failureText : stats.direction ? oneWayLabel(stats.direction, syncType === "incremental") + " · " + $(isCancelled ? "ui.status.cancelled" : "ui.status.completed") : titleText}</span>
+                    {isFailed ? <button type="button" className="fns-summary-link" onClick={() => jump({onlyFailed: true})}>{failureText}</button> :
+                    <span>{stats.direction ? oneWayLabel(stats.direction, syncType === "incremental") + " · " + $(isCancelled ? "ui.status.cancelled" : "ui.status.completed") : titleText}</span>}
                     {!hasChanges && !isCancelled && !isFailed && (
                         <span style={{ fontSize: '11px', color: 'var(--text-muted)', fontWeight: 'normal', marginLeft: '6px' }}>
                             ({$("ui.log.summary.no_changes") || "无内容变更"})
@@ -377,9 +403,9 @@ const SyncSummaryCard = ({ log }: { log: SyncLog }) => {
                     {log.resolvedAt ? <ResolvedTag log={log} /> : <span className="fns-summary-type-tag">{isFailed ? $("ui.log.type_error") : $(`ui.log.type_${log.type}`)}</span>}
                 </div>
             </div>
-            {hasChanges && !isCancelled && (
+            {showRows && (
                 <div className="fns-summary-rows">
-                    {!!stats.foldersDeleted && renderRow("folder", {upload:0, modify:0, delete:stats.foldersDeleted})}
+                    {renderRow("folder", {upload:0, modify:0, delete:stats.foldersDeleted ?? 0})}
                     {renderRow("note", note)}
                     {renderRow("attachment", file)}
                     {renderRow("config", config)}
@@ -505,7 +531,19 @@ const SyncProgressBanner = ({ plugin }: { plugin: FastSync }) => {
     );
 };
 
+function messageFor(log: SyncLog) {
+    if (log.action === "NoteManualMergeConflict" && log.message?.trimStart().startsWith("{")) {
+        try {
+            const data = JSON.parse(log.message) as {message?: unknown};
+            if (typeof data.message === "string") return logMessageLabel(data.message);
+        } catch { /* Never expose a partial conflict snapshot in a log row. */ }
+        return $("ui.log.error_code.530");
+    }
+    return logMessageLabel(log.message || "");
+}
+
 function rowTitle(log: SyncLog, developer: boolean) {
+    if (!developer && log.action === "ConfigModifyConflict" && log.status === "success") return $("ui.log.config_done");
     if (log.action === "ConfigAppliedScan") return $("setting.sync.from_scan");
     if (log.action === "ConfigAppliedLive") return $("setting.sync.from_live");
     if (log.action === "PeerApplied") return $("setting.sync.peer_applied");
@@ -534,20 +572,7 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
     const embedded = !viewLeaf;
     const [logs, setLogs] = React.useState<SyncLog[]>([]);
 
-    const handleConflictLogClick = async (log: SyncLog) => {
-        try {
-            const filePath = normalizePath(log.path || "");
-            if (!filePath) return;
-            await plugin.menuManager.openConflictResolverForPath(filePath);
-        } catch (e) {
-            console.error("Failed to open ConflictResolveModal from log click:", e);
-        }
-    };
-
-    const handlePathClick = async (path: string, category: string) => {
-        if (category !== 'note' && category !== 'attachment') {
-            return;
-        }
+    const handlePathClick = async (path: string) => {
         const file = plugin.app.vault.getAbstractFileByPath(path);
         if (file instanceof TFile) {
             // 检查文件是否已经在某个叶子（Tab）中打开，如果是则直接切换到该 Tab
@@ -621,23 +646,6 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
     }, []);
     const [currentPage, setCurrentPage] = React.useState<number>(1);
     const pageSize = 20;
-
-    const [retryingPaths, setRetryingPaths] = React.useState<Record<string, boolean>>({});
-    const handleRetrySingleFile = React.useCallback(async (log: SyncLog) => {
-        const targetPath = log.path;
-        if (!targetPath) return;
-        setRetryingPaths(prev => ({ ...prev, [targetPath]: true }));
-        try {
-            await retrySingleFile(plugin, targetPath, log.category);
-        } finally {
-            setRetryingPaths(prev => {
-                if (!prev[targetPath]) return prev;
-                const next = { ...prev };
-                delete next[targetPath];
-                return next;
-            });
-        }
-    }, [plugin]);
 
     const logContainer = React.useRef<HTMLDivElement>(null);
     // 动态采样当前所属 Obsidian 面板的真实渲染背景色，使过程串遮罩与吸顶栏在任意主题/侧边栏设置下都无缝融入页面背景
@@ -755,32 +763,22 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
         };
     }, [plugin,viewLeaf]);
 
+    const jumpRef = React.useRef<LogJump>(() => {});
     React.useEffect(() => {
         const event = embedded ? "fns:dashboard-log-set-filters" : "fns:log-view-set-filters";
-        // 累计统计胶囊等跳转：应用类别/上传下载筛选，未提供的字段重置为 all
-        // Cumulative pill jumps: apply category/direction filters; omitted fields reset to "all"
-        const applyFilterRequest = (request: LogFilterRequest) => {
+        const onJump: LogJump = request => {
             if (!embedded) SyncLogManager.getInstance().consumePendingLogFilterRequest();
-            setCurrentPage(1);
-            setQuery("");
-            setTarget(undefined);
-            setCategoryFilter(request.category ?? 'all');
-            setBehaviorFilter(request.behavior ?? 'all');
-            setTypeFilter(request.type ?? 'all');
-            setOnlyFailed(!!request.onlyFailed);
-            setOnlyAbnormal(!!request.onlyAbnormal);
+            jumpRef.current(request);
         };
         const pending = embedded ? null : SyncLogManager.getInstance().consumePendingLogFilterRequest();
-        if (pending) applyFilterRequest(pending);
+        if (pending) onJump(pending);
         const ws = plugin.app.workspace as unknown as {
-            on: (name: string, cb: (request: LogFilterRequest) => void) => void;
-            off: (name: string, cb: (request: LogFilterRequest) => void) => void;
+            on: (name: string, cb: LogJump) => void;
+            off: (name: string, cb: LogJump) => void;
         };
-        ws.on(event, applyFilterRequest);
-        return () => {
-            ws.off(event, applyFilterRequest);
-        };
-    }, [plugin,embedded]);
+        ws.on(event, onJump);
+        return () => ws.off(event, onJump);
+    }, [plugin, embedded]);
 
     React.useEffect(() => {
         const handleSettingsChange = () => {
@@ -843,12 +841,6 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
         };
     }, [plugin.websocket]);
 
-    React.useEffect(() => {
-        if (scrollRef.current) {
-            scrollRef.current.scrollTop = 0; // 切换筛选/分页时回到顶部
-        }
-    }, [currentPage, categoryFilter, behaviorFilter, typeFilter, onlyFailed, onlyAbnormal]);
-
     // 筛选逻辑
     const developer = plugin.settings.developerLogOutput;
     const toggleDeveloper = () => { void plugin.setDeveloperLogOutput(!developer); };
@@ -858,14 +850,8 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
             const matchVault = !log.vault || log.vault === plugin.settings.vault;
             if (!matchVault) return false;
 
-            // "仅看非正常"/"仅看失败"独立于类别/方向筛选：直接按状态过滤，跳过正常成功项
-            // "Abnormal/Failed only" is independent of category/direction filters.
-            if (onlyAbnormal) {
-                return log.status !== 'success';
-            }
-            if (onlyFailed) {
-                return log.status === 'error';
-            }
+            if (onlyAbnormal && log.status === "success") return false;
+            if (onlyFailed && log.status !== "error") return false;
 
             if (behaviorFilter !== 'all' && getLogBehavior(log) !== behaviorFilter) {
                 return false;
@@ -895,9 +881,12 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
     const [query, setQuery] = React.useState("");
     const [target, setTarget] = React.useState<string>();
     const needle = query.trim().toLocaleLowerCase();
+    const [trail, setTrail] = React.useState<LogPosition[]>(() => initialFilter
+        ? [{filters: {}, page: 1, query: "", scroll: 0, expanded: {}}] : []);
+    const drilling = trail.length > 0;
     const filteredLogs = React.useMemo<LogGroup[]>(() =>
-        developer || onlyFailed || onlyAbnormal || needle ? matchingLogs : groupAutomatic(matchingLogs),
-        [matchingLogs, developer, onlyFailed, onlyAbnormal, needle]);
+        drilling || developer || onlyFailed || onlyAbnormal || needle ? matchingLogs : groupAutomatic(matchingLogs),
+        [matchingLogs, developer, onlyFailed, onlyAbnormal, needle, drilling]);
     const [expanded, setExpanded] = React.useState<Record<string, number>>({});
     const groups = React.useMemo(() => filteredLogs.filter(log => log.entries), [filteredLogs]);
     const allOpen = groups.length > 0 && groups.every(log => expanded[log.id] > 0);
@@ -918,7 +907,7 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
         const found: { id: string; index: number }[] = [];
         filteredLogs.forEach((log, index) => {
             const action = log.action === "SyncSummary" ? $("ui.status.completed") : rowTitle(log, developer);
-            const text = [log.path, log.clientName, log.message && logMessageLabel(log.message), action, log.status, log.resolvedAt ? $("ui.log.resolved") : "",
+            const text = [log.path, log.clientName, messageFor(log), action, log.status, log.resolvedAt ? $("ui.log.resolved") : "",
                 ...(developer ? [log.action, log.type, $(`ui.log.type_${log.type}`)] : []), safeMoment(log.timestamp).format("HH:mm:ss")].join(" ");
             if (text.toLocaleLowerCase().includes(needle)) found.push({ id: log.id, index });
         });
@@ -940,16 +929,56 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
 
     const realtimeOnline = automatic && isConnected && plugin.websocket.isRegister;
     const displayLogs = React.useMemo(() => {
-        const showPinnedRealtime = realtimeOnline && currentPage === 1 && !developer && !onlyFailed && !onlyAbnormal && !needle;
+        const showPinnedRealtime = !drilling && realtimeOnline && currentPage === 1 && !developer && !onlyFailed && !onlyAbnormal && !needle;
         return pinRealtimeGroup(paginatedLogs, showPinnedRealtime);
-    }, [paginatedLogs, realtimeOnline, currentPage, developer, onlyFailed, onlyAbnormal, needle]);
+    }, [paginatedLogs, realtimeOnline, currentPage, developer, onlyFailed, onlyAbnormal, needle, drilling]);
 
     const totalPages = Math.ceil(filteredLogs.length / pageSize) || 1;
 
-    // 当筛选条件改变时重置页码
-    React.useEffect(() => {
+    const restoring = React.useRef<LogPosition>();
+    const restoredHit = React.useRef<string>();
+    const filters = {category: categoryFilter, behavior: behaviorFilter, type: typeFilter, onlyFailed, onlyAbnormal};
+    const applyFilters: LogJump = request => {
+        setCategoryFilter(request.category ?? "all");
+        setBehaviorFilter(request.behavior ?? "all");
+        setTypeFilter(request.type ?? "all");
+        setOnlyFailed(!!request.onlyFailed);
+        setOnlyAbnormal(!!request.onlyAbnormal);
+        setShowMobileFilters(false);
+    };
+    const jump: LogJump = request => {
+        const position = {filters, query, target, expanded, page: currentPage, scroll: scrollRef.current?.scrollTop ?? 0};
+        setTrail(prev => [...prev.slice(-9), position]);
+        setQuery("");
+        setTarget(undefined);
         setCurrentPage(1);
+        applyFilters(request);
+    };
+    React.useLayoutEffect(() => { jumpRef.current = jump; });
+    const goBack = () => {
+        const prev = trail[trail.length - 1];
+        if (!prev) return;
+        restoring.current = prev;
+        setTrail(trail.slice(0, -1));
+        setQuery(prev.query);
+        setTarget(prev.target);
+        setExpanded(prev.expanded);
+        setCurrentPage(prev.page);
+        applyFilters(prev.filters);
+    };
+    React.useLayoutEffect(() => {
+        if (!restoring.current) setCurrentPage(1);
     }, [categoryFilter, behaviorFilter, typeFilter, onlyFailed, onlyAbnormal, developer]);
+    React.useLayoutEffect(() => {
+        const prev = restoring.current;
+        if (prev && prev.page > totalPages) {
+            setCurrentPage(totalPages);
+            return;
+        }
+        if (scrollRef.current) scrollRef.current.scrollTop = prev?.scroll ?? 0;
+        restoredHit.current = prev?.target;
+        restoring.current = undefined;
+    }, [currentPage, categoryFilter, behaviorFilter, typeFilter, onlyFailed, onlyAbnormal, trail]);
 
     React.useEffect(() => {
         if (hitIndex === undefined || !hitId) return;
@@ -961,7 +990,8 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
         }
         const row = Array.from(scrollRef.current?.children ?? []).find(el => el.getAttribute("data-log-id") === hitId);
         row?.classList.add("is-find-match");
-        row?.scrollIntoView({ block: "nearest" });
+        if (restoredHit.current !== hitId) row?.scrollIntoView({ block: "nearest" });
+        restoredHit.current = undefined;
         return () => row?.classList.remove("is-find-match");
     }, [hitId, hitIndex, currentPage, target]);
 
@@ -1003,6 +1033,13 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
         { id: 'conflict', label: $("ui.log.behavior_conflict"), icon: 'git-merge' },
     ];
 
+    const tags = [
+        categoryFilter !== "all" && categories.find(item => item.id === categoryFilter)?.label,
+        behaviorFilter !== "all" && behaviors.find(item => item.id === behaviorFilter)?.label,
+        typeFilter !== "all" && types.find(item => item.id === typeFilter)?.label,
+        onlyFailed && $("ui.log.filter_only_failed"),
+        onlyAbnormal && $("ui.log.filter_only_abnormal"),
+    ].filter(Boolean);
     const counts = logFilterCounts({
         category: categoryFilter, behavior: behaviorFilter, type: typeFilter, onlyFailed, onlyAbnormal,
     });
@@ -1320,30 +1357,24 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
                 </div>
             )}
 
-            <div className="fns-log-find">
-                <LucideIcon icon="search" size={14} />
-                <input type="search" placeholder={$("ui.tools.find")} aria-label={$("ui.tools.find")}
-                    value={query} onChange={e => { setQuery(e.currentTarget.value); setTarget(undefined); }}
-                    onKeyDown={e => {
-                        if (e.nativeEvent.isComposing) return;
-                        if (e.key === "Enter") { e.preventDefault(); move(e.shiftKey ? -1 : 1); }
-                        if (e.key === "Escape") { e.stopPropagation(); setQuery(""); }
-                    }} />
-                {needle && <span role="status">{hit ? cursor + 1 : 0}/{matches.length}</span>}
-                {([-1, 1] as const).map(step => (
-                    <button key={step} className="clickable-icon" disabled={!hit}
-                        aria-label={step < 0 ? $("ui.tools.prev") : $("ui.tools.next")} onClick={() => move(step)}>
-                        <LucideIcon icon={step < 0 ? "chevron-up" : "chevron-down"} />
-                    </button>
-                ))}
+            <div className="fns-log-search-panel">
+            <FindBar label={$("ui.tools.find")} query={query} position={hit ? cursor + 1 : 0}
+                count={matches.length} change={value => { setQuery(value); setTarget(undefined); }} move={move}>
                 <button type="button" className="clickable-icon fns-log-toggle-groups"
                     disabled={!groups.length} title={toggleLabel} aria-label={toggleLabel}
                     aria-expanded={allOpen} onClick={toggleGroups}>
                     <LucideIcon icon={allOpen ? "chevrons-down-up" : "chevrons-up-down"} size={16} />
                 </button>
+            </FindBar>
+            {drilling && <div className="fns-log-filter-return">
+                <button className="clickable-icon" type="button" aria-label={$("ui.history.back")} title={$("ui.history.back")} onClick={goBack}>
+                    <LucideIcon icon="arrow-left" size={16} />
+                </button>
+                <div role="status">{(tags.length ? tags : [$("ui.log.filter_all")]).map(tag => <span key={String(tag)}>{tag}</span>)}</div>
+            </div>}
             </div>
             <SyncProgressBanner plugin={plugin} />
-            <div className="fns-sync-log-list" ref={scrollRef}>
+            <div className="fns-sync-log-list" data-searching={!!needle} ref={scrollRef}>
                 {displayLogs.length === 0 ? (
                     <div className="fns-sync-log-empty" role="status">{$("ui.log.empty")}</div>
                 ) : (
@@ -1418,111 +1449,14 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
                         // 如果是同步小结卡片，则就地以卡片形式渲染，使其随时间线滚动
                         // If it is a sync summary card, render it as a card in place so it rolls with timeline
                         if (log.category === 'summary') {
-                            return <SyncSummaryCard key={log.id} log={log} />;
+                            return <SyncSummaryCard key={log.id} log={log} jump={jump} />;
                         }
                         // 如果是成功完成的哈希扫描，以卡片形式渲染
                         // If it is a successfully completed hash scan, render it as a card
                         if (log.action.startsWith('VaultScanning') && log.status === 'success') {
                             return <VaultScanningSummaryCard key={log.id} log={log} />;
                         }
-                        // 判断是否为删除操作或配置日志。如果是，则点击时复制路径；否则打开文件。
-                        // Determine if it is a delete operation or configuration log. If so, copy the path on click; otherwise, open the file.
-                        const isDeleteType = log.action.toLowerCase().includes('delete');
-                        const isConfigType = log.category === 'config';
-                        const isCopyable = isDeleteType || isConfigType;
-                        const isNoteOrAttachment = ['note', 'attachment'].includes(log.category);
-                        const isOpenable = isNoteOrAttachment && !isDeleteType;
-                        const isPathClickable = isNoteOrAttachment || isCopyable;
-                        const activatePath = () => {
-                            if (!log.path) return;
-                            if (isCopyable) {
-                                void navigator.clipboard.writeText(log.path)
-                                    .then(() => {
-                                        showSyncNotice($("ui.log.path_copied"), 2500, { tone: "success" });
-                                    })
-                                    .catch((err) => {
-                                        console.error("Failed to copy log path:", err);
-                                    });
-                            } else {
-                                void handlePathClick(log.path, log.category);
-                            }
-                        };
-
-                        // 如果是 NoteManualMergeConflict 类型的日志，显示特别样式并支持点击解决
-                        if (log.action === 'NoteManualMergeConflict') {
-                            let displayMessage = $("ui.log.error_code.530") || "检测到同步冲突，需要手动处理";
-                            if (log.message) {
-                                try {
-                                    const data = JSON.parse(log.message) as Record<string, unknown>;
-                                    if (typeof data.message === 'string') {
-                                        displayMessage = logMessageLabel(data.message);
-                                    }
-                                } catch {
-                                    // Ignore JSON parse error // 忽略 JSON 解析错误
-                                }
-                            }
-                            
-                            return (
-                                <div key={log.id} data-log-id={log.id} className="fns-sync-log-item fns-sync-log-category-note fns-sync-log-status-error fns-sync-log-type-receive">
-                                    <div className="fns-sync-log-item-header">
-                                        <TimelineMarker log={log} />
-                                        <LogTime timestamp={log.timestamp} />
-                                        <span className="fns-sync-log-action" style={{ color: 'var(--text-error)', fontWeight: 'bold' }}>
-                                            <LogActionIcon log={log} />
-                                            <span className="fns-sync-log-action-text">{rowTitle(log, developer) || "手动合并冲突"}</span>
-                                        </span>
-                                        {developer && <span className="fns-sync-log-type-tag">
-                                            <LucideIcon icon="inbox" size={12} />
-                                            {$("ui.log.type_receive")}
-                                        </span>}
-                                        <div className="fns-sync-log-header-right">
-                                            {log.resolvedAt ? <ResolvedTag log={log} /> : <span
-                                                className="fns-sync-log-status-tag status-error clickable"
-                                                role="button"
-                                                tabIndex={0}
-                                                style={{
-                                                    background: 'var(--text-error)',
-                                                    color: 'var(--text-on-accent)',
-                                                    padding: '2px 8px',
-                                                    borderRadius: '4px',
-                                                    fontSize: '10px',
-                                                    cursor: 'pointer'
-                                                }}
-                                                onClick={() => { void handleConflictLogClick(log); }}
-                                                onKeyDown={(e) => {
-                                                    if (e.key !== "Enter" && e.key !== " ") return;
-                                                    e.preventDefault();
-                                                    void handleConflictLogClick(log);
-                                                }}
-                                            >
-                                                {$("ui.conflict.menu_item") || "解决冲突"}
-                                            </span>}
-                                        </div>
-                                    </div>
-                                    {log.path && (
-                                        <div
-                                            className="fns-sync-log-path is-clickable"
-                                            role="button"
-                                            tabIndex={0}
-                                            onClick={() => { void handleConflictLogClick(log); }}
-                                            onKeyDown={(e) => {
-                                                if (e.key !== "Enter" && e.key !== " ") return;
-                                                e.preventDefault();
-                                                void handleConflictLogClick(log);
-                                            }}
-                                        >
-                                            <span style={{ wordBreak: 'break-all', flex: 1, fontWeight: 'bold' }}>{log.path}</span>
-                                            <LucideIcon icon="external-link" className="fns-path-open-icon" />
-                                        </div>
-                                    )}
-                                    <div className="fns-sync-log-message" style={{ color: 'var(--text-muted)' }}>
-                                        {displayMessage}
-                                    </div>
-                                    <LogFileFooter log={log} plugin={plugin} />
-                                </div>
-                            );
-                        }
-
+                        const recovery = recoveryFor(plugin, log);
                         return (
                             <div key={log.id} data-log-id={log.id} className={`fns-sync-log-item fns-sync-log-category-${log.category} fns-sync-log-status-${log.status} fns-sync-log-type-${log.type}`}>
                                 <div className="fns-sync-log-item-header">
@@ -1544,22 +1478,7 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
                                         {log.progress !== undefined && (log.status === 'pending' || (developer && log.status === 'success' && log.progress === 100)) && (
                                             <span className="fns-sync-log-progress-percentage">{log.action.startsWith("VaultScanning") ? $("ui.log.overall_progress") + " " : ""}{log.progress}%</span>
                                         )}
-                                        {!log.resolvedAt && log.status === "error" && log.path && (
-                                            <button
-                                                type="button"
-                                                className={`fns-log-retry-btn${retryingPaths[log.path] ? " is-retrying" : ""}`}
-                                                disabled={!!retryingPaths[log.path]}
-                                                title={`重试 · ${log.path}`}
-                                                aria-label={`重试 · ${log.path}`}
-                                                onClick={(e) => {
-                                                    e.stopPropagation();
-                                                    void handleRetrySingleFile(log);
-                                                }}
-                                            >
-                                                <LucideIcon icon="refresh-cw" size={12} />
-                                                <span>{retryingPaths[log.path] ? "重试中…" : "重试"}</span>
-                                            </button>
-                                        )}
+                                        {recovery && <LogRecoveryButton plugin={plugin} log={log} action={recovery} />}
                                         {log.resolvedAt ? <ResolvedTag log={log} /> : (log.status === "error" || log.status === "cancelled") && (
                                             <span className={`fns-sync-log-status-tag status-${log.status}`}>
                                                 <LucideIcon icon={log.status === "error" ? "circle-alert" : "circle-x"} size={14} />
@@ -1567,37 +1486,10 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
                                         )}
                                     </div>
                                 </div>
-                                {log.path && (
-                                    <div
-                                        className={`fns-sync-log-path ${isPathClickable ? 'is-clickable' : ''}`}
-                                        role={isPathClickable ? "button" : undefined}
-                                        tabIndex={isPathClickable ? 0 : undefined}
-                                        onClick={activatePath}
-                                        onKeyDown={(e) => {
-                                            if (!isPathClickable || (e.key !== "Enter" && e.key !== " ")) return;
-                                            e.preventDefault();
-                                            activatePath();
-                                        }}
-                                    >
-                                        <span style={{ wordBreak: 'break-all', flex: 1 }}>{log.path}</span>
-                                        {isCopyable && (
-                                            <LucideIcon icon="copy" className="fns-path-copy-icon" />
-                                        )}
-                                        {isOpenable && (
-                                            <LucideIcon icon="external-link" className="fns-path-open-icon" />
-                                        )}
-                                    </div>
-                                )}
+                                <LogPath log={log} plugin={plugin} openFile={handlePathClick} />
                                 {(() => {
                                     if (!log.message || ['成功', 'success'].includes(log.message.toLowerCase())) return null;
-                                    let renderedMessage = logMessageLabel(log.message);
-                                    if (log.path && renderedMessage.endsWith(log.path)) {
-                                        const stripped = renderedMessage
-                                            .slice(0, renderedMessage.length - log.path.length)
-                                            .replace(/(?:\s*·\s*|\r?\n)+$/u, "")
-                                            .trim();
-                                        if (stripped) renderedMessage = stripped;
-                                    }
+                                    const renderedMessage = displayLogMessage(messageFor(log), log.path);
                                     return (
                                         <div className="fns-sync-log-message">
                                             {log.action.startsWith("VaultScanning_") && log.status === "pending" && <LucideIcon icon="search" size={13} />}

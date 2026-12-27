@@ -567,6 +567,10 @@ test("4. AddLogRuleModal runs 2-step flow with Exclude first, concise tags + ful
       createSpan(childOpts) {
         return this.createEl("span", typeof childOpts === "string" ? { cls: childOpts } : (childOpts || {}));
       },
+      querySelector(selector) {
+        return findAll(this, n => selector.split(".").filter(Boolean).every(c => n.classes?.has(c)))[0];
+      },
+      focus() { this.focused = true; },
       addEventListener(ev, fn) { this.listeners.set(ev, fn); },
     };
     return el;
@@ -624,6 +628,36 @@ test("4. AddLogRuleModal runs 2-step flow with Exclude first, concise tags + ful
     },
     async saveAndReloadServices() {},
   };
+
+  const cfgPath = ".obsidian/plugins/local-font-loader/data.json";
+  let selection;
+  const openPicker = () => {
+    const picker = new modalMod.AddLogRuleModal(plugin, cfgPath, "config", {
+      selected: selection, choose: value => { selection = value; },
+    });
+    picker.open();
+    return picker;
+  };
+  const buttons = m => findAll(m.contentEl, n => n.classes?.has("fns-add-rule-scope-item"));
+  const pick = openPicker();
+  assert.equal(buttons(pick).length,4);
+  assert.equal(findAll(pick.contentEl,n=>n.classes?.has("fns-add-rule-type-card")).length,0);
+  buttons(pick)[0].listeners.get("keydown")({key:"ArrowDown", preventDefault:noop});
+  assert.equal(buttons(pick)[1].focused, true);
+  buttons(pick)[2].listeners.get("click")();
+  findAll(pick.contentEl,n=>n.classes?.has("mod-cta"))[0].listeners.get("click")();
+  assert.equal(selection.targetPath, ".obsidian/plugins");
+  assert.equal(selection.kind, "folder");
+  assert.equal(plugin.settings.syncExcludeFolders,"","picking a scope cannot persist a rule");
+  const again = openPicker();
+  assert.equal(buttons(again)[2].attr["aria-checked"],"true");
+  buttons(again)[3].listeners.get("click")();
+  again.close();
+  assert.equal(selection.targetPath,".obsidian/plugins","cancel keeps previous choice");
+  const clear = openPicker();
+  findAll(clear.contentEl,n=>n.text === realLang.$("ui.compare.exclude_clear"))[0].listeners.get("click")();
+  assert.equal(selection, undefined);
+  assert.equal(plugin.settings.syncExcludeFolders,"");
 
   const deepPath = "30-笔记/计算机/C语言/assets/存储（内存）/img (1).png";
   const modal = new modalMod.AddLogRuleModal(plugin, deepPath, "attachment");

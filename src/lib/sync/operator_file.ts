@@ -2352,12 +2352,17 @@ async function legacyVariantDelete(plugin: FastSync, path: string, signal?: Abor
   return "fail_closed";
 }
 
+export async function checkCanonicalAttachment(plugin: FastSync, path: string): Promise<VariantDeleteVerdict> {
+  return verifyVariantDelete(plugin, path, path, true);
+}
+
 const verifyVariantDelete = async (
   plugin: FastSync,
   rawPath: string,
   normalizedPath: string,
+  recheck = false,
 ): Promise<VariantDeleteVerdict> => {
-  if (rawPath === normalizedPath || rawPath.normalize("NFC") === rawPath) {
+  if (!recheck && (rawPath === normalizedPath || rawPath.normalize("NFC") === rawPath)) {
     return "delete";
   }
 
@@ -2367,7 +2372,7 @@ const verifyVariantDelete = async (
       const heads = await hydrateResourceHeads(
         plugin,
         "file",
-        [normalizedPath, variantPath],
+        recheck ? [normalizedPath] : [normalizedPath, variantPath],
         VARIANT_DELETE_LOOKUP_TIMEOUT_MS,
       );
       const canonicalHead = heads.get(normalizedPath);
