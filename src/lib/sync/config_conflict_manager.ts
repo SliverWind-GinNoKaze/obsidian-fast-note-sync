@@ -26,6 +26,7 @@ export interface ConfigConflictRecord {
   localHash: string;
   remoteContent: string;
   remoteHash: string;
+  remoteRevision?: string;
   remoteMtime: number;
   remoteClientName?: string;
   remoteCtime: number;
@@ -40,6 +41,7 @@ export interface ConfigConflictInput {
   localContent: string;
   remoteContent: string;
   remoteHash?: string;
+  remoteRevision?: string;
   remoteMtime?: number;
   remoteClientName?: string;
   remoteCtime?: number;
@@ -60,6 +62,7 @@ interface PendingResolution {
   method: "local" | "merged";
   record: ConfigConflictRecord;
   hash: string;
+  wireHash: string;
   timer?: number;
 }
 
@@ -85,6 +88,39 @@ function conflictRecordPath(plugin: FastSync, path: string): string {
 
 function clientName(value: unknown): string | undefined {
   return typeof value === "string" ? value.trim() || undefined : undefined;
+}
+
+function cleanRevision(value: unknown): string | undefined {
+  return typeof value === "string" ? value.trim() || undefined : undefined;
+}
+
+function sameDisplayedSnapshot(a: ConfigConflictRecord, b: ConfigConflictRecord): boolean {
+  return a === b || (
+    a.scope === b.scope &&
+    a.path === b.path &&
+    a.localContent === b.localContent &&
+    a.remoteContent === b.remoteContent &&
+    a.remoteDeleted === b.remoteDeleted
+  );
+}
+
+async function ensureParentDirs(adapter: FastSync["app"]["vault"]["adapter"], filePath: string): Promise<void> {
+  const slash = filePath.lastIndexOf("/");
+  if (slash <= 0) return;
+  const parent = filePath.slice(0, slash);
+  if (await adapter.exists(parent)) return;
+  const parts = parent.split("/").filter(Boolean);
+  let current = "";
+  for (const part of parts) {
+    current = current ? `${current}/${part}` : part;
+    if (!await adapter.exists(current)) {
+      try {
+        await adapter.mkdir(current);
+      } catch (error) {
+        if (!await adapter.exists(current)) throw error;
+      }
+    }
+  }
 }
 
 function isConfigConflictRecord(value: unknown): value is ConfigConflictRecord {
@@ -294,6 +330,7 @@ export class ConfigConflictManager {
       localHash: "",
       remoteContent,
       remoteHash: input.remoteHash || "",
+      remoteRevision: cleanRevision(input.remoteRevision),
       remoteMtime: input.remoteMtime ?? 0,
       remoteClientName: clientName(input.remoteClientName),
       remoteCtime: input.remoteCtime ?? 0,
@@ -308,6 +345,7 @@ export class ConfigConflictManager {
         existing.remoteContent === record.remoteContent &&
         existing.remoteDeleted === record.remoteDeleted &&
         existing.remoteClientName === record.remoteClientName &&
+        (!record.remoteRevision || existing.remoteRevision === record.remoteRevision) &&
         (!record.remoteMtime || existing.remoteMtime === record.remoteMtime) &&
         (!record.remoteHash || existing.remoteHash === record.remoteHash)) {
       return false;
@@ -342,7 +380,7 @@ export class ConfigConflictManager {
         record.remoteDeleted
           ? `远端已删除配置，已保留本地版本，等待确认删除：${path}`
           : `无法安全判定配置版本，已保留双方内容，等待处理：${path}`,
-        "cancelled",
+        "warning",
         path,
         this.plugin.settings?.vault
       );
@@ -410,70 +448,130 @@ export class ConfigConflictManager {
     const plugin = this.plugin;
     const normalized = normalizeConfigConflictPath(plugin, path);
     const record = this.conflicts.get(normalized);
-    if (!record || (displayed && displayed !== record)) return "locked";
+    if (!record || (displayed && !sameDisplayedSnapshot(displayed, record))) {
+      dumpError("[ConfigConflict] resolve locked (snapshot missing or superseded):", normalized);
+      return "locked";
+    }
 
     const { api, apiToken, vault, readonlySyncEnabled } = plugin.settings;
     const localOnly = action === "acceptRemoteDelete" ? record.remoteDeleted :
       !record.remoteDeleted && finalContent === record.remoteContent;
-    if (readonlySyncEnabled && !localOnly) return "locked";
+    if (readonlySyncEnabled && !localOnly) {
+      dumpError("[ConfigConflict] resolve locked (readonlySyncEnabled):", normalized);
+      return "locked";
+    }
     const socket = plugin.websocket?.ws;
     const current = () => !plugin.unloaded && plugin.settings.configSyncEnabled &&
       plugin.settings.readonlySyncEnabled === readonlySyncEnabled && !plugin.syncState.direction &&
       plugin.settings.api === api && plugin.settings.apiToken === apiToken &&
       plugin.settings.vault === vault && plugin.websocket?.ws === socket &&
-      conflictScope(plugin) === record.scope && this.conflicts.get(normalized) === record;
+      conflictScope(plugin) === record.scope &&
+      (() => {
+        const latest = this.conflicts.get(normalized);
+        return !!latest && sameDisplayedSnapshot(record, latest);
+      })();
     const online = () => plugin.websocket?.isAuth && plugin.websocket.isConnected();
     const available = () => current() && !this.pendingResolutions.has(normalized);
-    if (!available()) return "locked";
+    if (!available()) {
+      dumpError("[ConfigConflict] resolve locked (unavailable or pending ACK):", normalized, {
+        configSyncEnabled: plugin.settings.configSyncEnabled,
+        direction: plugin.syncState.direction,
+        pending: this.pendingResolutions.has(normalized),
+      });
+      return "locked";
+    }
     if (!online()) return "offline";
 
     return (await plugin.lockManager.withLock<ConfigConflictResolveOutcome>(normalized, async () => {
-      if (!available()) return "locked";
+      if (!available()) {
+        dumpError("[ConfigConflict] resolve locked after lock acquisition:", normalized);
+        return "locked";
+      }
+      const latestRecord = this.conflicts.get(normalized) ?? record;
       const deleting = action === "acceptRemoteDelete";
-      if (deleting && !record.remoteDeleted) return "locked";
+      if (deleting && !latestRecord.remoteDeleted) return "locked";
       // 按完整内容判断，避免换行、非 ASCII、采样哈希与旧版本哈希导致误回传。
       // Choosing an exact remote copy never needs a round trip.
-      const takingRemote = !record.remoteDeleted && finalContent === record.remoteContent;
+      const takingRemote = !latestRecord.remoteDeleted && finalContent === latestRecord.remoteContent;
       const finalHash = deleting ? "" : await this.contentHash(normalized, finalContent);
-      const missing = this.missing.has(record);
+      const wireHash = deleting ? "" : hashContent(finalContent);
+      const missing = this.missing.has(latestRecord) || this.missing.has(record);
       if (missing && !deleting && !normalized.startsWith(plugin.localStorageManager.syncPathPrefix)) {
-        const parent = normalized.slice(0, normalized.lastIndexOf("/"));
-        const adapter = plugin.app.vault.adapter;
-        if (parent && !await adapter.exists(parent) && available()) await adapter.mkdir(parent);
+        if (available()) await ensureParentDirs(plugin.app.vault.adapter, normalized);
       }
       const local = await this.readLocal(normalized);
-      if (!available() || local === undefined || (local === null) !== missing) return "locked";
+      if (!available() || local === undefined || (local === null) !== missing) {
+        dumpError("[ConfigConflict] resolve locked (local read or missing state mismatch):", normalized, {
+          available: available(),
+          localUndefined: local === undefined,
+          localNull: local === null,
+          missing,
+        });
+        return "locked";
+      }
       if (!online()) return "offline";
-      if (!missing && local !== record.localContent && (deleting || local !== finalContent)) return "locked";
+      if (!missing && local !== latestRecord.localContent && (deleting || local !== finalContent)) {
+        dumpError("[ConfigConflict] resolve locked (local config changed while dialog open):", normalized);
+        return "locked";
+      }
 
       this.resolving.add(normalized);
       try {
         if (deleting || takingRemote) {
-          await this.applyRemoteToLocal(record, finalHash, current);
+          await this.applyRemoteToLocal(latestRecord, finalHash, current);
           if (!current()) return "locked";
           await this.drop(normalized, true, deleting ? "deleted" : "remote", onResolved);
           if (isSyncRulesFilePath(plugin, normalized)) await plugin.reloadSyncRulesFromFile();
           showSyncNotice($("ui.conflict.resolved_notice"), 3000, { tone: "success" });
           return "sent";
         }
-        if (local !== finalContent) {
-          await this.writeLocal(normalized, finalContent);
-          if (missing) this.missing.delete(record);
+        const wroteDisk = local !== finalContent;
+        if (wroteDisk) {
+          await this.writeLocal(normalized, finalContent, false);
+          if (missing) {
+            this.missing.delete(latestRecord);
+            this.missing.delete(record);
+          }
         }
         if (isSyncRulesFilePath(plugin, normalized)) await plugin.reloadSyncRulesFromFile();
-        const { configModify } = await import("./operator_config");
+        const { configModify, configReload } = await import("./operator_config");
         if (!available()) return "locked";
         if (!online()) return "offline";
-        plugin.configHashManager?.removeFileHash?.(normalized);
-        const pending: PendingResolution = { record, hash: finalHash, onResolved, method: finalContent === record.localContent ? "local" : "merged" };
+        const pending: PendingResolution = {
+          record: latestRecord,
+          hash: finalHash,
+          wireHash,
+          onResolved,
+          method: finalContent === latestRecord.localContent ? "local" : "merged",
+        };
         this.pendingResolutions.set(normalized, pending);
         const valid = (content: string) => content === finalContent && current() &&
           this.pendingResolutions.get(normalized) === pending;
         let sent = false;
         try {
           const virtual = normalized.startsWith(plugin.localStorageManager.syncPathPrefix);
-          sent = await configModify(normalized, plugin, false, virtual ? finalContent : undefined, valid) === true;
-          if (!sent) return online() ? "locked" : "offline";
+          sent = await configModify(
+            normalized,
+            plugin,
+            false,
+            virtual ? finalContent : undefined,
+            valid,
+            {
+              remoteRevision: latestRecord.remoteRevision,
+              remoteHash: latestRecord.remoteHash,
+              remoteContent: latestRecord.remoteContent,
+              remoteDeleted: latestRecord.remoteDeleted,
+            }
+          ) === true;
+          if (!sent) {
+            dumpError("[ConfigConflict] resolve failed: configModify returned false:", normalized);
+            return online() ? "locked" : "offline";
+          }
+          if (wroteDisk && !virtual && typeof configReload === "function") {
+            void configReload(normalized, plugin, false, finalContent).catch((err) => {
+              dumpError("[ConfigConflict] post-send configReload failed:", err);
+            });
+          }
           if (this.pendingResolutions.get(normalized) === pending) {
             pending.timer = window.setTimeout(() => this.releaseResolution(normalized, pending), RESOLUTION_ACK_TIMEOUT_MS);
           }
@@ -503,9 +601,10 @@ export class ConfigConflictManager {
   handleModifyAck(path: string, ackHash: string | undefined): void {
     const normalized = normalizeConfigConflictPath(this.plugin, path);
     const pending = this.pendingResolutions.get(normalized);
-    if (!pending || pending.hash !== ackHash) return;
+    if (!pending || !ackHash || (pending.hash !== ackHash && pending.wireHash !== ackHash)) return;
     this.releaseResolution(normalized, pending);
-    if (this.conflicts.get(normalized) !== pending.record || this.plugin.unloaded ||
+    const latest = this.conflicts.get(normalized);
+    if (!latest || !sameDisplayedSnapshot(pending.record, latest) || this.plugin.unloaded ||
         conflictScope(this.plugin) !== pending.record.scope) return;
     void this.drop(normalized, true, pending.method, pending.onResolved);
   }
@@ -635,6 +734,7 @@ export class ConfigConflictManager {
       return {
         ...parsed,
         remoteDeleted: parsed.remoteDeleted === true,
+        remoteRevision: cleanRevision(parsed.remoteRevision),
         remoteClientName: clientName(parsed.remoteClientName),
         detectedAt: typeof parsed.detectedAt === "number" ? parsed.detectedAt : Date.now(),
         updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : Date.now(),
@@ -690,7 +790,7 @@ export class ConfigConflictManager {
     }
   }
 
-  private async writeLocal(path: string, content: string): Promise<void> {
+  private async writeLocal(path: string, content: string, reloadNow = true): Promise<void> {
     const plugin = this.plugin;
     const isVirtual = path.startsWith(plugin.localStorageManager.syncPathPrefix);
     plugin.addIgnoredConfigFile(path);
@@ -699,11 +799,14 @@ export class ConfigConflictManager {
         const updated = await plugin.localStorageManager.handleReceivedUpdate(path, content);
         if (!updated) throw Error("虚拟配置写入本地存储失败：" + path);
       } else {
+        await ensureParentDirs(plugin.app.vault.adapter, path);
         await plugin.app.vault.adapter.write(path, content);
         if (plugin.configManager) plugin.configManager.updateFileState(path, Date.now());
         plugin.lastSyncMtime.set(path, Date.now());
-        const { configReload } = await import("./operator_config");
-        await configReload(path, plugin, false, content);
+        if (reloadNow) {
+          const { configReload } = await import("./operator_config");
+          await configReload(path, plugin, false, content);
+        }
       }
     } finally {
       const { releaseIgnoredConfigFileDelayed } = await import("./operator_config").catch(() => ({
@@ -751,6 +854,7 @@ export class ConfigConflictManager {
           plugin.configHashManager?.removeFileHash?.(path);
           plugin.lastSyncMtime.delete(path);
         } else {
+          await ensureParentDirs(adapter, path);
           await adapter.write(path, record.remoteContent, {
             ...(record.remoteCtime > 0 && { ctime: record.remoteCtime }),
             ...(record.remoteMtime > 0 && { mtime: record.remoteMtime }),

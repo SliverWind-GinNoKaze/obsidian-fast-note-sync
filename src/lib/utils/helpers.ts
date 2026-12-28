@@ -437,9 +437,106 @@ export const stringifyRules = function (rules: SyncRule[]): string {
 }
 
 /**
+ * 判断路径是否为库外外部文档（例如 Obsidian 打开外部文件产生的 `file:C:/...`、`file:///...`、
+ * 绝对路径 `/...`、Windows 盘符路径 `C:/...`、UNC 路径或 `..` 越界路径）。
+ * 外部文档绝不能纳入同步范围或写入哈希缓存。
+ */
+export const isExternalDocumentPath = function (path: string): boolean {
+  if (!path || typeof path !== "string") return true
+  const trimmed = path.trim()
+  if (!trimmed || trimmed.includes("\0")) return true
+  const normalized = trimmed.replace(/\\/g, "/")
+  // `file:...` (Obsidian external document TFile path, e.g. file:C:/Users/.../AGENTS.md or file:///...)
+  if (/^file:/i.test(normalized)) return true
+  // Other URI schemes (obsidian://, http://, content://, smb://, etc.)
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(normalized)) return true
+  // Bare Windows drive path (e.g. C:/Users/... or D:/...)
+  if (/^[a-zA-Z]:\//.test(normalized)) return true
+  // Absolute POSIX path or UNC path (/..., //...)
+  if (normalized.startsWith("/")) return true
+  // Traversal segment escaping vault root
+  if (normalized.split("/").some((part) => part === "..")) return true
+  return false
+}
+
+/**
+ * 当磁盘上非空文件（size > 0）无法读取或读出空文本时抛出的显式错误，避免被误当成空文件同步或写入空哈希。
+ */
+export class UnreadableNonEmptyFileError extends Error {
+  readonly path: string
+  readonly size: number
+
+  constructor(path: string, size: number, cause?: unknown) {
+    const detail = cause instanceof Error ? cause.message : typeof cause === "string" ? cause : ""
+    const sizeLabel = size > 0 ? formatFileSize(size) : "unknown"
+    let baseMessage = `Non-empty file (${sizeLabel}) could not be read`
+    try {
+      const localized = $("ui.conflict.non_empty_unreadable_desc", { size: sizeLabel })
+      if (localized && localized !== "ui.conflict.non_empty_unreadable_desc") {
+        baseMessage = localized
+      }
+    } catch {
+      // Fallback for isolated unit-test environments without locale setup
+    }
+    super(detail ? `${baseMessage}: ${detail}` : baseMessage)
+    this.name = "UnreadableNonEmptyFileError"
+    this.path = path
+    this.size = size
+  }
+}
+
+/**
+ * 读取库内文本笔记并防范“非空文件读出空串或读取失败”被静默当成空文件。
+ */
+export async function readVaultNoteText(app: App, file: TFile): Promise<string> {
+  const size = typeof file.stat?.size === "number" ? file.stat.size : 0
+  const statSize = async (): Promise<number | null> => {
+    const adapter = app?.vault?.adapter
+    if (!adapter || typeof adapter.stat !== "function") return null
+    try {
+      const live = await adapter.stat(file.path)
+      return live && typeof live.size === "number" ? live.size : null
+    } catch {
+      return null
+    }
+  }
+  let content: string
+  try {
+    content = await app.vault.read(file)
+  } catch (error) {
+    const liveSize = (await statSize()) ?? size
+    if (liveSize > 0) throw new UnreadableNonEmptyFileError(file.path, liveSize, error)
+    throw error
+  }
+  if (typeof content !== "string") {
+    throw new UnreadableNonEmptyFileError(file.path, size)
+  }
+  if (size > 0 && content.length === 0) {
+    const liveSize = await statSize()
+    if (liveSize === 0) return ""
+    const effectiveSize = liveSize ?? size
+    // 兼容仅含 BOM 字节（2/3 字节）的空文本文件，避免误判为不可读
+    if ((effectiveSize === 3 || effectiveSize === 2) && typeof app?.vault?.readBinary === "function") {
+      try {
+        const buf = await app.vault.readBinary(file)
+        const bytes = new Uint8Array(buf)
+        const isUtf8BomOnly = bytes.length === 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf
+        const isUtf16BomOnly = bytes.length === 2 && ((bytes[0] === 0xff && bytes[1] === 0xfe) || (bytes[0] === 0xfe && bytes[1] === 0xff))
+        if (isUtf8BomOnly || isUtf16BomOnly) return ""
+      } catch {
+        // Fall through and report unreadable non-empty file
+      }
+    }
+    throw new UnreadableNonEmptyFileError(file.path, effectiveSize)
+  }
+  return content
+}
+
+/**
  * 检查路径是否被排除 (针对笔记和附件)
  */
 export const isPathExcluded = function (path: string, plugin: FastSync): boolean {
+  if (isExternalDocumentPath(path)) return true
   const { syncExcludeFolders, syncExcludeExtensions, syncExcludeWhitelist } = plugin.settings
   const normalizedPath = path.replace(/\\/g, "/")
   // Recovery copies in Obsidian's local .trash must never be uploaded or deleted by remote sync, even with a whitelist.
@@ -497,6 +594,7 @@ export const isPathExcluded = function (path: string, plugin: FastSync): boolean
  * Force skip Obsidian's system configuration directory and its subdirectories
  */
 export const isFolderSyncPathExcluded = function (path: string, plugin: FastSync): boolean {
+  if (isExternalDocumentPath(path)) return true
   const normalizedPath = path.replace(/\\/g, "/")
   if (normalizedPath === ".trash" || normalizedPath.startsWith(".trash/")) {
     return true
@@ -548,6 +646,7 @@ export const isInWhitelist = function (path: string, plugin: FastSync): boolean 
  * 检查配置文件路径是否被排除
  */
 export const configIsPathExcluded = function (relativePath: string, plugin: FastSync): boolean {
+  if (isExternalDocumentPath(relativePath)) return true
   const normalizedPath = relativePath.replace(/\\/g, "/")
   // Recovery copies in Obsidian's local .trash must never be uploaded or deleted by remote sync, even with a whitelist.
   if (normalizedPath === ".trash" || normalizedPath.startsWith(".trash/")) {
@@ -1022,7 +1121,7 @@ export const readFileSnapshot = async function (
     const actualSize = buffer.byteLength
     const hash = await hashArrayBuffer(buffer, options.expectedHash)
     const snapshot: FileSnapshot = { hash, size: actualSize, mtime, ctime }
-    if (options.includeContent) snapshot.text = new TextDecoder("utf-8", { fatal: true }).decode(buffer)
+    if (options.includeContent) snapshot.text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer)
     if ((options.includeContent || options.includeDigest) && actualSize > COMPLETE_SAMPLE_LIMIT) {
       const digest = await fullContentDigest(buffer)
       if (digest) snapshot.digest = digest

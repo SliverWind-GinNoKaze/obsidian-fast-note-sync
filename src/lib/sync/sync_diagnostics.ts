@@ -20,6 +20,7 @@ export type DiagKind =
   | "StartupStateUnavailable"
   | "SyncRoundSummary"
   | "SyncError"
+  | "SyncWarning"
   | "SyncCancelled";
 
 export type SyncTypeLabel = "full" | "incremental" | "other";
@@ -34,7 +35,7 @@ export interface RoundCounts {
 
 export interface RoundSummary {
   syncType: SyncTypeLabel;
-  status: "success" | "cancelled" | "error";
+  status: "success" | "warning" | "cancelled" | "error";
   hasChanges: boolean;
   stalled: boolean;
   failed: number;
@@ -135,7 +136,7 @@ function toRoundCounts(value: unknown): RoundCounts {
 }
 
 /** 只从 SyncSummary JSON 中取允许的数值 / 布尔 / 枚举字段，其他字段全部丢弃 */
-function parseRoundSummary(message: unknown, status: "success" | "cancelled" | "error"): RoundSummary {
+function parseRoundSummary(message: unknown, status: "success" | "warning" | "cancelled" | "error"): RoundSummary {
   let parsed: Record<string, unknown> = {};
   if (typeof message === "string") {
     try {
@@ -187,11 +188,11 @@ function append(level: DiagLevel, kind: DiagKind, detail?: DiagDetail): void {
 export function mirrorSyncLog(log: { action?: unknown; status?: unknown; message?: unknown } | null | undefined): void {
   if (!log) return;
   if (log.action === "SyncSummary") {
-    if (log.status !== "success" && log.status !== "cancelled" && log.status !== "error") return;
+    if (log.status !== "success" && log.status !== "warning" && log.status !== "cancelled" && log.status !== "error") return;
     const summary = parseRoundSummary(log.message, log.status);
     const level: DiagLevel = summary.status === "error"
       ? "error"
-      : summary.status === "cancelled" || summary.failed > 0
+      : summary.status === "warning" || summary.status === "cancelled" || summary.failed > 0
         ? "warn"
         : "info";
     append(level, "SyncRoundSummary", summary);
@@ -201,14 +202,14 @@ export function mirrorSyncLog(log: { action?: unknown; status?: unknown; message
     }
     return;
   }
-  if (log.status !== "error" && log.status !== "cancelled") return;
+  if (log.status !== "error" && log.status !== "warning" && log.status !== "cancelled") return;
   const level: DiagLevel = log.status === "error" ? "error" : "warn";
   const action = typeof log.action === "string" ? log.action : "";
   const detail: SyncLogEventDetail = {
     category: classifyCategory(action),
     conflict: /Conflict$/.test(action),
   };
-  append(level, log.status === "error" ? "SyncError" : "SyncCancelled", detail);
+  append(level, log.status === "error" ? "SyncError" : log.status === "warning" ? "SyncWarning" : "SyncCancelled", detail);
 }
 
 /**

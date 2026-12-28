@@ -7,7 +7,7 @@ import { AppWithInternal, MenuItemWithDom, MenuItemWithInternal } from "../utils
 import { MenuToggleController } from "./menu_toggle";
 import { NoteHistoryModal } from '../../views/note-history/history-modal';
 import { RecycleBinModal } from '../../views/recycle-bin-modal';
-import { showSyncNotice, dumpError } from '../utils/helpers';
+import { showSyncNotice, dumpError, isExternalDocumentPath } from '../utils/helpers';
 import { ShareModal } from '../../views/share-modal';
 import { AboutModal } from '../../views/about-modal';
 import { ConflictResolveModal } from '../../views/conflict-resolve-modal';
@@ -992,7 +992,18 @@ export class MenuManager {
   }
 
   async openConflictResolverForPath(path: string) {
+    const isExternal = (p: string) => typeof isExternalDocumentPath === "function" && isExternalDocumentPath(p);
+    if (isExternal(path)) {
+      this.removeConflictedPath(path);
+      showSyncNotice($("ui.conflict.external_skipped"), 4000, { tone: "info" });
+      return;
+    }
     const normalizedPath = normalizeConfigConflictPath(this.plugin, path);
+    if (isExternal(normalizedPath)) {
+      this.removeConflictedPath(normalizedPath);
+      showSyncNotice($("ui.conflict.external_skipped"), 4000, { tone: "info" });
+      return;
+    }
     if (ConflictResolveModal.activePaths.has(normalizedPath)) {
       return;
     }
@@ -1056,7 +1067,13 @@ export class MenuManager {
           data.remoteMtime,
           data.remoteDeleted,
           data.oldPath,
-          data.remoteClientName
+          data.remoteClientName,
+          undefined,
+          {
+            localUnreadable: data.localUnreadable,
+            localSize: data.localSize,
+            remoteUnreadable: data.remoteUnreadable,
+          }
         ).open();
         opened = true;
       } catch (e) {

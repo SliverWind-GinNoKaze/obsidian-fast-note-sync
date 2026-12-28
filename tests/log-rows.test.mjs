@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { logRows, logFilterCounts, groupAutomatic, pinRealtimeGroup, REALTIME_ONLINE_GROUP_ID, countSyncedFiles, computeCumulativeFileStats } from "../src/lib/ui/log_rows.ts";
+import { logRows, logFilterCounts, isFailedLog, summaryStatusTone, groupAutomatic, pinRealtimeGroup, REALTIME_ONLINE_GROUP_ID, countSyncedFiles, computeCumulativeFileStats } from "../src/lib/ui/log_rows.ts";
 
 assert.deepEqual(logFilterCounts({}), { category: 0, behavior: 0, type: 0, total: 0 });
 assert.deepEqual(logFilterCounts({ category: "file", behavior: "upload", onlyFailed: true }),
@@ -8,6 +8,23 @@ assert.deepEqual(logFilterCounts({ category: "all", behavior: "upload", type: "i
     { category: 0, behavior: 1, type: 1, total: 2 });
 assert.deepEqual(logFilterCounts({ category: "note", behavior: "all", type: "all", onlyAbnormal: true }),
     { category: 1, behavior: 0, type: 0, total: 2 });
+
+// Unresolved conflict entries count as failures; resolved conflicts and ordinary cancellations do not.
+assert.equal(isFailedLog({ id: "c1", timestamp: 1, type: "receive", action: "ConfigModifyConflict", category: "config", status: "cancelled" }), true);
+assert.equal(isFailedLog({ id: "c2", timestamp: 1, type: "receive", action: "NoteDeleteConflict", category: "note", status: "error" }), true);
+assert.equal(isFailedLog({ id: "c3", timestamp: 1, type: "receive", action: "ConfigModifyConflict", category: "config", status: "success" }), false);
+assert.equal(isFailedLog({ id: "c4", timestamp: 1, type: "receive", action: "SyncCancelled", category: "other", status: "cancelled" }), false);
+assert.equal(isFailedLog({ id: "c5", timestamp: 1, type: "send", action: "FileUpload", category: "attachment", status: "success" }), false);
+assert.equal(isFailedLog({ id: "c6", timestamp: 1, type: "receive", action: "ConfigModifyConflict", category: "config", status: "warning" }), true);
+assert.equal(isFailedLog({ id: "c7", timestamp: 1, type: "receive", action: "RateLimited", category: "other", status: "warning" }), false);
+
+// Summary pills distinguish failure from warnings.
+assert.equal(summaryStatusTone({ id: "s1", timestamp: 1, type: "info", action: "SyncSummary", category: "summary", status: "error" }, { failed: 2 }), "failed");
+assert.equal(summaryStatusTone({ id: "s2", timestamp: 1, type: "info", action: "SyncSummary", category: "summary", status: "cancelled" }, {}), "warning");
+assert.equal(summaryStatusTone({ id: "s3", timestamp: 1, type: "info", action: "SyncSummary", category: "summary", status: "error" }, { stalled: true }), "warning");
+assert.equal(summaryStatusTone({ id: "s4", timestamp: 1, type: "info", action: "SyncSummary", category: "summary", status: "success" }, {}), "info");
+assert.equal(summaryStatusTone({ id: "s5", timestamp: 1, type: "info", action: "SyncSummary", category: "summary", status: "warning" }, { warned: 2 }), "warning");
+assert.equal(summaryStatusTone({ id: "s6", timestamp: 1, type: "info", action: "SyncSummary", category: "summary", status: "success" }, { warned: 1 }), "warning");
 
 const start = { id:"1", timestamp:1, vault:"A", path:"doc.json", clientName:"Debian Linux",
     type:"send", action:"FileUpload", status:"success", progress:100 };

@@ -716,7 +716,7 @@ export const receiveFolderSyncModify = async function (data: { path: string, mti
 /**
  * 接收服务端文件夹删除通知
  */
-export const receiveFolderSyncDelete = async function (data: { path: string, lastTime?: number, pathHash?: string, pageIndex?: number; context?: string }, plugin: FastSync) {
+export const receiveFolderSyncDelete = async function (data: { path: string, lastTime?: number, pathHash?: string, pageIndex?: number; context?: string; clientName?: string }, plugin: FastSync) {
     if (plugin.settings.syncEnabled == false) return;
     const normalizedPath = normalizePath(data.path);
     if (isFolderSyncPathExcluded(normalizedPath, plugin)) {
@@ -750,6 +750,9 @@ export const receiveFolderSyncDelete = async function (data: { path: string, las
                     // 重新确认文件夹仍然存在且未被替换（PR #331）
                     const latestFolder = plugin.app.vault.getAbstractFileByPath(normalizedPath);
                     if (!latestFolder) {
+                        if (data.context && data.context === plugin.syncState.activeSyncContext) {
+                            plugin.syncState.alreadyAbsentDeletes = (plugin.syncState.alreadyAbsentDeletes ?? 0) + 1;
+                        }
                         recordTombstoneOrInvalidate(plugin, "folder", normalizedPath, data.lastTime);
                         plugin.folderSnapshotManager.removeFolder(normalizedPath);
                         plugin.smartSync?.ackStructural?.(normalizedPath);
@@ -775,7 +778,21 @@ export const receiveFolderSyncDelete = async function (data: { path: string, las
                         }
                     }
                     if (!current()) return;
-                    if (!alreadyGoneOnDisk) checkFolder(plugin, normalizedPath, null);
+                    if (!alreadyGoneOnDisk) {
+                        if (typeof plugin.app.vault.adapter?.exists === "function" && await plugin.app.vault.adapter.exists(normalizedPath)) {
+                            throw new Error("Folder still exists after trash");
+                        }
+                        checkFolder(plugin, normalizedPath, null);
+                        if (data.context && data.context === plugin.syncState.activeSyncContext && plugin.syncState.appliedFolder) {
+                            plugin.syncState.appliedFolder.delete++;
+                        }
+                        SyncLogManager.getInstance().addLog("receive", "FolderSyncDelete", undefined, "success", normalizedPath, plugin.settings.vault, {
+                            skipPersist: true,
+                            ...(data.clientName ? { clientName: data.clientName } : {}),
+                        });
+                    } else if (data.context && data.context === plugin.syncState.activeSyncContext) {
+                        plugin.syncState.alreadyAbsentDeletes = (plugin.syncState.alreadyAbsentDeletes ?? 0) + 1;
+                    }
                     recordTombstoneOrInvalidate(plugin, "folder", normalizedPath, data.lastTime);
                     plugin.folderSnapshotManager.removeFolder(normalizedPath);
                     plugin.smartSync?.ackStructural?.(normalizedPath);
@@ -787,6 +804,9 @@ export const receiveFolderSyncDelete = async function (data: { path: string, las
                 }
             } else {
                 // 目录已不存在，视为幂等成功并清理快照
+                if (!folder && data.context && data.context === plugin.syncState.activeSyncContext) {
+                    plugin.syncState.alreadyAbsentDeletes = (plugin.syncState.alreadyAbsentDeletes ?? 0) + 1;
+                }
                 recordTombstoneOrInvalidate(plugin, "folder", normalizedPath, data.lastTime);
                 plugin.folderSnapshotManager.removeFolder(normalizedPath);
                 plugin.smartSync?.ackStructural?.(normalizedPath);

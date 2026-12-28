@@ -1,6 +1,6 @@
 import { normalizePath, TFile } from "obsidian";
 import type FastSync from "../../main";
-import { conflictDirectory, conflictScope, conflictBackupStem, hashContent, hashContentAsync, trashVaultItem, generateClientOpId } from "../utils/helpers";
+import { conflictDirectory, conflictScope, conflictBackupStem, hashContent, hashContentAsync, isExternalDocumentPath, readVaultNoteText, trashVaultItem, generateClientOpId } from "../utils/helpers";
 import { SyncLogManager } from "../sync/sync_log_manager";
 import { scheduleNoteAckWatchdog, noteDeleteByPath, clearRenameConflictSource, clearRenameConflictSourceByNewPath, clearPendingNoteDeleteAck, resolveConflictCommitAction } from "../sync/operator_note";
 
@@ -25,6 +25,11 @@ export interface ConflictData {
   oldPath?: string;
   /** True when only a hash is known for the renamed remote note; serverContent is not real content. */
   remoteUnavailable?: boolean;
+  /** True when local file is non-empty on disk (size > 0) but unreadable or returned empty text. */
+  localUnreadable?: boolean;
+  localSize?: number;
+  /** True when remote file is non-empty (non-empty hash / unavailable snapshot) but unreadable. */
+  remoteUnreadable?: boolean;
   /** Preserved local source copy for a diverged rename conflict. */
   localSourceContent?: string;
 }
@@ -50,7 +55,10 @@ interface SyncLogItem {
 
 /** Load local/remote/base content and server hash for a conflicted note. */
 export async function loadConflictData(plugin: FastSync, path: string): Promise<ConflictData | null> {
+  const isExternal = (p: string) => typeof isExternalDocumentPath === "function" && isExternalDocumentPath(p);
+  if (isExternal(path)) return null;
   const normalizedPath = normalizePath(path);
+  if (isExternal(normalizedPath)) return null;
   const scope = conflictScope(plugin);
   const file = plugin.app.vault.getFileByPath(normalizedPath);
   if (!file) return null;
@@ -106,7 +114,21 @@ export async function loadConflictData(plugin: FastSync, path: string): Promise<
     }
   }
 
-  const localContent = await plugin.app.vault.read(file);
+  let localContent = "";
+  let localUnreadable = false;
+  const localSize = typeof file.stat?.size === "number" ? file.stat.size : 0;
+  try {
+    localContent = typeof readVaultNoteText === "function"
+      ? await readVaultNoteText(plugin.app, file)
+      : await plugin.app.vault.read(file);
+  } catch {
+    if (localSize > 0) {
+      localUnreadable = true;
+      localContent = "";
+    } else {
+      throw new Error("Failed to read local conflict file: " + normalizedPath);
+    }
+  }
 
   const logs = SyncLogManager.getInstance().getLogs();
   const targetLog = (logs as SyncLogItem[]).find(
@@ -156,12 +178,20 @@ export async function loadConflictData(plugin: FastSync, path: string): Promise<
     // Missing backup data must never be treated as an intentionally empty note.
     throw new Error("Missing or inconsistent conflict snapshot: " + normalizedPath);
   }
+  const emptyContentHash = await hashContentAsync("");
+  const remoteUnreadable = Boolean(
+    remoteUnavailable ||
+    (!remoteDeleted && serverContent === "" && serverHash && serverHash !== emptyContentHash)
+  );
   if (scope !== conflictScope(plugin)) throw new Error("Remote changed");
   return {
     scope, path: normalizedPath, file, localContent, serverContent, baseContent: baseContent ?? "",
     serverHash, ...(serverRevision ? { serverRevision } : {}), remoteMtime, remoteDeleted, oldPath: oldPath || undefined,
     remoteClientName: remoteUnavailable ? undefined : remoteClientName,
     remoteUnavailable: remoteUnavailable || undefined,
+    localUnreadable: localUnreadable || undefined,
+    localSize: localUnreadable ? localSize : undefined,
+    remoteUnreadable: remoteUnreadable || undefined,
     localSourceContent,
   };
 }

@@ -55,6 +55,13 @@ Fast Note Sync Altered focuses on four everyday goals: **fast startup, smooth ty
 
 ---
 
+## What's new in 3.3.8
+
+- **Sync log fidelity & status**: First-line log details now wrap in full instead of ellipsis truncation, with the time and action icon aligned to the first line; *Only failed* now includes unresolved conflicts; *Show abnormal only* is renamed *Show non-success only*; sync summary capsules distinguish failures from warnings, with per-category warning badges and an explicit warning status for conflicts, rate limits, and timeout/partial conditions; abnormal status-bar states now show an alert icon.
+- **Config conflict & data safety**: Hardened configuration conflict snapshots, revision rechecks, and rollback; isolated external document paths; prevented non-empty unreadable files from syncing as empty edits; corrected applied-remote-delete logging and conflict/recovery states; expanded version comparison in conflict and history views.
+- **Setup wizard & layout**: Fixed the wizard skipping from step 3 to step 6 and made the backup-confirmation warning explicit on the disabled Next button; widened floating-panel setting labels so Chinese labels stay on one line.
+- **Tests & stability**: Full local test suite (670 tests) passing.
+
 ## What's new in 3.3.6
 
 - **Sync log workflow**: Sync summary cards now show per-category failure capsules and jump straight into filtered logs with a sticky filter return bar below the search box (restoring prior filters, query, page, and scroll position on back); fixed *Only failed* combined with category filters; added contextual error recovery actions and always-visible path jump buttons.

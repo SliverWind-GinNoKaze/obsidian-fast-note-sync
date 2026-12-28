@@ -10,7 +10,10 @@ import {
 import { TFile, TAbstractFile, normalizePath } from "obsidian";
 
 import { ReceiveMessage, ReceiveMtimeMessage, ReceivePathMessage, SyncEndData } from "../utils/types";
-import { captureRename, conflictScope, getPluginDir, latestTimeIsDecisive, hashContent, hashContentAsync, dump, dumpError, isPathExcluded, getSafeCtime, trashVaultItem, checkAndNotifyCaseConflict, notifySyncFailureOnce, conflictDirectory, ensureConflictDirectory, conflictBackupStem, ensureParentFolder, showSyncNotice, generateClientOpId } from "../utils/helpers";
+import { captureRename, conflictScope, getPluginDir, latestTimeIsDecisive, hashContent, hashContentAsync, dump, dumpError, isPathExcluded, readVaultNoteText, getSafeCtime, trashVaultItem, checkAndNotifyCaseConflict, notifySyncFailureOnce, conflictDirectory, ensureConflictDirectory, conflictBackupStem, ensureParentFolder, showSyncNotice, generateClientOpId } from "../utils/helpers";
+
+const safeReadNoteText = (app: FastSync["app"], file: TFile): Promise<string> =>
+  typeof readVaultNoteText === "function" ? readVaultNoteText(app, file) : app.vault.read(file);
 import { SyncLogManager } from "./sync_log_manager";
 import {
   supportsClientOpId,
@@ -718,12 +721,12 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
       let sendSize = latestFile.stat.size;
 
       // 实时修改推送始终读取最新内容并直接计算内容哈希，避免同毫秒同字节长度改动（如切换复选框 - [ ] -> - [x] 或快速连续写入）
-      // 命中 (mtime, size) 缓存导致发送新内容却携带旧哈希
-      let content = await plugin.app.vault.read(latestFile);
+      // 命中 (mtime, size) 缓存导致发送新内容却携带旧哈希；同时阻止非空但不可读的文档误传空内容
+      let content = await safeReadNoteText(plugin.app, latestFile);
       if (latestFile.stat.mtime !== sendMtime || latestFile.stat.size !== sendSize) {
         sendMtime = latestFile.stat.mtime;
         sendSize = latestFile.stat.size;
-        content = await plugin.app.vault.read(latestFile);
+        content = await safeReadNoteText(plugin.app, latestFile);
       }
       const contentHash = await hashContentAsync(content);
       const finalMtime = sendMtime;
@@ -1292,7 +1295,7 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
           // A clean scan or unchanged metadata cannot rule out an edit between scans.
           const checkTarget = guardNote(plugin, file);
           const twoWay = plugin.syncState.direction !== "pull";
-          const localContent = twoWay ? await plugin.app.vault.read(file) : undefined;
+          const localContent = twoWay ? await safeReadNoteText(plugin.app, file) : undefined;
           const localHash = localContent === undefined ? undefined : await hashContentAsync(localContent);
           if (!current()) return;
           checkTarget();
@@ -1396,7 +1399,7 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
                 showSyncNotice($("ui.status.conflict_protected_modify", { path: normalizedPath }), 8000, { tone: "warning" });
               }
 
-              SyncLogManager.getInstance().addLog('receive', 'NoteModifyConflict', `本地存在未同步的改动，跳过服务端覆盖，等待下一轮同步处理冲突: ${normalizedPath}`, 'cancelled', normalizedPath);
+              SyncLogManager.getInstance().addLog('receive', 'NoteModifyConflict', `本地存在未同步的改动，跳过服务端覆盖，等待下一轮同步处理冲突: ${normalizedPath}`, 'warning', normalizedPath);
               return;
             }
           }
@@ -1492,7 +1495,7 @@ async function uploadLockedNote(data: ReceivePathMessage, plugin: FastSync) {
     const baseHash = plugin.fileHashManager.getPathHash(normalizedPath);
     const readMtime = file.stat.mtime;
     const readSize = file.stat.size;
-    const content = await plugin.app.vault.read(file);
+    const content = await safeReadNoteText(plugin.app, file);
     const contentHash = await hashContentAsync(content);
 
     if (content.length === 0) {
@@ -1635,7 +1638,7 @@ export const receiveNoteSyncMtime = async function (data: ReceiveMtimeMessage & 
       const file = plugin.app.vault.getFileByPath(normalizedPath);
       if (!file || (state.conflictedPaths.has(normalizedPath) && !snapshot?.onAccepted)) return;
       const { mtime, size } = file.stat;
-      const content = await plugin.app.vault.read(file);
+      const content = await safeReadNoteText(plugin.app, file);
       const expected = snapshot?.hash ?? plugin.fileHashManager.getPathHash(normalizedPath);
       const matches = expected != null && await hashContentAsync(content) === expected;
       if (!stable()) return;
@@ -1727,7 +1730,7 @@ export const receiveNoteSyncDelete = async function (data: ReceiveMessage, plugi
         let localContent: string | undefined;
         if (!pending() && plugin.syncState.direction !== "pull") {
           const checkTarget = guardNote(plugin, file);
-          localContent = await plugin.app.vault.read(file);
+          localContent = await safeReadNoteText(plugin.app, file);
           const hash = await hashContentAsync(localContent);
           checkTarget();
           diverged = hash !== plugin.fileHashManager.getPathHash(normalizedPath);
@@ -1756,7 +1759,7 @@ export const receiveNoteSyncDelete = async function (data: ReceiveMessage, plugi
           plugin.syncState.newConflictedPathsThisRound.add(normalizedPath);
           plugin.localStorageManager.setConflictedPaths(plugin.syncState.conflictedPaths);
           plugin.statusBarManager.updateConflictBadge();
-          SyncLogManager.getInstance().addLog('receive', 'NoteDeleteConflict', `本地存在未同步的改动，已保护文件不被远端删除: ${normalizedPath}`, 'cancelled', normalizedPath);
+          SyncLogManager.getInstance().addLog('receive', 'NoteDeleteConflict', `本地存在未同步的改动，已保护文件不被远端删除: ${normalizedPath}`, 'warning', normalizedPath);
           showSyncNotice($("ui.status.conflict_protected_delete", { path: normalizedPath }), 8000, { tone: "warning" });
           return;
         }
@@ -1766,10 +1769,17 @@ export const receiveNoteSyncDelete = async function (data: ReceiveMessage, plugi
         plugin.lastSyncPathDeleted.add(normalizedPath);
         try {
           await trashVaultItem(plugin.app, file);
+          if (typeof plugin.app.vault.adapter?.exists === "function" && await plugin.app.vault.adapter.exists(normalizedPath)) {
+            throw new Error("Note still exists after trash");
+          }
           if (!current()) return;
           if (data.context && data.context === plugin.syncState.activeSyncContext && plugin.syncState.appliedNote) {
             plugin.syncState.appliedNote.delete++;
           }
+          SyncLogManager.getInstance().addLog("receive", "NoteSyncDelete", undefined, "success", normalizedPath, plugin.settings.vault, {
+            skipPersist: true,
+            ...(data.clientName ? { clientName: data.clientName } : {}),
+          });
           // 服务端推送删除，从哈希表中移除并记录墓碑 revision
           recordTombstoneOrInvalidate(plugin, "note", normalizedPath, data.lastTime);
           plugin.fileHashManager.removeFileHash(normalizedPath);
@@ -1786,6 +1796,9 @@ export const receiveNoteSyncDelete = async function (data: ReceiveMessage, plugi
           }, 500);
         }
       } else {
+        if (data.context && data.context === plugin.syncState.activeSyncContext && !plugin.app.vault.getAbstractFileByPath?.(normalizedPath)) {
+          plugin.syncState.alreadyAbsentDeletes = (plugin.syncState.alreadyAbsentDeletes ?? 0) + 1;
+        }
         recordTombstoneOrInvalidate(plugin, "note", normalizedPath, data.lastTime);
         plugin.fileHashManager.removeFileHash(normalizedPath);
         plugin.lastSyncMtime.delete(normalizedPath);
@@ -1875,7 +1888,7 @@ export const receiveNoteSyncRename = async function (data: { path: string, oldPa
         const oldLastSyncMtime = plugin.lastSyncMtime.get(normalizedOldPath);
         const checkSource = guardNote(plugin, file);
         const knownOldBaseHash = plugin.fileHashManager.getPathHash(normalizedOldPath);
-        const sourceLocalContent = await plugin.app.vault.read(file);
+        const sourceLocalContent = await safeReadNoteText(plugin.app, file);
         const sourceLocalHash = await hashContentAsync(sourceLocalContent);
         checkSource();
         if (!current()) return;
@@ -1900,7 +1913,7 @@ export const receiveNoteSyncRename = async function (data: { path: string, oldPa
           if (targetFile && targetFile !== file) {
             if (plugin.syncState.direction !== "pull") {
               const checkTarget = guardNote(plugin, targetFile);
-              const targetContent = await plugin.app.vault.read(targetFile);
+              const targetContent = await safeReadNoteText(plugin.app, targetFile);
               const targetHash = await hashContentAsync(targetContent);
               checkTarget();
               if (!current()) return;
@@ -1969,9 +1982,10 @@ export const receiveNoteSyncRename = async function (data: { path: string, oldPa
                   plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
                   plugin.smartSync?.retryTransfer(normalizedOldPath);
                 }
-                SyncLogManager.getInstance().addLog('receive', 'NoteRenameConflict', `目标路径存在未同步改动，跳过重命名覆盖: ${normalizedNewPath}`, 'cancelled', normalizedNewPath);
+                SyncLogManager.getInstance().addLog('receive', 'NoteRenameConflict', `目标路径存在未同步改动，跳过重命名覆盖: ${normalizedNewPath}`, 'warning', normalizedNewPath);
                 plugin.smartSync?.retryTransfer(normalizedNewPath);
                 plugin.noteSyncTasks.failed++;
+                plugin.noteSyncTasks.warned = (plugin.noteSyncTasks.warned ?? 0) + 1;
                 return;
               }
             }

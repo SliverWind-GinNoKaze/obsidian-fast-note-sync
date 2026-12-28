@@ -1,6 +1,6 @@
 import { EventRef } from "obsidian";
 
-import { hashContent, dump, dumpError, SyncRule, type FileSnapshot } from "../utils/helpers";
+import { hashContent, dump, dumpError, isExternalDocumentPath, SyncRule, type FileSnapshot } from "../utils/helpers";
 import { configModify } from "../sync/operator_config";
 import type FastSync from "../../main";
 
@@ -518,7 +518,12 @@ export class LocalStorageManager {
             const raw = this.read("fns-conflicted-paths");
             if (!raw) return new Set();
             const arr = JSON.parse(raw) as string[];
-            return new Set(arr);
+            const isExternal = (p: string) => typeof isExternalDocumentPath === "function" && isExternalDocumentPath(p);
+            const filtered = arr.filter((p) => typeof p === "string" && !isExternal(p));
+            if (filtered.length !== arr.length) {
+                this.write("fns-conflicted-paths", JSON.stringify(filtered));
+            }
+            return new Set(filtered);
         } catch (e) {
             dump("[LocalStorageManager] Failed to load conflicted paths:", e);
             return new Set();
@@ -530,7 +535,9 @@ export class LocalStorageManager {
      */
     setConflictedPaths(paths: Set<string>): void {
         try {
-            this.write("fns-conflicted-paths", JSON.stringify(Array.from(paths)));
+            const isExternal = (p: string) => typeof isExternalDocumentPath === "function" && isExternalDocumentPath(p);
+            const filtered = Array.from(paths).filter((p) => typeof p === "string" && !isExternal(p));
+            this.write("fns-conflicted-paths", JSON.stringify(filtered));
         } catch (e) {
             dump("[LocalStorageManager] Failed to save conflicted paths:", e);
         }

@@ -33,7 +33,8 @@ function display(plugin: FastSync): SyncDisplay {
   if (!plugin.websocket.isAuth) return { icon: "wifi-off", tone: "error", label: $("setting.remote.disconnected") };
   if (plugin.syncState.conflictedPaths.size || (plugin.configConflictManager?.getCount() || 0) > 0) return { icon: "alert-triangle", tone: "warning", label: $("ui.menu.conflicts") };
   const barState = plugin.statusBarManager?.getState();
-  if (barState === "failed" || barState === "timeout") return { icon: "circle-alert", tone: "error", label: $("ui.status.failed") };
+  if (barState === "failed") return { icon: "circle-alert", tone: "error", label: $("ui.status.failed") };
+  if (barState === "warning" || barState === "timeout") return { icon: "alert-triangle", tone: "warning", label: $("ui.status.warning") };
   if (SyncLogManager.getInstance().getUnreadFailedCount()) return { icon: "circle-alert", tone: "error", label: $("ui.tools.failed") };
   return { icon: "circle-check", tone: "success", label: $("setting.remote.connected") };
 }
@@ -604,7 +605,8 @@ function renderPanel(el: HTMLElement, plugin: FastSync, close?: () => void, prev
     state.dataset.tone = status.tone;
     const barState = plugin.statusBarManager?.getState();
     const terminalState = !busy && barState === "completed" ? "completed"
-      : !busy && (barState === "failed" || barState === "cancelled" || barState === "timeout") ? "failed"
+      : !busy && barState === "failed" ? "failed"
+      : !busy && (barState === "warning" || barState === "cancelled" || barState === "timeout") ? "warning"
       : "idle";
     const pct = busy ? Math.floor(plugin.progressTracker.getOverallPct())
       : terminalState === "idle" ? 0 : 100;

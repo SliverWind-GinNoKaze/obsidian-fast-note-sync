@@ -1,6 +1,12 @@
-import { Platform } from "obsidian";
-import { isCloudPreviewOnly, getPluginDir, hashQueue, hashContentAsync, dump, isPathExcluded, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, logMemorySnapshot, readFileSnapshot, debounce, LocalStateFileMirror } from "../utils/helpers";
+import { Platform, type TFile } from "obsidian";
+import { isCloudPreviewOnly, getPluginDir, hashQueue, hashContentAsync, dump, isExternalDocumentPath, isPathExcluded, readVaultNoteText, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, logMemorySnapshot, readFileSnapshot, debounce, LocalStateFileMirror } from "../utils/helpers";
 import type FastSync from "../../main";
+
+const isExternalPath = (path: string): boolean =>
+  typeof isExternalDocumentPath === "function" && isExternalDocumentPath(path);
+
+const safeReadNoteText = (app: FastSync["app"], file: TFile): Promise<string> =>
+  typeof readVaultNoteText === "function" ? readVaultNoteText(app, file) : app.vault.read(file);
 
 /** Persisted hash partition schema version; incompatible versions are discarded. */
 const HASH_SCHEMA_VERSION = 2;
@@ -508,11 +514,17 @@ export class FileHashManager {
           const set = (this.buckets ?? this.indexBuckets())[id];
           for (const path of set) { this.hashMap.delete(path); this.syncHashMap.delete(path); }
           set.clear();
+          let prunedBucket = false;
           for (const [path, cache, base] of parsedRows) {
+            if (isExternalPath(path)) {
+              prunedBucket = true;
+              continue;
+            }
             set.add(path);
             if (cache) this.hashMap.set(path, cache);
             if (base !== null) this.syncHashMap.set(path, base);
           }
+          if (prunedBucket) this.changed.add(id);
           return true;
         } catch { return false; }
       };
@@ -544,7 +556,7 @@ export class FileHashManager {
       if (damaged.includes(id)) continue;
       if (this.resolveQuarantine(id)) cleared = true;
     }
-    if (cleared) this.saveBuckets();
+    if (cleared || this.changed.size > 0) this.saveBuckets();
   }
   private saveBuckets() {
     if (!this.buckets) return;
@@ -724,6 +736,7 @@ export class FileHashManager {
       }
       const nextMap = new Map<string, string>();
       for (const [path, value] of Object.entries(parsed as Record<string, unknown>)) {
+        if (isExternalPath(path)) continue;
         if (typeof value !== "string") {
           dump("FileHashManager: 同步基准哈希条目格式非法", path);
           return null;
@@ -784,8 +797,8 @@ export class FileHashManager {
 
             // 根据文件类型选择不同的哈希计算方式
             if (file.extension.toLowerCase() === "md") {
-              // md 文件使用文本内容计算哈希
-              let content: string | null = await this.plugin.app.vault.read(file);
+              // md 文件使用文本内容计算哈希（非空但不可读的文件不得按空文本入库缓存）
+              let content: string | null = await safeReadNoteText(this.plugin.app, file);
               contentHash = await hashContentAsync(content);
               content = null; // 显式释放引用 (Explicitly release reference)
               buildTarget.set(file.path, {
@@ -855,6 +868,7 @@ export class FileHashManager {
 
   // 部分 Android 文件系统对个别文件报 stat.size=0 但内容可读；仅在 Android 平台下同一 mtime 且缓存记录了真实大小时视为有效，避免桌面/iOS 同毫秒真实清空为 0 字节时误命中旧缓存
   getValidHashEntry(path: string, mtime: number, size: number): HashCache | null {
+    if (isExternalPath(path)) return null;
     const cache = this.hashMap.get(path);
     if (cache && cache.mtime === mtime && (cache.size === size || (Boolean(Platform?.isAndroidApp) && size === 0 && cache.size > 0))) {
       return cache;
@@ -866,6 +880,7 @@ export class FileHashManager {
    * 获取指定路径的同步基准哈希值 (提供给同步作为 baseHash 的唯一来源)
    */
   getPathHash(path: string): string | null {
+    if (isExternalPath(path)) return null;
     return this.syncHashMap.get(path) || null;
   }
 
@@ -873,13 +888,14 @@ export class FileHashManager {
    * 获取已成功同步的所有文件路径 (用于检测离线删除与拉取缺失文件)
    */
   getAllPaths(): string[] {
-    return Array.from(this.syncHashMap.keys());
+    return Array.from(this.syncHashMap.keys()).filter(path => !isExternalPath(path));
   }
 
   /**
    * 添加或更新单个文件的对齐基准哈希值 (在 Ack 确认或收到推送时调用)
    */
   setFileHash(path: string, hash: string, mtime: number = 0, size: number = 0, digest?: string): void {
+    if (isExternalPath(path)) return;
     this.manualRepairBypass?.delete(path);
     if (this.syncHashMap.get(path) === hash && this.getValidHash(path, mtime, size) === hash &&
         (!digest || digest === this.getConfirmedDigest(path))) return;
@@ -896,6 +912,7 @@ export class FileHashManager {
   }
 
   private cacheHash(path: string, hash: string, mtime: number, size: number, digest?: string) {
+    if (isExternalPath(path)) return;
     const previous = this.hashMap.get(path);
     const confirmedDigest = digest ?? (previous?.hash === hash && previous.size === size ? previous.confirmedDigest : undefined);
     this.hashMap.set(path, confirmedDigest ? { hash, mtime, size, confirmedDigest } : { hash, mtime, size });
@@ -906,6 +923,7 @@ export class FileHashManager {
    * Update only the local hash cache (hashMap) without touching syncHashMap
    */
   setLocalHashCache(path: string, hash: string, mtime: number, size: number): void {
+    if (isExternalPath(path)) return;
     if (this.getValidHash(path, mtime, size) === hash) return;
     this.cacheHash(path, hash, mtime, size);
     this.touch(path);
@@ -919,6 +937,7 @@ export class FileHashManager {
   setFileHashes(entries: Iterable<[string, string]>, getStat?: (path: string) => { mtime?: number; size?: number } | null | undefined): void {
     let changed = false;
     for (const [path, hash] of entries) {
+      if (isExternalPath(path)) continue;
       const stat = getStat?.(path);
       this.cacheHash(path, hash, stat?.mtime || 0, stat?.size || 0);
       this.touch(path);
@@ -1001,6 +1020,10 @@ export class FileHashManager {
       let needsSave = false;
 
       for (const [path, value] of Object.entries(parsed as Record<string, unknown>)) {
+        if (isExternalPath(path)) {
+          needsSave = true;
+          continue;
+        }
         if (typeof value === "string") {
           // 旧版数据：只有哈希。由于缺失 mtime/size，我们将它们设为 0，
           // 这样下次同步时会重新触发计算并更新为新格式。

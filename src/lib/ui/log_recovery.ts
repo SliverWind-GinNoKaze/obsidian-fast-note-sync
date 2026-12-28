@@ -6,7 +6,7 @@ type State = { conflict: boolean; folder: boolean; local: boolean; config: boole
 // The wire protocol uses business codes which overlap with HTTP status codes.
 // 协议错误码与 HTTP 数字重叠，只有明确的传输错误才走 HTTP 重试。
 export function logRecovery(log: SyncLog, state: State): Recovery | undefined {
-    if (log.resolvedAt || (log.status !== "error" && log.status !== "cancelled")) return;
+    if (log.resolvedAt || (log.status !== "error" && log.status !== "warning" && log.status !== "cancelled")) return;
     const {action, path, code} = log;
     if (state.http) return "retry";
     if (path && state.conflict) return "conflict";

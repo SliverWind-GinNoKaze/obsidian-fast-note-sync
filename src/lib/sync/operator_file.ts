@@ -2109,8 +2109,9 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
       return;
     }
     SyncLogManager.getInstance().addLog("receive", "FileDownloadConflict",
-      "上次写入未核实，已保留本地附件。请备份并核对两端版本后重试。", "error", normalizedPath);
+      "上次写入未核实，已保留本地附件。请备份并核对两端版本后重试。", "warning", normalizedPath);
     plugin.fileSyncTasks.failed++;
+    plugin.fileSyncTasks.warned = (plugin.fileSyncTasks.warned ?? 0) + 1;
     plugin.smartSync?.retryTransfer(normalizedPath);
     plugin.recordSyncCompleted("file", data.pageIndex, data.context ?? "");
     return;
@@ -2179,8 +2180,9 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
         } catch (e) {
           dumpError(`[FastSync] Failed to verify local attachment before download: ${normalizedPath}`, e);
           SyncLogManager.getInstance().addLog("receive", "FileDownloadConflict",
-            `下载前校验本地附件失败，已保留本地文件：${formatDownloadError(e)}`, "error", normalizedPath);
+            `下载前校验本地附件失败，已保留本地文件：${formatDownloadError(e)}`, "warning", normalizedPath);
           plugin.fileSyncTasks.failed++;
+          plugin.fileSyncTasks.warned = (plugin.fileSyncTasks.warned ?? 0) + 1;
           plugin.smartSync?.retryTransfer(normalizedPath);
           plugin.concurrencyLimiter.releaseSlot(slotKey);
           plugin.recordSyncCompleted("file", data.pageIndex, data.context ?? "");
@@ -2244,8 +2246,9 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
           dump(`[FastSync] Skip attachment download, local unsynced edit detected: ${normalizedPath}`);
           applyOrInvalidateRevision(plugin, "file", normalizedPath, data.revision);
           SyncLogManager.getInstance().addLog("receive", "FileDownloadConflict",
-            `本地附件有未核实的变化，跳过下载并保留本地文件：${normalizedPath}`, "error", normalizedPath);
+            `本地附件有未核实的变化，跳过下载并保留本地文件：${normalizedPath}`, "warning", normalizedPath);
           plugin.fileSyncTasks.failed++;
+          plugin.fileSyncTasks.warned = (plugin.fileSyncTasks.warned ?? 0) + 1;
           plugin.smartSync?.retryTransfer(normalizedPath);
           plugin.concurrencyLimiter.releaseSlot(slotKey);
           plugin.recordSyncCompleted('file', data.pageIndex, data.context ?? "");
@@ -2497,10 +2500,18 @@ export const receiveFileSyncDelete = async function (data: ReceivePathMessage, p
       plugin.lastSyncPathDeleted.add(normalizedPath);
       try {
         await trashVaultItem(plugin.app, file);
+        if (typeof plugin.app.vault.adapter?.exists === "function" && await plugin.app.vault.adapter.exists(normalizedPath)) {
+          throw new Error("Attachment still exists after trash");
+        }
         if (!current()) return;
         if (data.context && data.context === plugin.syncState.activeSyncContext && plugin.syncState.appliedFile) {
           plugin.syncState.appliedFile.delete++;
         }
+        const deleteClient = (data as ReceivePathMessage & { clientName?: string }).clientName;
+        SyncLogManager.getInstance().addLog("receive", "FileSyncDelete", undefined, "success", normalizedPath, plugin.settings.vault, {
+          skipPersist: true,
+          ...(deleteClient ? { clientName: deleteClient } : {}),
+        });
         clearDownloadCommit(plugin, normalizedPath);
         recordTombstoneOrInvalidate(plugin, "file", normalizedPath, data.lastTime);
         plugin.fileHashManager.removeFileHash(normalizedPath);
@@ -2513,6 +2524,9 @@ export const receiveFileSyncDelete = async function (data: ReceivePathMessage, p
         }, 500);
       }
     } else {
+      if (data.context && data.context === plugin.syncState.activeSyncContext && !plugin.app.vault.getAbstractFileByPath?.(normalizedPath)) {
+        plugin.syncState.alreadyAbsentDeletes = (plugin.syncState.alreadyAbsentDeletes ?? 0) + 1;
+      }
       clearDownloadCommit(plugin, normalizedPath);
       recordTombstoneOrInvalidate(plugin, "file", normalizedPath, data.lastTime);
       plugin.fileHashManager.removeFileHash(normalizedPath);
@@ -3451,7 +3465,7 @@ const assembleDownload = async function (session: FileDownloadSession, plugin: F
           : (file !== null);
         if (localChangedDuringDownload) {
           dump(`[FastSync] Abort download commit, local file changed during download: ${normalizedPath}`);
-          SyncLogManager.getInstance().addLog('receive', 'FileDownloadConflict', `本地文件在下载期间发生变更，跳过覆盖: ${normalizedPath}`, 'error', normalizedPath);
+          SyncLogManager.getInstance().addLog('receive', 'FileDownloadConflict', `本地文件在下载期间发生变更，跳过覆盖: ${normalizedPath}`, 'warning', normalizedPath);
           commitAborted = true;
           return;
         }

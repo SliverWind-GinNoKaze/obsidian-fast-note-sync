@@ -45,7 +45,7 @@ export function failedHttp(message?: string) {
 }
 
 export type LogType = 'send' | 'receive' | 'info' | 'error';
-export type LogStatus = 'success' | 'error' | 'pending' | 'cancelled';
+export type LogStatus = 'success' | 'error' | 'warning' | 'pending' | 'cancelled';
 
 export type LogCategory = 'note' | 'attachment' | 'config' | 'folder' | 'summary' | 'other';
 
@@ -85,7 +85,10 @@ export interface SyncSummaryStats {
     hasChanges?: boolean;
     failed?: number;
     failedByCategory?: Partial<Record<SummaryCategory, number>>;
+    warned?: number;
+    warnedByCategory?: Partial<Record<SummaryCategory, number>>;
     foldersDeleted?: number;
+    alreadyAbsent?: number;
     syncType?: string;
     stalled?: boolean;
     note?: { upload: number; modify: number; delete: number };
@@ -134,7 +137,7 @@ export class SyncLogManager {
     // resource type together, never infer the author from the latest vault activity.
     private queueOrigin(log: SyncLog) {
         if (!this.plugin || !log.path || log.clientName || log.type !== "receive" ||
-            log.status === "error" || log.category === "other" || log.category === "summary") return;
+            log.status === "error" || log.status === "warning" || log.category === "other" || log.category === "summary") return;
         this.pendingOrigins.add(log.id);
         if (this.originTimer === null) this.originTimer = window.setTimeout(() => {
             this.originTimer = null;
@@ -631,7 +634,9 @@ export class SyncLogManager {
             "FolderSyncBatchAck", "NoteSyncBatchAck", "FileSyncBatchAck", "SettingSyncBatchAck",
             "FolderSyncPage", "NoteSyncPage", "FileSyncPage", "SettingSyncPage",
             "FolderSyncPageAck", "NoteSyncPageAck", "FileSyncPageAck", "SettingSyncPageAck",
-            "ResourceHeadsAck"
+            "ResourceHeadsAck",
+            // 远端删除消息仅代表墓碑/删除请求，实际删除日志由各 operator 确认本地已删后记录（失败码仍照常入错误日志）
+            "NoteSyncDelete", "FileSyncDelete", "FolderSyncDelete", "SettingSyncDelete"
         ];
         const envelope = data as {code?:number;status?:boolean;message?:string} | null;
         const code = envelope?.code;
@@ -936,6 +941,7 @@ export class SyncLogManager {
                 if (stats.file) parts.push(`Attachment(up:${stats.file.upload},recv:${stats.file.modify},del:${stats.file.delete})`);
                 if (stats.config) parts.push(`Config(up:${stats.config.upload},recv:${stats.config.modify},del:${stats.config.delete})`);
                 if (stats.foldersDeleted) parts.push(`Folder(del:${stats.foldersDeleted})`);
+                if (stats.alreadyAbsent) parts.push(`Already absent: ${stats.alreadyAbsent}`);
                 for (const [category, count] of Object.entries(stats.failedByCategory ?? {})) {
                     if (count > 0) parts.push(`${category}(failed:${count})`);
                 }

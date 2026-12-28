@@ -982,7 +982,7 @@ test("client-name-only SyncGuide save does not reset scope, cancel an active rou
   h.controls[2].change("Tablet");
   await h.buttons.get("Verify and find vaults").click();
   h.controls[1].change(true);
-  await h.buttons.get("Save and review direction").click();
+  await h.buttons.get("Next · Sync policy").click();
 
   assert.deepEqual(h.saves, ["api"]);
   assert.equal(storage.name, "Tablet");

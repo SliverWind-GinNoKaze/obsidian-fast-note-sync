@@ -7,7 +7,7 @@ import { isStatusBarIconEnabled } from './status_bar_icons';
 import { VersionBlockedModal } from '../../views/version-blocked-modal';
 
 type ProgressPhase = 'hash' | 'upload' | 'download' | 'idle';
-type StatusState = 'hidden' | 'syncing' | 'completed' | 'failed' | 'cancelled' | 'timeout' | 'message';
+type StatusState = 'hidden' | 'syncing' | 'completed' | 'failed' | 'warning' | 'cancelled' | 'timeout' | 'message';
 
 /**
  * Manages the status bar progress indicator.
@@ -22,6 +22,7 @@ export class StatusBarManager {
   private statusBarProgressBar: HTMLElement | null = null;
   private statusBarPct: HTMLElement | null = null;
   private statusBarCheck: HTMLElement | null = null;
+  private statusBarAlert: HTMLElement | null = null;
 
   // Progress protection / 进度值保护，确保不回退
   private lastPct = 0;
@@ -72,6 +73,10 @@ export class StatusBarManager {
     this.statusBarCheck = this.statusBarItem.createSpan("fast-note-sync-progress-check fns-status-bar-check fns-hidden");
     setIcon(this.statusBarCheck, "circle-check");
 
+    // Create abnormal-state icon / 创建异常状态图标
+    this.statusBarAlert = this.statusBarItem.createSpan("fast-note-sync-progress-alert fns-status-bar-alert fns-hidden");
+    setIcon(this.statusBarAlert, "circle-alert");
+
     // Create percentage or text node / 创建百分比或文本节点
     this.statusBarPct = this.statusBarItem.createDiv("fast-note-sync-progress-text fns-progress-pct");
 
@@ -112,6 +117,7 @@ export class StatusBarManager {
     this.statusBarProgressBar = null;
     this.statusBarPct = null;
     this.statusBarCheck = null;
+    this.statusBarAlert = null;
     this.state = 'hidden';
     this.lastPct = 0;
     this.renderedPct = -1;
@@ -184,6 +190,18 @@ export class StatusBarManager {
   private setCheckVisible(visible: boolean): void {
     if (!this.statusBarCheck) return;
     this.statusBarCheck.toggleClass("fns-hidden", !visible);
+  }
+
+  private setAlertVisible(visible: boolean, tone?: StatusState): void {
+    const el = this.statusBarAlert;
+    if (!el) return;
+    el.toggleClass("fns-hidden", !visible);
+    if (!visible) return;
+    const icon = tone === "cancelled" ? "circle-x" : tone === "warning" ? "alert-triangle" : "circle-alert";
+    if (el.dataset.icon !== icon) {
+      el.dataset.icon = icon;
+      setIcon(el, icon);
+    }
   }
 
   /** Expose current visual state so the dashboard progress bar can match terminal colors. */
@@ -267,6 +285,7 @@ export class StatusBarManager {
     if (completed) this.setPhase('idle', false);
     this.setRingVisible(!completed);
     this.setCheckVisible(completed);
+    this.setAlertVisible(false);
     this.applyRingPct(pct);
     this.setPctText(completed ? "" : this.progressText(pct));
   }
@@ -299,11 +318,12 @@ export class StatusBarManager {
       trimmed.includes("タイムアウト") ||
       trimmed.includes("시간 초과")
     ) {
-      return 'timeout';
+      return 'warning';
     }
-    // Completed-with-failures counts as a failed terminal state for panel color/status.
-    if (/项失败/.test(trimmed) || /\bitems? failed\b/i.test(trimmed)) {
-      return 'failed';
+    // Partial failures and warnings are abnormal warnings, not full sync failures.
+    // 部分失败与告警属于异常告警，而非整轮同步失败。
+    if (/项失败|项告警|项異常|项异常/.test(trimmed) || /\bitems? failed\b|\bwarnings?\b/i.test(trimmed)) {
+      return 'warning';
     }
     const completed = $("ui.status.completed");
     if (trimmed === completed || trimmed.startsWith(completed) || lower.startsWith("sync completed")) {
@@ -337,6 +357,9 @@ export class StatusBarManager {
     this.setRingVisible(false);
     this.setPhase('idle', false);
     this.setCheckVisible(tone === 'completed');
+    // Abnormal terminal states show an alert icon alongside the text.
+    // 异常终态显示告警图标与文本。
+    this.setAlertVisible(tone === 'failed' || tone === 'warning' || tone === 'cancelled' || tone === 'timeout', tone);
     // Completed state shows the check-circle icon only, without a text label.
     // 完成状态只显示圆圈对勾图标，不显示文字标签。
     this.setPctText(tone === 'completed' ? "" : text);
@@ -431,6 +454,7 @@ export class StatusBarManager {
 
     this.setRingVisible(false);
     this.setCheckVisible(false);
+    this.setAlertVisible(false);
     this.setPhase('idle', false);
     this.applyRingPct(0);
     this.setPctText("");

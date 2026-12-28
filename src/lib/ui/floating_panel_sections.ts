@@ -25,6 +25,7 @@ export const FLOATING_PANEL_SECTION_ITEMS: readonly FloatingPanelSectionItem[] =
  * Render floating quick-panel section controls as a 2×2 grid of toggle labels with separate preview buttons
  */
 export function renderFloatingPanelSectionToggles(setting: Setting, plugin: FastSync): void {
+  setting.settingEl.addClass("fns-floating-sections-item");
   setting.controlEl.addClass("fns-floating-sections-control");
   const grid = setting.controlEl.createDiv({
     cls: "fns-floating-sections-grid",

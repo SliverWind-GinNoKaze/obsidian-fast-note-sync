@@ -12,7 +12,7 @@ import { LogRecoveryButton, recoveryFor } from "./log-recovery";
 import { displayLogMessage } from "../lib/ui/log_recovery";
 import { MenuItemWithDom, MenuItemWithInternal } from "../lib/utils/types";
 import { MenuToggleController } from "../lib/ui/menu_toggle";
-import { countSyncedFiles, groupAutomatic, LogGroup, logFilterCounts, logRows, pinRealtimeGroup } from "../lib/ui/log_rows";
+import { countSyncedFiles, groupAutomatic, isFailedLog, LogGroup, logFilterCounts, logRows, pinRealtimeGroup, summaryStatusTone } from "../lib/ui/log_rows";
 import { $, logActionLabel, logMessageLabel } from "../i18n/lang";
 import { LucideIcon } from "./note-history/lucide-icon";
 import { NoteHistoryModal, SettingHistoryModal } from "./note-history/history-modal";
@@ -341,15 +341,23 @@ const SyncSummaryCard = ({ log, jump }: { log: SyncLog; jump: LogJump }) => {
     // Helper to render each row. If there are no changes in the category, do not display it (matching "only show changed rows")
     const renderRow = (category: SummaryCategory, counts: { upload: number; modify: number; delete: number }) => {
         const failed = stats.failedByCategory?.[category] ?? 0;
-        if (!failed && !counts.upload && !counts.modify && !counts.delete) return null;
+        const warned = stats.warnedByCategory?.[category] ?? 0;
+        if (!failed && !warned && !counts.upload && !counts.modify && !counts.delete) return null;
         const name = $(`ui.log.category_${category}`);
-        const badge = (kind: "error" | "upload" | "modify" | "delete", count: number, icon: string) => {
+        const badge = (kind: "error" | "warning" | "upload" | "modify" | "delete", count: number, icon: string) => {
             if (!count) return null;
             const behavior = kind === "modify" ? "download" : kind;
-            const action = behavior === "error" ? $("ui.log.filter_only_failed") : $(`ui.log.behavior_${behavior}`);
+            const action = kind === "error" ? $("ui.log.filter_only_failed")
+                : kind === "warning" ? $("ui.log.filter_only_abnormal")
+                : behavior === "upload" ? $("ui.log.behavior_upload")
+                : behavior === "download" ? $("ui.log.behavior_download")
+                : $("ui.log.behavior_delete");
             const label = [name, action, count].join(" · ");
+            const filters = kind === "error" ? { category, onlyFailed: true }
+                : kind === "warning" ? { category, onlyAbnormal: true }
+                : { category, behavior };
             return <button type="button" className={`fns-summary-badge badge-${kind}`} title={label} aria-label={label}
-                onClick={() => jump(behavior === "error" ? {category, onlyFailed: true} : {category, behavior})}>
+                onClick={() => jump(filters)}>
                 <LucideIcon icon={icon} size={13} />{count}
             </button>;
         };
@@ -360,6 +368,7 @@ const SyncSummaryCard = ({ log, jump }: { log: SyncLog; jump: LogJump }) => {
                 </button>
                 <div className="fns-summary-badges">
                     {badge("error", failed, "circle-x")}
+                    {badge("warning", warned, "alert-triangle")}
                     {badge("upload", counts.upload, "cloud-upload")}
                     {badge("modify", counts.modify, "cloud-download")}
                     {badge("delete", counts.delete, "trash-2")}
@@ -371,7 +380,17 @@ const SyncSummaryCard = ({ log, jump }: { log: SyncLog; jump: LogJump }) => {
     const isStalled = stalled === true;
     const isCancelled = log.status === 'cancelled' || isStalled;
     const isFailed = !isStalled && (log.status === "error" || !!stats.failed);
-    const showRows = !isCancelled && (hasChanges || Object.values(stats.failedByCategory ?? {}).some(n => n > 0));
+    const showRows = !isCancelled && (hasChanges || Object.values(stats.failedByCategory ?? {}).some(n => n > 0) ||
+        Object.values(stats.warnedByCategory ?? {}).some(n => n > 0));
+    const alreadyAbsent = stats.alreadyAbsent ?? 0;
+    const showAbsent = !isCancelled && alreadyAbsent > 0;
+    const showBody = showRows || showAbsent;
+    const statusTone = summaryStatusTone(log, stats);
+    const statusTag = statusTone === "failed"
+        ? $("ui.log.summary.status_failed")
+        : statusTone === "warning"
+        ? $("ui.log.summary.status_warning")
+        : $(`ui.log.type_${log.type}`);
     const failureText = stats.failed ? $("ui.log.failed_count", {count: String(stats.failed)}) : $("ui.status.failed");
     const titleText = isStalled
         ? (syncType === 'full'
@@ -386,21 +405,21 @@ const SyncSummaryCard = ({ log, jump }: { log: SyncLog; jump: LogJump }) => {
             : ($("ui.log.summary.title_inc") || "同步完成 (增量)"));
 
     return (
-        <div data-log-id={log.id} className={`fns-sync-summary-card ${isFailed ? 'is-failed-card' : ''} ${isCancelled ? 'is-cancelled-card' : ''} ${!showRows ? 'no-changes-card' : ''}`}>
-            <div className={`fns-summary-header ${showRows ? 'has-border' : ''}`}>
+        <div data-log-id={log.id} className={`fns-sync-summary-card ${isFailed ? 'is-failed-card' : ''} ${isCancelled ? 'is-cancelled-card' : ''} ${!showBody ? 'no-changes-card' : ''}`}>
+            <div className={`fns-summary-header ${showBody ? 'has-border' : ''}`}>
                 <TimelineMarker log={log} />
                 <LogTime timestamp={log.timestamp} />
                 <div className="fns-summary-title">
                     {isFailed ? <button type="button" className="fns-summary-link" onClick={() => jump({onlyFailed: true})}>{failureText}</button> :
                     <span>{stats.direction ? oneWayLabel(stats.direction, syncType === "incremental") + " · " + $(isCancelled ? "ui.status.cancelled" : "ui.status.completed") : titleText}</span>}
-                    {!hasChanges && !isCancelled && !isFailed && (
+                    {!hasChanges && !isCancelled && !isFailed && !stats.warned && (
                         <span style={{ fontSize: '11px', color: 'var(--text-muted)', fontWeight: 'normal', marginLeft: '6px' }}>
                             ({$("ui.log.summary.no_changes") || "无内容变更"})
                         </span>
                     )}
                 </div>
                 <div className="fns-summary-meta">
-                    {log.resolvedAt ? <ResolvedTag log={log} /> : <span className="fns-summary-type-tag">{isFailed ? $("ui.log.type_error") : $(`ui.log.type_${log.type}`)}</span>}
+                    {log.resolvedAt ? <ResolvedTag log={log} /> : <span className={`fns-summary-type-tag is-${statusTone}`}>{statusTag}</span>}
                 </div>
             </div>
             {showRows && (
@@ -409,6 +428,12 @@ const SyncSummaryCard = ({ log, jump }: { log: SyncLog; jump: LogJump }) => {
                     {renderRow("note", note)}
                     {renderRow("attachment", file)}
                     {renderRow("config", config)}
+                </div>
+            )}
+            {showAbsent && (
+                <div className="fns-summary-absent">
+                    <LucideIcon icon="info" size={12} />
+                    <span>{$("ui.log.summary.already_absent", { count: String(alreadyAbsent) })}</span>
                 </div>
             )}
             <LogDevice log={log} />
@@ -851,7 +876,7 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
             if (!matchVault) return false;
 
             if (onlyAbnormal && log.status === "success") return false;
-            if (onlyFailed && log.status !== "error") return false;
+            if (onlyFailed && !isFailedLog(log)) return false;
 
             if (behaviorFilter !== 'all' && getLogBehavior(log) !== behaviorFilter) {
                 return false;
@@ -1033,13 +1058,72 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
         { id: 'conflict', label: $("ui.log.behavior_conflict"), icon: 'git-merge' },
     ];
 
-    const tags = [
-        categoryFilter !== "all" && categories.find(item => item.id === categoryFilter)?.label,
-        behaviorFilter !== "all" && behaviors.find(item => item.id === behaviorFilter)?.label,
-        typeFilter !== "all" && types.find(item => item.id === typeFilter)?.label,
-        onlyFailed && $("ui.log.filter_only_failed"),
-        onlyAbnormal && $("ui.log.filter_only_abnormal"),
-    ].filter(Boolean);
+    const categoryIcons: Record<string, string> = {
+        note: 'file-text',
+        attachment: 'paperclip',
+        folder: 'folder',
+        config: 'settings',
+        other: 'info',
+    };
+
+    const filterChips: Array<{ key: string; label: string; icon: string; tone: string }> = [];
+    if (categoryFilter !== "all") {
+        const found = categories.find(item => item.id === categoryFilter);
+        if (found) {
+            filterChips.push({
+                key: `cat-${categoryFilter}`,
+                label: found.label,
+                icon: categoryIcons[categoryFilter] ?? 'tag',
+                tone: `cat-${categoryFilter}`,
+            });
+        }
+    }
+    if (behaviorFilter !== "all") {
+        const found = behaviors.find(item => item.id === behaviorFilter);
+        if (found) {
+            filterChips.push({
+                key: `beh-${behaviorFilter}`,
+                label: found.label,
+                icon: found.icon,
+                tone: `beh-${behaviorFilter}`,
+            });
+        }
+    }
+    if (typeFilter !== "all") {
+        const found = types.find(item => item.id === typeFilter);
+        if (found) {
+            filterChips.push({
+                key: `type-${typeFilter}`,
+                label: found.label,
+                icon: typeFilter === "send" ? "arrow-up-right" : "arrow-down-left",
+                tone: `type-${typeFilter}`,
+            });
+        }
+    }
+    if (onlyFailed) {
+        filterChips.push({
+            key: "only-failed",
+            label: $("ui.log.filter_only_failed"),
+            icon: "circle-x",
+            tone: "error",
+        });
+    }
+    if (onlyAbnormal) {
+        filterChips.push({
+            key: "only-abnormal",
+            label: $("ui.log.filter_only_abnormal"),
+            icon: "alert-triangle",
+            tone: "warning",
+        });
+    }
+    if (filterChips.length === 0) {
+        filterChips.push({
+            key: "all",
+            label: $("ui.log.filter_all"),
+            icon: "list-filter",
+            tone: "neutral",
+        });
+    }
     const counts = logFilterCounts({
         category: categoryFilter, behavior: behaviorFilter, type: typeFilter, onlyFailed, onlyAbnormal,
     });
@@ -1142,7 +1226,7 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
             });
         });
 
-        // "仅看失败"/"仅看非正常"独立开关（互斥）
+        // "仅看失败"/"仅看非成功"独立开关（互斥）
         // "Failed only" / "Abnormal only" standalone toggles (mutually exclusive)
         menu.addSeparator();
         menu.addItem((item: MenuItem) => {
@@ -1370,7 +1454,17 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
                 <button className="clickable-icon" type="button" aria-label={$("ui.history.back")} title={$("ui.history.back")} onClick={goBack}>
                     <LucideIcon icon="arrow-left" size={16} />
                 </button>
-                <div role="status">{(tags.length ? tags : [$("ui.log.filter_all")]).map(tag => <span key={String(tag)}>{tag}</span>)}</div>
+                <span className="fns-log-filter-return-indicator" aria-hidden="true">
+                    <LucideIcon icon="filter" size={13} />
+                </span>
+                <div className="fns-log-filter-return-chips" role="status">
+                    {filterChips.map(chip => (
+                        <span key={chip.key} className={`fns-log-filter-return-chip is-${chip.tone}`}>
+                            <LucideIcon icon={chip.icon} size={12} />
+                            <span>{chip.label}</span>
+                        </span>
+                    ))}
+                </div>
             </div>}
             </div>
             <SyncProgressBanner plugin={plugin} />
@@ -1479,9 +1573,9 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
                                             <span className="fns-sync-log-progress-percentage">{log.action.startsWith("VaultScanning") ? $("ui.log.overall_progress") + " " : ""}{log.progress}%</span>
                                         )}
                                         {recovery && <LogRecoveryButton plugin={plugin} log={log} action={recovery} />}
-                                        {log.resolvedAt ? <ResolvedTag log={log} /> : (log.status === "error" || log.status === "cancelled") && (
+                                        {log.resolvedAt ? <ResolvedTag log={log} /> : (log.status === "error" || log.status === "warning" || log.status === "cancelled") && (
                                             <span className={`fns-sync-log-status-tag status-${log.status}`}>
-                                                <LucideIcon icon={log.status === "error" ? "circle-alert" : "circle-x"} size={14} />
+                                                <LucideIcon icon={log.status === "error" ? "circle-alert" : log.status === "warning" ? "alert-triangle" : "circle-x"} size={14} />
                                             </span>
                                         )}
                                     </div>

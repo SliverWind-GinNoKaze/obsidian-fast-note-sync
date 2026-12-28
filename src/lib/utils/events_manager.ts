@@ -4,7 +4,7 @@ import { noteModify, noteDelete, noteRename, noteDeleteByPath } from "../sync/op
 import { fileModify, fileDelete, fileRename, fileDeleteByPath } from "../sync/operator_file";
 import { folderModify, folderDelete, folderRename, folderDeleteByPath } from "../sync/operator_folder";
 import { NoteHistoryModal } from "../../views/note-history/history-modal";
-import { dump, isLargeBinarySyncRisk, isPathExcluded, configIsPathExcluded, getConfigSyncCustomDirs, isPathInConfigSyncDirs } from "./helpers";
+import { dump, isExternalDocumentPath, isLargeBinarySyncRisk, isPathExcluded, configIsPathExcluded, getConfigSyncCustomDirs, isPathInConfigSyncDirs } from "./helpers";
 import { configShouldSyncFile } from "../sync/operator_config";
 import { ShareModal } from "../../views/share-modal";
 import type FastSync from "../../main";
@@ -392,8 +392,13 @@ export class EventManager {
     return Boolean(this.plugin.isSyncing && !this.plugin.syncState?.direction)
   }
 
+  private isExternalPath(path: string): boolean {
+    return typeof isExternalDocumentPath === "function" && isExternalDocumentPath(path)
+  }
+
   private deferModify(file: TAbstractFile, ctx?: unknown): void {
     const path = file.path
+    if (this.isExternalPath(path)) return
     if (this.plugin.isIgnoredFile?.(path)) {
       this.deferredVaultEvents.delete(path)
       this.clearAuthRetryTimer(path)
@@ -415,6 +420,7 @@ export class EventManager {
   }
 
   private deferDelete(file: TAbstractFile, ctx?: unknown): void {
+    if (this.isExternalPath(file.path)) return
     const normalizedPath = normalizePath(file.path)
     if (this.plugin.isIgnoredFile?.(file.path) || this.plugin.lastSyncPathDeleted?.has(normalizedPath)) return
     const path = file.path
@@ -452,6 +458,11 @@ export class EventManager {
 
   private deferRename(file: TAbstractFile, effectiveOldPath: string, ctx?: unknown): void {
     const newPath = file.path
+    if (this.isExternalPath(newPath)) return
+    if (this.isExternalPath(effectiveOldPath)) {
+      this.deferModify(file, ctx)
+      return
+    }
     this.pendingRenameOrigin.set(newPath, effectiveOldPath)
     this.pendingRenamePaths.add(newPath)
     dump(`EventManager: sync in progress, deferring rename for ${effectiveOldPath} -> ${newPath}`)
@@ -529,6 +540,7 @@ export class EventManager {
   }
 
   private watchModify = (file: TAbstractFile, ctx?: unknown) => {
+    if (this.isExternalPath(file.path)) return
     if (this.plugin.settings.manualSyncEnabled || this.plugin.settings.readonlySyncEnabled) return
 
     // 内部写入/同步落盘产生的事件必须在排队 authRetry 之前拦截，并清除可能过期的延迟删除
@@ -582,6 +594,7 @@ export class EventManager {
   }
 
   private watchDelete = (file: TAbstractFile, ctx?: unknown) => {
+    if (this.isExternalPath(file.path)) return
     if (this.plugin.settings.manualSyncEnabled || this.plugin.settings.readonlySyncEnabled) return
 
     // 内部删除（如云预览自动清理本地副本、远端删除、单向拉取清理）必须在排队 authRetry 前拦截，
@@ -667,6 +680,12 @@ export class EventManager {
   }
 
   private watchRename = (file: TAbstractFile, oldFile: string, ctx?: unknown) => {
+    if (this.isExternalPath(file.path)) return
+    if (this.isExternalPath(oldFile)) {
+      // 用户主动把外部文档导入库内后，按新建/修改纳入同步范围
+      this.watchModify(file, ctx)
+      return
+    }
     if (this.plugin.settings.manualSyncEnabled || this.plugin.settings.readonlySyncEnabled) return
 
     const normalizedNewPath = normalizePath(file.path)
@@ -831,7 +850,7 @@ export class EventManager {
   }
 
   private watchRaw = (path: string, ctx?: unknown) => {
-    if (!path) return
+    if (!path || this.isExternalPath(path)) return
     if (!this.plugin.settings.configSyncEnabled) return
 
     const normalized = normalizePath(path)
@@ -909,7 +928,7 @@ export class EventManager {
   }
 
   private watchFileMenu = (menu: Menu, file: TAbstractFile) => {
-    if (!(file instanceof TFile) || !this.isMarkdownPath(file.path)) return
+    if (!(file instanceof TFile) || this.isExternalPath(file.path) || !this.isMarkdownPath(file.path)) return
 
     menu.addItem((item: MenuItem) => {
       item

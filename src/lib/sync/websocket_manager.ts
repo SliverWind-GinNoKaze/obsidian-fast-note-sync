@@ -1185,18 +1185,25 @@ export class WebSocketManager {
     const nonRetryable = data.code === 305 || data.code === 401 || data.code === 403 ||
       data.code === NOTE_CONFLICT_CODE || data.code === CLIENT_VERSION_TOO_OLD_CODE ||
       data.details === "OP_ID_REUSED" || data.details === "COMMIT_REQUIRED" || data.details === "NOTE_COMMIT_REQUIRED";
+    // Conflicts and rate limits are warnings, not hard failures.
+    // 冲突与限流属于告警，不计为硬失败。
+    const warningFailure = isRateLimited || data.code === ERROR_SYNC_CONFLICT || data.code === NOTE_CONFLICT_CODE;
+    const failTask = (tasks: { failed: number; warned?: number }) => {
+      tasks.failed++;
+      if (warningFailure) tasks.warned = (tasks.warned ?? 0) + 1;
+    };
     const retriableConfigAction = /^(Setting|Config)(Modify|Delete|Commit|CommitDelete)(Ack)?$/.test(msgAction);
     if (normalizedPath && data.code !== ERROR_SYNC_CONFLICT && !nonRetryable &&
         (retriableConfigAction || /^(Note|File|Setting)(Modify|Commit|Upload|ChunkDownload|SyncChunkDownload|UploadCheck|SyncUpdate)(Ack)?$/.test(msgAction))) {
       this.plugin.smartSync?.retryTransfer(normalizedPath, /^(Setting|Config)/.test(msgAction), isRateLimited ? 303 : undefined);
       if (isRateLimited) {
         SyncLogManager.getInstance().addLog("receive", "RateLimited",
-          `服务端限流（303）· ${msgAction} · 延迟重试`, "error", normalizedPath, this.plugin.settings.vault);
+          `服务端限流（303）· ${msgAction} · 延迟重试`, "warning", normalizedPath, this.plugin.settings.vault);
       }
     } else if (isRateLimited) {
       this.plugin.smartSync?.noteRateLimit?.();
       SyncLogManager.getInstance().addLog("receive", "RateLimited",
-        `服务端限流（303）· ${msgAction} · 全局冷却`, "error");
+        `服务端限流（303）· ${msgAction} · 全局冷却`, "warning");
     }
     if (data.code === ERROR_SYNC_CONFLICT && configWrite && normalizedPath) {
       // A live SettingModify/Delete rejected as conflict stays in the config
@@ -1278,7 +1285,7 @@ export class WebSocketManager {
         this.plugin.concurrencyLimiter.releaseSlot(`download_${rawPathStr}`);
       }
       if ((tempSession?.context || data.context) && this.plugin.syncState.activeSyncContext) {
-        this.plugin.fileSyncTasks.failed++;
+        failTask(this.plugin.fileSyncTasks);
         this.plugin.recordSyncCompleted('file', tempSession?.pageIndex ?? pageIndex);
       }
       return;
@@ -1303,12 +1310,12 @@ export class WebSocketManager {
       this.plugin.syncState.pendingNotePushPageIndex.delete(normalizedPath);
       if (rawPathStr) this.plugin.syncState.pendingNotePushPageIndex.delete(rawPathStr);
       if (wasSyncPush) {
-        this.plugin.noteSyncTasks.failed++;
+        failTask(this.plugin.noteSyncTasks);
         this.plugin.recordSyncCompleted('note', pushPageIndex);
       } else if (data.context && data.context === this.plugin.syncState.activeSyncContext && pageIndex !== undefined) {
         // A failed page detail still consumes its page slot; without pageIndex indexed pages never ACK.
         // 分页明细失败也要计入所属页，否则 indexedDetails 模式下页面计数永远不推进。
-        this.plugin.noteSyncTasks.failed++;
+        failTask(this.plugin.noteSyncTasks);
         this.plugin.recordSyncCompleted('note', pageIndex);
       }
       return;
@@ -1328,10 +1335,10 @@ export class WebSocketManager {
       this.plugin.syncState.pendingConfigPushPageIndex.delete(normalizedPath);
       if (rawPathStr) this.plugin.syncState.pendingConfigPushPageIndex.delete(rawPathStr);
       if (wasSyncPush) {
-        this.plugin.configSyncTasks.failed++;
+        failTask(this.plugin.configSyncTasks);
         this.plugin.recordSyncCompleted('setting', pushPageIndex);
       } else if (data.context && data.context === this.plugin.syncState.activeSyncContext && pageIndex !== undefined) {
-        this.plugin.configSyncTasks.failed++;
+        failTask(this.plugin.configSyncTasks);
         this.plugin.recordSyncCompleted('setting', pageIndex);
       }
       return;
@@ -1345,7 +1352,7 @@ export class WebSocketManager {
       }
       this.plugin.concurrencyLimiter.releaseSlot(normalizedPath);
       if (data.context && data.context === this.plugin.syncState.activeSyncContext) {
-        this.plugin.folderSyncTasks.failed++;
+        failTask(this.plugin.folderSyncTasks);
         // Preserve page attribution for paged folder detail errors; non-page errors stay undefined.
         // 分页文件夹明细错误保留页归属；非分页错误仍为 undefined。
         this.plugin.recordSyncCompleted('folder', pageIndex);
@@ -1375,10 +1382,10 @@ export class WebSocketManager {
       this.plugin.syncState.pendingFilePushPageIndex.delete(normalizedPath);
       if (rawPathStr) this.plugin.syncState.pendingFilePushPageIndex.delete(rawPathStr);
       if (wasSyncPush) {
-        this.plugin.fileSyncTasks.failed++;
+        failTask(this.plugin.fileSyncTasks);
         this.plugin.recordSyncCompleted('file', pushPageIndex);
       } else if (data.context && data.context === this.plugin.syncState.activeSyncContext && pageIndex !== undefined) {
-        this.plugin.fileSyncTasks.failed++;
+        failTask(this.plugin.fileSyncTasks);
         this.plugin.recordSyncCompleted('file', pageIndex);
       }
       return;
@@ -1692,10 +1699,12 @@ export class WebSocketManager {
     const { wasSyncPush, pushPageIndex } = opts.pushMeta;
     const recordFailureIfPush = () => {
       if (!wasSyncPush) return;
-      if (kind === "note") this.plugin.noteSyncTasks.failed++;
-      else if (kind === "file") this.plugin.fileSyncTasks.failed++;
-      else if (kind === "setting") this.plugin.configSyncTasks.failed++;
-      else if (kind === "folder") this.plugin.folderSyncTasks.failed++;
+      // Conflict snapshots are warnings: keep the processed count but classify as warned.
+      // 冲突快照属于告警：保留完成计数，但归类为 warned。
+      if (kind === "note") { this.plugin.noteSyncTasks.failed++; this.plugin.noteSyncTasks.warned = (this.plugin.noteSyncTasks.warned ?? 0) + 1; }
+      else if (kind === "file") { this.plugin.fileSyncTasks.failed++; this.plugin.fileSyncTasks.warned = (this.plugin.fileSyncTasks.warned ?? 0) + 1; }
+      else if (kind === "setting") { this.plugin.configSyncTasks.failed++; this.plugin.configSyncTasks.warned = (this.plugin.configSyncTasks.warned ?? 0) + 1; }
+      else if (kind === "folder") { this.plugin.folderSyncTasks.failed++; this.plugin.folderSyncTasks.warned = (this.plugin.folderSyncTasks.warned ?? 0) + 1; }
       this.plugin.recordSyncCompleted(kind, pushPageIndex);
     };
 
@@ -1861,10 +1870,10 @@ export class WebSocketManager {
               serverClientName: conflict.clientName,
               serverRevision: conflict.revision,
             },
-          });
+          }, true);
         } else {
           dump("[vNext] Note conflict with omitted content:", { path, cause: conflict.cause, revision: conflict.revision });
-          SyncLogManager.getInstance().addLog("receive", "NoteModifyConflict", $("ui.log.conflict.note_modified"), "error", path, this.plugin.settings.vault);
+          SyncLogManager.getInstance().addLog("receive", "NoteModifyConflict", $("ui.log.conflict.note_modified"), "warning", path, this.plugin.settings.vault);
           showSyncNotice($("ui.status.conflict", { path }), 10000, { tone: "warning" });
         }
         if (wasSyncPush) this.plugin.recordSyncCompleted("note", pushPageIndex);
@@ -1922,13 +1931,14 @@ export class WebSocketManager {
             localContent: localContent ?? "",
             remoteContent: conflict.content,
             remoteHash: conflict.contentHash || "",
+            remoteRevision: conflict.revision || undefined,
             remoteMtime: conflict.mtime || 0,
             remoteClientName: conflict.clientName,
             remoteCtime: conflict.ctime || 0,
             reason: "modify",
           });
         } else {
-          SyncLogManager.getInstance().addLog("receive", "ConfigModifyConflict", $("ui.log.conflict.config_modified"), "error", path, this.plugin.settings.vault);
+          SyncLogManager.getInstance().addLog("receive", "ConfigModifyConflict", $("ui.log.conflict.config_modified"), "warning", path, this.plugin.settings.vault);
           showSyncNotice($("ui.status.config_conflict_protected", { path }), 8000, { tone: "warning" });
         }
         recordFailureIfPush();
@@ -1941,7 +1951,7 @@ export class WebSocketManager {
           this.plugin.localStorageManager?.savePending?.("pendingUploadHashes", this.plugin.pendingUploadHashes);
         }
         dump("[vNext] Divergent attachment conflict:", { path, cause: conflict.cause, revision: conflict.revision });
-        SyncLogManager.getInstance().addLog("receive", msgAction, $("ui.log.conflict.attachment_changed"), "error", path, this.plugin.settings.vault, {cause: "attachment_changed"});
+        SyncLogManager.getInstance().addLog("receive", msgAction, $("ui.log.conflict.attachment_changed"), "warning", path, this.plugin.settings.vault, {cause: "attachment_changed"});
         showSyncNotice($("ui.status.conflict", { path }), 10000, { tone: "warning" });
         recordFailureIfPush();
         return;
@@ -1962,6 +1972,38 @@ export class WebSocketManager {
           if (this.plugin.pendingNoteModifies) {
             this.plugin.localStorageManager?.savePending?.("pendingNoteModifies", this.plugin.pendingNoteModifies);
           }
+          const vault = this.plugin.app?.vault;
+          const file = vault?.getFileByPath?.(path);
+          if (file && vault?.adapter) {
+            try {
+              const scope = conflictScope(this.plugin);
+              const localContent = await vault.read(file).catch(() => "");
+              const conflictDir = conflictDirectory(this.plugin);
+              await ensureConflictDirectory(this.plugin, conflictDir);
+              const stem = conflictBackupStem(path);
+              const emptyHash = await hashContentAsync("");
+              await vault.adapter.write(`${conflictDir}/${stem}.base.md`, localContent);
+              await vault.adapter.write(`${conflictDir}/${stem}.remote.md`, "");
+              await vault.adapter.write(`${conflictDir}/${stem}.meta.json`, JSON.stringify({
+                path,
+                serverHash: emptyHash,
+                ...(conflict.revision ? { serverRevision: conflict.revision } : {}),
+                remoteMtime: conflict.mtime || conflict.lastTime || 0,
+                remoteClientName: conflict.clientName,
+                remoteDeleted: true,
+                reason: "delete",
+                updatedAt: Date.now(),
+              }));
+              if (scope === conflictScope(this.plugin)) {
+                this.plugin.syncState.conflictedPaths.add(path);
+                this.plugin.syncState.newConflictedPathsThisRound.add(path);
+                this.plugin.localStorageManager?.setConflictedPaths?.(this.plugin.syncState.conflictedPaths);
+                this.plugin.statusBarManager?.updateConflictBadge?.();
+              }
+            } catch (error) {
+              dumpError("[vNext] Failed to persist remote-deleted note conflict snapshot:", error);
+            }
+          }
         } else if (kind === "file") {
           this.plugin.pendingUploadHashes?.delete?.(path);
           if (this.plugin.pendingUploadHashes) {
@@ -1972,6 +2014,32 @@ export class WebSocketManager {
           if (this.plugin.pendingConfigModifies) {
             this.plugin.localStorageManager?.savePending?.("pendingConfigModifies", this.plugin.pendingConfigModifies);
           }
+          if (this.plugin.configConflictManager?.recordConflict) {
+            let localContent: string | undefined;
+            try {
+              const virtualPrefix = this.plugin.localStorageManager?.syncPathPrefix;
+              if (virtualPrefix && path.startsWith(virtualPrefix)) {
+                localContent = this.plugin.localStorageManager?.getStorageSnapshot?.(path)?.text;
+              } else if (await this.plugin.app.vault.adapter?.exists?.(path)) {
+                localContent = await this.plugin.app.vault.adapter.read(path);
+              }
+            } catch (error) {
+              dump("[vNext] Unable to read local config during deleted conflict:", error);
+            }
+            if (localContent !== undefined) {
+              await this.plugin.configConflictManager.recordConflict({
+                path,
+                localContent,
+                remoteContent: "",
+                remoteHash: "",
+                remoteRevision: conflict.revision || undefined,
+                remoteMtime: conflict.mtime || conflict.lastTime || 0,
+                remoteClientName: conflict.clientName,
+                remoteDeleted: true,
+                reason: "delete",
+              });
+            }
+          }
         } else if (kind === "folder" && !msgAction.includes("Delete") && !msgAction.includes("Rename")) {
           notifyFolderCommitSettled?.(this.plugin, path, false);
         }
@@ -1980,7 +2048,7 @@ export class WebSocketManager {
           "receive",
           kind === "note" ? "NoteDeleteConflict" : msgAction,
           $("ui.log.conflict.remote_deleted"),
-          "error",
+          "warning",
           path,
           this.plugin.settings.vault, {cause: "remote_deleted"}
         );
@@ -2068,7 +2136,7 @@ export class WebSocketManager {
     recordFailureIfPush();
   }
 
-  private async handleConflictError(data: StructuredMessageData) {
+  private async handleConflictError(data: StructuredMessageData, forceManualConflict = false) {
     const payloadData = data.data;
     let path = "";
     let serverContent = "";
@@ -2144,7 +2212,7 @@ export class WebSocketManager {
       }
     }
 
-    if (this.plugin.settings.offlineSyncStrategy === "manualMerge" &&
+    if ((forceManualConflict || this.plugin.settings.offlineSyncStrategy === "manualMerge") &&
         path !== "" && hasServerContent && serverHash !== "") {
 
       const conflictData = {
@@ -2159,10 +2227,10 @@ export class WebSocketManager {
       };
 
       SyncLogManager.getInstance().addLog(
-        'error',
+        'info',
         'NoteManualMergeConflict',
         JSON.stringify(conflictData),
-        'error',
+        'warning',
         path,
         this.plugin.settings.vault
       );

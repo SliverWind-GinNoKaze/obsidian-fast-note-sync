@@ -14,6 +14,7 @@ export interface SyncTaskStats {
   needDelete: number;   // 需要删除 / Need to delete
   completed: number;    // 已处理数量（含成功与失败，驱动完成判定/翻页 ACK，语义不变） / Processed count (success + failure; drives completion detection / page ACK, semantics unchanged)
   failed: number;       // 其中处理失败的数量，仅用于统计展示，不参与完成判定 / Subset that failed; stats-only, does not affect completion detection
+  warned: number;       // failed 中属于告警（冲突保护、限流重试等）的数量，摘要会从失败中扣除并归为告警 / Subset of failed that is warning-only (conflict protection, rate-limit retry); summary subtracts it from failures
 }
 
 export interface ManualSyncRequest {
@@ -228,21 +229,23 @@ export class SyncState {
   }
 
   appliedNote = {upload: 0, modify: 0, delete: 0};
-  private _noteSyncTasks = this.createStatsProxy("note", { needUpload: 0, needModify: 0, needSyncMtime: 0, needDelete: 0, completed: 0, failed: 0 });
+  private _noteSyncTasks = this.createStatsProxy("note", { needUpload: 0, needModify: 0, needSyncMtime: 0, needDelete: 0, completed: 0, failed: 0, warned: 0 });
   get noteSyncTasks() { return this._noteSyncTasks; }
   set noteSyncTasks(v: SyncTaskStats) { this._noteSyncTasks = this.createStatsProxy("note", v); }
 
   appliedFile = {upload: 0, modify: 0, delete: 0};
-  private _fileSyncTasks = this.createStatsProxy("file", { needUpload: 0, needModify: 0, needSyncMtime: 0, needDelete: 0, completed: 0, failed: 0 });
+  private _fileSyncTasks = this.createStatsProxy("file", { needUpload: 0, needModify: 0, needSyncMtime: 0, needDelete: 0, completed: 0, failed: 0, warned: 0 });
   get fileSyncTasks() { return this._fileSyncTasks; }
   set fileSyncTasks(v: SyncTaskStats) { this._fileSyncTasks = this.createStatsProxy("file", v); }
 
   appliedConfig = {upload: 0, modify: 0, delete: 0};
-  private _configSyncTasks = this.createStatsProxy("setting", { needUpload: 0, needModify: 0, needSyncMtime: 0, needDelete: 0, completed: 0, failed: 0 });
+  private _configSyncTasks = this.createStatsProxy("setting", { needUpload: 0, needModify: 0, needSyncMtime: 0, needDelete: 0, completed: 0, failed: 0, warned: 0 });
   get configSyncTasks() { return this._configSyncTasks; }
   set configSyncTasks(v: SyncTaskStats) { this._configSyncTasks = this.createStatsProxy("setting", v); }
 
-  private _folderSyncTasks = this.createStatsProxy("folder", { needUpload: 0, needModify: 0, needSyncMtime: 0, needDelete: 0, completed: 0, failed: 0 });
+  appliedFolder = { delete: 0 };
+  alreadyAbsentDeletes = 0;
+  private _folderSyncTasks = this.createStatsProxy("folder", { needUpload: 0, needModify: 0, needSyncMtime: 0, needDelete: 0, completed: 0, failed: 0, warned: 0 });
   get folderSyncTasks() { return this._folderSyncTasks; }
   set folderSyncTasks(v: SyncTaskStats) { this._folderSyncTasks = this.createStatsProxy("folder", v); }
 
@@ -351,12 +354,14 @@ export class SyncState {
       this.progressCheckIntervalId = null;
     }
     this.appliedNote = {upload: 0, modify: 0, delete: 0};
-    this.noteSyncTasks = { needUpload: 0, needModify: 0, needSyncMtime: 0, needDelete: 0, completed: 0, failed: 0 };
+    this.noteSyncTasks = { needUpload: 0, needModify: 0, needSyncMtime: 0, needDelete: 0, completed: 0, failed: 0, warned: 0 };
     this.appliedFile = {upload: 0, modify: 0, delete: 0};
-    this.fileSyncTasks = { needUpload: 0, needModify: 0, needSyncMtime: 0, needDelete: 0, completed: 0, failed: 0 };
+    this.fileSyncTasks = { needUpload: 0, needModify: 0, needSyncMtime: 0, needDelete: 0, completed: 0, failed: 0, warned: 0 };
     this.appliedConfig = {upload: 0, modify: 0, delete: 0};
-    this.configSyncTasks = { needUpload: 0, needModify: 0, needSyncMtime: 0, needDelete: 0, completed: 0, failed: 0 };
-    this.folderSyncTasks = { needUpload: 0, needModify: 0, needSyncMtime: 0, needDelete: 0, completed: 0, failed: 0 };
+    this.configSyncTasks = { needUpload: 0, needModify: 0, needSyncMtime: 0, needDelete: 0, completed: 0, failed: 0, warned: 0 };
+    this.appliedFolder = { delete: 0 };
+    this.alreadyAbsentDeletes = 0;
+    this.folderSyncTasks = { needUpload: 0, needModify: 0, needSyncMtime: 0, needDelete: 0, completed: 0, failed: 0, warned: 0 };
     this.lastStatusBarPercentage = 0;
     this.noteSyncEnd = false;
     this.fileSyncEnd = false;

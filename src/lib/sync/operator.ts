@@ -2,7 +2,7 @@ import { prepareMirror } from "./mirror";
 import { TFolder, TFile, normalizePath } from "obsidian";
 
 import { retryAttachment, fileModify, invalidateFileRevision, receiveFileUpload, receiveFileSyncUpdate, receiveFileSyncDelete, receiveFileSyncMtime, receiveFileSyncChunkDownload, receiveFileSyncEnd, checkAndUploadAttachments, receiveFileSyncRename, receiveFileRenameAck, receiveFileUploadAck, receiveFileDeleteAck, isPluginUnloading, resetFileDownloadSessions, failStalledFileDownloadSessions, clearUploadQueue, releasePendingFileOpSlots, hasPendingDownloadCommit, recoverInterruptedDownloads, resetDownloadCommitAttempts } from "./operator_file";
-import { attachmentVersionHash, COMPLETE_SAMPLE_LIMIT, hashQueue, hashContent, hashContentAsync, dump, dumpError, isPathExcluded, isFolderSyncPathExcluded, configIsPathExcluded, isPathInConfigSyncDirs, getConfigSyncCustomDirs, generateUUID, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, hashFileWithSize, readFileSnapshot, formatFileSize, yieldToMain, conflictDirectory, conflictBackupStem, sleep } from "../utils/helpers";
+import { attachmentVersionHash, COMPLETE_SAMPLE_LIMIT, hashQueue, hashContent, hashContentAsync, dump, dumpError, isPathExcluded, isFolderSyncPathExcluded, configIsPathExcluded, isPathInConfigSyncDirs, getConfigSyncCustomDirs, generateUUID, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, hashFileWithSize, readFileSnapshot, readVaultNoteText, formatFileSize, yieldToMain, conflictDirectory, conflictBackupStem, sleep } from "../utils/helpers";
 import { configModify, invalidateConfigRevision, receiveConfigSyncModify, receiveConfigUpload, receiveConfigSyncMtime, receiveConfigSyncDelete, receiveConfigSyncEnd, configRead, readStableConfigSnapshot, configAllPaths, configShouldSyncFile, receiveConfigSyncClear, receiveConfigModifyAck, receiveConfigDeleteAck, releasePendingConfigDeleteAckSlots, hasPendingConfigUploadWait, isConfigUploadRefused, hasRefusedConfigUpload, clearConfigUploadRefusals, liveConfigWriteSlotPaths, releaseRoundConfigWrites } from "./operator_config";
 import { noteModify, invalidateNoteRevision, receiveNoteSyncModify, receiveNoteUpload, receiveNoteSyncMtime, receiveNoteSyncDelete, receiveNoteSyncEnd, receiveNoteSyncRename, receiveNoteModifyAck, receiveNoteRenameAck, receiveNoteDeleteAck, releasePendingNoteOpSlots, isPendingRenameConflictSource } from "./operator_note";
 import { probeEmptyNoteInsteadOfUpload } from "./empty_note_probe";
@@ -780,7 +780,7 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
       }
     }
     dump(`SyncEnd response timeout after ${syncEndTimeoutMs}ms (phase=upload); reconnecting stalled socket.`);
-    SyncLogManager.getInstance().addLog("info", "SyncTimeout", "等待服务端同步响应超时，正在重新连接", "error");
+    SyncLogManager.getInstance().addLog("info", "SyncTimeout", "等待服务端同步响应超时，正在重新连接", "warning");
     if (plugin.websocket?.forceReconnectStalledSync) {
       saveManualReplay(plugin);
       plugin.websocket.forceReconnectStalledSync();
@@ -827,7 +827,7 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
     plugin.totalChunksToUpload = 0;
     plugin.uploadedChunksCount = 0;
     plugin.progressTracker.forceComplete(false);
-    SyncLogManager.getInstance().addLog("info", "SyncTimeout", $("ui.status.timeout_partial"), "error");
+    SyncLogManager.getInstance().addLog("info", "SyncTimeout", $("ui.status.timeout_partial"), "warning");
     // 超时总是未完成，不能因没有附件下载就显示成功。 / Timeout is never success.
     plugin.updateStatusBar($("ui.status.timeout_partial"));
     if (ws && ws.readyState === WebSocket.OPEN && plugin.websocket?.forceReconnectStalledSync) {
@@ -924,7 +924,8 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
     // Protocol totals include ignored paths, metadata-only replies and echoes.
     const configStats = { ...plugin.syncState.appliedConfig };
 
-    let foldersDeleted = 0;
+    let foldersDeleted = plugin.syncState.appliedFolder?.delete ?? 0;
+    const alreadyAbsent = plugin.syncState.alreadyAbsentDeletes ?? 0;
     if (direction) {
       const ctx = plugin.syncState.activeSyncContext;
       try {
@@ -962,31 +963,43 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
     // Deferred pull paths never entered the transfer queue. Keep them as a
     // separate informational count; they are retried/handed off, not failures.
     const deferred = direction === "pull" ? plugin.syncState.mirror?.deferred?.size ?? 0 : 0;
+    // Warnings are a subset of failed counters; split them out for the summary.
+    // 告警是 failed 计数中的子集；在小结中拆出为独立告警。
+    const warnedByCategory = {
+      note: Math.min(plugin.noteSyncTasks.warned ?? 0, plugin.noteSyncTasks.failed),
+      attachment: Math.min(plugin.fileSyncTasks.warned ?? 0, plugin.fileSyncTasks.failed),
+      folder: Math.min(plugin.folderSyncTasks.warned ?? 0, plugin.folderSyncTasks.failed),
+      config: Math.min(plugin.configSyncTasks.warned ?? 0, plugin.configSyncTasks.failed),
+    };
     const failedByCategory = {
-      note: plugin.noteSyncTasks.failed,
-      attachment: plugin.fileSyncTasks.failed,
-      folder: plugin.folderSyncTasks.failed,
-      config: plugin.configSyncTasks.failed,
+      note: plugin.noteSyncTasks.failed - warnedByCategory.note,
+      attachment: plugin.fileSyncTasks.failed - warnedByCategory.attachment,
+      folder: plugin.folderSyncTasks.failed - warnedByCategory.folder,
+      config: plugin.configSyncTasks.failed - warnedByCategory.config,
     };
     const vaultFailed = failedByCategory.note + failedByCategory.attachment + failedByCategory.folder;
     const configFailed = failedByCategory.config;
     const totalFailed = vaultFailed + configFailed;
+    const totalWarned = warnedByCategory.note + warnedByCategory.attachment + warnedByCategory.folder + warnedByCategory.config;
 
     const summaryMessage = JSON.stringify({
       syncType, direction,
       hasChanges,
       foldersDeleted,
+      ...(alreadyAbsent > 0 ? { alreadyAbsent } : {}),
       note: noteStats,
       file: fileStats,
       config: configStats,
-      failed: totalFailed, failedByCategory, deferred
+      failed: totalFailed, failedByCategory,
+      ...(totalWarned > 0 ? { warned: totalWarned, warnedByCategory } : {}),
+      deferred
     });
 
     SyncLogManager.getInstance().addOrUpdateLog({
       id: `summary-${Date.now()}`,
       type: 'info',
       action: 'SyncSummary',
-      status: totalFailed > 0 ? "error" : plugin.syncState.offlineGuardSkippedThisRound ? "cancelled" : "success",
+      status: totalFailed > 0 ? "error" : totalWarned > 0 ? "warning" : plugin.syncState.offlineGuardSkippedThisRound ? "cancelled" : "success",
       failureIds: totalFailed ? SyncLogManager.getInstance().scanFailuresFor?.(plugin.syncState.activeSyncContext,totalFailed) : undefined,
       message: summaryMessage,
       timestamp: Date.now()
@@ -1068,9 +1081,11 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
 
     const completionText = totalFailed > 0
       ? $("ui.status.completed_with_failures", { count: String(totalFailed) })
+      : totalWarned > 0
+      ? $("ui.status.completed_with_warnings", { count: String(totalWarned) })
       : offlineGuardSkippedThisRound ? $("ui.status.cancelled") : $("ui.status.completed");
-    if (plugin.settings.isShowNotice && (plugin.manualLogRound || totalFailed > 0 || offlineGuardSkippedThisRound)) {
-      showSyncNotice(completionText, 2500, { tone: totalFailed > 0 ? "warning" : offlineGuardSkippedThisRound ? "warning" : "success" });
+    if (plugin.settings.isShowNotice && (plugin.manualLogRound || totalFailed > 0 || totalWarned > 0 || offlineGuardSkippedThisRound)) {
+      showSyncNotice(completionText, 2500, { tone: totalFailed > 0 ? "warning" : totalWarned > 0 ? "warning" : offlineGuardSkippedThisRound ? "warning" : "success" });
     }
     plugin.updateStatusBar(completionText);
 
@@ -2004,9 +2019,12 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
                   let timeoutId: number | null = null;
                   try {
                     // PR #281 / P2-8: 将 vault.read 与 hashContentAsync 一并纳入超时竞速，并在 finally 释放定时器
+                    // 同时拦截非空文件读出空串或读取失败，避免将其按空文档入库或覆盖远端
                     const contentHash = await Promise.race([
                       readForScan(async () => {
-                        const content = await plugin.app.vault.read(file);
+                        const content = typeof readVaultNoteText === "function"
+                          ? await readVaultNoteText(plugin.app, file)
+                          : await plugin.app.vault.read(file);
                         return await hashContentAsync(content);
                       }),
                       new Promise<never>((_, reject) => {

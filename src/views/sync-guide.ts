@@ -1,7 +1,7 @@
 import { ConfirmModal } from "./confirm-modal";
 import { startupFullSync, startupInventorySync } from "../lib/sync/operator";
 import { resourceAdvice } from "../lib/sync/resource_advice";
-import { setIcon, getLanguage, Modal, Notice, requestUrl, Setting, type ButtonComponent } from "obsidian";
+import { setIcon, getLanguage, Modal, Notice, requestUrl, Setting, type ButtonComponent, type ToggleComponent } from "obsidian";
 import type FastSync from "../main";
 import { parseRules, stringifyRules, type SyncRule } from "../lib/utils/helpers";
 import { RuleEditorModal } from "./rule-editor-modal";
@@ -514,7 +514,7 @@ export class SyncGuide extends Modal {
 
     const floatingSectionsSetting = new Setting(el)
       .setName(tr("悬浮快捷面板显示内容", "Floating quick panel content"))
-      .setDesc(tr("选择悬浮快捷面板中显示哪些组件。点击图标可切换并预览该组件样式；完整面板始终显示全部内容。", "Choose which components appear in the floating quick panel. Click an icon to toggle and preview it; the full panel always shows everything."));
+      .setDesc(tr("点击标签切换组件，点击右侧眼睛预览。完整面板始终显示全部内容。", "Toggle a label to show or hide a section. Use the eye to preview it. The full dashboard shows all sections."));
     renderFloatingPanelSectionToggles(floatingSectionsSetting, p);
 
     const floatingButtonsSetting = new Setting(el)
@@ -785,11 +785,37 @@ export class SyncGuide extends Modal {
       this.heading(3,tr("选择远端库","Choose a remote vault"));
       warn(this.advice);
       note(this.remotes.length?tr("已找到授权访问的远端库。接入新设备时，优先选择已有库并单向拉取。","Choose an existing vault to pull onto this device."):tr("当前令牌下未发现已有库。建议从本机单向推送。","No vaults visible to this token. Start by pushing from this device."));
-      let approvedNewName="";
+      let approvedNewName = "";
+      let backupToggle: ToggleComponent | undefined;
+      let saveButton: ButtonComponent | undefined;
+      const backupWarning = tr("请先确认备份并核对库名", "Confirm backup and vault first");
+      const continueLabel = this.imported
+        ? tr("保存并核对方向", "Save and review direction")
+        : tr("下一步 · 同步策略设置", "Next · Sync policy");
+      this.confirmed = false;
+      const refreshActions = () => {
+        if (!active()) return;
+        const blocked = !this.confirmed || this.saving;
+        const label = this.saving ? tr("正在保存…", "Saving…") : !this.confirmed ? backupWarning :
+          approvedNewName ? tr("再次点击确认新建库", "Confirm new vault") : continueLabel;
+        saveButton?.setButtonText(label).setDisabled(blocked);
+        saveButton?.buttonEl.toggleClass("fns-backup-required", !this.confirmed);
+        const next = this.stepNextBtn;
+        if (next) {
+          next.disabled = blocked;
+          next.title = label;
+          next.setAttribute("aria-label", label);
+          next.toggleClass("fns-backup-required", !this.confirmed);
+          next.querySelector(".fns-setup-step-nav-label")?.setText(this.confirmed ? tr("下一步", "Next") : tr("未确认备份", "Backup required"));
+        }
+      };
       const choices=el.createDiv({cls:"fns-setup-vaults"});
       new Setting(el).setName(tr("远端库名","Remote vault")).addText(t=>{
         const update = () => {
-          approvedNewName="";
+          approvedNewName = "";
+          this.confirmed = false;
+          backupToggle?.setValue(false);
+          refreshActions();
           for(const b of Array.from(choices.querySelectorAll("button"))) b.setAttribute("aria-pressed",String(b.textContent===this.vault.trim()));
           const dir=firstDirection(this.remotes,this.vault.trim());
           suggestion.setText(dir==="pull"?tr("已有库 · 推荐单向比对拉取","Existing vault · Compare and pull"):dir==="choose"?tr("库名不匹配。请先选择已有库，或确认要新建。","No match. Select a vault above or confirm a new one."):tr("新库 · 推荐单向推送","New vault · Push from this device"));
@@ -805,13 +831,23 @@ export class SyncGuide extends Modal {
       this.backupOptions();
       new Setting(el).setName(tr("我已完成备份并核对库名","I have backed up and verified the vault"))
         .setDesc(tr("请按上方说明手动备份本机库和已有远端库，确认无误后再继续。","Follow the steps above to manually back up this device and any existing remote vault before continuing."))
-        .addToggle(t=>t.setValue(false).onChange(v=>{this.confirmed=v;}));
-      this.confirmed=false;
+        .addToggle(t => {
+          backupToggle = t;
+          t.setValue(false).onChange(value => {
+            this.confirmed = value;
+            approvedNewName = "";
+            status.setText("");
+            refreshActions();
+          });
+        });
       const status=note("");
       status.setAttribute("role","status");
       let saveBtn: HTMLButtonElement | null = null;
       const saveFooter = this.getSetupFooter();
-      new Setting(saveFooter).addButton(b=>this.decorateBackButton(b, tr("重新验证","Back to verification")).onClick(()=>this.show(2))).addButton(b=>{saveBtn=b.buttonEl;b.setCta().setButtonText(tr("保存并核对方向","Save and review direction")).onClick(async()=>{
+      new Setting(saveFooter).addButton(b=>this.decorateBackButton(b, tr("重新验证","Back to verification")).onClick(()=>this.show(2))).addButton(b=>{saveBtn=b.buttonEl;
+        saveButton = b;
+        b.buttonEl.setAttribute("aria-live", "polite");
+        b.setCta().onClick(async()=>{
         const vault=this.vault.trim(),token=this.token;
         if(this.saving || !active()) return;
         if(!vault || !token || /[\\/]/.test(vault) || Array.from(vault).some(c=>c.charCodeAt(0)<32) || !this.confirmed) {
@@ -820,6 +856,7 @@ export class SyncGuide extends Modal {
         const direction=firstDirection(this.remotes,vault);
         if(direction==="choose" && approvedNewName!==vault) {
           approvedNewName=vault;
+          refreshActions();
           status.setText(tr("将新建远端库，再点一次确认。","Press again to create a new vault.")+" "+vault);
           return;
         }
@@ -830,10 +867,10 @@ export class SyncGuide extends Modal {
         const newName=this.clientName?.trim() ?? oldName;
         const sameConnection = !!apiToken && api === this.api && oldVault === vault && apiToken === token;
         if (oldName === newName && sameConnection && !imported) {
-          if(active()) this.show(3);
+          if(active()) this.show(this.imported ? 3 : 11);
           return;
         }
-        this.saving=true;b.setDisabled(true);
+        this.saving=true;refreshActions();
         const wasConfigured = !!apiToken;
         let saved = false;
         try {
@@ -869,10 +906,11 @@ export class SyncGuide extends Modal {
           // Transaction rollback restores settings, client name, setup hold and local metadata.
           // 事务回滚已恢复设置、客户端名称、setup-hold 与本地元数据。
           if(active()) status.setText(tr("保存失败，请检查存储权限。","Could not save. Check storage permissions."));
-        } finally {this.saving=false;if(active()) b.setDisabled(false);}
-        if (saved && active()) this.show(imported || wasConfigured ? 3 : 11);
+        } finally {this.saving=false;refreshActions();}
+        if (saved && active()) this.show(this.imported ? 3 : 11);
       });});
       this.setStepNav(() => this.show(2), () => saveBtn?.click());
+      refreshActions();
       return;
     } else if(page===3) {
       this.heading(6,tr("核对首次传输方向","Review first transfer"));

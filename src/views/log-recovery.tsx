@@ -40,7 +40,7 @@ function inspect(plugin: FastSync, log: SyncLog) {
 }
 
 export function recoveryFor(plugin: FastSync, log: SyncLog) {
-    if (log.resolvedAt || (log.status !== "error" && log.status !== "cancelled")) return;
+    if (log.resolvedAt || (log.status !== "error" && log.status !== "warning" && log.status !== "cancelled")) return;
     return logRecovery(log, inspect(plugin, log));
 }
 

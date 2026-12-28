@@ -2,7 +2,7 @@ import { historyText } from "../../lib/ui/history_text";
 import * as React from "react";
 
 import { NoteHistoryItem, HttpApiService, NoteHistoryDetail as NoteHistoryDetailData } from "../../lib/api/http_api_service";
-import { ConflictResolveModal, type HistorySide } from "../conflict-resolve-modal";
+import { ConflictResolveModal, type HistorySide, type HistoryVersionOption } from "../conflict-resolve-modal";
 import { HistoryDetail } from "./history-detail";
 import { HistoryPreview } from "./history-preview";
 import { LucideIcon } from "./lucide-icon";
@@ -195,14 +195,44 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath, kind
         try {
             const vault = plugin.app.vault;
             const file = vault.getFileByPath(filePath);
-            const versionText = async (id: number) => historyText(await detailFor(id), kind, "after");
-            const [first, second] = await Promise.all([
+            const detailCache = new Map<number, Promise<string>>();
+            const versionText = (id: number) => {
+                let cached = detailCache.get(id);
+                if (!cached) {
+                    cached = detailFor(id).then(d => historyText(d, kind, "after"));
+                    detailCache.set(id, cached);
+                }
+                return cached;
+            };
+            const fetchAllVersions = async (): Promise<NoteHistoryItem[]> => {
+                if (historyList.length >= totalRows && historyList.length > 0) return historyList;
+                const fetchPage = (p: number, size: number) => kind === "setting"
+                    ? service.getSettingHistoryList(filePath, p, size)
+                    : service.getNoteHistoryList(filePath, p, size);
+                const bulk = 100;
+                const first = await fetchPage(1, bulk);
+                let all = first?.list || [];
+                const total = first?.totalRows || all.length;
+                for (let p = 2; all.length < total && p <= Math.ceil(total / bulk); p++) {
+                    const more = await fetchPage(p, bulk);
+                    if (!more?.list?.length) break;
+                    all = all.concat(more.list);
+                }
+                return all.length ? all : historyList;
+            };
+            const readCurrent = async (): Promise<{ content: string; side: HistorySide }> => {
+                const liveFile = vault.getFileByPath(filePath);
+                const content = liveFile ? await vault.read(liveFile) : await vault.adapter.read(filePath);
+                if (typeof content !== "string") throw Error();
+                const mtime = liveFile?.stat.mtime ?? (await vault.adapter.stat(filePath))?.mtime;
+                return { content, side: { label: $("ui.history.current"), mtime, clientName: plugin.getClientName() } };
+            };
+            const [first, secondRes, allItems] = await Promise.all([
                 versionText(base.id),
-                other ? versionText(other.id)
-                    : file ? vault.read(file) : vault.adapter.read(filePath)
+                other ? versionText(other.id).then(content => ({ content, side: undefined as HistorySide | undefined })) : readCurrent(),
+                fetchAllVersions().catch(() => historyList),
             ]);
             if (!isMountedRef.current) return;
-            if (typeof second !== "string") throw Error();
             if (!inScope()) throw Error();
             const version = (item: NoteHistoryItem): HistorySide => ({
                 label: "v" + item.version,
@@ -210,12 +240,49 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath, kind
                 clientName: item.clientName,
                 restore: close => handleRestore(item, close),
             });
-            const currentTime = other ? undefined : file?.stat.mtime ?? (await vault.adapter.stat(filePath))?.mtime;
-            if (!inScope()) return;
-            ConflictResolveModal.openHistory(plugin, first, second, {
+            const byId = new Map<string, NoteHistoryItem>();
+            const merged = [...allItems];
+            for (const must of [base, ...(other ? [other] : [])]) {
+                if (!merged.some(i => i.id === must.id)) merged.push(must);
+            }
+            merged.sort((a, b) => b.version - a.version);
+            for (const item of merged) byId.set(String(item.id), item);
+            const formatOptionDate = (iso?: string) => {
+                if (!iso) return "";
+                const ts = Date.parse(iso);
+                if (!Number.isFinite(ts)) return iso;
+                const d = new Date(ts);
+                const pad = (n: number) => String(n).padStart(2, "0");
+                return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+            };
+            const options: HistoryVersionOption[] = [
+                { id: "current", label: $("ui.history.current"), detailLabel: $("ui.history.current") },
+                ...merged.map(item => {
+                    const meta = [formatOptionDate(item.createdAt), item.clientName].filter(Boolean).join(" · ");
+                    return {
+                        id: String(item.id),
+                        label: `v${item.version}`,
+                        detailLabel: meta ? `v${item.version} · ${meta}` : `v${item.version}`,
+                        mtime: Date.parse(item.createdAt),
+                        clientName: item.clientName,
+                    };
+                }),
+            ];
+            const loadSide = async (id: string): Promise<{ content: string; side: HistorySide } | null> => {
+                if (id === "current") return await readCurrent();
+                const item = byId.get(id);
+                if (!item) return null;
+                const content = await versionText(item.id);
+                return { content, side: version(item) };
+            };
+            ConflictResolveModal.openHistory(plugin, first, secondRes.content, {
                 path: filePath,
                 local: version(base),
-                remote: other ? version(other) : { label: $("ui.history.current"), mtime: currentTime, clientName: plugin.getClientName() },
+                remote: other ? version(other) : (secondRes.side ?? { label: $("ui.history.current"), mtime: file?.stat.mtime, clientName: plugin.getClientName() }),
+                options,
+                localId: String(base.id),
+                remoteId: other ? String(other.id) : "current",
+                loadSide,
             });
         } catch {
             if (isMountedRef.current) showSyncNotice($("ui.history.load_failed"), 4000, {tone:"error"});

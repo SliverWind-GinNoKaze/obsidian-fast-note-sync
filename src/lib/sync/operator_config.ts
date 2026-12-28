@@ -1,18 +1,108 @@
 import { normalizePath, App } from "obsidian";
 
-import { COMPLETE_SAMPLE_LIMIT, fullContentDigest, getPluginDir, latestTimeIsDecisive, conflictScope, getConfigSyncCustomDirs, hashContent, dump, dumpError, configIsPathExcluded, isPathInConfigSyncDirs, showSyncNotice, isInWhitelist, readFileSnapshot, checkAndNotifyCaseConflict, notifySyncFailureOnce, parseRules, isPathMatch, SyncRule, isSyncRulesFilePath, isSyncRulesAncestor, generateClientOpId, adapterRemove } from "../utils/helpers";
+import { COMPLETE_SAMPLE_LIMIT, fullContentDigest, getPluginDir, latestTimeIsDecisive, conflictScope, getConfigSyncCustomDirs, hashArrayBuffer, hashContent, dump, dumpError, configIsPathExcluded, isPathInConfigSyncDirs, showSyncNotice, isInWhitelist, readFileSnapshot, checkAndNotifyCaseConflict, notifySyncFailureOnce, parseRules, isPathMatch, SyncRule, isSyncRulesFilePath, isSyncRulesAncestor, generateClientOpId, adapterRemove } from "../utils/helpers";
 import { SyncLogManager } from "./sync_log_manager";
 import { ReceiveMessage, ReceiveMtimeMessage, ReceivePathMessage, SyncEndData } from "../utils/types";
 import {
     supportsClientOpId,
+    supportsResourceHeads,
+    hydrateResourceHeads,
     useResourceCommit,
     applyOrInvalidateRevision,
     deleteCachedRevision,
+    getCachedRevision,
+    isLiveRevision,
+    isTombstoneRevision,
+    isValidRevisionToken,
+    REVISION_ABSENT,
+    STALE_BASE_REVISION,
     recordTombstoneOrInvalidate,
     resolveCommitBaseHash,
 } from "./vnext_protocol";
 import type FastSync from "../../main";
 import { $ } from "../../i18n/lang";
+
+export interface ConfigConflictResolveMeta {
+    remoteRevision?: string;
+    remoteHash?: string;
+    remoteContent?: string;
+    remoteDeleted?: boolean;
+}
+
+/**
+ * Legacy SettingModify/SettingSync hashes disk configs via UTF-8 bytes (hashArrayBuffer),
+ * whereas vNext SettingCommit validates UTF-16 code units (hashContent / util.EncodeHash32).
+ * Treat either hash of the same <=15 MiB text snapshot as equivalent to prevent false
+ * non-ASCII config conflicts and ping-pong loops.
+ */
+function configContentMatchesHash(
+    expected: string | null | undefined,
+    snapshot: { hash: string; size: number; text?: string } | null | undefined
+): boolean {
+    if (!expected || !snapshot) return false;
+    if (snapshot.hash === expected) return true;
+    return snapshot.size <= COMPLETE_SAMPLE_LIMIT &&
+        snapshot.text !== undefined &&
+        typeof hashContent === "function" &&
+        hashContent(snapshot.text) === expected;
+}
+
+async function resolveConfigConflictBaseHash(
+    plugin: FastSync,
+    normalizedPath: string,
+    meta: ConfigConflictResolveMeta
+): Promise<string> {
+    if (meta.remoteRevision && isValidRevisionToken(meta.remoteRevision)) {
+        return meta.remoteRevision;
+    }
+    const cached = getCachedRevision(plugin, "setting", normalizedPath);
+    if (cached && isValidRevisionToken(cached)) {
+        return cached;
+    }
+    if (supportsResourceHeads(plugin)) {
+        const heads = await hydrateResourceHeads(plugin, "setting", [normalizedPath]);
+        const head = heads.get(normalizedPath);
+        if (head) {
+            if (!head.exists && !head.deleted) {
+                return REVISION_ABSENT;
+            }
+            if (head.deleted) {
+                if (meta.remoteDeleted && isTombstoneRevision(head.revision)) {
+                    return head.revision;
+                }
+                return STALE_BASE_REVISION;
+            }
+            if (head.exists && isLiveRevision(head.revision)) {
+                if (!meta.remoteHash) {
+                    return head.revision;
+                }
+                if (head.contentHash === meta.remoteHash) {
+                    return head.revision;
+                }
+                if (meta.remoteContent !== undefined) {
+                    if (head.contentHash === hashContent(meta.remoteContent)) {
+                        return head.revision;
+                    }
+                    if (typeof hashArrayBuffer === "function") {
+                        const bytes = new TextEncoder().encode(meta.remoteContent);
+                        if (head.contentHash === await hashArrayBuffer(bytes.buffer)) {
+                            return head.revision;
+                        }
+                    }
+                }
+                return STALE_BASE_REVISION;
+            }
+        }
+    }
+    const fallback = await resolveCommitBaseHash(
+        plugin,
+        "setting",
+        normalizedPath,
+        "modify",
+        meta.remoteHash || confirmedConfigHash(plugin, normalizedPath)
+    );
+    return fallback.baseHash;
+}
 
 
 export function invalidateConfigRevision(plugin: FastSync, path: string): void {
@@ -536,13 +626,19 @@ function liveConfigGuard(plugin: FastSync, path: string) {
 }
 
 export const configModify = async function (path: string, plugin: FastSync, eventEnter: boolean = false, content?: string,
-    resolverGuard?: (content: string) => boolean) {
+    resolverGuard?: (content: string) => boolean, resolveMeta?: ConfigConflictResolveMeta) {
     if (plugin.settings.configSyncEnabled == false || plugin.settings.readonlySyncEnabled) return;
     const isVirtual = path.startsWith(plugin.localStorageManager.syncPathPrefix);
     const normalizedPath = isVirtual ? path : normalizePath(path);
-    if (!isPathInConfigSyncDirs(normalizedPath, plugin)) return;
+    if (!isPathInConfigSyncDirs(normalizedPath, plugin)) {
+        if (resolverGuard) dumpError("[ConfigConflict] configModify rejected (outside config sync dirs):", normalizedPath);
+        return;
+    }
     if (eventEnter && plugin.ignoredConfigFiles.has(normalizedPath)) return;
-    if (!configShouldSyncFile(normalizedPath, plugin)) return;
+    if (!configShouldSyncFile(normalizedPath, plugin)) {
+        if (resolverGuard) dumpError("[ConfigConflict] configModify rejected (excluded by config sync rules):", normalizedPath);
+        return;
+    }
 
     // 如果是文件系统事件（无 content），拦截 LocalStorage 虚拟路径
     if (content === undefined && isVirtual) return;
@@ -564,7 +660,10 @@ export const configModify = async function (path: string, plugin: FastSync, even
     if (previous) {
         // A manual decision must revalidate its exact content. Tell the resolver
         // it is locked rather than replaying the choice against another version.
-        if (resolverGuard) return false;
+        if (resolverGuard) {
+            dumpError("[ConfigConflict] configModify rejected (active config write still in flight):", normalizedPath);
+            return false;
+        }
         previous.queued = { content };
         plugin.smartSync?.configChanged?.(normalizedPath);
         return false;
@@ -637,11 +736,13 @@ export const configModify = async function (path: string, plugin: FastSync, even
 
         // --- 哈希校验：相同内容即使 mtime 改变也无需再次上传，避免插件重写配置导致回声 ---
         const savedHash = plugin.configHashManager?.getPathHash(normalizedPath);
+        const currentSnapshot = { hash: contentHash, size, text: contentStr };
         // A later save can change only the gaps between the protocol samples.
         const verified = isVirtual || size <= COMPLETE_SAMPLE_LIMIT ||
             (!!digest && digest === plugin.configHashManager?.getConfirmedDigest?.(normalizedPath));
-        if (!resolverGuard && verified && savedHash === contentHash &&
-            (!plugin.configHashManager?.getConfirmedHash || plugin.configHashManager.getConfirmedHash(normalizedPath) === contentHash)) {
+        const confirmedHash = plugin.configHashManager?.getConfirmedHash?.(normalizedPath);
+        if (!resolverGuard && verified && configContentMatchesHash(savedHash, currentSnapshot) &&
+            (!plugin.configHashManager?.getConfirmedHash || configContentMatchesHash(confirmedHash, currentSnapshot))) {
             if (plugin.configManager && !isVirtual) {
                 plugin.configManager.updateFileState(normalizedPath, mtime);
             }
@@ -671,6 +772,13 @@ export const configModify = async function (path: string, plugin: FastSync, even
             (!isVirtual || (virtualKey !== null && plugin.localStorageManager.getItemValue(virtualKey) === contentStr)) &&
             (resolverGuard ? resolverGuard(contentStr) : !plugin.configConflictManager?.isBlocked(normalizedPath));
         if (!valid()) {
+            if (resolverGuard) {
+                dumpError("[ConfigConflict] configModify rejected (guard failed after read/slot):", normalizedPath, {
+                    writeCurrent: write.current(),
+                    canSend: canSend(),
+                    guardOk: resolverGuard(contentStr),
+                });
+            }
             write.slotHeld = false;
             plugin.concurrencyLimiter.releaseSlot(normalizedPath);
             return;
@@ -679,13 +787,18 @@ export const configModify = async function (path: string, plugin: FastSync, even
         const useCommit = useResourceCommit(plugin);
         let commitBaseHash = "";
         if (useCommit) {
-            const resolved = await resolveCommitBaseHash(plugin, "setting", normalizedPath, "modify", confirmedConfigHash(plugin, normalizedPath));
+            if (resolveMeta) {
+                commitBaseHash = await resolveConfigConflictBaseHash(plugin, normalizedPath, resolveMeta);
+            } else {
+                const resolved = await resolveCommitBaseHash(plugin, "setting", normalizedPath, "modify", confirmedConfigHash(plugin, normalizedPath));
+                commitBaseHash = resolved.baseHash;
+            }
             if (!valid()) {
+                if (resolverGuard) dumpError("[ConfigConflict] configModify rejected (guard failed after baseHash resolution):", normalizedPath);
                 write.slotHeld = false;
                 plugin.concurrencyLimiter.releaseSlot(normalizedPath);
                 return;
             }
-            commitBaseHash = resolved.baseHash;
         }
 
         dropPendingConfigDeleteAck(plugin, normalizedPath);
@@ -950,9 +1063,9 @@ function canChooseLatest(plugin: FastSync, localTime: number, remoteTime: number
 
 // Only a persisted pending marker for the exact on-disk version may be
 // superseded. Never compete with a live upload, deletion or user resolution.
-function canSettleConfig(plugin: FastSync, path: string, localHash: string, pending: string | undefined) {
+function canSettleConfig(plugin: FastSync, path: string, localHash: string, pending: string | undefined, altLocalHash?: string) {
     return plugin.pendingConfigModifies.get(path) === pending &&
-        (pending === undefined || pending === localHash) &&
+        (pending === undefined || pending === localHash || (altLocalHash !== undefined && pending === altLocalHash)) &&
         !plugin.syncState?.pendingConfigPushPaths?.has(path) && !hasActiveConfigWrite(plugin, path) &&
         !plugin.pendingConfigDeleteAcks.has(path) && !plugin.configConflictManager?.isResolving?.(path);
 }
@@ -1063,7 +1176,7 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
                     if (!conflicts) throw Error("此设备的设置有未同步的变化，已保留：" + normalizedPath);
                     await conflicts.recordConflict({
                         path: normalizedPath, localContent: value ?? prior?.localContent ?? "",
-                        remoteContent: remote, remoteHash, remoteMtime: data.mtime || 0, remoteClientName: data.clientName,
+                        remoteContent: remote, remoteHash, remoteRevision: data.revision, remoteMtime: data.mtime || 0, remoteClientName: data.clientName,
                         remoteCtime: data.ctime || 0, reason: "localStorage",
                     });
                     return;
@@ -1159,22 +1272,36 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
 
         const pendingNow = plugin.pendingConfigModifies.get(path);
         const activeUpload = plugin.syncState?.pendingConfigPushPaths?.has(path) || hasActiveConfigWrite(plugin, path);
-        const redundant = base && snapshot?.hash === base && pendingNow === base && !activeUpload;
-        const outstanding = (pendingNow !== undefined && !redundant) || !!activeUpload ||
-            !!conflicts?.isResolving?.(path) || plugin.pendingConfigDeleteAcks.has(path);
         // A matching sampled hash cannot rule out edits between the sampled blocks.
         const sampled = !!snapshot && snapshot.size > COMPLETE_SAMPLE_LIMIT;
+        const localTextHash = !sampled && snapshot?.text !== undefined && typeof hashContent === "function"
+            ? hashContent(snapshot.text)
+            : undefined;
+        const localMatchesBase = configContentMatchesHash(base, snapshot);
+        const redundant = !!base && localMatchesBase &&
+            configContentMatchesHash(pendingNow, snapshot) && !activeUpload;
+        const outstanding = (pendingNow !== undefined && !redundant) || !!activeUpload ||
+            !!conflicts?.isResolving?.(path) || plugin.pendingConfigDeleteAcks.has(path);
         const verified = !sampled || (!!snapshot?.digest && snapshot.digest === plugin.configHashManager?.getConfirmedDigest?.(path));
-        const changed = snapshot && (!verified || base === null || snapshot.hash !== base);
+        const changed = snapshot && (!verified || base === null || !localMatchesBase);
         const remoteOnly = prior && !prior.remoteDeleted && snapshot && verified &&
-            snapshot.hash === base && !outstanding && !plugin.syncState.direction;
+            localMatchesBase && !outstanding && !plugin.syncState.direction;
         let conflict = !!((conflicts?.has(path) && !remoteOnly) || outstanding || changed);
         // Replayed base, local-only edit. Do not manufacture a second author.
         // A sampled large-file hash alone cannot establish remote equality.
-        const remoteSampled = remoteHash === base && remote.length > COMPLETE_SAMPLE_LIMIT / 3 &&
+        const remoteSampled = !!base && remote.length > COMPLETE_SAMPLE_LIMIT / 3 &&
+            typeof TextEncoder !== "undefined" &&
             new TextEncoder().encode(remote).length > COMPLETE_SAMPLE_LIMIT;
-        if (changed && !sampled && !remoteSampled && base && remoteHash === base && !prior?.remoteDeleted &&
-            canSettleConfig(plugin, path, snapshot.hash, pendingNow) &&
+        let remoteMatchesBase = !!base && remoteHash === base;
+        if (!!base && !remoteMatchesBase && !remoteSampled && typeof data.content === "string") {
+            if (typeof hashContent === "function" && hashContent(remote) === base) {
+                remoteMatchesBase = true;
+            } else if (typeof hashArrayBuffer === "function" && typeof TextEncoder !== "undefined") {
+                remoteMatchesBase = await hashArrayBuffer(new TextEncoder().encode(remote).buffer) === base;
+            }
+        }
+        if (changed && !sampled && !remoteSampled && base && remoteMatchesBase && !prior?.remoteDeleted &&
+            canSettleConfig(plugin, path, snapshot.hash, pendingNow, localTextHash) &&
             !plugin.settings.readonlySyncEnabled && !plugin.syncState.direction) {
             if (prior) await conflicts.drop(path, true);
             if (current()) keepLocalConfig(plugin, path);
@@ -1184,8 +1311,8 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
         // For other note strategies we leave divergent configuration files to
         // the resolver. Never text-merge CSS, JavaScript or JSON.
         if (changed && snapshot && local !== undefined && typeof data.content === "string" && remoteHash &&
-            (remoteHash !== base || sampled || remoteSampled) &&
-            !prior?.remoteDeleted && canSettleConfig(plugin, path, snapshot.hash, pendingNow) && canChooseLatest(plugin, snapshot.mtime, data.mtime)) {
+            (!remoteMatchesBase || sampled || remoteSampled) &&
+            !prior?.remoteDeleted && canSettleConfig(plugin, path, snapshot.hash, pendingNow, localTextHash) && canChooseLatest(plugin, snapshot.mtime, data.mtime)) {
             const localWins = snapshot.mtime > data.mtime;
             try {
                 await archiveConfig(plugin, path, localWins ? remote : local,
@@ -1195,7 +1322,7 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
                 const stat = await configRead(path, () => adapter.stat(path));
                 if (!current()) return;
                 if (fresh === local && stat?.mtime === snapshot.mtime && (!stat.size || stat.size === snapshot.size) &&
-                    canSettleConfig(plugin, path, snapshot.hash, pendingNow) && confirmedConfigHash(plugin, path) === base &&
+                    canSettleConfig(plugin, path, snapshot.hash, pendingNow, localTextHash) && confirmedConfigHash(plugin, path) === base &&
                     canChooseLatest(plugin, snapshot.mtime, data.mtime) && prior === conflicts?.getLoaded?.(path)) {
                     if (localWins) {
                         applyOrInvalidateRevision(plugin, "setting", path, data.revision);
@@ -1214,13 +1341,14 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
             applyOrInvalidateRevision(plugin, "setting", path, data.revision);
             if (!conflicts) {
                 plugin.configSyncTasks.failed++;
+                plugin.configSyncTasks.warned = (plugin.configSyncTasks.warned ?? 0) + 1;
                 plugin.smartSync?.retryTransfer(path, true);
                 showSyncNotice($("ui.status.config_conflict_protected", { path }), 8000, {tone: "warning"});
                 return;
             }
             await conflicts.recordConflict({
                 path, localContent: local ?? prior?.localContent ?? "", remoteContent: remote,
-                remoteHash, remoteMtime: data.mtime || 0, remoteClientName: data.clientName,
+                remoteHash, remoteRevision: data.revision, remoteMtime: data.mtime || 0, remoteClientName: data.clientName,
                 remoteCtime: data.ctime || 0, reason: "modify",
             });
             return;
@@ -1626,12 +1754,13 @@ export const receiveConfigSyncDelete = orderedConfigChange(async function (data:
             const local = key !== null ? plugin.localStorageManager.getItemValue(key)
                 : (await configRead(normalizedPath, () => readFileSnapshot(plugin.app, normalizedPath, { includeContent: true }), 30000))?.text;
             if (!current()) return;
-            recordTombstoneOrInvalidate(plugin, "setting", normalizedPath, data.lastTime);
+            const tombRev = recordTombstoneOrInvalidate(plugin, "setting", normalizedPath, data.lastTime);
             await plugin.configConflictManager.recordConflict({
                 path: normalizedPath,
                 localContent: local ?? existingConflict.localContent,
                 remoteContent: "",
                 remoteHash: "",
+                remoteRevision: tombRev || undefined,
                 remoteDeleted: true, remoteClientName: data.clientName,
                 reason: "delete",
             });
@@ -1643,13 +1772,14 @@ export const receiveConfigSyncDelete = orderedConfigChange(async function (data:
             if (value !== null) {
                 if (hasActiveConfigWrite(plugin, normalizedPath) || plugin.pendingConfigModifies.has(normalizedPath) ||
                     !isConfigBaselineConfirmed(plugin, normalizedPath, hashContent(value))) {
-                    recordTombstoneOrInvalidate(plugin, "setting", normalizedPath, data.lastTime);
+                    const tombRev = recordTombstoneOrInvalidate(plugin, "setting", normalizedPath, data.lastTime);
                     if (plugin.configConflictManager) {
                         await plugin.configConflictManager.recordConflict({
                             path: normalizedPath,
                             localContent: value,
                             remoteContent: "",
                             remoteHash: "",
+                            remoteRevision: tombRev || undefined,
                             remoteDeleted: true, remoteClientName: data.clientName,
                             reason: "delete",
                         });
@@ -1665,6 +1795,12 @@ export const receiveConfigSyncDelete = orderedConfigChange(async function (data:
                 if (data.context && plugin.syncState.appliedConfig) {
                     plugin.syncState.appliedConfig.delete++;
                 }
+                SyncLogManager.getInstance().addLog("receive", "SettingSyncDelete", undefined, "success", normalizedPath, plugin.settings.vault, {
+                    skipPersist: true,
+                    ...(data.clientName ? { clientName: data.clientName } : {}),
+                });
+            } else if (data.context && data.context === plugin.syncState.activeSyncContext) {
+                plugin.syncState.alreadyAbsentDeletes = (plugin.syncState.alreadyAbsentDeletes ?? 0) + 1;
             }
         } else {
             const existing = await configRead(normalizedPath, () => plugin.app.vault.adapter.stat(normalizedPath));
@@ -1673,15 +1809,16 @@ export const receiveConfigSyncDelete = orderedConfigChange(async function (data:
                 const base = confirmedConfigHash(plugin, normalizedPath);
                 const snapshot = await configBeforeApply(plugin.app, normalizedPath, existing);
                 if (!current()) return;
-                if (!base || snapshot.hash !== base || snapshot.size > 10 * 1024 * 1024 ||
+                if (!base || !configContentMatchesHash(base, snapshot) || snapshot.size > 10 * 1024 * 1024 ||
                     plugin.pendingConfigModifies.has(normalizedPath)) {
-                    recordTombstoneOrInvalidate(plugin, "setting", normalizedPath, data.lastTime);
+                    const tombRev = recordTombstoneOrInvalidate(plugin, "setting", normalizedPath, data.lastTime);
                     if (plugin.configConflictManager) {
                         await plugin.configConflictManager.recordConflict({
                             path: normalizedPath,
                             localContent: snapshot?.text ?? "",
                             remoteContent: "",
                             remoteHash: "",
+                            remoteRevision: tombRev || undefined,
                             remoteDeleted: true, remoteClientName: data.clientName,
                             reason: "delete",
                         });
@@ -1698,13 +1835,22 @@ export const receiveConfigSyncDelete = orderedConfigChange(async function (data:
                 plugin.lastSyncPathDeleted.add(normalizedPath);
                 try {
                     await adapterRemove(plugin.app.vault.adapter, normalizedPath);
+                    if (typeof plugin.app.vault.adapter?.exists === "function" && await plugin.app.vault.adapter.exists(normalizedPath)) {
+                        throw new Error("Config file still exists after removal");
+                    }
                     deletedDisk = true;
                     if (data.context && current() && plugin.syncState.appliedConfig) plugin.syncState.appliedConfig.delete++;
+                    SyncLogManager.getInstance().addLog("receive", "SettingSyncDelete", undefined, "success", normalizedPath, plugin.settings.vault, {
+                        skipPersist: true,
+                        ...(data.clientName ? { clientName: data.clientName } : {}),
+                    });
                 } finally {
                     window.setTimeout(() => {
                         plugin.lastSyncPathDeleted.delete(normalizedPath);
                     }, 500);
                 }
+            } else if (data.context && data.context === plugin.syncState.activeSyncContext) {
+                plugin.syncState.alreadyAbsentDeletes = (plugin.syncState.alreadyAbsentDeletes ?? 0) + 1;
             }
         }
         if (!current()) return;

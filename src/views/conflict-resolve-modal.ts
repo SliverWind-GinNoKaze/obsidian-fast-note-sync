@@ -10,7 +10,7 @@ import { installMergeControls } from "./merge-controls";
 import { createComparisonFind, findDecoration } from "./comparison-find";
 import type FastSync from "../main";
 import { $ } from "../i18n/lang";
-import { showSyncNotice } from "../lib/utils/helpers";
+import { formatFileSize, showSyncNotice } from "../lib/utils/helpers";
 import { resolveConflictWithContent, type ConflictResolveIntent } from "../lib/ui/conflict_resolution";
 import { resolveConfigConflict, type ConfigConflictRecord } from "../lib/sync/config_conflict_manager";
 
@@ -44,10 +44,28 @@ export interface HistorySide {
   restore?: (close: () => void) => void;
 }
 
+export interface HistoryVersionOption {
+  id: string;
+  label: string;
+  detailLabel: string;
+  mtime?: number;
+  clientName?: string;
+}
+
+export interface ConflictSideStatus {
+  localUnreadable?: boolean;
+  localSize?: number;
+  remoteUnreadable?: boolean;
+}
+
 interface HistoryComparison {
   path: string;
   local: HistorySide;
   remote: HistorySide;
+  options?: HistoryVersionOption[];
+  localId?: string;
+  remoteId?: string;
+  loadSide?: (id: string) => Promise<{ content: string; side: HistorySide } | null>;
 }
 
 export function formatComparisonTime(time?: number, now = Date.now()): string {
@@ -213,6 +231,21 @@ export class ConflictResolveModal extends Modal {
   private localChangedLineSet = new Set<number>();
   private remoteChangedLineSet = new Set<number>();
   private hunkLabelEl: HTMLElement | null = null;
+  private prevHunkBtn: HTMLButtonElement | null = null;
+  private nextHunkBtn: HTMLButtonElement | null = null;
+  private modeSwitchEl: HTMLElement | null = null;
+  private modeSectionHintEl: HTMLElement | null = null;
+  private tabBtns: HTMLElement[] = [];
+  private historySideIds: { local: string; remote: string } = { local: "", remote: "" };
+  private historySwitchSeq: { local: number; remote: number } = { local: 0, remote: 0 };
+  private historySideControls: Partial<Record<"local" | "remote", {
+    selectEl: HTMLSelectElement;
+    upBtn: HTMLButtonElement;
+    downBtn: HTMLButtonElement;
+    setMeta: (side: HistorySide) => void;
+    setRestore: (side: HistorySide) => void;
+    syncStepper: () => void;
+  }>> = {};
 
   public static activePaths: Set<string> = new Set();
 
@@ -234,7 +267,8 @@ export class ConflictResolveModal extends Modal {
     private readonly remoteDeleted = false,
     private readonly oldPath?: string,
     private readonly remoteClientName?: string,
-    private readonly history?: HistoryComparison
+    private readonly history?: HistoryComparison,
+    private readonly sideStatus?: ConflictSideStatus
   ) {
     super(app);
     this.plugin = plugin;
@@ -245,8 +279,17 @@ export class ConflictResolveModal extends Modal {
     this.serverContent = serverContent;
     this.baseContent = baseContent;
     this.serverHash = serverHash;
-    this.mergedContent = localContent;
+    this.mergedContent = sideStatus?.localUnreadable && !sideStatus?.remoteUnreadable ? serverContent : localContent;
+    if (sideStatus?.localUnreadable && !sideStatus?.remoteUnreadable) {
+      this.resolveIntent = "remote";
+    }
     this.isMarkdown = !configConflict && isMarkdownPath(this.path);
+    if (history) {
+      this.historySideIds = {
+        local: history.localId ?? "",
+        remote: history.remoteId ?? "",
+      };
+    }
   }
 
   private readonly loading = new AbortController();
@@ -364,6 +407,8 @@ export class ConflictResolveModal extends Modal {
     });
     setIcon(nextBtn, "chevron-down");
 
+    this.prevHunkBtn = prevBtn;
+    this.nextHunkBtn = nextBtn;
     prevBtn.addEventListener("click", () => this.stepHunk(-1));
     nextBtn.addEventListener("click", () => this.stepHunk(1));
     if (this.hunks.length === 0) {
@@ -394,44 +439,52 @@ export class ConflictResolveModal extends Modal {
     let setActiveTab: (idx: number) => void = () => {};
     if (this.configConflict) {
       this.previewMode = "rendered";
-    } else if (this.blocks) {
-      toolbar.createSpan({ text: this.history ? $("ui.compare.sections") : tr("分段对比与编辑", "Compare and edit by section") });
     } else {
-      const modeGroup = toolbar.createDiv({ cls: "conflict-mode-switch" });
-      const diffModeBtn = createIconButton(modeGroup, {
-        cls: "conflict-mode-btn is-active",
-        text: tr("差异对比", "Diff"),
-        icon: "git-compare",
-        attr: { type: "button" },
-      }).btn;
-      const renderModeBtn = createIconButton(modeGroup, {
-        cls: "conflict-mode-btn",
-        text: this.isMarkdown ? tr("Markdown 预览", "Markdown") : tr("代码视图", "Code"),
-        icon: this.isMarkdown ? "file-text" : "code",
-        attr: { type: "button" },
-      }).btn;
+      if (this.blocks || this.history) {
+        this.modeSectionHintEl = toolbar.createSpan({
+          cls: this.blocks ? undefined : "fns-is-hidden",
+          text: this.history ? $("ui.compare.sections") : tr("分段对比与编辑", "Compare and edit by section"),
+        });
+      }
+      if (!this.blocks || this.history) {
+        const modeGroup = toolbar.createDiv({ cls: this.blocks ? "conflict-mode-switch fns-is-hidden" : "conflict-mode-switch" });
+        this.modeSwitchEl = modeGroup;
+        const diffModeBtn = createIconButton(modeGroup, {
+          cls: "conflict-mode-btn is-active",
+          text: tr("差异对比", "Diff"),
+          icon: "git-compare",
+          attr: { type: "button" },
+        }).btn;
+        const renderModeBtn = createIconButton(modeGroup, {
+          cls: "conflict-mode-btn",
+          text: this.isMarkdown ? tr("Markdown 预览", "Markdown") : tr("代码视图", "Code"),
+          icon: this.isMarkdown ? "file-text" : "code",
+          attr: { type: "button" },
+        }).btn;
 
-      diffModeBtn.setAttribute("aria-pressed", "true");
-      renderModeBtn.setAttribute("aria-pressed", "false");
-      const setPreviewMode = (mode: PreviewMode) => {
-        if (this.previewMode === mode) {
-          this.jumpToActiveHunk();
-          return;
-        }
-        this.previewMode = mode;
-        diffModeBtn.setAttribute("aria-pressed", String(mode === "diff"));
-        renderModeBtn.setAttribute("aria-pressed", String(mode === "rendered"));
-        diffModeBtn.toggleClass("is-active", mode === "diff");
-        renderModeBtn.toggleClass("is-active", mode === "rendered");
-        // On narrow screens, if user is on the Merged tab and toggles Diff/Preview, switch to Local tab so preview is visible
-        if (window.innerWidth <= 960 && this.activeTabIdx === 2) {
-          setActiveTab(0);
-        }
-        this.applyPreviewMode();
-      };
-      activateDiff = () => setPreviewMode("diff");
-      diffModeBtn.addEventListener("click", activateDiff);
-      renderModeBtn.addEventListener("click", () => setPreviewMode("rendered"));
+        diffModeBtn.setAttribute("aria-pressed", "true");
+        renderModeBtn.setAttribute("aria-pressed", "false");
+        const setPreviewMode = (mode: PreviewMode) => {
+          if (this.blocks) return;
+          if (this.previewMode === mode) {
+            this.jumpToActiveHunk();
+            return;
+          }
+          this.previewMode = mode;
+          diffModeBtn.setAttribute("aria-pressed", String(mode === "diff"));
+          renderModeBtn.setAttribute("aria-pressed", String(mode === "rendered"));
+          diffModeBtn.toggleClass("is-active", mode === "diff");
+          renderModeBtn.toggleClass("is-active", mode === "rendered");
+          // On narrow screens, if user is on the Merged tab and toggles Diff/Preview, switch to Local tab so preview is visible
+          if (window.innerWidth <= 960 && this.activeTabIdx === 2) {
+            setActiveTab(0);
+          }
+          this.applyPreviewMode();
+        };
+        activateDiff = () => setPreviewMode("diff");
+        diffModeBtn.addEventListener("click", activateDiff);
+        renderModeBtn.addEventListener("click", () => setPreviewMode("rendered"));
+      }
     }
 
     const exclusion = this.history ? undefined : conflictExclusion(toolbar, this.plugin, this.path,
@@ -473,7 +526,12 @@ export class ConflictResolveModal extends Modal {
     this.remotePreviewEl = remoteCol.previewEl;
 
     // Column 3: Merged Content Editor (CodeMirror 6)
-    if (!this.history) this.createEditorColumn(diffWrap);
+    if (!this.history) {
+      this.createEditorColumn(diffWrap);
+      if (this.sideStatus?.localUnreadable && this.sideStatus?.remoteUnreadable) {
+        this.mergeWarning?.setText($("ui.conflict.non_empty_unreadable_desc", { size: formatFileSize(this.sideStatus.localSize ?? 0) }));
+      }
+    }
     if (mergeGroup) this.setupMergeTools(mergeGroup, activateDiff);
     if (this.configConflict && !this.blocks) this.applyPreviewMode();
     this.renderBlock();
@@ -489,6 +547,7 @@ export class ConflictResolveModal extends Modal {
       isEnglish ? "Merged" : ($("ui.conflict.tab_merged") || tr("解决后预览", "Merged")),
     ];
     const tabBtns: HTMLElement[] = [];
+    this.tabBtns = tabBtns;
 
     setActiveTab = (idx: number) => {
       this.activeTabIdx = idx;
@@ -555,6 +614,19 @@ export class ConflictResolveModal extends Modal {
 
     const handleResolve = async () => {
       if (this.resolved) return;
+      if (!this.editedDraft && (
+        (this.sideStatus?.localUnreadable && this.resolveIntent === "local") ||
+        (this.sideStatus?.remoteUnreadable && this.resolveIntent === "remote")
+      )) {
+        showSyncNotice(
+          this.sideStatus.localUnreadable
+            ? $("ui.conflict.non_empty_unreadable_desc", { size: formatFileSize(this.sideStatus.localSize ?? 0) })
+            : $("ui.conflict.non_empty_unreadable_remote_desc"),
+          5000,
+          { tone: "error" }
+        );
+        return;
+      }
       if (!this.plugin.websocket?.isAuth || !this.plugin.websocket?.isConnected()) {
         showSyncNotice($("ui.conflict.offline_error"), 4000, { tone: "error" });
         return;
@@ -682,7 +754,7 @@ export class ConflictResolveModal extends Modal {
         (content, review) => this.replaceDraft(content, "merged", review));
       return;
     }
-    if (this.blocks || this.configConflict || this.remoteDeleted || !this.isMarkdown ||
+    if (this.blocks || this.configConflict || this.remoteDeleted || this.sideStatus?.localUnreadable || this.sideStatus?.remoteUnreadable || !this.isMarkdown ||
         [this.localContent, this.serverContent, this.baseContent].some(text => text.split(/\r\n|\r|\n/).length > 1000)) {
       group.createSpan({ text: this.blocks ? $("ui.compare.section_only") : $("ui.compare.manual_only") });
       return;
@@ -862,35 +934,53 @@ export class ConflictResolveModal extends Modal {
   }
 
   private async ensureRenderedPreviews(): Promise<void> {
+    const localUnreadable = !this.history && !!this.sideStatus?.localUnreadable;
+    const remoteUnreadable = !this.history && !!this.sideStatus?.remoteUnreadable;
     if (this.isMarkdown) {
       const tasks: Promise<void>[] = [];
       if (!this.localRenderedReady && this.localPreviewEl && this.renderComponent) {
         this.localRenderedReady = true;
         this.localPreviewEl.empty();
-        this.localPreviewEl.addClass("markdown-preview-view", "markdown-rendered", "conflict-md-preview");
-        const annotatedLocal = injectMarkdownAnchors(this.localContent, this.hunks.map((h, i) => ({ idx: i, line: h.localLine })));
-        tasks.push(MarkdownRenderer.render(this.app, annotatedLocal, this.localPreviewEl, this.path, this.renderComponent));
+        if (localUnreadable) {
+          this.renderUnreadableBanner(this.localPreviewEl, "local");
+        } else {
+          this.localPreviewEl.addClass("markdown-preview-view", "markdown-rendered", "conflict-md-preview");
+          const annotatedLocal = injectMarkdownAnchors(this.localContent, this.hunks.map((h, i) => ({ idx: i, line: h.localLine })));
+          tasks.push(MarkdownRenderer.render(this.app, annotatedLocal, this.localPreviewEl, this.path, this.renderComponent));
+        }
       }
       if (!this.remoteRenderedReady && this.remotePreviewEl && this.renderComponent) {
         this.remoteRenderedReady = true;
         this.remotePreviewEl.empty();
-        this.remotePreviewEl.addClass("markdown-preview-view", "markdown-rendered", "conflict-md-preview");
-        const annotatedRemote = injectMarkdownAnchors(this.serverContent, this.hunks.map((h, i) => ({ idx: i, line: h.remoteLine })));
-        tasks.push(MarkdownRenderer.render(this.app, annotatedRemote, this.remotePreviewEl, this.path, this.renderComponent));
+        if (remoteUnreadable) {
+          this.renderUnreadableBanner(this.remotePreviewEl, "remote");
+        } else {
+          this.remotePreviewEl.addClass("markdown-preview-view", "markdown-rendered", "conflict-md-preview");
+          const annotatedRemote = injectMarkdownAnchors(this.serverContent, this.hunks.map((h, i) => ({ idx: i, line: h.remoteLine })));
+          tasks.push(MarkdownRenderer.render(this.app, annotatedRemote, this.remotePreviewEl, this.path, this.renderComponent));
+        }
       }
       await Promise.all(tasks);
     } else {
       if (!this.localRenderedReady && this.localPreviewEl) {
         this.localRenderedReady = true;
         this.localPreviewEl.empty();
-        this.localPreviewEl.addClass("conflict-code-preview");
-        this.localCodeView = this.mountCodeMirror(this.localPreviewEl, this.localContent, true, this.localChangedLineSet);
+        if (localUnreadable) {
+          this.renderUnreadableBanner(this.localPreviewEl, "local");
+        } else {
+          this.localPreviewEl.addClass("conflict-code-preview");
+          this.localCodeView = this.mountCodeMirror(this.localPreviewEl, this.localContent, true, this.localChangedLineSet);
+        }
       }
       if (!this.remoteRenderedReady && this.remotePreviewEl) {
         this.remoteRenderedReady = true;
         this.remotePreviewEl.empty();
-        this.remotePreviewEl.addClass("conflict-code-preview");
-        this.remoteCodeView = this.mountCodeMirror(this.remotePreviewEl, this.serverContent, true, this.remoteChangedLineSet);
+        if (remoteUnreadable) {
+          this.renderUnreadableBanner(this.remotePreviewEl, "remote");
+        } else {
+          this.remotePreviewEl.addClass("conflict-code-preview");
+          this.remoteCodeView = this.mountCodeMirror(this.remotePreviewEl, this.serverContent, true, this.remoteChangedLineSet);
+        }
       }
     }
   }
@@ -1060,6 +1150,170 @@ export class ConflictResolveModal extends Modal {
     });
   }
 
+  private renderUnreadableBanner(container: HTMLElement, side: "local" | "remote"): void {
+    const banner = container.createDiv({ cls: "conflict-unreadable-banner", attr: { role: "alert" } });
+    const iconEl = banner.createSpan({ cls: "conflict-unreadable-icon", attr: { "aria-hidden": "true" } });
+    setIcon(iconEl, "alert-triangle");
+    const body = banner.createDiv({ cls: "conflict-unreadable-body" });
+    body.createDiv({ cls: "conflict-unreadable-title", text: $("ui.conflict.non_empty_unreadable") });
+    const desc = side === "local"
+      ? $("ui.conflict.non_empty_unreadable_desc", { size: formatFileSize(this.sideStatus?.localSize ?? 0) })
+      : $("ui.conflict.non_empty_unreadable_remote_desc");
+    body.createDiv({ cls: "conflict-unreadable-desc", text: desc });
+  }
+
+  private renderDiffLinesInto(diffScrollEl: HTMLElement, side: "local" | "remote", diffLines: DiffLine[]): void {
+    diffScrollEl.empty();
+    const isUnreadable = !this.history && (side === "local" ? !!this.sideStatus?.localUnreadable : !!this.sideStatus?.remoteUnreadable);
+    if (isUnreadable) {
+      this.renderUnreadableBanner(diffScrollEl, side);
+      return;
+    }
+    if (!this.blocks && diffLines.length === 0) {
+      diffScrollEl.createDiv({
+        cls: "conflict-diff-skipped",
+        text: $("ui.conflict.diff_skipped") ||
+          "文件较大，已跳过逐行差异对比。可点击上方按钮选用本地/远端版本，或切换预览视图查看。"
+      });
+      return;
+    }
+    diffLines.forEach(line => {
+      const lineEl = diffScrollEl.createDiv({ cls: `history-detail-line type-${line.type}` });
+      lineEl.createDiv({ cls: "line-number", text: line.lineNumber !== undefined ? String(line.lineNumber) : "" });
+      lineEl.createDiv({ cls: "line-content", text: line.text });
+
+      if (!this.history && line.type === "add") {
+        const applyBtn = lineEl.createDiv({
+          cls: "line-apply-btn",
+          attr: {
+            title: $("ui.conflict.apply_line_title") || "追加此行到冲突解决",
+            "aria-label": $("ui.conflict.apply_line_title") || "追加此行到冲突解决"
+          }
+        });
+        setIcon(applyBtn, "arrow-right");
+        applyBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          this.applyLineToEditor(line, side);
+        });
+      }
+    });
+  }
+
+  private async switchHistorySide(side: "local" | "remote", nextId: string): Promise<void> {
+    const history = this.history;
+    const ctrl = this.historySideControls[side];
+    if (!history?.loadSide || !history.options?.length || !ctrl) return;
+    const prevId = this.historySideIds[side];
+    if (!nextId || nextId === prevId) {
+      ctrl.syncStepper();
+      return;
+    }
+
+    const seq = ++this.historySwitchSeq[side];
+    ctrl.selectEl.disabled = true;
+    ctrl.selectEl.addClass("is-loading");
+    ctrl.upBtn.disabled = true;
+    ctrl.downBtn.disabled = true;
+
+    try {
+      const loaded = await history.loadSide(nextId);
+      if (this.loading.signal.aborted || seq !== this.historySwitchSeq[side]) return;
+      if (!loaded) {
+        ctrl.selectEl.value = prevId;
+        showSyncNotice($("ui.history.load_failed"), 4000, { tone: "error" });
+        return;
+      }
+
+      this.historySideIds[side] = nextId;
+      history[side] = loaded.side;
+      if (side === "local") this.localContent = loaded.content;
+      else this.serverContent = loaded.content;
+
+      ctrl.selectEl.value = nextId;
+      ctrl.setMeta(loaded.side);
+      ctrl.setRestore(loaded.side);
+      this.tabBtns[side === "local" ? 0 : 1]?.setText(loaded.side.label);
+
+      // Tear down previous rendered previews so toggled Markdown/CodeMirror views stay in sync
+      this.localCodeView?.destroy();
+      this.localCodeView = null;
+      this.remoteCodeView?.destroy();
+      this.remoteCodeView = null;
+      this.localRenderedReady = false;
+      this.remoteRenderedReady = false;
+      this.localPreviewEl?.empty();
+      this.remotePreviewEl?.empty();
+
+      const useBlocks = needsBlocks(this.localContent, this.serverContent) ||
+        (this.localContent !== this.serverContent &&
+          this.localContent.replace(/\r\n/g, "\n") === this.serverContent.replace(/\r\n/g, "\n"));
+      if (useBlocks) {
+        const blocks = await ConflictBlocks.create(this.localContent, this.serverContent, this.loading.signal);
+        if (!blocks || this.loading.signal.aborted || seq !== this.historySwitchSeq[side]) return;
+        this.blocks = blocks;
+        this.localDiffLines = [];
+        this.remoteDiffLines = [];
+        this.localChangedLineSet = new Set();
+        this.remoteChangedLineSet = new Set();
+        this.hunks = blocks.changes.map(i => ({
+          localLine: i + 1, remoteLine: i + 1, localDiffIdx: 0, remoteDiffIdx: 0,
+        }));
+        this.activeHunkIdx = 0;
+        this.previewMode = "diff";
+        this.modeSwitchEl?.querySelectorAll<HTMLButtonElement>(".conflict-mode-btn").forEach((btn, idx) => {
+          btn.toggleClass("is-active", idx === 0);
+          btn.setAttribute("aria-pressed", String(idx === 0));
+        });
+        this.modeSwitchEl?.addClass("fns-is-hidden");
+        this.modeSectionHintEl?.removeClass("fns-is-hidden");
+        this.localDiffScrollEl?.removeClass("fns-is-hidden");
+        this.remoteDiffScrollEl?.removeClass("fns-is-hidden");
+        this.localPreviewEl?.addClass("fns-is-hidden");
+        this.remotePreviewEl?.addClass("fns-is-hidden");
+        this.renderBlock();
+      } else {
+        this.blocks = undefined;
+        this.modeSwitchEl?.removeClass("fns-is-hidden");
+        this.modeSectionHintEl?.addClass("fns-is-hidden");
+        const { left, right, hunks } = historyRows(this.localContent, this.serverContent);
+        this.localDiffLines = left;
+        this.remoteDiffLines = right;
+        this.hunks = hunks;
+        this.activeHunkIdx = 0;
+        this.localChangedLineSet = collectChangedLines(this.localDiffLines, this.hunks.map(h => h.localLine));
+        this.remoteChangedLineSet = collectChangedLines(this.remoteDiffLines, this.hunks.map(h => h.remoteLine));
+        if (this.localDiffScrollEl) this.renderDiffLinesInto(this.localDiffScrollEl, "local", this.localDiffLines);
+        if (this.remoteDiffScrollEl) this.renderDiffLinesInto(this.remoteDiffScrollEl, "remote", this.remoteDiffLines);
+        if (this.previewMode === "rendered") {
+          await this.ensureRenderedPreviews();
+          if (this.loading.signal.aborted || seq !== this.historySwitchSeq[side]) return;
+        }
+      }
+
+      if (this.prevHunkBtn) this.prevHunkBtn.disabled = this.hunks.length === 0;
+      if (this.nextHunkBtn) this.nextHunkBtn.disabled = this.hunks.length === 0;
+      this.updateHunkLabel();
+      this.find?.refresh();
+      if (this.hunks.length > 0) {
+        this.jumpToActiveHunk();
+      } else {
+        if (this.localDiffScrollEl) this.localDiffScrollEl.scrollTop = 0;
+        if (this.remoteDiffScrollEl) this.remoteDiffScrollEl.scrollTop = 0;
+      }
+    } catch {
+      if (!this.loading.signal.aborted && seq === this.historySwitchSeq[side]) {
+        ctrl.selectEl.value = prevId;
+        showSyncNotice($("ui.history.load_failed"), 4000, { tone: "error" });
+      }
+    } finally {
+      if (seq === this.historySwitchSeq[side]) {
+        ctrl.selectEl.disabled = false;
+        ctrl.selectEl.removeClass("is-loading");
+        ctrl.syncStepper();
+      }
+    }
+  }
+
   private createCompareColumn(
     parent: HTMLElement,
     side: "local" | "remote",
@@ -1070,43 +1324,161 @@ export class ConflictResolveModal extends Modal {
     showAction = true
   ): { diffScrollEl: HTMLDivElement; previewEl: HTMLDivElement } {
     const col = parent.createDiv({ cls: `conflict-diff-col conflict-col-${side}` });
+    const version = this.history?.[side];
+    const isUnreadable = !version && (side === "local" ? !!this.sideStatus?.localUnreadable : !!this.sideStatus?.remoteUnreadable);
+    const isDeletedSide = !version && side === "remote" && (this.configConflict?.remoteDeleted === true || this.remoteDeleted);
+    const isEmptySide = !version && !isUnreadable && !isDeletedSide && (side === "local" ? this.localContent.length === 0 : this.serverContent.length === 0);
 
     const header = col.createDiv({ cls: "conflict-col-header" });
     const titleEl = header.createDiv({ cls: "col-title" });
-    const version = this.history?.[side];
-    titleEl.createSpan({ text: version?.label ?? title });
-    if (!this.configConflict && !version) titleEl.createSpan({ cls: "tag-add", text: $("ui.history.added") || "+新增" });
-    if (!this.configConflict && !version) titleEl.createSpan({ cls: "tag-delete", text: $("ui.history.deleted") || "-删除" });
+    const historyOptions = this.history?.options;
+    const canSwitchHistory = !!(this.history && historyOptions && historyOptions.length > 0 && this.history.loadSide);
+
+    let selectEl: HTMLSelectElement | null = null;
+    let upBtn: HTMLButtonElement | null = null;
+    let downBtn: HTMLButtonElement | null = null;
+    const syncStepper = () => {
+      if (!historyOptions || !upBtn || !downBtn) return;
+      const idx = historyOptions.findIndex(o => o.id === this.historySideIds[side]);
+      upBtn.disabled = idx <= 0;
+      downBtn.disabled = idx < 0 || idx >= historyOptions.length - 1;
+    };
+
+    if (canSwitchHistory && historyOptions) {
+      titleEl.addClass("has-version-switcher");
+      const switcher = titleEl.createDiv({ cls: "history-version-switcher" });
+      selectEl = switcher.createEl("select", {
+        cls: "history-version-select dropdown",
+        attr: {
+          "aria-label": $("ui.history.select_version"),
+          title: $("ui.history.select_version"),
+        },
+      });
+      for (const opt of historyOptions) {
+        const optionEl = selectEl.createEl("option", { value: opt.id, text: opt.detailLabel });
+        if (opt.id === this.historySideIds[side]) optionEl.selected = true;
+      }
+      selectEl.value = this.historySideIds[side];
+
+      const stepper = switcher.createDiv({ cls: "history-version-stepper" });
+      upBtn = stepper.createEl("button", {
+        cls: "history-version-step clickable-icon",
+        attr: {
+          type: "button",
+          title: $("ui.history.prev_version"),
+          "aria-label": $("ui.history.prev_version"),
+        },
+      });
+      setIcon(upBtn, "chevron-up");
+      downBtn = stepper.createEl("button", {
+        cls: "history-version-step clickable-icon",
+        attr: {
+          type: "button",
+          title: $("ui.history.next_version"),
+          "aria-label": $("ui.history.next_version"),
+        },
+      });
+      setIcon(downBtn, "chevron-down");
+      syncStepper();
+
+      const liveSelect = selectEl;
+      liveSelect.addEventListener("change", () => {
+        void this.switchHistorySide(side, liveSelect.value);
+      });
+      upBtn.addEventListener("click", () => {
+        const idx = historyOptions.findIndex(o => o.id === this.historySideIds[side]);
+        if (idx > 0) void this.switchHistorySide(side, historyOptions[idx - 1].id);
+      });
+      downBtn.addEventListener("click", () => {
+        const idx = historyOptions.findIndex(o => o.id === this.historySideIds[side]);
+        if (idx >= 0 && idx < historyOptions.length - 1) void this.switchHistorySide(side, historyOptions[idx + 1].id);
+      });
+    } else {
+      titleEl.createSpan({ text: version?.label ?? title });
+    }
+
+    if (!this.configConflict && !version && !isUnreadable) {
+      titleEl.createSpan({ cls: "tag-add", text: $("ui.history.added") || "+新增" });
+      titleEl.createSpan({ cls: "tag-delete", text: $("ui.history.deleted") || "-删除" });
+    }
+    if (isUnreadable) {
+      const badge = titleEl.createSpan({ cls: "conflict-side-badge is-unreadable" });
+      setIcon(badge.createSpan({ cls: "fns-btn-icon", attr: { "aria-hidden": "true" } }), "shield-alert");
+      badge.createSpan({ text: $("ui.conflict.non_empty_unreadable") });
+    } else if (isEmptySide) {
+      titleEl.createSpan({ cls: "conflict-side-badge is-empty", text: $("ui.conflict.empty_file") });
+    }
 
     const btnGroup = header.createDiv({ cls: "col-btn-group" });
-    const rawSideText = side === "local" ? this.localContent : this.serverContent;
     const { btn: copyBtn, labelEl: copyLabel } = createIconButton(btnGroup, {
       text: $("ui.history.copy") || tr("复制", "Copy"),
       icon: "copy",
       attr: { type: "button" },
     });
+    if (isUnreadable) {
+      copyBtn.disabled = true;
+    }
     copyBtn.addEventListener("click", () => {
-      void navigator.clipboard.writeText(rawSideText).then(() => {
+      const liveText = side === "local" ? this.localContent : this.serverContent;
+      void navigator.clipboard.writeText(liveText).then(() => {
         copyLabel.setText($("ui.history.copied") || tr("已复制", "Copied"));
         window.setTimeout(() => copyLabel.setText($("ui.history.copy") || tr("复制", "Copy")), 2000);
       }).catch((err) => console.error("Failed to copy diff content:", err));
     });
 
-    if (version ? version.restore : showAction) {
-      const actionLabel = version ? $("ui.compare.use", { version: version.label }) : actionText.replace(/\s*(?:->|→)\s*$/, "");
-      const actionBtn = createIconButton(btnGroup, {
+    let restoreBtn: HTMLButtonElement | null = null;
+    let restoreLabelEl: HTMLSpanElement | null = null;
+    const syncHistoryRestoreBtn = (nextSide: HistorySide) => {
+      if (nextSide.restore) {
+        const label = $("ui.compare.use", { version: nextSide.label });
+        if (!restoreBtn) {
+          const created = createIconButton(btnGroup, {
+            cls: "conflict-use-btn",
+            text: label,
+            icon: "rotate-ccw",
+            attr: { type: "button" },
+          });
+          restoreBtn = created.btn;
+          restoreLabelEl = created.labelEl;
+          restoreBtn.addEventListener("click", () => {
+            this.history?.[side]?.restore?.(() => this.close());
+          });
+        } else {
+          restoreLabelEl?.setText(label);
+        }
+      } else if (restoreBtn) {
+        restoreBtn.remove();
+        restoreBtn = null;
+        restoreLabelEl = null;
+      }
+    };
+    if (version) {
+      syncHistoryRestoreBtn(version);
+    } else if (showAction) {
+      const actionLabel = actionText.replace(/\s*(?:->|→)\s*$/, "");
+      const created = createIconButton(btnGroup, {
         cls: "conflict-use-btn",
         text: actionLabel,
-        icon: version ? "rotate-ccw" : side === "local" ? "arrow-left" : "arrow-right",
+        icon: side === "local" ? "arrow-left" : "arrow-right",
         attr: { type: "button" },
-      }).btn;
-      actionBtn.addEventListener("click", () => {
-        if (version) version.restore?.(() => this.close());
-        else actionCallback();
+      });
+      restoreBtn = created.btn;
+      restoreLabelEl = created.labelEl;
+      if (isUnreadable) {
+        restoreBtn.disabled = true;
+        restoreBtn.setAttribute(
+          "title",
+          side === "local"
+            ? $("ui.conflict.non_empty_unreadable_desc", { size: formatFileSize(this.sideStatus?.localSize ?? 0) })
+            : $("ui.conflict.non_empty_unreadable_remote_desc")
+        );
+      }
+      restoreBtn.addEventListener("click", () => {
+        actionCallback();
       });
     }
 
-    if (!version && this.blocks && showAction) {
+    if (!version && !isUnreadable && this.blocks && showAction) {
       const apply = createIconButton(col, {
         text: tr("用此段", "Use section"), icon: "arrow-right", attr: { type: "button" },
       });
@@ -1127,14 +1499,20 @@ export class ConflictResolveModal extends Modal {
       stamp.setText(text);
       stamp.setAttribute("title", text);
     };
+    let deviceEl: HTMLElement | null = null;
+    const displayDevice = (deviceName: string) => {
+      deviceEl?.remove();
+      deviceEl = null;
+      const trimmed = deviceName.trim();
+      if (!trimmed) return;
+      const device = info.createSpan({ cls: "conflict-origin", attr: { title: trimmed } });
+      device.createSpan({ text: $("ui.log.device_from") });
+      device.createEl("bdi", { text: trimmed });
+      deviceEl = device;
+    };
     const origin = version ? version.clientName : side === "local" ? this.plugin.getClientName()
       : this.configConflict?.remoteClientName ?? this.remoteClientName;
     const name = typeof origin === "string" ? origin.trim() : "";
-    const displayDevice = (name: string) => {
-      const device = info.createSpan({ cls: "conflict-origin", attr: { title: name } });
-      device.createSpan({ text: $("ui.log.device_from") });
-      device.createEl("bdi", { text: name });
-    };
     if (name) displayDevice(name);
     else if (!version && side === "remote" && !this.remoteDeleted && !this.configConflict?.remoteDeleted &&
         !this.blocks && this.configConflict?.reason !== "localStorage" && !this.oldPath) {
@@ -1153,37 +1531,28 @@ export class ConflictResolveModal extends Modal {
       }
     }
 
+    if (selectEl && upBtn && downBtn) {
+      this.historySideControls[side] = {
+        selectEl,
+        upBtn,
+        downBtn,
+        setMeta: (nextSide: HistorySide) => {
+          setTime(nextSide.mtime);
+          displayDevice(typeof nextSide.clientName === "string" ? nextSide.clientName : "");
+        },
+        setRestore: (nextSide: HistorySide) => {
+          syncHistoryRestoreBtn(nextSide);
+        },
+        syncStepper,
+      };
+    }
+
     // Diff content pane
     const diffScrollEl = col.createDiv({ cls: "conflict-diff-content" });
     if (this.configConflict) {
       diffScrollEl.remove();
-    } else if (!this.blocks && diffLines.length === 0) {
-      diffScrollEl.createDiv({
-        cls: "conflict-diff-skipped",
-        text: $("ui.conflict.diff_skipped") ||
-          "文件较大，已跳过逐行差异对比。可点击上方按钮选用本地/远端版本，或切换预览视图查看。"
-      });
     } else {
-      diffLines.forEach(line => {
-        const lineEl = diffScrollEl.createDiv({ cls: `history-detail-line type-${line.type}` });
-        lineEl.createDiv({ cls: "line-number", text: line.lineNumber !== undefined ? String(line.lineNumber) : "" });
-        lineEl.createDiv({ cls: "line-content", text: line.text });
-
-        if (!version && line.type === "add") {
-          const applyBtn = lineEl.createDiv({
-            cls: "line-apply-btn",
-            attr: {
-              title: $("ui.conflict.apply_line_title") || "追加此行到冲突解决",
-              "aria-label": $("ui.conflict.apply_line_title") || "追加此行到冲突解决"
-            }
-          });
-          setIcon(applyBtn, "arrow-right");
-          applyBtn.addEventListener("click", (e) => {
-            e.stopPropagation();
-            this.applyLineToEditor(line, side);
-          });
-        }
-      });
+      this.renderDiffLinesInto(diffScrollEl, side, diffLines);
     }
 
     // Rendered preview pane (MarkdownRenderer or CodeMirror 6 EditorView, lazy mounted on toggle)
@@ -1193,7 +1562,7 @@ export class ConflictResolveModal extends Modal {
       previewEl.removeClass("fns-is-hidden");
       previewEl.addClass("conflict-code-preview");
     }
-    if (!version && !Platform.isMobile && showAction) {
+    if (!version && !isUnreadable && !Platform.isMobile && showAction) {
       this.addSelectionAction(btnGroup, side, diffScrollEl, previewEl);
     }
     return { diffScrollEl, previewEl };
@@ -1332,6 +1701,8 @@ export class ConflictResolveModal extends Modal {
       this.renderComponent = null;
     }
     if (!this.history) ConflictResolveModal.activePaths.delete(this.path);
+    this.historySideControls = {};
+    this.tabBtns = [];
     this.contentEl.empty();
   }
 }

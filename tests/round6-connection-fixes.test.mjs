@@ -599,6 +599,7 @@ function loadSyncGuideHarness(fetchImpl) {
   class Setting {
     inputEl = {};
     buttonEl = new Element();
+    setHeading() { return this; }
     setName() { return this; }
     setDesc() { return this; }
     setClass() { return this; }
@@ -617,7 +618,7 @@ function loadSyncGuideHarness(fetchImpl) {
       const dd = { addOption() { return this; }, setValue() { return this; }, onChange() { return this; }, setDisabled() { return this; } };
       fn(dd); return this;
     }
-    setDisabled() { return this; }
+    setDisabled(value) { this.buttonEl.disabled=value; return this; }
   }
   const plugin = {
     unloaded: false,
@@ -643,6 +644,13 @@ function loadSyncGuideHarness(fetchImpl) {
     settingTab: { refresh() {} },
   };
   const stub = {
+    $: key => key,
+    FLOATING_ACTIONS: [],
+    isFloatingActionId: () => false,
+    renderStatusBarIconToggles: noop,
+    renderFloatingPanelSectionToggles: noop,
+    renderFloatingButtonToggles: noop,
+    bindShortcutSetting: noop,
     Modal,
     Setting,
     ConfirmModal: class { constructor(app, title, message, confirm) { this.confirm = confirm; } open() {} },
@@ -695,7 +703,8 @@ test("SyncGuide destination switch forces current runtime manual mode, client-na
   h.controls[1].change("new-device-token");
   await h.click("Verify and find vaults");
   h.controls[1].change(true);
-  await h.click("Save and review direction");
+  await h.click("Next · Sync policy");
+  assert.match(h.titles.at(-1), /Step 4 of 6/);
   assert.equal(p.hold, true);
   assert.equal(p.settings.manualSyncEnabled, true, "changed destination must not inherit old auto-sync mode");
   assert.equal(p.settings.api, "https://sync.example");
@@ -717,7 +726,8 @@ test("SyncGuide destination switch forces current runtime manual mode, client-na
   h2.controls[2].change("Tablet");
   await h2.click("Verify and find vaults");
   h2.controls[1].change(true);
-  await h2.click("Save and review direction");
+  await h2.click("Next · Sync policy");
+  assert.match(h2.titles.at(-1), /Step 4 of 6/);
   assert.equal(p2.settings.manualSyncEnabled, false, "client-name-only save must preserve manual mode");
   assert.equal(p2.hold, undefined, "client-name-only save must not set setup hold");
   guide2.close();
@@ -1147,4 +1157,43 @@ test("imported SyncGuide shows step 1 of 2 for vault selection and step 2 of 2 f
   assert.match(h.titles.at(-1), /Step 2 of 2/);
   assert.deepEqual(h.tracks.at(-1).children.map(c => c.options?.cls), ["is-filled", "is-filled"]);
   guide.close();
+});
+
+test("ordinary setup requires backup and never skips policy or personalization on unchanged connections", async () => {
+  for (const configured of [false, true]) {
+    const h = loadSyncGuideHarness(async options => options.url.endsWith("/health")
+      ? { status: 200, json: { data: { status: "healthy" } } }
+      : { status: 200, json: { status: true, code: 1, data: [{ vault: "Remote" }] } });
+    const plugin = h.plugin;
+    if (configured) Object.assign(plugin.settings, {api: "https://sync.example", apiToken: "token", vault: "Remote"});
+    const guide = new h.SyncGuide(plugin);
+    guide.open();
+    guide.show(2);
+    h.controls[0].change("https://sync.example");
+    h.controls[1].change("token");
+    await h.click("Verify and find vaults");
+    assert.match(h.titles.at(-1), /Step 3 of 6/);
+    const blocked = h.buttons.get("Confirm backup and vault first");
+    assert.equal(blocked.buttonEl.disabled, true);
+    assert.equal(guide.stepNextBtn.disabled, true);
+    await blocked.click();
+    assert.equal(h.saves.length, 0);
+    h.controls[1].change(true);
+    assert.equal(guide.stepNextBtn.disabled, false);
+    h.controls[0].change("Other");
+    assert.equal(h.controls[1].value, false);
+    assert.equal(guide.stepNextBtn.disabled, true);
+    h.controls[0].change("Remote");
+    h.controls[1].change(true);
+    assert.equal(h.buttons.get("Next · Sync policy").buttonEl.disabled, false);
+    await h.click("Next · Sync policy");
+    assert.match(h.titles.at(-1), /Step 4 of 6/);
+    await h.click("Next · Personalization");
+    assert.match(h.titles.at(-1), /Step 5 of 6/);
+    guide.stepNextBtn.onclick();
+    assert.match(h.titles.at(-1), /Step 6 of 6/);
+    guide.stepPrevBtn.onclick();
+    assert.match(h.titles.at(-1), /Step 5 of 6/);
+    guide.close();
+  }
 });

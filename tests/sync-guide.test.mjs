@@ -111,7 +111,7 @@ test("new vault connects only after health check, on manual sync",async()=>{
   await h.click("Verify and find vaults");
   assert.equal(h.saves.length,0);
   h.controls[1].change(true);
-  await h.click("Save and review direction");
+  await h.click("Next · Sync policy");
   assert.equal(m.direction,"push");
   assert.deepEqual(h.saves,["api"]);
   assert.equal(h.plugin.settings.manualSyncEnabled,true);
@@ -198,7 +198,7 @@ test("existing vault recommends pull and a copied token cannot authorize a new d
   h.controls[1].change("new-device");
   await h.click("Verify and find vaults");
   assert.equal(h.controls[0].value,"Remote");
-  await h.click("Save and review direction");
+  await h.click("Confirm backup and vault first");
   assert.equal(h.saves.length,0);
   h.controls[1].change(true);
   await h.click("Save and review direction");
@@ -229,7 +229,7 @@ test("switching destination from a configured vault resets remote scope only aft
   h.controls[1].change("new-device-token");
   await h.click("Verify and find vaults");
   h.controls[1].change(true);
-  await h.click("Save and review direction");
+  await h.click("Next · Sync policy");
   assert.deepEqual(h.saves,["api"]);
   assert.equal(p.wsSettingChange,true);
   assert.ok(Number(p.localStorageManager.meta.get("conflictScopeTime"))>0);
@@ -337,7 +337,7 @@ test("client name stays local and is committed before connecting, rolled back on
     assert.equal(storage.name,"Desk");
     if(mode!=="cancel"){
       h.controls[1].change(true);
-      await h.click("Save and review direction");
+      await h.click("Next · Sync policy");
       assert.equal(during,"Tablet");
     }
     guide.close();
@@ -391,7 +391,7 @@ test("destination switch persists before clearing remote state and reloads once"
   h.controls[1].change("new-device-token");
   await h.click("Verify and find vaults");
   h.controls[1].change(true);
-  await h.click("Save and review direction");
+  await h.click("Next · Sync policy");
   assert.deepEqual(h.saves,["api"]);
   // The durable save still sees the old remote baseline; reset must happen afterwards.
   assert.equal(duringSave.conflictScope,false);
@@ -444,7 +444,7 @@ test("failed destination switch restores settings, client name, setup-hold and l
   h.controls[2].change("Tablet");
   await h.click("Verify and find vaults");
   h.controls[1].change(true);
-  await h.click("Save and review direction");
+  await h.click("Next · Sync policy");
   assert.equal(saveCalls,1);
   assert.equal(storage.name,"Desk");
   assert.equal(p.settings.api,"https://old.example");
