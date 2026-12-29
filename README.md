@@ -1,6 +1,6 @@
 [简体中文](docs/README.zh-CN.md) / [English](README.md) / [日本語](docs/README.ja.md) / [한국어](docs/README.ko.md) / [繁體中文](docs/README.zh-TW.md)
 
-<h1 align="center">Fast Note Sync Altered (v3.3.255)</h1>
+<h1 align="center">Fast Note Sync Altered (v3.3.256)</h1>
 
 <p align="center">
   <strong>Fast, quiet, and reliable multi-device sync for Obsidian — built for daily writing on desktop, tablet, and mobile.</strong>
@@ -9,21 +9,21 @@
 <p align="center">
   <a href="https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/releases"><img src="https://img.shields.io/github/release/SliverWind-GinNoKaze/obsidian-fast-note-sync?style=flat-square" alt="release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/SliverWind-GinNoKaze/obsidian-fast-note-sync?style=flat-square" alt="license"></a>
-  <a href="https://github.com/SliverWind-GinNoKaze/fast-note-sync-service/releases"><img src="https://img.shields.io/badge/Companion_Server-v3.10.255-16a34a?style=flat-square" alt="Server v3.10.255"></a>
+  <a href="https://github.com/SliverWind-GinNoKaze/fast-note-sync-service/releases"><img src="https://img.shields.io/badge/Companion_Server-v3.10.256-16a34a?style=flat-square" alt="Server v3.10.256"></a>
   <img src="https://img.shields.io/badge/Obsidian-%E2%89%A51.8.7-7c3aed?style=flat-square" alt="Obsidian >= 1.8.7">
 </p>
 
 <p align="center">
-  Companion server: <a href="https://github.com/SliverWind-GinNoKaze/fast-note-sync-service">Fast Note Sync Service (Altered v3.10.255)</a> · Derived from Fast Note Sync by <a href="https://github.com/haierkeys">haierkeys</a>
+  Companion server: <a href="https://github.com/SliverWind-GinNoKaze/fast-note-sync-service">Fast Note Sync Service (Altered v3.10.256)</a> · Derived from Fast Note Sync by <a href="https://github.com/haierkeys">haierkeys</a>
 </p>
 
-> **Stability Milestone (`v3.3.255` + Server `v3.10.255`)**
+> **Stability Milestone (`v3.3.256` + Server `v3.10.256`)**
 >
-> `3.3.255` (client) and `3.10.255` (server) mark a thoroughly verified **stability milestone** with **no known obvious bugs**, validated across full unit test suites, Go `-race` concurrency runs, cross-end Protobuf protocol tests, multi-peer chaos & journal-recovery drills, and live browser WebGUI verification.
+> `3.3.256` (client) and `3.10.256` (server) mark a thoroughly verified **stability milestone** with **no known obvious bugs**, validated across full unit test suites, Go `-race` concurrency runs, cross-end Protobuf protocol tests, multi-peer chaos & journal-recovery drills, and live browser WebGUI verification.
 
 > **Getting Started & Switching Between Versions**
-> - **New users**: Deploy the companion fork server ([`SliverWind-GinNoKaze/fast-note-sync-service`](https://github.com/SliverWind-GinNoKaze/fast-note-sync-service) `v3.10.255`) and install this plugin to get the full vNext conditional sync experience out of the box.
-> - **Existing Fast Note Sync users**: Upgrade your backend server to `v3.10.255` to unlock vNext conditional commits, resource-head checks, single-file push, and independent setting history (the Setup Wizard automatically detects older servers and guides you through upgrading, or lets you continue in compatibility mode).
+> - **New users**: Deploy the companion fork server ([`SliverWind-GinNoKaze/fast-note-sync-service`](https://github.com/SliverWind-GinNoKaze/fast-note-sync-service) `v3.10.256`) and install this plugin to get the full vNext conditional sync experience out of the box.
+> - **Existing Fast Note Sync users**: Upgrade your backend server to `v3.10.256` to unlock vNext conditional commits, resource-head checks, single-file push, and independent setting history (the Setup Wizard automatically detects older servers and guides you through upgrading, or lets you continue in compatibility mode).
 > - **Two-way transition friendly**: If the original author resumes updates and you prefer the upstream release, you can switch in either direction — upgrading or rolling back keeps your vault, database, and storage layout intact.
 > - **Open to contributions**: Issues and pull requests are welcome on GitHub. Built-in update sources support both this Altered repo and upstream.
 
@@ -49,18 +49,18 @@ Fast Note Sync Altered focuses on four everyday goals: **fast startup, smooth ty
 ## Quick Start
 
 1. **Install the plugin**: Download `main.js`, `styles.css`, and `manifest.json` from the [Releases page](https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/releases) into `.obsidian/plugins/fast-note-sync-rev/`, then enable **Fast Note Sync Altered** in Obsidian **Settings → Community Plugins**.
-2. **Connect to your server**: Open the built-in Setup Wizard, paste the API config from your server WebGUI (or enter the server URL and token manually), and choose your vault. If your server is running an older version, the wizard will offer to guide you through upgrading to `v3.10.255` or continue in compatibility mode.
+2. **Connect to your server**: Open the built-in Setup Wizard, paste the API config from your server WebGUI (or enter the server URL and token manually), and choose your vault. If your server is running an older version, the wizard will offer to guide you through upgrading to `v3.10.256` or continue in compatibility mode.
 
 ---
 
-## What's New in `3.3.255` (Stability Milestone)
+## What's New in `3.3.256` (Stability Milestone)
 
-- **Thoroughly verified milestone**: End-to-end verification completed alongside **Fast Note Sync Service `v3.10.255`** across unit tests, Go race detector, cross-end Protobuf tests, multi-peer chaos drills, durable journal survival & wiped-journal inventory fallback live-sync tests, and live browser WebGUI checks — **no known obvious bugs**.
+- **Thoroughly verified milestone**: End-to-end verification completed alongside **Fast Note Sync Service `v3.10.256`** across unit tests, Go race detector, cross-end Protobuf tests, multi-peer chaos drills, durable journal survival & wiped-journal inventory fallback live-sync tests, and live browser WebGUI checks — **no known obvious bugs**.
 - **vNext conditional sync & recovery**: Authoritative revision tracking, conditional commits across notes/settings/attachments/folders, idempotent operation receipts, and automatic archival of divergent cloud versions before conditional uploads.
 - **Sync log solutions & attachment check**: Contextual recovery actions inside the sync log, attachment integrity & backup checks, deletion retry, quick-sync recovery, and batch resolution of related errors after matching writes succeed.
 - **Single-file push & pull**: Trigger targeted single-file transfers from the file menu or file manager, including eligible files without existing history (single-file push pairs with `v3.10.x` resource heads & conditional commits).
 - **Connection & mobile status indicators**: Accent WiFi connectivity indicator 5 seconds after sync success, explicit offline/warning/error states, mobile top-bar progress ring, tap-to-dismiss notices, and aligned compact log layouts.
-- **Setting & note history**: Full diff/preview/sort/restore workflows for both notes and `.obsidian` configs, paired with `v3.10.255` independent setting history retention and non-ASCII UTF-8/UTF-16 config hash compatibility.
+- **Setting & note history**: Full diff/preview/sort/restore workflows for both notes and `.obsidian` configs, paired with `v3.10.256` independent setting history retention and non-ASCII UTF-8/UTF-16 config hash compatibility.
 
 <details>
 <summary><strong>Previous 3.3.x release highlights (3.3.3 – 3.3.9)</strong></summary>
@@ -107,7 +107,7 @@ In the plugin's **Debug** settings, turn on **Save sync logs to a file** to reco
 ## Upgrading from `2.4.0`, `3.0.255`, or `3.2.x`
 
 - **Your settings carry over automatically**: Server URL, token, vault name, and exclusion rules migrate into `fns-sync-rules.json` on startup without wiping your config or re-opening the wizard.
-- **Compatible with older `3.7.x` / `3.9.x` servers**: If you upgrade the plugin first, it automatically negotiates capabilities and falls back to the classic/hybrid protocol until you upgrade the server to `v3.10.255`.
+- **Compatible with older `3.7.x` / `3.9.x` servers**: If you upgrade the plugin first, it automatically negotiates capabilities and falls back to the classic/hybrid protocol until you upgrade the server to `v3.10.256`.
 - **Upgrading directly from upstream `2.4.0`**: Because Altered uses plugin ID `fast-note-sync-rev` (instead of `fast-note-sync`), simply re-enable **Fast Note Sync Altered** in Community Plugins after updating files and re-bind any custom hotkeys.
 
 ---

@@ -1,6 +1,6 @@
 [简体中文](README.zh-CN.md) / [English](../README.md) / [日本語](README.ja.md) / [한국어](README.ko.md) / [繁體中文](README.zh-TW.md)
 
-<h1 align="center">Fast Note Sync Altered（v3.3.255）</h1>
+<h1 align="center">Fast Note Sync Altered（v3.3.256）</h1>
 
 <p align="center">
   <strong>快速、无感、稳妥的 Obsidian 多端实时同步插件——为桌面端、平板和手机的日常写作打磨。</strong>
@@ -9,21 +9,21 @@
 <p align="center">
   <a href="https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/releases"><img src="https://img.shields.io/github/release/SliverWind-GinNoKaze/obsidian-fast-note-sync?style=flat-square" alt="release"></a>
   <a href="../LICENSE"><img src="https://img.shields.io/github/license/SliverWind-GinNoKaze/obsidian-fast-note-sync?style=flat-square" alt="license"></a>
-  <a href="https://github.com/SliverWind-GinNoKaze/fast-note-sync-service/releases"><img src="https://img.shields.io/badge/配套服务端-v3.10.255-16a34a?style=flat-square" alt="Server v3.10.255"></a>
+  <a href="https://github.com/SliverWind-GinNoKaze/fast-note-sync-service/releases"><img src="https://img.shields.io/badge/配套服务端-v3.10.256-16a34a?style=flat-square" alt="Server v3.10.256"></a>
   <img src="https://img.shields.io/badge/Obsidian-%E2%89%A51.8.7-7c3aed?style=flat-square" alt="Obsidian >= 1.8.7">
 </p>
 
 <p align="center">
-  配套服务端：<a href="https://github.com/SliverWind-GinNoKaze/fast-note-sync-service">Fast Note Sync Service（Altered v3.10.255）</a> · 基于 <a href="https://github.com/haierkeys">haierkeys</a> 的 Fast Note Sync 衍生
+  配套服务端：<a href="https://github.com/SliverWind-GinNoKaze/fast-note-sync-service">Fast Note Sync Service（Altered v3.10.256）</a> · 基于 <a href="https://github.com/haierkeys">haierkeys</a> 的 Fast Note Sync 衍生
 </p>
 
-> **稳定性里程碑（`v3.3.255` + 服务端 `v3.10.255`）**
+> **稳定性里程碑（`v3.3.256` + 服务端 `v3.10.256`）**
 >
-> `3.3.255`（客户端）与 `3.10.255`（服务端）是经过全面验收的**稳定性里程碑版本**：已完成全量单元测试、Go `-race` 并发竞态检测、跨端 Protobuf 协议联调、多端混沌与日志清空回退演练，以及真实浏览器 WebGUI 实测，**当前无已知明显缺陷**。
+> `3.3.256`（客户端）与 `3.10.256`（服务端）是经过全面验收的**稳定性里程碑版本**：已完成全量单元测试、Go `-race` 并发竞态检测、跨端 Protobuf 协议联调、多端混沌与日志清空回退演练，以及真实浏览器 WebGUI 实测，**当前无已知明显缺陷**。
 
 > **开始使用与版本过渡说明**
-> - **新用户**：直接部署配套的 Altered 服务端（[`SliverWind-GinNoKaze/fast-note-sync-service`](https://github.com/SliverWind-GinNoKaze/fast-note-sync-service) `v3.10.255`）搭配本插件，即可开箱体验完整的 vNext 条件同步能力。
-> - **原 Fast Note Sync 老用户**：建议将服务端升级至 `v3.10.255`，以解锁 vNext 条件提交、资源头校验、单文件推送与独立配置历史控制（初始化向导会自动识别旧版服务端并引导升级，也支持暂以兼容模式继续连接）。
+> - **新用户**：直接部署配套的 Altered 服务端（[`SliverWind-GinNoKaze/fast-note-sync-service`](https://github.com/SliverWind-GinNoKaze/fast-note-sync-service) `v3.10.256`）搭配本插件，即可开箱体验完整的 vNext 条件同步能力。
+> - **原 Fast Note Sync 老用户**：建议将服务端升级至 `v3.10.256`，以解锁 vNext 条件提交、资源头校验、单文件推送与独立配置历史控制（初始化向导会自动识别旧版服务端并引导升级，也支持暂以兼容模式继续连接）。
 > - **双向自由过渡**：不排除原作者后续恢复更新；如果你觉得原作者的版本更适合自己，完全支持平滑过渡——无论是升级还是回退到原作者版本，笔记、数据库与存储目录都保持兼容。
 > - **开放社区贡献**：本 GitHub 仓库完全开放他人贡献，欢迎提交 Issue 和 PR；插件内置更新源已同时支持本仓库与原仓库自由切换。
 
@@ -49,18 +49,18 @@
 ## 快速上手
 
 1. **安装插件**：从 [Releases 页面](https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/releases) 下载 `main.js`、`styles.css`、`manifest.json` 放入 `.obsidian/plugins/fast-note-sync-rev/`，在 Obsidian **设置 → 社区插件** 中启用 **Fast Note Sync Altered**。
-2. **连接服务端**：打开内置初始化向导，粘贴服务端 WebGUI 复制的 API 配置（或手动填写地址与设备令牌）并选择远端库。若检测到旧版服务端，向导会自动引导升级到 `v3.10.255`，也可按需先以兼容模式运行。
+2. **连接服务端**：打开内置初始化向导，粘贴服务端 WebGUI 复制的 API 配置（或手动填写地址与设备令牌）并选择远端库。若检测到旧版服务端，向导会自动引导升级到 `v3.10.256`，也可按需先以兼容模式运行。
 
 ---
 
-## `3.3.255` 更新亮点（稳定性里程碑）
+## `3.3.256` 更新亮点（稳定性里程碑）
 
-- **全链路稳定验收**：与 **Fast Note Sync Service `v3.10.255`** 联合完成全量单元测试、Go 竞态检测、跨端 Protobuf 协议测试、多端混沌测试、持久化日志存活与清空回退实测及真实浏览器 WebGUI 验证，**无已知明显 Bug**。
+- **全链路稳定验收**：与 **Fast Note Sync Service `v3.10.256`** 联合完成全量单元测试、Go 竞态检测、跨端 Protobuf 协议测试、多端混沌测试、持久化日志存活与清空回退实测及真实浏览器 WebGUI 验证，**无已知明显 Bug**。
 - **vNext 条件同步与断线恢复**：覆盖笔记、配置、附件、目录的条件提交、权威版本校验、操作回执去重，以及条件上传前自动归档云端分叉版本。
 - **同步日志「解决」与附件核对**：按错误/告警场景给出针对性处理方案，支持附件与备份完整性核对、删除重试、快速同步与写入成功后的批量消警。
 - **单文件定向推拉**：从文件右键菜单或文件管理器单文件推送/拉取，支持无历史版本文件（单文件推送需搭配 `v3.10.x` 服务端资源头查询与条件提交协议）。
 - **连接状态与移动端体验**：同步成功 5 秒后展示强调色 WiFi 连接状态，明确区分离线/告警/错误；移动端支持顶栏进度圆环、轻触关闭通知与窄屏对齐日志。
-- **配置与笔记历史**：完整支持历史版本排序、代码/Markdown 预览、双向对比与恢复，配合 `v3.10.255` 独立配置历史控制与非 ASCII 配置哈希跨端兼容。
+- **配置与笔记历史**：完整支持历史版本排序、代码/Markdown 预览、双向对比与恢复，配合 `v3.10.256` 独立配置历史控制与非 ASCII 配置哈希跨端兼容。
 
 <details>
 <summary><strong>过往 3.3.x 版本更新摘要（3.3.3 – 3.3.9）</strong></summary>
@@ -106,7 +106,7 @@
 ## 从 `2.4.0`、`3.0.255` 或 `3.2.x` 平滑升级
 
 - **原有设置自动继承**：服务器地址、令牌、仓库名和同步排除规则会在启动时自动迁移到 `fns-sync-rules.json`，不会清空你的配置，也不会对已配置好的设备重弹初始化向导。
-- **兼容旧版 `3.7.x` / `3.9.x` 服务端**：先升级插件、稍后再升级服务端完全没问题，插件会自动按能力协商降级运行；将服务端升到 `v3.10.255` 后即可解锁全部 vNext 条件同步与提速自愈能力。
+- **兼容旧版 `3.7.x` / `3.9.x` 服务端**：先升级插件、稍后再升级服务端完全没问题，插件会自动按能力协商降级运行；将服务端升到 `v3.10.256` 后即可解锁全部 vNext 条件同步与提速自愈能力。
 - **从原版 `2.4.0` 直接升级**：Altered 的插件 ID 为 `fast-note-sync-rev`（原版为 `fast-note-sync`）。覆盖文件后重启 Obsidian，在社区插件列表中重新打开 **Fast Note Sync Altered** 开关即可；如曾绑过自定义快捷键，重新绑定一次即可。
 
 ---
