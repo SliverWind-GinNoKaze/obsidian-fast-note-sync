@@ -11124,7 +11124,9 @@ body.is-mobile .modal-container.fns-list-modal {
         position: absolute;
         inline-size: 1px;
         block-size: 1px;
-        clip-path: inset(50%);
+        overflow: hidden;
+        opacity: 0;
+        pointer-events: none;
         margin: 0;
       }
 

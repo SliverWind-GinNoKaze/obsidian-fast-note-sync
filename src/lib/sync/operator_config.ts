@@ -468,6 +468,11 @@ function scheduleConfigAckWatchdog(plugin: FastSync, key: string, onTimeout: () 
 // .obsidian 目录内允许通过 SettingSync 同步的 UTF-8 文本配置/字典/样式扩展名（Issue #278）
 const CONFIG_TEXT_EXT_RE = /\.(json|jsonc|jsonl|js|mjs|cjs|css|md|canvas|base|yaml|yml|txt|csv|ts|svg|html|htm|xml|toml|ini|conf|cfg|properties|env|dict|aff|dic|plist|sh|bat|ps1|lua|py|rb|sql|graphql|gql|scss|less|styl)$/i;
 
+function isInvalidUtf8ConfigError(error: unknown): boolean {
+    const isTypeError = error instanceof TypeError || (error instanceof Error && error.name === "TypeError");
+    return isTypeError && /utf-?8|encoded data|decoding/i.test(error.message);
+}
+
 const REGEX_META_RE = /[.*+?^${}()|[\]\\]/;
 
 function couldWhitelistMatchDescendant(dir: string, whitelist: SyncRule[]): boolean {
@@ -714,6 +719,12 @@ export const configModify = async function (path: string, plugin: FastSync, even
                     return;
                 }
             } catch (error) {
+                if (isInvalidUtf8ConfigError(error)) {
+                    transientConfigReadAttempts.delete(normalizedPath);
+                    dump(`[ConfigModify] Skipping non-UTF-8 config file: ${normalizedPath}`);
+                    SyncLogManager.getInstance().addLog('send', 'ConfigModify', `跳过非 UTF-8 配置文件 · ${normalizedPath}`, 'warning', normalizedPath);
+                    return;
+                }
                 const attempt = (transientConfigReadAttempts.get(normalizedPath) ?? 0) + 1;
                 if (attempt <= MAX_SILENT_CONFIG_RETRIES) {
                     transientConfigReadAttempts.set(normalizedPath, attempt);
@@ -1545,6 +1556,12 @@ async function uploadConfigSnapshot(data: ReceivePathMessage, plugin: FastSync, 
         }
     } catch (error) {
         if (!current()) return;
+        if (isInvalidUtf8ConfigError(error)) {
+            dump(`[ConfigUpload] Skipping non-UTF-8 config file: ${normalizedPath}`);
+            SyncLogManager.getInstance().addLog('send', 'ConfigModify', `跳过非 UTF-8 配置文件 · ${normalizedPath}`, 'warning', normalizedPath);
+            plugin.recordSyncCompleted('setting', data.pageIndex, data.context ?? "");
+            return;
+        }
         dumpError("读取配置文件出错:", error);
         SyncLogManager.getInstance().addLog('send', 'ConfigModify', `读取配置失败 · ${normalizedPath} · ${String(error)}`, 'error', normalizedPath);
         plugin.smartSync?.retryTransfer(normalizedPath, true);
@@ -2181,7 +2198,7 @@ export async function configRead<T>(path: string, read: () => Promise<T>, ms = 1
             }, (error: unknown) => {
                 inFlight--;
                 failures++;
-                if (failures > retryDelays.length) {
+                if (isInvalidUtf8ConfigError(error) || failures > retryDelays.length) {
                     finish(() => reject(error instanceof Error ? error : new Error(String(error))));
                     return;
                 }
@@ -2249,6 +2266,9 @@ export async function readStableConfigSnapshot(
                 ms
             );
         } catch (error) {
+            if (isInvalidUtf8ConfigError(error)) {
+                throw error;
+            }
             if (attempt < maxRetries) {
                 await new Promise<void>(resolve => window.setTimeout(resolve, 180 * (attempt + 1)));
                 continue;

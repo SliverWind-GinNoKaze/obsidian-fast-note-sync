@@ -438,12 +438,13 @@ export class SettingTab extends PluginSettingTab {
 
     const rawScrollIntoView: unknown = Reflect.get(settingEl, "scrollIntoView")
     if (typeof rawScrollIntoView !== "function") return
-    const boundScrollIntoView = (rawScrollIntoView as (arg?: boolean | ScrollIntoViewOptions) => void).bind(
-      settingEl,
-    ) as (arg?: boolean | ScrollIntoViewOptions) => void
+    const originalScrollIntoView = rawScrollIntoView as (
+      this: HTMLElement,
+      arg?: boolean | ScrollIntoViewOptions,
+    ) => void
     settingEl.scrollIntoView = (arg?: boolean | ScrollIntoViewOptions): void => {
       this.revealTabForSearchJump(tabId)
-      boundScrollIntoView(arg)
+      originalScrollIntoView.call(settingEl, arg)
     }
 
     return () => {

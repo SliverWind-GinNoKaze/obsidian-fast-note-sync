@@ -1,6 +1,6 @@
 [简体中文](README.zh-CN.md) / [English](../README.md) / [日本語](README.ja.md) / [한국어](README.ko.md) / [繁體中文](README.zh-TW.md)
 
-<h1 align="center">Fast Note Sync Altered（v3.3.257）</h1>
+<h1 align="center">Fast Note Sync Altered（v3.3.300）</h1>
 
 <p align="center">
   <strong>快速、无感、稳妥的 Obsidian 多端实时同步插件——为桌面端、平板和手机的日常写作打磨。</strong>
@@ -14,15 +14,15 @@
 </p>
 
 <p align="center">
-  配套服务端：<a href="https://github.com/SliverWind-GinNoKaze/fast-note-sync-service">Fast Note Sync Service（Altered v3.10.256）</a> · 基于 <a href="https://github.com/haierkeys">haierkeys</a> 的 Fast Note Sync 衍生
+  配套服务端：<a href="https://github.com/SliverWind-GinNoKaze/fast-note-sync-service">Fast Note Sync Service（Altered v3.10.300）</a> · 基于 <a href="https://github.com/haierkeys">haierkeys</a> 的 Fast Note Sync 衍生
 </p>
 
-> **稳定性里程碑（`v3.3.257` + 服务端 `v3.10.256`）**
+> **稳定性里程碑（`v3.3.300` + 服务端 `v3.10.300`）**
 >
-> `3.3.257`（客户端）与 `3.10.256`（服务端）是经过全面验收的**稳定性里程碑版本**：已完成全量单元测试、Go `-race` 并发竞态检测、跨端 Protobuf 协议联调、多端混沌与日志清空回退演练，以及真实浏览器 WebGUI 实测，**当前无已知明显缺陷**。
+> `3.3.300`（客户端）与 `3.10.300`（服务端）是经过全面验收的**稳定性里程碑版本**：已完成全量单元测试、Go `-race` 并发竞态检测、跨端 Protobuf 协议联调、多端混沌与日志清空回退演练，以及真实浏览器 WebGUI 实测，**当前无已知明显缺陷**。
 
 > **开始使用与版本过渡说明**
-> - **新用户**：直接部署配套的 Altered 服务端（[`SliverWind-GinNoKaze/fast-note-sync-service`](https://github.com/SliverWind-GinNoKaze/fast-note-sync-service) `v3.10.256`）搭配本插件，即可开箱体验完整的 vNext 条件同步能力。
+> - **新用户**：直接部署配套的 Altered 服务端（[`SliverWind-GinNoKaze/fast-note-sync-service`](https://github.com/SliverWind-GinNoKaze/fast-note-sync-service) `v3.10.300`）搭配本插件，即可开箱体验完整的 vNext 条件同步能力。
 > - **原 Fast Note Sync 老用户**：建议将服务端升级至 `v3.10.256`，以解锁 vNext 条件提交、资源头校验、单文件推送与独立配置历史控制（初始化向导会自动识别旧版服务端并引导升级，也支持暂以兼容模式继续连接）。
 > - **双向自由过渡**：不排除原作者后续恢复更新；如果你觉得原作者的版本更适合自己，完全支持平滑过渡——无论是升级还是回退到原作者版本，笔记、数据库与存储目录都保持兼容。
 > - **开放社区贡献**：本 GitHub 仓库完全开放他人贡献，欢迎提交 Issue 和 PR；插件内置更新源已同时支持本仓库与原仓库自由切换。
@@ -53,9 +53,9 @@
 
 ---
 
-## `3.3.257` 更新亮点（稳定性里程碑）
+## `3.3.300` 更新亮点（稳定性里程碑）
 
-- **全链路稳定验收**：与 **Fast Note Sync Service `v3.10.256`** 联合完成全量单元测试、Go 竞态检测、跨端 Protobuf 协议测试、多端混沌测试、持久化日志存活与清空回退实测及真实浏览器 WebGUI 验证，**无已知明显 Bug**。
+- **全链路稳定验收**：与 **Fast Note Sync Service `v3.10.300`** 联合完成全量单元测试、Go 竞态检测、跨端 Protobuf 协议测试、多端混沌测试、持久化日志存活与清空回退实测及真实浏览器 WebGUI 验证，**无已知明显 Bug**。
 - **vNext 条件同步与断线恢复**：覆盖笔记、配置、附件、目录的条件提交、权威版本校验、操作回执去重，以及条件上传前自动归档云端分叉版本。
 - **同步日志「解决」与附件核对**：按错误/告警场景给出针对性处理方案，支持附件与备份完整性核对、删除重试、快速同步与写入成功后的批量消警。
 - **单文件定向推拉**：从文件右键菜单或文件管理器单文件推送/拉取，支持无历史版本文件（单文件推送需搭配 `v3.10.x` 服务端资源头查询与条件提交协议）。

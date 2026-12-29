@@ -85,3 +85,42 @@ test("editing after scanning aborts before mirror cleanup or conflict resolution
     assert.ok(p.syncState.conflictedPaths.has(file.path));
   }
 });
+
+test("one-way pull preserves local case-only variant on case-insensitive FS", async () => {
+  const localFile = new TFile("Note.md");
+  const local = new Map([["Note.md", localFile]]);
+  const disk = new Map([["note.md", localFile]]);
+  const trashed = [];
+  const remote = new Map([["note.md", {
+    path: "note.md", kind: "note", revision: 2, size: 1, contentHash: helpers.hashContent("x"),
+  }]]);
+  const p = {
+    app: {
+      vault: {
+        configDir: ".obsidian",
+        adapter: {
+          exists: async path => disk.has(path.toLowerCase()),
+          trashLocal: async path => { trashed.push(path); disk.delete(path.toLowerCase()); local.delete(path); },
+        },
+        getFileByPath: path => local.get(path) ?? null,
+        getAbstractFileByPath: path => local.get(path) ?? null,
+        getAllLoadedFiles: () => [...local.values()],
+        read: async () => "x",
+      },
+    },
+    settings: { vault: "test", syncEnabled: true },
+    api: {
+      mirrorInventory: async kind => [...remote.values()].filter(item => item.kind === kind),
+      removeMirrorItem: async () => undefined,
+    },
+    syncState: { activeSyncContext: "ctx", conflictedPaths: new Set(), pullChanges: new Set() },
+    fileHashManager: { removeFileHash() {} },
+  };
+  const scanned = [{ path: "Note.md", contentHash: helpers.hashContent("x"), ...localFile.stat }];
+  const mirror = await prepareMirror(p, "ctx", "pull", scanned);
+  assert.ok(mirror.deferred.has("note.md"));
+  assert.ok(mirror.deferred.has("Note.md"));
+  await mirror.finish();
+  assert.deepEqual(trashed, []);
+  assert.ok(disk.has("note.md"));
+});

@@ -133,9 +133,23 @@ export async function prepareMirror(p: FastSync, ctx: string, direction: "push"|
   for (const path of left.keys()) {
     if (excluded.has(path)) throw Error("Remote path outside sync scope: " + path);
   }
+  const leftByLower = new Map<string, string[]>();
+  if (!push) {
+    for (const path of left.keys()) {
+      const key = path.toLowerCase();
+      const list = leftByLower.get(key);
+      if (list) list.push(path);
+      else leftByLower.set(key, [path]);
+    }
+  }
   for (const path of right.keys()) {
     if (!left.has(path) && !deferred.has(path) && await p.app.vault.adapter.exists(path)) {
       defer(path, "Local path outside sync scope");
+      if (!push) {
+        for (const localPath of leftByLower.get(path.toLowerCase()) ?? []) {
+          defer(localPath, "Case-only conflict with remote path");
+        }
+      }
     }
   }
   guard();

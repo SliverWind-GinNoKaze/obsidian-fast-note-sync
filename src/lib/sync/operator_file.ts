@@ -189,6 +189,8 @@ interface DownloadSessionRuntime {
   resume?: boolean;
   lastActivityAt: number;
   completing: boolean;
+  committing?: boolean;
+  slotCleared?: boolean;
   revoked?: boolean;
   localSnapshot: { existed: boolean; mtime: number; size: number };
 }
@@ -724,8 +726,16 @@ const failFileDownloadSession = async (plugin: FastSync, session: FileDownloadSe
  * 重置所有活跃的文件下载会话（断线、取消同步或超时时调用）
  */
 export const resetFileDownloadSessions = (plugin: FastSync, recover = true): void => {
-  for (const [, session] of Array.from(plugin.fileDownloadSessions.entries())) {
+  let hadDownloads = false;
+  for (const [key, session] of Array.from(plugin.fileDownloadSessions.entries())) {
     const rt = sessionRuntimeMap.get(session);
+    // Once local disk assembly of already-verified chunks is underway, let it finish
+    // writing to disk cleanly even if WebSocket drops mid-write (unless plugin is unloading).
+    if (rt?.committing && !isPluginUnloading) {
+      rt.slotCleared = true;
+      continue;
+    }
+    hadDownloads = true;
     if (rt) { rt.completing = true; rt.revoked = true; }
     if (recover) plugin.smartSync?.retryTransfer(session.path);
     releaseSessionMemory(session);
@@ -737,13 +747,14 @@ export const resetFileDownloadSessions = (plugin: FastSync, recover = true): voi
     }
     const slotKey = session.initialSlotKey || `download_${session.path}`;
     plugin.concurrencyLimiter.releaseSlot(slotKey);
+    plugin.fileDownloadSessions.delete(key);
+    chunkProcessingChains.delete(key);
   }
-  const hadDownloads = plugin.fileDownloadSessions.size > 0;
-  plugin.fileDownloadSessions.clear();
-  stopLiveDownloadStallWatchdog();
+  if (plugin.fileDownloadSessions.size === 0) {
+    stopLiveDownloadStallWatchdog();
+    currentDownloadBufferBytes = 0;
+  }
   if (hadDownloads) plugin.smartSync?.checkpointDownloads();
-  currentDownloadBufferBytes = 0;
-  chunkProcessingChains.clear();
 };
 
 /**
@@ -3461,6 +3472,18 @@ const assembleDownload = async function (session: FileDownloadSession, plugin: F
 
     const normalizedPath = normalizePath(session.path);
     commitTargetPath = normalizedPath;
+    const commitScope = {
+      vault: plugin.settings.vault,
+      api: plugin.settings.api,
+      apiToken: plugin.settings.apiToken,
+    };
+    const sameCommitScope = () =>
+      !isPluginUnloading && !plugin.unloaded && plugin.settings.syncEnabled !== false &&
+      plugin.settings.vault === commitScope.vault &&
+      plugin.settings.api === commitScope.api &&
+      plugin.settings.apiToken === commitScope.apiToken &&
+      !isPathExcluded(normalizedPath, plugin);
+    const canContinueLocalCommit = () => !rt?.revoked && sameCommitScope();
     const canCommit = () => current() && plugin.websocket.isConnected() &&
       plugin.fileDownloadSessions.get(session.sessionId) === session &&
       normalizePath(session.path) === normalizedPath && !isPathExcluded(normalizedPath, plugin) &&
@@ -3527,6 +3550,7 @@ const assembleDownload = async function (session: FileDownloadSession, plugin: F
       const timeOptions = { ...(session.ctime > 0 && { ctime: session.ctime }), ...(session.mtime > 0 && { mtime: session.mtime }) };
       const shouldTrackCommit = streamCommit || session.size >= STREAM_COMMIT_MIN_BYTES;
       plugin.addIgnoredFile(normalizedPath);
+      if (rt) rt.committing = true;
       try {
         if (shouldTrackCommit) {
           // PR #315 + vNext crash-recovery contract: persist pending marker AND invalidate
@@ -3582,7 +3606,7 @@ const assembleDownload = async function (session: FileDownloadSession, plugin: F
             if (!targetFile) throw new Error(`Created file not found: ${normalizedPath}`);
           }
           for (let i = 1; i < session.totalChunks; i++) {
-            if (rt?.revoked || !canCommit()) {
+            if (!canContinueLocalCommit()) {
               throw new Error(`Download commit interrupted at chunk ${i}: ${normalizedPath}`);
             }
             const chunk = await readDownloadChunk(plugin, session, rt, i, true);
@@ -3595,8 +3619,12 @@ const assembleDownload = async function (session: FileDownloadSession, plugin: F
           }
         }
 
-        if (replace && streamCommit && (await hashFileAsync(plugin.app, normalizedPath, session.contentHash) !== session.contentHash || !canCommit())) {
+        if (replace && streamCommit && (await hashFileAsync(plugin.app, normalizedPath, session.contentHash) !== session.contentHash || !canContinueLocalCommit())) {
           throw Error($("ui.single.invalid"));
+        }
+        if (!canContinueLocalCommit()) {
+          commitAborted = true;
+          return;
         }
         const contentHash = finalBytes
           ? (session.contentHash || actualHash || "")
@@ -3619,6 +3647,7 @@ const assembleDownload = async function (session: FileDownloadSession, plugin: F
         if (session.contentHash === contentHash) plugin.websocket?.confirmApplied?.(session.receipt);
         dump(`Download complete and hash updated for: ${normalizedPath}`, contentHash);
       } finally {
+        if (rt) rt.committing = false;
         window.setTimeout(() => {
           plugin.removeIgnoredFile(normalizedPath);
         }, 500);
@@ -3678,7 +3707,7 @@ const assembleDownload = async function (session: FileDownloadSession, plugin: F
     }
     await cleanupFileDownloadSession(plugin, session, true);
   } finally {
-    if (!rt?.revoked && !slotReleased) plugin.concurrencyLimiter.releaseSlot(slotKey);
+    if (!rt?.revoked && !rt?.slotCleared && !slotReleased) plugin.concurrencyLimiter.releaseSlot(slotKey);
   }
 };
 

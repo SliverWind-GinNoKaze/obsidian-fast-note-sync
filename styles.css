@@ -10975,7 +10975,9 @@ body.is-mobile .modal-container.fns-list-modal .fns-conflict-resolve-btn {
   position: absolute;
   inline-size: 1px;
   block-size: 1px;
-  clip-path: inset(50%);
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
   margin: 0;
 }
 .note-history-modal .fns-log-find .fns-history-mode label > span {
