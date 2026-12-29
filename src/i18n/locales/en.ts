@@ -743,6 +743,7 @@ export default {
   "ui.log.action.SettingSync_incremental": "Config Sync (Incremental)",
   "ui.log.more_entries": "Show more entries",
   "ui.log.realtime_online": "Real-time sync online",
+  "ui.log.realtime_end_divider": "End of automatic real-time sync logs",
   "ui.log.failed_count": "Failed to sync · ${count}",
   "ui.log.expand_all": "Expand all",
   "ui.log.collapse_all": "Collapse all",

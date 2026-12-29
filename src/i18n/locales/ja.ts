@@ -616,6 +616,7 @@ export default {
   "ui.log.action.SettingSync_incremental": "設定同期（増分）",
   "ui.log.more_entries": "さらに表示",
   "ui.log.realtime_online": "リアルタイム同期 接続中",
+  "ui.log.realtime_end_divider": "以上が自動リアルタイム同期のログです",
   "ui.log.failed_count": "同期失敗 · ${count} 件",
   "ui.log.expand_all": "すべて展開",
   "ui.log.collapse_all": "すべて折りたたむ",

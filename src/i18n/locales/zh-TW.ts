@@ -648,6 +648,7 @@ export default {
   "ui.log.action.SettingSync_incremental": "配置同步(增量)",
   "ui.log.more_entries": "顯示更多記錄",
   "ui.log.realtime_online": "即時同步在線",
+  "ui.log.realtime_end_divider": "以上為自動即時同步的日誌",
   "ui.log.failed_count": "${count} 項同步失敗",
   "ui.log.expand_all": "全部展開",
   "ui.log.collapse_all": "全部收合",
