@@ -1,6 +1,6 @@
 [简体中文](docs/README.zh-CN.md) / [English](README.md) / [日本語](docs/README.ja.md) / [한국어](docs/README.ko.md) / [繁體中文](docs/README.zh-TW.md)
 
-<h1 align="center">Fast Note Sync Altered (v3.3.256)</h1>
+<h1 align="center">Fast Note Sync Altered (v3.3.257)</h1>
 
 <p align="center">
   <strong>Fast, quiet, and reliable multi-device sync for Obsidian — built for daily writing on desktop, tablet, and mobile.</strong>
@@ -17,9 +17,9 @@
   Companion server: <a href="https://github.com/SliverWind-GinNoKaze/fast-note-sync-service">Fast Note Sync Service (Altered v3.10.256)</a> · Derived from Fast Note Sync by <a href="https://github.com/haierkeys">haierkeys</a>
 </p>
 
-> **Stability Milestone (`v3.3.256` + Server `v3.10.256`)**
+> **Stability Milestone (`v3.3.257` + Server `v3.10.256`)**
 >
-> `3.3.256` (client) and `3.10.256` (server) mark a thoroughly verified **stability milestone** with **no known obvious bugs**, validated across full unit test suites, Go `-race` concurrency runs, cross-end Protobuf protocol tests, multi-peer chaos & journal-recovery drills, and live browser WebGUI verification.
+> `3.3.257` (client) and `3.10.256` (server) mark a thoroughly verified **stability milestone** with **no known obvious bugs**, validated across full unit test suites, Go `-race` concurrency runs, cross-end Protobuf protocol tests, multi-peer chaos & journal-recovery drills, and live browser WebGUI verification.
 
 > **Getting Started & Switching Between Versions**
 > - **New users**: Deploy the companion fork server ([`SliverWind-GinNoKaze/fast-note-sync-service`](https://github.com/SliverWind-GinNoKaze/fast-note-sync-service) `v3.10.256`) and install this plugin to get the full vNext conditional sync experience out of the box.
@@ -53,7 +53,7 @@ Fast Note Sync Altered focuses on four everyday goals: **fast startup, smooth ty
 
 ---
 
-## What's New in `3.3.256` (Stability Milestone)
+## What's New in `3.3.257` (Stability Milestone)
 
 - **Thoroughly verified milestone**: End-to-end verification completed alongside **Fast Note Sync Service `v3.10.256`** across unit tests, Go race detector, cross-end Protobuf tests, multi-peer chaos drills, durable journal survival & wiped-journal inventory fallback live-sync tests, and live browser WebGUI checks — **no known obvious bugs**.
 - **vNext conditional sync & recovery**: Authoritative revision tracking, conditional commits across notes/settings/attachments/folders, idempotent operation receipts, and automatic archival of divergent cloud versions before conditional uploads.
