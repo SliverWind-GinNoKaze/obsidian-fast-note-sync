@@ -254,8 +254,17 @@ app:
       d.head.changes.map((x) => x.kind),
       ["setting"],
     );
-    // Crash the service after acknowledging the edit. The old cursor must trigger inventory.
+    // Restart with durable journal intact: epoch & cursor survive without forcing inventory.
     await stop();
+    await start();
+    const durable = await open("MacDurable", d.head.epoch, d.head.seq);
+    assert.equal(durable.head.epoch, d.head.epoch);
+    assert.equal(durable.head.seq, d.head.seq);
+    assert.ok(!durable.head.inventory);
+    durable.ws.close();
+    // Wipe journal across crash: the old cursor must trigger inventory and a new epoch.
+    await stop();
+    await rm(join(dir, "journal"), { recursive: true, force: true });
     await start();
     const e = await open("MacE", d.head.epoch, d.head.seq);
     assert.equal(e.head.inventory, true);
