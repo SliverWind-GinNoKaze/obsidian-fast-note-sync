@@ -469,6 +469,8 @@ export default {
   "ui.version.latest": "최신 버전",
   "ui.version.up_to_date": "최신 버전입니다",
   "ui.version.upgrade_server": "서버 즉시 업그레이드",
+  "ui.version.upgrade_server_webgui": "WebGUI에서 서버 업그레이드",
+  "ui.version.upgrade_webgui_only": "보안 정책상 서버 업그레이드는 WebGUI 관리 콘솔에서 실행해야 합니다.",
   "ui.version.upgrade_plugin": "플러그인 즉시 업그레이드",
   "ui.version.upgrading": "서버 업그레이드 중...",
   "ui.version.downloading_file": "${file} 다운로드 중...",

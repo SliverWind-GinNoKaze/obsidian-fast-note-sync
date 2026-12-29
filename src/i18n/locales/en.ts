@@ -588,6 +588,8 @@ export default {
   "ui.version.latest": "Latest Version",
   "ui.version.up_to_date": "Up to date",
   "ui.version.upgrade_server": "Upgrade Server Now",
+  "ui.version.upgrade_server_webgui": "Open WebGUI to Upgrade Server",
+  "ui.version.upgrade_webgui_only": "For security, server upgrades must be triggered from the WebGUI admin console.",
   "ui.version.upgrade_plugin": "Upgrade Plugin Now",
   "ui.version.upgrading": "Upgrading server...",
   "ui.version.downloading_file": "Downloading ${file}...",

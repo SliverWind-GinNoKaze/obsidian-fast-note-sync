@@ -147,6 +147,13 @@ export interface PluginUpdateCheckResult {
 /**
  * 版本提示与自动升级管理器
  */
+export class ServerUpgradeWebGUIOnlyError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = "ServerUpgradeWebGUIOnlyError";
+    }
+}
+
 export class VersionManager {
     private warnedOutdatedServerVersion = "";
 
@@ -829,15 +836,18 @@ export class VersionManager {
         plugin.websocket.unRegister();
 
         // 2. 发起升级请求
-        const success = await plugin.api.adminUpgrade("latest");
+        const upgradeRes = await plugin.api.adminUpgradeDetailed("latest");
         if (signal?.aborted) {
             void plugin.websocket.register(); // 尝试恢复连接
             throw new Error("Upgrade aborted.");
         }
 
-        if (!success) {
+        if (!upgradeRes.ok) {
             void plugin.websocket.register(); // 尝试恢复连接
-            throw new Error($("ui.version.upgrade_fail"));
+            if (upgradeRes.webGuiOnly) {
+                throw new ServerUpgradeWebGUIOnlyError($("ui.version.upgrade_webgui_only"));
+            }
+            throw new Error(upgradeRes.message || $("ui.version.upgrade_fail"));
         }
 
         onProgress($("ui.version.waiting_server"));

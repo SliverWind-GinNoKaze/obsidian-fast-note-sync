@@ -588,6 +588,8 @@ export default {
   "ui.version.latest": "最新版本",
   "ui.version.up_to_date": "已是最新版本",
   "ui.version.upgrade_server": "立即升级服务端",
+  "ui.version.upgrade_server_webgui": "前往 WebGUI 升级服务端",
+  "ui.version.upgrade_webgui_only": "出于安全策略，服务端升级需在 WebGUI 管理后台执行。",
   "ui.version.upgrade_plugin": "立即升级插件",
   "ui.version.upgrading": "正在升级服务端...",
   "ui.version.downloading_file": "正在下载 ${file}...",

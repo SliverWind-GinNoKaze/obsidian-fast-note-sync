@@ -277,6 +277,18 @@ export interface ApiResponse<T = unknown> {
     data: T;
 }
 
+export interface AdminCheckResult {
+    isAdmin: boolean;
+    upgradeViaWebGUIOnly?: boolean;
+}
+
+export interface AdminUpgradeResult {
+    ok: boolean;
+    code?: number;
+    message?: string;
+    webGuiOnly?: boolean;
+}
+
 /**
  * 统一的 HTTP API 服务类
  */
@@ -446,20 +458,80 @@ export class HttpApiService {
         }
     }
 
+    private extractApiErrorMessage(json: unknown, status: number): string {
+        if (json && typeof json === "object") {
+            const res = json as Partial<ApiResponse>;
+            const details = res.details;
+            if (Array.isArray(details)) {
+                const text = details
+                    .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+                    .join("; ");
+                if (text) return text;
+            } else if (typeof details === "string" && details.trim().length > 0) {
+                return details.trim();
+            }
+            if (typeof res.message === "string" && res.message.trim().length > 0) {
+                return res.message.trim();
+            }
+        }
+        return status > 0 ? `HTTP ${status}` : "";
+    }
+
     /**
-     * 服务端自动升级
+     * 服务端自动升级（返回详细结果）
      * 调用 /api/admin/upgrade
      */
-    async adminUpgrade(version: string = "latest"): Promise<boolean> {
+    async adminUpgradeDetailed(version: string = "latest"): Promise<AdminUpgradeResult> {
         const endpoint = `/api/admin/upgrade?version=${encodeURIComponent(version)}`;
         try {
             const { status, json } = await this.request(endpoint, {
                 method: "GET"
             });
-            return status === 200 && this.isSuccess(json);
+            if (status === 200 && this.isSuccess(json)) {
+                return { ok: true };
+            }
+            const res = (json && typeof json === "object") ? (json as Partial<ApiResponse>) : undefined;
+            const code = typeof res?.code === "number" ? res.code : undefined;
+            const message = this.extractApiErrorMessage(json, status);
+            const webGuiOnly = code === 314 || /webgui\s+client\s+only|webgui-only/i.test(message);
+            return { ok: false, code, message, webGuiOnly };
         } catch (e) {
             dumpError("adminUpgrade error:", e);
-            return false;
+            return { ok: false, message: e instanceof Error ? e.message : String(e) };
+        }
+    }
+
+    /**
+     * 服务端自动升级
+     * 调用 /api/admin/upgrade
+     */
+    async adminUpgrade(version: string = "latest"): Promise<boolean> {
+        const res = await this.adminUpgradeDetailed(version);
+        return res.ok;
+    }
+
+    /**
+     * 检查当前用户是否具有管理员权限及升级入口能力
+     * GET /api/admin/check
+     */
+    async checkAdminInfo(signal?: AbortSignal): Promise<AdminCheckResult> {
+        const endpoint = `/api/admin/check`;
+        try {
+            const { status, json } = await this.request(endpoint, {
+                method: "GET",
+                signal
+            });
+            const res = json as ApiResponse<AdminCheckResult>;
+            if (status === 200 && res?.data?.isAdmin === true) {
+                return {
+                    isAdmin: true,
+                    upgradeViaWebGUIOnly: res.data.upgradeViaWebGUIOnly === true
+                };
+            }
+            return { isAdmin: false };
+        } catch (e) {
+            dumpError("checkAdmin error:", e);
+            return { isAdmin: false };
         }
     }
 
@@ -468,19 +540,8 @@ export class HttpApiService {
      * GET /api/admin/check
      */
     async checkAdmin(signal?: AbortSignal): Promise<boolean> {
-        const endpoint = `/api/admin/check`;
-        try {
-            const { status, json } = await this.request(endpoint, {
-                method: "GET",
-                signal
-            });
-            // 根据用户提供的结构，isAdmin 位于 data 中
-            const res = json as ApiResponse<{ isAdmin: boolean }>;
-            return status === 200 && res.data?.isAdmin === true;
-        } catch (e) {
-            dumpError("checkAdmin error:", e);
-            return false;
-        }
+        const res = await this.checkAdminInfo(signal);
+        return res.isAdmin;
     }
 
     /**

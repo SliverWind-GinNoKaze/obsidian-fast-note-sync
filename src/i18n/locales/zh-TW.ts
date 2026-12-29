@@ -501,6 +501,8 @@ export default {
   "ui.version.latest": "最新版本",
   "ui.version.up_to_date": "已是最新版本",
   "ui.version.upgrade_server": "立即升級伺服器",
+  "ui.version.upgrade_server_webgui": "前往 WebGUI 升級伺服器",
+  "ui.version.upgrade_webgui_only": "出於安全策略，伺服器升級需在 WebGUI 管理後台執行。",
   "ui.version.upgrade_plugin": "立即升級外掛",
   "ui.version.upgrading": "正在升級伺服器...",
   "ui.version.downloading_file": "正在下載 ${file}...",

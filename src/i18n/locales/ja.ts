@@ -469,6 +469,8 @@ export default {
   "ui.version.latest": "最新バージョン",
   "ui.version.up_to_date": "最新バージョンです",
   "ui.version.upgrade_server": "サーバーを今すぐアップグレード",
+  "ui.version.upgrade_server_webgui": "WebGUI を開いてサーバーを更新",
+  "ui.version.upgrade_webgui_only": "セキュリティポリシーにより、サーバーのアップグレードは WebGUI 管理画面から実行する必要があります。",
   "ui.version.upgrade_plugin": "プラグインを今すぐアップグレード",
   "ui.version.upgrading": "サーバーをアップグレード中...",
   "ui.version.downloading_file": "${file} をダウンロード中...",

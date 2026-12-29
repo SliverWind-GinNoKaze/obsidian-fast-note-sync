@@ -7,7 +7,14 @@ import { dumpError } from "../lib/utils/helpers";
 import { showSyncNotice } from "../lib/utils/helpers";
 import { $ } from "../i18n/lang";
 import { LucideIcon } from "./note-history/lucide-icon";
-import type { PluginUpdateCheckResult } from "../lib/utils/version_manager";
+import { ServerUpgradeWebGUIOnlyError, type PluginUpdateCheckResult } from "../lib/utils/version_manager";
+
+function formatUpgradeError(prefix: string, err: unknown): string {
+    const raw = (err instanceof Error ? err.message : typeof err === "string" ? err : "").trim();
+    if (!raw || raw === prefix) return prefix;
+    if (raw.startsWith(prefix)) return raw;
+    return `${prefix}: ${raw}`;
+}
 
 
 /**
@@ -69,6 +76,7 @@ const AboutView = ({ plugin, type, closeModal }: { plugin: FastSync; type: 'plug
     const serverHistory = serverInfo.history;
 
     const [isAdmin, setIsAdmin] = React.useState(false);
+    const [upgradeViaWebGUIOnly, setUpgradeViaWebGUIOnly] = React.useState(false);
     const abortControllerRef = React.useRef<AbortController | null>(null);
     const isMounted = React.useRef(true);
 
@@ -85,13 +93,29 @@ const AboutView = ({ plugin, type, closeModal }: { plugin: FastSync; type: 'plug
 
     React.useEffect(() => {
         if (type === 'server') {
-            void plugin.api.checkAdmin(abortControllerRef.current?.signal).then(res => {
-                if (isMounted.current) setIsAdmin(res);
+            void plugin.api.checkAdminInfo(abortControllerRef.current?.signal).then(res => {
+                if (isMounted.current) {
+                    setIsAdmin(res.isAdmin);
+                    setUpgradeViaWebGUIOnly(res.upgradeViaWebGUIOnly === true);
+                }
             });
         }
     }, [type, plugin.api]);
 
+    const openWebGUIForUpgrade = () => {
+        const base = (plugin.runApi || plugin.settings.api || "").trim().replace(/\/+$/, "");
+        if (!base) {
+            showSyncNotice($("ui.version.upgrade_webgui_only"), 4000, { tone: "error" });
+            return;
+        }
+        window.open(`${base}/webgui/`, "_blank");
+    };
+
     const handleUpgrade = async () => {
+        if (upgradeViaWebGUIOnly) {
+            openWebGUIForUpgrade();
+            return;
+        }
         setIsUpgrading(true);
         try {
             await plugin.versionManager.upgradeServer((status) => {
@@ -101,7 +125,12 @@ const AboutView = ({ plugin, type, closeModal }: { plugin: FastSync; type: 'plug
             if (isMounted.current) setUpgradeStatus("");
         } catch (e) {
             dumpError("Upgrade server error:", e);
-            showSyncNotice($("ui.version.upgrade_fail") + ": " + (e instanceof Error ? e.message : String(e)), 2500, { tone: "error" });
+            if (e instanceof ServerUpgradeWebGUIOnlyError) {
+                if (isMounted.current) setUpgradeViaWebGUIOnly(true);
+                showSyncNotice(e.message, 4500, { tone: "error" });
+            } else {
+                showSyncNotice(formatUpgradeError($("ui.version.upgrade_fail"), e), 3500, { tone: "error" });
+            }
         } finally {
             if (isMounted.current) setIsUpgrading(false);
         }
@@ -144,7 +173,7 @@ const AboutView = ({ plugin, type, closeModal }: { plugin: FastSync; type: 'plug
             }
         } catch (e) {
             dumpError("Upgrade plugin error:", e);
-            showSyncNotice($("ui.version.upgrade_fail") + ": " + (e instanceof Error ? e.message : String(e)), 2500, { tone: "error" });
+            showSyncNotice(formatUpgradeError($("ui.version.upgrade_plugin_fail"), e), 3500, { tone: "error" });
         } finally {
             if (isMounted.current) setIsUpgrading(false);
         }
@@ -192,6 +221,7 @@ const AboutView = ({ plugin, type, closeModal }: { plugin: FastSync; type: 'plug
                         changelog={serverNewChangelog || serverCurrentChangelog || serverBaseChangelog}
                         history={serverHistory}
                         canUpgrade={serverIsNew && isAdmin}
+                        upgradeViaWebGUIOnly={upgradeViaWebGUIOnly}
                         onUpgrade={() => { void handleUpgrade(); }}
                         isUpgrading={isUpgrading}
                         status={upgradeStatus}
@@ -330,11 +360,11 @@ const ChangelogHistoryItem = ({
 };
 
 const VersionItem = ({
-    title, current, latest, isNew, changelog, history, canUpgrade, onUpgrade, isUpgrading, status, isPlugin, app
+    title, current, latest, isNew, changelog, history, canUpgrade, upgradeViaWebGUIOnly, onUpgrade, isUpgrading, status, isPlugin, app
 }: {
     title: string; current: string; latest: string; isNew: boolean; changelog?: string;
     history?: { version: string; changelogContent: string }[];
-    canUpgrade?: boolean; onUpgrade?: () => void; isUpgrading?: boolean; status?: string; isPlugin: boolean;
+    canUpgrade?: boolean; upgradeViaWebGUIOnly?: boolean; onUpgrade?: () => void; isUpgrading?: boolean; status?: string; isPlugin: boolean;
     app: App;
 }) => {
     const [expandSignal, setExpandSignal] = React.useState(0);
@@ -460,12 +490,19 @@ const VersionItem = ({
                         onClick={onUpgrade}
                     >
                         <LucideIcon 
-                            icon={isUpgrading ? "refresh-cw" : "arrow-up-circle"} 
+                            icon={isUpgrading ? "refresh-cw" : (!isPlugin && upgradeViaWebGUIOnly ? "external-link" : "arrow-up-circle")} 
                             size={16} 
                             className={isUpgrading ? "is-spinning" : ""} 
                         />
-                        {isUpgrading ? status : (isPlugin ? $("ui.version.upgrade_plugin") : $("ui.version.upgrade_server"))}
+                        {isUpgrading
+                            ? status
+                            : (isPlugin
+                                ? $("ui.version.upgrade_plugin")
+                                : (upgradeViaWebGUIOnly ? $("ui.version.upgrade_server_webgui") : $("ui.version.upgrade_server")))}
                     </button>
+                    {!isPlugin && upgradeViaWebGUIOnly && (
+                        <div className="fns-upgrade-hint">{$("ui.version.upgrade_webgui_only")}</div>
+                    )}
                 </div>
             )}
 
