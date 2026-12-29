@@ -53,7 +53,7 @@ test("error actions route to a relevant entry point and never replay protected o
         assert.equal(action(name,{conflict:true}),"conflict");
         assert.equal(action(name,{conflict:false}),"history");
     }
-    for(const name of ["NoteRenameConflict","FolderRename","FileCommitRenameAck"]) assert.equal(action(name,{}, {status:"cancelled"}),"rename");
+    for(const name of ["NoteRenameConflict","FolderRename","FileCommitRenameAck"]) assert.equal(action(name,{}, {status:"cancelled"}),undefined);
     assert.equal(action("FileDeleteVariantCheckFailed"),"variant");
     assert.equal(action("FileDownloadConflict",{}, {path:"文件.pdf"}),"verify");
     assert.equal(action("IndexRecovery",{}, {path:"文件.pdf"}),"verify");
@@ -101,4 +101,118 @@ test("log path jumps preserve folders, use parents for files and reject traversa
     assert.equal(historyFolder("Journal/Week",false), "Journal");
     assert.equal(historyFolder("note.md",false), "");
     assert.equal(historyFolder(".obsidian/../outside/file",false), "");
+});
+
+import { deleteFailureHint, recoveryChoices } from "../src/lib/ui/log_recovery.ts";
+const choices = (action, data={}, overrides={}) => recoveryChoices(
+    {action,path:"Components/Configs/config-activities.json",status:"warning",category:"attachment",...data},
+    {...state,...overrides},["pull","push"]);
+
+test("attachment warnings start with read-only inspection and never suggest note history", () => {
+    for (const action of ["FileDownloadConflict","IndexRecovery","FileCommit"]) {
+        assert.deepEqual(choices(action,{cause:"attachment_changed"}),["verify","pull","push"]);
+    }
+    assert.deepEqual(choices("FileDownloadConflict",{}, {connected:false}),["connect","verify"]);
+    const variant = "FileDeleteVariantCheckFailed";
+    assert.deepEqual(choices(variant,{status:"error"}),["variant","verify","deleteLocal","scan"]);
+    assert.deepEqual(choices(variant,{status:"error"},{local:false}),["variant","verify","scan"]);
+    assert.deepEqual(choices(variant,{status:"error"},{connected:false}),["connect","verify","deleteLocal"]);
+    for (const status of ["success","pending","cancelled",undefined]) {
+        for (const name of [variant,"FileUpload","FileDownload","FolderRenameSkipped","SyncTimeout"]) {
+            assert.deepEqual(choices(name,{status}),[]);
+        }
+    }
+    assert.deepEqual(choices("FileCommit",{cause:"remote_deleted"}),["recycle","verify","scan"]);
+    assert.deepEqual(choices("FileCommit",{cause:"op_id_reused"}),[]);
+    assert.deepEqual(choices("FileCommit",{resolvedAt:12}),[]);
+});
+
+test("conflicts, missing file, rename, folder and objective errors have different choices", () => {
+    const note = {path:"note.md", category:"note"};
+    assert.deepEqual(choices("NoteModifyConflict",note,{conflict:true}),["conflict","history"]);
+    assert.deepEqual(choices("NoteModifyConflict",note),["history","pull","push"]);
+    assert.deepEqual(choices("ConfigModifyConflict",{}, {config:true}),["history","pull","push"]);
+    assert.deepEqual(choices("FolderDelete",{category:"folder"}),["sync","inventory","deep"]);
+    assert.deepEqual(choices("FileCommitRenameAck",{code:465}),["rename","verify","scan"]);
+    assert.deepEqual(choices("NoteModify",{...note,code:430}),["recycle","history","scan"]);
+    assert.deepEqual(choices("Authorization",{code:310}),["settings"]);
+    assert.deepEqual(choices("Authorization",{code:316}),["version"]);
+    assert.deepEqual(choices("SyncTimeout",{path:undefined},{connected:false}),["connect","settings"]);
+    for (const action of ["ScanExcluded","FileDeleteVariantSkipped","RateLimited","FileUploadNotePathSkipped"]) {
+        assert.deepEqual(choices(action),[]);
+    }
+    for (const code of [300,301,302,303,305,442,443,500,511]) assert.deepEqual(choices("FileUpload",{code}),[]);
+    for (let code=430;code<=479;code++) {
+        const folder = code>=445 && code<=451;
+        const config = code>=470;
+        if ([442,443,452,453,454,468,469].includes(code)) continue;
+        const data = {code,...(code<445?note:{})};
+        const offered = choices("Modify",data,{folder,config});
+        assert.ok(offered.length > 0,String(code));
+        assert.equal(new Set(offered).size,offered.length);
+        if (folder) assert.ok(!offered.some(v=>["push","pull","history","verify"].includes(v)));
+        if (config || code<445) assert.ok(!offered.includes("verify"));
+        if (code>=455 && code<470) assert.ok(!offered.includes("history"));
+    }
+});
+
+test("only a failed local trash operation can offer retry deletion", () => {
+    const local = {status:"error",type:"receive",cause:"local_delete"};
+    assert.deepEqual(choices("FileDelete",local),["recycle","verify","retryDelete","scan"]);
+    assert.deepEqual(choices("FileDelete",local,{connected:false}),["connect","recycle","verify","scan"]);
+    for (const data of [{code:459},{cause:undefined},{type:"send"},{status:"warning"},{path:"a.md"},{resolvedAt:1}]) {
+        assert.ok(!choices("FileDelete",{...local,...data}).includes("retryDelete"));
+    }
+    for (const flags of [{config:true},{folder:true},{local:false},{conflict:true}]) {
+        assert.ok(!choices("FileDelete",local,flags).includes("retryDelete"));
+    }
+    for(const [reason,key] of [["EACCES","Permission"],["EPERM","Permission"],["Permission denied","Permission"],
+        ["EROFS","ReadOnly"],["EBUSY","Busy"],["本地附件有未核实的变化","Protected"],["Unknown","Unknown"]]) {
+        assert.equal(deleteFailureHint(reason),"ui.recovery.delete"+key);
+    }
+});
+
+test("failed rounds offer inventory, deep scan and only eligible one-way modes", () => {
+    const modes = overrides=>choices("SyncFailed",{status:"error",path:undefined,category:"other"},{syncEnabled:true,...overrides});
+    assert.deepEqual(modes(),["settings","sync","inventory","deep","vaultPull","vaultPush"]);
+    assert.deepEqual(modes({readonly:true}),["settings","sync","inventory","deep","vaultPull"]);
+    assert.deepEqual(modes({syncEnabled:false}),["settings","sync","inventory","deep"]);
+    assert.deepEqual(modes({connected:false}),["connect","settings"]);
+});
+
+import { folderFailureHint } from "../src/lib/ui/log_recovery.ts";
+test("folder diagnostics distinguish server errors, HTTP responses and local folder checks", () => {
+    const row = {category:"folder", status:"error", action:"FolderDelete"};
+    assert.equal(folderFailureHint({...row, code:449}, false), "ui.recovery.folderDeleteHelp");
+    assert.equal(folderFailureHint({...row, code:450}, false), "ui.recovery.folderListHelp");
+    assert.equal(folderFailureHint({...row, code:449}, true), undefined);
+    assert.equal(folderFailureHint(row, false), "ui.recovery.folderAccessHelp");
+    assert.equal(folderFailureHint({...row, status:"success"}, false), undefined);
+});
+
+test("folder recovery is ordered by scope and never falls back to a single file action", () => {
+    const modes = ["sync","inventory","deep","vaultPull","vaultPush"];
+    for (const [code,action,path] of [[449,"FolderDelete","A"], [450,"FolderSync_incremental",""], [451,"FolderRename","A"]]) {
+        const row = {code,category:"folder",path,status:"error"};
+        const state = {folder:!!path,syncEnabled:true};
+        const first = code === 451 ? ["rename"] : [];
+        assert.deepEqual(choices(action,row,state),[...first,...modes]);
+        assert.deepEqual(choices(action,row,{...state,readonly:true}),[...first,...modes.slice(0,-1)]);
+        assert.deepEqual(choices(action,row,{...state,syncEnabled:false}),["settings"]);
+        assert.ok(!choices(action,row,{...state,connected:false}).includes("vaultPull"));
+    }
+    assert.deepEqual(choices("ScanRetry",{status:"error"}),["verify","pull","push","scan"]);
+});
+
+test("quick sync complements single-file retries for note and configuration writes", () => {
+    for (const config of [false,true]) {
+        const row = {path:config?".obsidian/app.json":"note.md",category:config?"config":"note",status:"error"};
+        for (const action of [config?"ConfigModify":"NoteModify",config?"ConfigMtime":"NoteMtime","TransferRetry","IndexRecovery","ScanRetry"]) {
+            const result = choices(action,row,{config});
+            assert.equal(result.filter(v=>v==="sync").length,1);
+            assert.ok(result.indexOf("sync")>result.indexOf("push"));
+            assert.ok(!choices(action,row,{config,connected:false}).includes("sync"));
+            assert.ok(!choices(action,row,{config,conflict:true}).includes("sync"));
+        }
+    }
 });

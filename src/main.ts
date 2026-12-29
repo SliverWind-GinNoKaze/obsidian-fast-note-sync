@@ -1,5 +1,6 @@
 import { SyncGuide, defaultExclusions, tr } from "./views/sync-guide";
-import { Plugin, Platform, addIcon, normalizePath } from "obsidian";
+import { addSingleFileActions } from "./views/file-actions";
+import { Plugin, TFile, Platform, addIcon, normalizePath } from "obsidian";
 
 import { dump, dumpError, checkAndNotifyCaseConflict, setLogEnabled, isPathOrSubPathMatch, clearRegexCache, parseRules, stringifyRules, getPluginDir, getSyncRulesFilePath, showSyncNotice, loadApiToken, saveApiToken, loadApiUrl, saveApiUrl, loadVault, saveVault, loadAutoRedirect, saveAutoRedirect, loadWsPreProbe, saveWsPreProbe, obfuscateToken } from "./lib/utils/helpers";
 import { clearAllTempChunks, abortAllFileOperations, resetFileOperations, resetFileDownloadSessions, clearAllFileAckWatchdogs, clearAllDownloadCommits } from "./lib/sync/operator_file";
@@ -912,6 +913,9 @@ export default class FastSync extends Plugin {
       this.eventManager = new EventManager(this)
       this.smartSync.start()
       void this.eventManager.registerEvents()
+      this.registerEvent(this.app.workspace.on("file-menu", (menu, file) => {
+        if (file instanceof TFile) addSingleFileActions(menu, this, file.path, true)
+      }))
 
       // 7. 刷新运行时设置 (包含网络探测，不阻塞主流程)
       this.reloadServices()

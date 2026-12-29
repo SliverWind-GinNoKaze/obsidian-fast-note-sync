@@ -43,7 +43,8 @@ export function logRows(logs: SyncLog[], developer: boolean): SyncLog[] {
                 pending.delete(key);
                 if (index !== undefined) {
                     const start = rows[index];
-                    rows[index] = { ...log, id: start.id, timestamp: start.timestamp,
+                    // Recovery must point at the actual failure, not its earlier send event.
+                    rows[index] = { ...log, id: log.status === "success" ? start.id : log.id, timestamp: start.timestamp,
                         clientName: log.clientName || start.clientName };
                     continue;
                 }

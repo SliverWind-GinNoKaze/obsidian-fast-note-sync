@@ -591,7 +591,7 @@ export class SmartSync {
   ackStructural(...rawPaths: Array<string | undefined>) {
     if (this.scope && this.scope !== this.scopeKey()) return;
     this.ensureScope();
-    if (!this.structuralPaths.size) return;
+    if (!this.structuralPaths.size && !this.interrupted.size) return;
     let changed = false;
     for (const raw of rawPaths) {
       if (!raw) continue;

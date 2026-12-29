@@ -147,20 +147,23 @@ function LogPath({ plugin, log, openFile }: { plugin: FastSync; log: SyncLog; op
             showSyncNotice($("ui.log.path_copied"), 2500, { tone: "success" });
         }).catch(err => dumpError("Failed to copy log path", err));
     };
-    const jump = <LucideIcon icon="external-link" size={13} className="fns-path-open-icon" />;
+    const jump = <LucideIcon icon="external-link" size={10} className="fns-path-open-icon" />;
     return <div className="fns-sync-log-path">
-        <button type="button" className="fns-path-text" onClick={activate} title={action} aria-label={action + " · " + path}>
-            <LucideIcon icon="folder" size={14} />
+        <button type="button" className="fns-path-text" onClick={activate} title={action} aria-label={action + " · " + path} />
+        <LucideIcon icon="folder" size={14} className="fns-log-detail-icon" />
+        <span className="fns-path-label">
             <bdi>{path}</bdi>
-            {canOpen && jump}
-        </button>
-        {!canOpen && <button type="button" className="fns-path-jump" onClick={showDirectory}
-            title={$("ui.log.show_directory")} aria-label={$("ui.log.show_directory") + " · " + path}>{jump}</button>}
+            {canOpen ? jump : <button type="button" className="fns-path-jump" onClick={showDirectory}
+                title={$("ui.log.show_directory")} aria-label={$("ui.log.show_directory") + " · " + path}>{jump}</button>}
+        </span>
     </div>;
 }
 
-function LogTime({ timestamp }: { timestamp: number }) {
-    return <time className="fns-sync-log-time">{safeMoment(timestamp).format("HH:mm:ss")}</time>;
+function LogTime({ log, marker = true }: { log: SyncLog; marker?: boolean }) {
+    return <time className="fns-sync-log-time">
+        {marker && <TimelineMarker log={log} />}
+        {safeMoment(log.timestamp).format("HH:mm:ss")}
+    </time>;
 }
 
 function SummaryLabel({ category }: { category: SummaryCategory }) {
@@ -190,14 +193,13 @@ const LogFileFooter = ({ log, plugin }: { log: SyncLog; plugin: FastSync }) => {
     const rawPath = log.path?.trim() || "";
     if (!rawPath) return <LogDevice log={log} />;
 
-    const recovery = recoveryFor(plugin, log);
-    const protectedRow = log.status === "error" || log.status === "cancelled";
+    const protectedRow = log.status === "warning" || log.status === "error" || log.status === "cancelled";
     const isFileLog = ["note", "attachment", "config"].includes(log.category);
     const path = normalizePath(rawPath);
     const isMarkdown = path.toLowerCase().endsWith(".md");
     const isConfig = log.category === "config";
     const isDeleteAction = log.action.toLowerCase().includes("delete");
-    const canHistory = recovery !== "history" && isFileLog && (isConfig || isMarkdown);
+    const canHistory = !protectedRow && isFileLog && (isConfig || isMarkdown);
     const canTrash = !protectedRow && !isDeleteAction && !!plugin.app.vault.getFileByPath(path) && isFileLog && (log.category === "note" || log.category === "attachment");
     const canRename = !protectedRow && isFileLog && (log.category === "note" || log.category === "attachment") && !isDeleteAction;
     const needsFixRename = canRename && needsPortableFileNameFix(path);
@@ -407,8 +409,7 @@ const SyncSummaryCard = ({ log, jump }: { log: SyncLog; jump: LogJump }) => {
     return (
         <div data-log-id={log.id} className={`fns-sync-summary-card ${isFailed ? 'is-failed-card' : ''} ${isCancelled ? 'is-cancelled-card' : ''} ${!showBody ? 'no-changes-card' : ''}`}>
             <div className={`fns-summary-header ${showBody ? 'has-border' : ''}`}>
-                <TimelineMarker log={log} />
-                <LogTime timestamp={log.timestamp} />
+                <LogTime log={log} />
                 <div className="fns-summary-title">
                     {isFailed ? <button type="button" className="fns-summary-link" onClick={() => jump({onlyFailed: true})}>{failureText}</button> :
                     <span>{stats.direction ? oneWayLabel(stats.direction, syncType === "incremental") + " · " + $(isCancelled ? "ui.status.cancelled" : "ui.status.completed") : titleText}</span>}
@@ -460,8 +461,7 @@ const VaultScanningSummaryCard = ({ log }: { log: SyncLog }) => {
     return (
         <div data-log-id={log.id} className="fns-sync-summary-card">
             <div className="fns-summary-header has-border">
-                <TimelineMarker log={log} />
-                <LogTime timestamp={log.timestamp} />
+                <LogTime log={log} />
                 <div className="fns-summary-title">
                     <span>{titleText}</span>
                 </div>
@@ -576,10 +576,15 @@ function rowTitle(log: SyncLog, developer: boolean) {
         return $("setting.sync.server_ack") + " · " + logActionLabel(log.action, developer);
     }
     if (!developer) {
-        if (log.status === "error" && log.action.endsWith("Ack")) return $("ui.log.failed");
+        if (log.status === "error") {
+            if (log.action === "FileUpload" || log.action === "FileUploadAck" || log.action === "FileCommitAck" && log.code === 462) return $("ui.recovery.uploadFailed");
+            if (log.action === "FileDelete") return $("ui.recovery.deleteFailed");
+            if (log.action === "FileDownload") return $("ui.recovery.downloadFailed");
+            if (log.action === "FileUploadCheck") return $("ui.recovery.uploadCheckFailed");
+            if (log.action.endsWith("Ack")) return $("ui.log.failed");
+        }
         if (log.action === "FileUpload" || log.action === "FileDownload") {
             if (log.status === "cancelled") return $("ui.log.cancelled");
-            if (log.status === "error") return $("ui.log.failed");
             if (log.status === "success") return log.action === "FileUpload" ? $("ui.log.waiting") : $("ui.log.downloaded");
         }
     }
@@ -1486,7 +1491,7 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
                                 >
                                     <div className="fns-log-auto-head">
                                         <span className="fns-timeline-marker fns-timeline-marker-auto" aria-hidden="true">
-                                            <LucideIcon icon="refresh-cw" size={14} />
+                                            <LucideIcon icon={isRealtimePinned ? "wifi-sync" : "refresh-cw"} size={14} />
                                         </span>
                                         <button
                                             type="button"
@@ -1496,7 +1501,7 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
                                                 setExpanded(prev => ({ ...prev, [log.id]: open ? 0 : pageSize }))
                                             }
                                         >
-                                            {log.timestamp > 0 && <LogTime timestamp={log.timestamp} />}
+                                            {log.timestamp > 0 && <LogTime log={log} marker={false} />}
                                             <LucideIcon
                                                 icon={open ? "chevron-down" : "chevron-right"}
                                                 size={16}
@@ -1550,12 +1555,11 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
                         if (log.action.startsWith('VaultScanning') && log.status === 'success') {
                             return <VaultScanningSummaryCard key={log.id} log={log} />;
                         }
-                        const recovery = recoveryFor(plugin, log);
+                        const recovery = recoveryFor(plugin, log).length > 0 && SyncLogManager.getInstance().canRecover(log);
                         return (
                             <div key={log.id} data-log-id={log.id} className={`fns-sync-log-item fns-sync-log-category-${log.category} fns-sync-log-status-${log.status} fns-sync-log-type-${log.type}`}>
-                                <div className="fns-sync-log-item-header">
-                                    <TimelineMarker log={log} />
-                                    <LogTime timestamp={log.timestamp} />
+                                <div className={`fns-sync-log-item-header${recovery ? " has-recovery" : ""}${developer ? " has-type-tag" : ""}`}>
+                                    <LogTime log={log} />
                                     <span className="fns-sync-log-action">
                                         <LogActionIcon log={log} />
                                         <span className="fns-sync-log-action-text">{rowTitle(log, developer)}</span>
@@ -1572,10 +1576,10 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
                                         {log.progress !== undefined && (log.status === 'pending' || (developer && log.status === 'success' && log.progress === 100)) && (
                                             <span className="fns-sync-log-progress-percentage">{log.action.startsWith("VaultScanning") ? $("ui.log.overall_progress") + " " : ""}{log.progress}%</span>
                                         )}
-                                        {recovery && <LogRecoveryButton plugin={plugin} log={log} action={recovery} />}
-                                        {log.resolvedAt ? <ResolvedTag log={log} /> : (log.status === "error" || log.status === "warning" || log.status === "cancelled") && (
+                                        {recovery && <LogRecoveryButton plugin={plugin} log={log} title={rowTitle(log, developer)} detail={displayLogMessage(messageFor(log), log.path)} />}
+                                        {log.resolvedAt ? <ResolvedTag log={log} /> : log.status === "cancelled" && (
                                             <span className={`fns-sync-log-status-tag status-${log.status}`}>
-                                                <LucideIcon icon={log.status === "error" ? "circle-alert" : log.status === "warning" ? "alert-triangle" : "circle-x"} size={14} />
+                                                <LucideIcon icon="circle-x" size={14} />
                                             </span>
                                         )}
                                     </div>
@@ -1586,8 +1590,12 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
                                     const renderedMessage = displayLogMessage(messageFor(log), log.path);
                                     return (
                                         <div className="fns-sync-log-message">
-                                            {log.action.startsWith("VaultScanning_") && log.status === "pending" && <LucideIcon icon="search" size={13} />}
-                                            {renderedMessage}
+                                            <LucideIcon
+                                                icon={log.action.startsWith("VaultScanning_") && log.status === "pending" ? "search" : "message-square-text"}
+                                                size={14}
+                                                className="fns-log-detail-icon"
+                                            />
+                                            <span>{renderedMessage}</span>
                                         </div>
                                     );
                                 })()}

@@ -1047,7 +1047,7 @@ export class WebSocketManager {
         $("ui.log.conflict.op_id_reused"),
         "error",
         normalizedPath ?? undefined,
-        this.plugin.settings.vault
+        this.plugin.settings.vault, {cause: "op_id_reused"}
       );
       this.cleanupCommitErrorState(msgAction, normalizedPath, rawPathStr, data.context, pageIndex, true);
       return;

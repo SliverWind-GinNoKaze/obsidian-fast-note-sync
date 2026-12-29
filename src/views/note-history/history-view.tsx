@@ -1,3 +1,4 @@
+import { showFileActions } from "../file-actions";
 import { historyText } from "../../lib/ui/history_text";
 import * as React from "react";
 
@@ -428,7 +429,14 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ plugin, filePath, kind
                                 ))
                             ) : (
                                 <tr>
-                                    <td colSpan={5} className="state">{$("ui.history.no_history")}</td>
+                                    <td colSpan={5} className="state">{$("ui.history.no_history")}
+                                        <button type="button" className="fns-empty-actions" onClick={event => {
+                                            const anchor = event.currentTarget;
+                                            void plugin.app.vault.adapter.stat(filePath).catch(() => null).then(stat => {
+                                                if (anchor.isConnected) showFileActions(plugin, filePath, anchor, stat?.type === "file");
+                                            });
+                                        }}>{$("ui.single.menu")}</button>
+                                    </td>
                                 </tr>
                             )}
                         </tbody>

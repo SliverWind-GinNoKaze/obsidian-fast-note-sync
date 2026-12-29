@@ -669,8 +669,9 @@ function notePriority(plugin: FastSync, path: string): { priority: number; bulk:
 /**
  * 笔记修改事件处理
  */
-export const noteModify = async function (file: TAbstractFile, plugin: FastSync, eventEnter: boolean = false) {
-  if (plugin.smartSync?.holdRepair?.(normalizePath(file.path))) return;
+export const noteModify = async function (file: TAbstractFile, plugin: FastSync, eventEnter: boolean = false,
+    push?: {baseHash: string; current: (content: string) => boolean}) {
+  if (!push && plugin.smartSync?.holdRepair?.(normalizePath(file.path))) return;
   if (plugin.settings.syncEnabled == false || plugin.settings.readonlySyncEnabled) return;
   if (!(file instanceof TFile)) return;
   const normalizedPath = normalizePath(file.path);
@@ -733,7 +734,7 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
       const finalSize = sendSize;
       if (finalSize > (plugin.settings.noteSyncLimit ?? 20) * 1048576) return;
 
-      if (contentHash === baseHash && (lastSyncMtime !== undefined && lastSyncMtime === finalMtime)) {
+      if (!push && contentHash === baseHash && (lastSyncMtime !== undefined && lastSyncMtime === finalMtime)) {
         dump(`Note modify intercepted (content hash & mtime match): ${normalizedPath}`);
         return;
       }
@@ -744,8 +745,9 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
       if (!useCommit && probeEmptyNoteInsteadOfUpload(plugin, normalizedPath, content, baseHash)) {
         return;
       }
+      if (push && (!useCommit || !push.current(content))) return;
       const commitBase = useCommit
-        ? await resolveCommitBaseHash(plugin, "note", normalizedPath, "modify", baseHash)
+        ? push ?? await resolveCommitBaseHash(plugin, "note", normalizedPath, "modify", baseHash)
         : null;
       const safeCtime = getSafeCtime(latestFile.stat) || Date.now();
       const safeMtime = finalMtime > 0 ? finalMtime : Date.now();
@@ -1288,13 +1290,17 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
     await plugin.lockManager.withLock(normalizedPath, async () => {
       if (!current()) return;
       const file = plugin.app.vault.getFileByPath(normalizedPath);
+      const replace = plugin.syncState?.singlePullGuard?.(data.context, normalizedPath, "note");
+      if (replace && (typeof data.content !== "string" || await hashContentAsync(data.content) !== data.contentHash)) {
+        throw Error($("ui.single.invalid"));
+      }
       plugin.addIgnoredFile(normalizedPath);
       try {
         if (file) {
-          if (plugin.smartSync?.holdRepair?.(normalizedPath)) return;
+          if (!replace && plugin.smartSync?.holdRepair?.(normalizedPath)) return;
           // A clean scan or unchanged metadata cannot rule out an edit between scans.
           const checkTarget = guardNote(plugin, file);
-          const twoWay = plugin.syncState.direction !== "pull";
+          const twoWay = !replace && plugin.syncState.direction !== "pull";
           const localContent = twoWay ? await safeReadNoteText(plugin.app, file) : undefined;
           const localHash = localContent === undefined ? undefined : await hashContentAsync(localContent);
           if (!current()) return;
@@ -1404,11 +1410,13 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
             }
           }
 
+          if (replace) await replace();
           if (!current()) return;
           checkTarget();
           await plugin.app.vault.modify(file, data.content, { ...(data.ctime > 0 && { ctime: data.ctime }), ...(data.mtime > 0 && { mtime: data.mtime }) });
         } else {
           await ensureParentFolder(plugin, normalizedPath);
+          if (replace) await replace();
           if (!current()) return;
           await plugin.app.vault.create(normalizedPath, data.content, { ...(data.ctime > 0 && { ctime: data.ctime }), ...(data.mtime > 0 && { mtime: data.mtime }) });
         }
@@ -1429,8 +1437,9 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
         // 服务端推送新内容说明该路径已被创建/更新，清理残留的上传快照、空笔记缺失标记与 deleteAck pending 并释放其槽位
         clearEmptyNoteConfirmedAbsent(plugin, normalizedPath);
         cleanupRetiredNoteOperations(plugin, normalizedPath);
+        SyncLogManager.getInstance().resolveFailures?.(["TransferRetry", "IndexRecovery", "ScanRetry"], normalizedPath);
         SyncLogManager.getInstance().resolveFailures?.(
-          ["NoteModify", "NoteSyncModify", "NoteCommit", "NoteCommitAck", "NoteDeleteConflict"],
+          ["NoteMtime", "NoteModifyCheck", "NoteModify", "NoteSyncModify", "NoteCommit", "NoteCommitAck", "NoteDeleteConflict"],
           normalizedPath,
           plugin.settings.vault,
           "receive"
@@ -1657,6 +1666,7 @@ export const receiveNoteSyncMtime = async function (data: ReceiveMtimeMessage & 
         if (!stable()) return;
         plugin.lastSyncMtime.set(normalizedPath, data.mtime);
         plugin.fileHashManager.setFileHash(normalizedPath, expected, data.mtime, file.stat.size);
+        SyncLogManager.getInstance().resolveFailures?.(["NoteMtime"], normalizedPath);
         applyOrInvalidateRevision(plugin, "note", normalizedPath, data.revision);
         if (owns) {
           snapshot.onAccepted?.();

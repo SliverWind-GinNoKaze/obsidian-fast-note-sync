@@ -261,7 +261,7 @@ function activeConfigWrite(plugin: FastSync, path: string) {
     if (write) cancelConfigWrite(plugin, path);
 }
 
-function hasActiveConfigWrite(plugin: FastSync, path: string) {
+export function hasActiveConfigWrite(plugin: FastSync, path: string) {
     return !!activeConfigWrite(plugin, path);
 }
 
@@ -1250,7 +1250,17 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
         const remote = data.content ?? "";
         const remoteHash = data.contentHash;
         const conflicts = plugin.configConflictManager;
+        const replace = plugin.syncState?.singlePullGuard?.(data.context, path, "setting");
+        if (replace && (typeof data.content !== "string" || !remoteHash ||
+            (hashContent(remote) !== remoteHash && await hashArrayBuffer(new TextEncoder().encode(remote).buffer) !== remoteHash))) {
+            throw Error($("ui.single.invalid"));
+        }
         if (snapshot && local === remote && typeof data.content === "string") {
+            if (replace) {
+                await replace();
+                if (!current()) return;
+                plugin.syncState.appliedConfig.modify++;
+            }
             const mtime = snapshot.mtime || data.mtime || 0;
             applyOrInvalidateRevision(plugin, "setting", path, data.revision);
             if (plugin.configHashManager?.isReady()) {
@@ -1283,10 +1293,10 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
         const outstanding = (pendingNow !== undefined && !redundant) || !!activeUpload ||
             !!conflicts?.isResolving?.(path) || plugin.pendingConfigDeleteAcks.has(path);
         const verified = !sampled || (!!snapshot?.digest && snapshot.digest === plugin.configHashManager?.getConfirmedDigest?.(path));
-        const changed = snapshot && (!verified || base === null || !localMatchesBase);
+        const changed = !replace && snapshot && (!verified || base === null || !localMatchesBase);
         const remoteOnly = prior && !prior.remoteDeleted && snapshot && verified &&
             localMatchesBase && !outstanding && !plugin.syncState.direction;
-        let conflict = !!((conflicts?.has(path) && !remoteOnly) || outstanding || changed);
+        let conflict = !replace && !!((conflicts?.has(path) && !remoteOnly) || outstanding || changed);
         // Replayed base, local-only edit. Do not manufacture a second author.
         // A sampled large-file hash alone cannot establish remote equality.
         const remoteSampled = !!base && remote.length > COMPLETE_SAMPLE_LIMIT / 3 &&
@@ -1354,7 +1364,8 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
             return;
         }
 
-        if (!configShouldSyncFile(normalizedPath, plugin)) return;
+        if (replace) await replace();
+        if (!current() || !configShouldSyncFile(normalizedPath, plugin)) return;
         acquireIgnoredConfigFile(plugin, normalizedPath);
         ignored = true;
         await plugin.app.vault.adapter.write(normalizedPath, data.content, { ...(data.ctime > 0 && { ctime: data.ctime }), ...(data.mtime > 0 && { mtime: data.mtime }) });
@@ -1690,6 +1701,7 @@ export const receiveConfigSyncMtime = orderedConfigChange(async function (data: 
             const effectiveMtime = stat?.mtime || data.mtime || 0;
             const effectiveSize = stat?.size || content.byteLength;
             if (stat) writeBaseline = { mtime: effectiveMtime, size: effectiveSize };
+            if (stat) SyncLogManager.getInstance().resolveFailures?.(["ConfigMtime"], normalizedPath);
 
             plugin.configManager?.updateFileState(normalizedPath, effectiveMtime);
             plugin.lastSyncMtime.set(normalizedPath, effectiveMtime);

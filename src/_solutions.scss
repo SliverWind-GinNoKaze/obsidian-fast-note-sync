@@ -1,0 +1,91 @@
+.fns-solutions {
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+  padding-block-end: env(safe-area-inset-bottom);
+
+  > code {
+    display: block;
+    margin-block: 6px;
+    white-space: normal;
+    user-select: text;
+    font-size: var(--font-ui-small);
+    color: var(--text-muted);
+  }
+
+  .fns-solution-detail { font-size: var(--font-ui-small); }
+
+  .fns-solution-checks {
+    margin-block-start: 10px;
+    padding-inline-start: 10px;
+    border-inline-start: 3px solid var(--text-warning);
+    font-size: var(--font-ui-small);
+  }
+
+  .fns-solution-list {
+    margin-block-start: 14px;
+    display: grid;
+    gap: 8px;
+
+    button {
+      display: grid;
+      grid-template-columns: 20px minmax(0, 1fr) 16px;
+      gap: 10px;
+      align-items: center;
+      inline-size: 100%;
+      block-size: auto;
+      min-block-size: 48px;
+      padding: 12px;
+      text-align: start;
+      white-space: normal;
+      overflow-wrap: anywhere;
+      line-height: 1.45;
+      color: var(--text-normal);
+      background: var(--background-secondary);
+      box-shadow: none;
+      border: 1px solid var(--background-modifier-border);
+      border-radius: var(--radius-m);
+
+      &:hover, &:focus-visible { border-color: var(--interactive-accent); }
+      > :first-child { color: var(--text-accent); }
+      &.fns-delete-local > :first-child, &.fns-delete-local strong { color: var(--text-error); }
+      > :last-child { color: var(--text-faint); }
+
+      small {
+        display: block;
+        margin-block-start: 3px;
+        color: var(--text-muted);
+        font-size: var(--font-ui-small);
+      }
+    }
+  }
+}
+
+.note-history-modal .fns-history-options .fns-file-row {
+  display: flex;
+  align-items: center;
+
+  > button {
+    flex: 1;
+    min-width: 0;
+    min-height: 44px;
+  }
+
+  small { color: var(--text-muted); flex: none; }
+
+  button.fns-file-more {
+    flex: none;
+    width: 44px;
+    padding: 0;
+    justify-content: center;
+  }
+
+  @container fns-history-options (inline-size < 365px) {
+    .fns-history-modified { display: none; }
+  }
+}
+
+.note-history-modal button.fns-empty-actions {
+  display: block;
+  margin: 12px auto;
+  min-height: 44px;
+}

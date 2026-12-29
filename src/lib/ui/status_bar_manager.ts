@@ -28,6 +28,9 @@ export class StatusBarManager {
   private lastPct = 0;
   private renderedPct = -1;
   // Explicit UI state / 显式 UI 状态，避免不同更新路径互相覆盖导致闪动
+  private connectionIcon: HTMLElement | null = null;
+  private connected = false;
+  private completionTimer: number | null = null;
   private state: StatusState = 'hidden';
   private currentPhase: ProgressPhase = 'idle';
   private currentDetail = '';
@@ -101,7 +104,61 @@ export class StatusBarManager {
       activate();
     });
 
+    this.connectionIcon = this.statusBarItem.createSpan("fns-status-connection");
+    this.connected = !!this.plugin.websocket?.isAuth;
+    this.showConnection();
+  }
+
+  private cancelCompletion() {
+    if (this.completionTimer !== null) window.clearTimeout(this.completionTimer);
+    this.completionTimer = null;
+  }
+
+  setConnected(connected: boolean) {
+    if (this.connected === connected && (connected || this.state === "hidden")) return;
+    this.connected = connected;
+    if (!connected || this.state === "hidden" || this.state === "message") this.showConnection();
+    else this.plugin.menuManager?.refreshSyncIcons?.();
+  }
+
+  private showConnection() {
+    this.hide();
+    if (!this.statusBarItem || !this.connectionIcon) return;
+    const label = $(this.connected ? "setting.remote.connected" : "setting.remote.disconnected");
+    setIcon(this.connectionIcon, this.connected ? "wifi-sync" : "wifi-off");
+    this.connectionIcon.removeClass("fns-hidden");
+    this.statusBarItem.dataset.state = this.connected ? "connected" : "disconnected";
+    this.statusBarItem.setAttribute("aria-label", label);
+    this.statusBarItem.setAttribute("title", label + " · " + $("ui.log.view_log"));
     this.refreshVisibility();
+    this.plugin.menuManager?.refreshSyncIcons?.();
+  }
+
+  private publishStatus() {
+    if (!this.connected && !this.plugin.syncState?.versionBlocked) {
+      this.showConnection();
+      return;
+    }
+    this.connectionIcon?.addClass("fns-hidden");
+    if (this.state !== "completed") this.cancelCompletion();
+    else if (this.completionTimer === null) {
+      this.completionTimer = window.setTimeout(() => {
+        this.completionTimer = null;
+        if (this.state === "completed") this.showConnection();
+      }, 5000);
+    }
+    this.plugin.menuManager?.refreshSyncIcons?.();
+  }
+
+  mobileVisual() {
+    if (this.plugin.syncState?.versionBlocked) return {icon:"circle-alert", label:$("ui.status.version_blocked")};
+    if (!this.connected) return {icon:"wifi-off", label:$("setting.remote.disconnected")};
+    if (this.state === "syncing") return {icon:"ring", label:this.progressText(this.lastPct), pct:this.lastPct};
+    if (this.state === "completed") return {icon:"circle-check", label:$("ui.status.completed")};
+    if (this.state === "warning" || this.state === "timeout") return {icon:"triangle-alert", label:this.currentText};
+    if (this.state === "failed") return {icon:"circle-alert", label:this.currentText};
+    if (this.state === "cancelled") return {icon:"circle-x", label:this.currentText};
+    return {icon:"wifi-sync", label:$("setting.remote.connected")};
   }
 
   /**
@@ -109,6 +166,8 @@ export class StatusBarManager {
    * 卸载时移除状态栏。
    */
   unload(): void {
+    this.cancelCompletion();
+    this.connectionIcon = null;
     if (this.statusBarItem) {
       this.statusBarItem.remove();
     }
@@ -162,7 +221,7 @@ export class StatusBarManager {
   /** 按设置应用同步状态图标的显隐 / Apply sync status icon visibility from settings */
   public refreshVisibility(): void {
     if (!this.statusBarItem) return;
-    if (!isStatusBarIconEnabled(this.plugin.settings, "syncStatus") || this.state === 'hidden') {
+    if (!isStatusBarIconEnabled(this.plugin.settings, "syncStatus")) {
       this.statusBarItem.addClass("fns-hidden");
       return;
     }
@@ -280,6 +339,7 @@ export class StatusBarManager {
   private applyProgressVisual(pct: number, completed: boolean): void {
     if (!this.statusBarItem) return;
     this.showItem();
+    this.statusBarItem.setAttribute("title", $("ui.log.view_log"));
     this.statusBarItem.toggleClass("is-syncing", !completed);
     this.statusBarItem.dataset.state = completed ? "completed" : "syncing";
     if (completed) this.setPhase('idle', false);
@@ -320,8 +380,9 @@ export class StatusBarManager {
     ) {
       return 'warning';
     }
-    // Partial failures and warnings are abnormal warnings, not full sync failures.
-    // 部分失败与告警属于异常告警，而非整轮同步失败。
+    const count = trimmed.match(/\d+/)?.[0];
+    if (count && trimmed === $("ui.status.completed_with_failures", {count})) return "failed";
+    if (trimmed === $("ui.status.warning") || (count && trimmed === $("ui.status.completed_with_warnings", {count}))) return "warning";
     if (/项失败|项告警|项異常|项异常/.test(trimmed) || /\bitems? failed\b|\bwarnings?\b/i.test(trimmed)) {
       return 'warning';
     }
@@ -368,6 +429,7 @@ export class StatusBarManager {
       this.plugin.syncState?.versionBlocked ? $("ui.version_blocked.title") : $("ui.log.view_log")
     );
     this.refreshItemAria();
+    this.publishStatus();
   }
 
   /**
@@ -402,8 +464,9 @@ export class StatusBarManager {
     const completed = value >= 100;
     this.setPhase(phase, !completed);
     this.applyProgressVisual(value, completed);
-    this.setProgressAria();
     this.state = completed ? 'completed' : 'syncing';
+    this.setProgressAria();
+    this.publishStatus();
   }
 
   /**
@@ -414,7 +477,7 @@ export class StatusBarManager {
     if (!this.statusBarItem) return;
 
     if (!text && current === undefined && total === undefined) {
-      this.hide();
+      this.showConnection();
       return;
     }
 
@@ -426,8 +489,9 @@ export class StatusBarManager {
       // Numeric progress updates only touch progress visuals; phase label stays owned by render()
       // 数值进度更新只改进度视觉，阶段标签由 render() 统一维护，避免两条路径交替切换导致闪动
       this.applyProgressVisual(percentage, completed);
-      this.setProgressAria();
       this.state = completed ? 'completed' : 'syncing';
+      this.setProgressAria();
+      this.publishStatus();
       return;
     }
 
@@ -436,7 +500,7 @@ export class StatusBarManager {
       return;
     }
 
-    this.hide();
+    this.showConnection();
   }
 
   /**
@@ -444,6 +508,8 @@ export class StatusBarManager {
    * 彻底隐藏状态栏。
    */
   hide(): void {
+    this.cancelCompletion();
+    this.connectionIcon?.addClass("fns-hidden");
     this.lastPct = 0;
     this.renderedPct = -1;
     this.currentPhase = 'idle';

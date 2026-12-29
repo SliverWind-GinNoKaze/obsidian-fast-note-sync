@@ -197,6 +197,9 @@ const waitingDownloads = new WeakMap<FastSync, Set<{ path: string; deleted: bool
 export function hasWaitingDownload(plugin: FastSync, path: string) {
   return Array.from(waitingDownloads.get(plugin) ?? []).some(r => r.path === path && !r.deleted);
 }
+export function hasPendingAttachmentTransfer(plugin: FastSync, path: string) {
+  return attachmentPending(plugin, path) || hasWaitingDownload(plugin, path) || hasPendingDownloadCommit(plugin, path);
+}
 // Late packets already in the socket when a transfer is revoked are expected.
 const revokedDownloads = new WeakMap<FastSync, Set<string>>();
 function forgetDownload(plugin: FastSync, id: string) {
@@ -565,7 +568,7 @@ function getFileExtension(path: string): string {
   return dotIdx > path.lastIndexOf("/") ? path.substring(dotIdx).toLowerCase() : "";
 }
 
-function shouldSkipForCloudPreview(path: string, plugin: FastSync): boolean {
+export function shouldSkipForCloudPreview(path: string, plugin: FastSync): boolean {
   if (!plugin.settings.cloudPreviewEnabled) return false;
   if (plugin.settings.cloudPreviewTypeRestricted) {
     return FileCloudPreview.isRestrictedType(getFileExtension(path));
@@ -927,14 +930,14 @@ interface AttachmentRetry {
 
 // 重试只授权本次操作，不能把冲突回包当作已同步基准。
 // Bind consent to one local manifest and one server revision, never to a path alone.
-export async function retryAttachment(file: TFile, plugin: FastSync, confirm: (backup: string) => Promise<boolean>) {
+export async function retryAttachment(file: TFile, plugin: FastSync, confirm: (backup: string) => Promise<boolean>, explicitPush?: () => boolean) {
   const { path, stat: { mtime, size } } = file;
   const vault = plugin.app.vault;
   const inScope = fileDeliveryGuard(plugin);
   const base = plugin.fileHashManager.getPathHash(path);
   const current = () => inScope() && !plugin.isSyncing && plugin.websocket.isAuth &&
     !plugin.settings.readonlySyncEnabled && useResourceCommit(plugin) && !isPathExcluded(path, plugin) &&
-    !hasPendingDownloadCommit(plugin, path) && !plugin.smartSync?.interruptedPath?.(path) &&
+    !hasPendingDownloadCommit(plugin, path) && (explicitPush ? explicitPush() : !plugin.smartSync?.interruptedPath?.(path)) &&
     !plugin.syncState.conflictedPaths.has(path) &&
     file === vault.getFileByPath(path) && file.path === path && file.stat.mtime === mtime &&
     file.stat.size === size && plugin.fileHashManager.getPathHash(path) === base;
@@ -950,8 +953,8 @@ export async function retryAttachment(file: TFile, plugin: FastSync, confirm: (b
   if (!ready() || bytes.byteLength !== size) return "blocked";
   const manifest = await formatAttachmentManifestAsync(bytes);
   if (head.exists) {
-    const { lastTime, mtime: remoteTime, revision, contentHash } = head;
-    if (!isLiveRevision(revision) || lastTime === undefined || remoteTime === undefined ||
+    const { lastTime, mtime: remoteTime = 0, revision, contentHash } = head;
+    if (!isLiveRevision(revision) || lastTime === undefined ||
         !contentHash || isLargeBinarySyncRisk(head.size ?? 0, plugin)) return "blocked";
     const matches = async (data: ArrayBuffer) => await computeRevisionAsync(lastTime, remoteTime, data) === revision;
     if (await matches(bytes)) {
@@ -2102,7 +2105,8 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
 
   // Avoid downloading a large replacement we cannot safely install.
   // Check again at commit time because a local file can appear in flight.
-  if (plugin.fileHashManager?.requiresVerification?.(normalizedPath) &&
+  const replace = plugin.syncState?.singlePullGuard?.(data.context, normalizedPath, "file");
+  if (!replace && plugin.fileHashManager?.requiresVerification?.(normalizedPath) &&
       plugin.app.vault.getFileByPath(normalizedPath)) {
     if (plugin.smartSync?.holdRepair?.(normalizedPath)) {
       plugin.recordSyncCompleted("file", data.pageIndex, data.context ?? "");
@@ -2169,7 +2173,7 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
     // Check local divergence or convergence before issuing FileChunkDownload so we
     // never waste network bandwidth or RAM downloading chunks we cannot safely install.
     // PR #315: skip local divergence rejection when recovering an interrupted download commit.
-    if (plugin.syncState?.direction !== "pull" && !hasPendingDownloadCommit(plugin, normalizedPath)) {
+    if (!replace && plugin.syncState?.direction !== "pull" && !hasPendingDownloadCommit(plugin, normalizedPath)) {
       const existingFile = plugin.app.vault.getFileByPath(normalizedPath);
       if (existingFile instanceof TFile && existingFile.stat.size <= COMPLETE_SAMPLE_LIMIT) {
         const { mtime, size } = existingFile.stat;
@@ -2355,6 +2359,11 @@ async function legacyVariantDelete(plugin: FastSync, path: string, signal?: Abor
   return "fail_closed";
 }
 
+export async function verifyAttachmentDeleteRetry(plugin: FastSync, file: TFile) {
+  if (plugin.fileHashManager.requiresVerification?.(file.path)) throw Error($("ui.recovery.deleteProtected"));
+  await verifyAttachmentTarget(plugin, file);
+}
+
 export async function checkCanonicalAttachment(plugin: FastSync, path: string): Promise<VariantDeleteVerdict> {
   return verifyVariantDelete(plugin, path, path, true);
 }
@@ -2536,8 +2545,12 @@ export const receiveFileSyncDelete = async function (data: ReceivePathMessage, p
   }, { maxRetries: 5, retryInterval: 100 }).catch(e => {
     if (!current()) return;
     dumpError(`[FastSync] Failed to receiveFileSyncDelete: ${normalizedPath}`, e);
-    const message = e instanceof Error ? e.message : String(e);
-    SyncLogManager.getInstance().addLog('receive', 'FileDelete', message, 'error', normalizedPath);
+    // Only a failed local application of a remote delete may be retried locally.
+    // A server rejection (e.g. 459) can have the same action and direction.
+    const code = (e as {code?: unknown})?.code;
+    const reason = e instanceof Error ? e.message : String(e);
+    const message = typeof code === "string" && !reason.includes(code) ? code + " · " + reason : reason;
+    SyncLogManager.getInstance().addLog('receive', 'FileDelete', message, 'error', normalizedPath, plugin.settings.vault, {cause:"local_delete"});
     notifySyncFailureOnce?.(plugin, data.path, message);
     plugin.smartSync?.retryTransfer(normalizedPath);
     plugin.fileSyncTasks.failed++;
@@ -2717,6 +2730,13 @@ export const receiveFileSyncChunkDownload = async function (data: FileSyncChunkD
   }
   // 保留已被 receiveFileSyncRename 重定向后的 tempSession.path，避免被旧 path 覆写
   const targetPath = tempSession.path || normalizedPath;
+  if (plugin.syncState?.singlePull?.beforeWrite && tempSession.context &&
+      (!plugin.syncState.singlePullGuard(tempSession.context, targetPath, "file") ||
+       (data.contentHash && data.contentHash !== tempSession.contentHash) || data.size !== tempSession.size)) {
+    if (data.window) plugin.websocket.requestChunk(data.sessionId, -1);
+    await failFileDownloadSession(plugin, tempSession, $("ui.single.changed"));
+    return;
+  }
   const session: FileDownloadSession = {
     path: targetPath,
     receipt: targetPath === normalizedPath && data.contentHash === tempSession.contentHash ? tempSession.receipt : undefined,
@@ -3471,7 +3491,12 @@ const assembleDownload = async function (session: FileDownloadSession, plugin: F
         }
       }
 
-      if (file && !recoveringPendingCommit) {
+      const replace = plugin.syncState?.singlePullGuard?.(session.context, normalizedPath, "file");
+      if (replace) {
+        if (!session.contentHash) throw Error($("ui.single.invalid"));
+        await replace();
+        if (!canCommit()) { commitAborted = true; return; }
+      } else if (file && !recoveringPendingCommit) {
         if (plugin.fileHashManager?.requiresVerification?.(normalizedPath)) {
           throw new Error("附件尚未核对，已保留本地版本：" + normalizedPath);
         }
@@ -3570,6 +3595,9 @@ const assembleDownload = async function (session: FileDownloadSession, plugin: F
           }
         }
 
+        if (replace && streamCommit && (await hashFileAsync(plugin.app, normalizedPath, session.contentHash) !== session.contentHash || !canCommit())) {
+          throw Error($("ui.single.invalid"));
+        }
         const contentHash = finalBytes
           ? (session.contentHash || actualHash || "")
           : (session.contentHash || await hashFileAsync(plugin.app, normalizedPath));

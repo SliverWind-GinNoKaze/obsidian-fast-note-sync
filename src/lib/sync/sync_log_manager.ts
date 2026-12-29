@@ -255,6 +255,7 @@ export class SyncLogManager {
             // --- 保持原有顺序，避免分页时由于状态更新导致记录在页面间跳变 ---
             // --- Keep original order to prevent items jumping between pages during status updates ---
             // Map.set 更新已存在的 key 不会改变其迭代顺序位置，天然保序
+            if (existingLog.status === "warning") this.untrack(existingLog);
             if (existingLog.status === "error") {
                 this.untrack(existingLog);
                 // Sessions can reuse an ID on retry. Retain the failed attempt separately.
@@ -273,7 +274,7 @@ export class SyncLogManager {
             }
             if (statusChanged) updatedLog.resolvedAt = undefined;
             this.logs.set(log.id, updatedLog);
-            if (updatedLog.status === "error" && !updatedLog.resolvedAt) this.track(updatedLog);
+            if (["error", "warning"].includes(updatedLog.status) && !updatedLog.resolvedAt) this.track(updatedLog);
 
             if (statusChanged) {
                 this.onStatusTransition(log.id, existingLog.status, targetStatus);
@@ -304,8 +305,8 @@ export class SyncLogManager {
             };
             this.logs.set(log.id, newLog);
             this.queueOrigin(newLog);
+            if (newLog.status === "error" || newLog.status === "warning") this.track(newLog);
             if (newLog.status === 'error') {
-                this.track(newLog);
                 this.onStatusTransition(log.id, undefined, 'error');
             }
             mirrorSyncLog?.(newLog);
@@ -338,11 +339,11 @@ export class SyncLogManager {
                 const sent = [baseAction];
                 if (action.includes("Commit")) matches.push(baseAction);
                 if (action === "FileUploadAck" || action === "FileCommitAck") {
-                    matches.push("FileUploadCheck", "FileUpload", "FileUploadAck", "FileCommit", "FileCommitAck");
+                    matches.push("FileUploadCheck", "FileUpload", "FileUploadAck", "FileCommit", "FileCommitAck", "FileDownloadConflict");
                     sent.push("FileUpload", "FileCommit", "FileModify");
                 }
                 if (action === "SettingModifyAck" || action === "SettingCommitAck") {
-                    matches.push("SettingModifyAck", "SettingCommitAck", "SettingCommit", "ConfigModifyConflict");
+                    matches.push("SettingModifyCheck", "SettingModifyAck", "SettingCommitAck", "SettingCommit", "ConfigModifyConflict");
                     sent.push("ConfigUpload", "ConfigModify", "SettingModify", "SettingCommit");
                 }
                 if (action === "SettingDeleteAck" || action === "SettingCommitDeleteAck") {
@@ -350,7 +351,7 @@ export class SyncLogManager {
                     sent.push("SettingDelete", "SettingCommitDelete", "ConfigDelete");
                 }
                 if (action === "NoteModifyAck" || action === "NoteCommitAck") {
-                    matches.push("NoteModifyAck", "NoteCommitAck", "NoteCommit", "NoteModifyConflict", "NoteDeleteConflict");
+                    matches.push("NoteModifyCheck", "NoteModifyAck", "NoteCommitAck", "NoteCommit", "NoteModifyConflict", "NoteDeleteConflict");
                     sent.push("NoteModify", "NoteCommit");
                 }
                 if (action === "NoteDeleteAck" || action === "NoteCommitDeleteAck") {
@@ -381,12 +382,21 @@ export class SyncLogManager {
                     matches.push("FolderRenameAck", "FolderCommitRenameAck", "FolderCommitRename");
                     sent.push("FolderRename", "FolderCommitRename");
                 }
+                // Business-code failures are server rejections. A later accepted write can
+                // settle them, but cannot prove a previously failed local write succeeded.
+                const writeAck = /^(Note|Setting)(Modify|Commit)Ack$/.exec(action);
+                if (writeAck) {
+                    const note = writeAck[1] === "Note";
+                    this.resolveFailures(note ? ["NoteModify", "NoteCommit"] : ["SettingModify", "ConfigModify", "SettingCommit"],
+                        event.path, event.vault, undefined, note ? [433, 440, 441] : [473, 478]);
+                }
                 this.resolveFailures(matches,event.path,event.vault);
                 this.resolveFailures(sent,event.path,event.vault,"send");
             } else if (action === "FileDownload" && event.progress === 100) {
                 this.resolveFailures(["FileDownload", "FileCommit", "FileCommitAck", "FileDownloadConflict"],event.path,event.vault);
             } else if (action === "ConfigAppliedScan" || action === "ConfigAppliedLive") {
-                this.resolveFailures(["SettingSyncModify","ConfigAppliedScan","ConfigAppliedLive","ConfigModify","SettingCommit","SettingCommitAck","SettingCommitDelete","SettingCommitDeleteAck","ConfigModifyConflict"],event.path,event.vault,"receive");
+                this.resolveFailures(["TransferRetry", "IndexRecovery", "ScanRetry"],event.path,event.vault);
+                this.resolveFailures(["ConfigMtime","SettingModify","SettingModifyCheck","SettingSyncModify","ConfigAppliedScan","ConfigAppliedLive","ConfigModify","SettingCommit","SettingCommitAck","SettingCommitDelete","SettingCommitDeleteAck","ConfigModifyConflict"],event.path,event.vault,"receive");
             }
         }
         this.notify();
@@ -416,14 +426,14 @@ export class SyncLogManager {
     }
 
     // Preserve the historical error and its original message in "failed only".
-    public resolveFailures(actions: readonly string[], path = "", vault = this.plugin?.settings.vault, type?: LogType) {
+    public resolveFailures(actions: readonly string[], path = "", vault = this.plugin?.settings.vault, type?: LogType, codes?: readonly number[]) {
         const rows = this.openFailures.get(path);
         if (!rows) return;
         let changed = false, unread = false;
         for (const [id,server] of rows) {
             const log = this.logs.get(id);
-            if (!log || (type && type !== log.type) || log.vault !== vault || server !== (this.plugin?.settings.api || "") ||
-                log.status !== "error" || log.resolvedAt || !actions.includes(log.action)) continue;
+            if (!log || (codes && (log.code === undefined || !codes.includes(log.code))) || (type && type !== log.type) || log.vault !== vault || server !== (this.plugin?.settings.api || "") ||
+                !["error", "warning"].includes(log.status) || log.resolvedAt || !actions.includes(log.action)) continue;
             this.logs.set(id,{...log,resolvedAt:Date.now()});
             this.untrack(log);
             if (this.unreadFailures.delete(id)) unread = true;
@@ -492,6 +502,7 @@ export class SyncLogManager {
     private evictOldestNonError(): boolean {
         for (const [key, log] of this.logs) {
             if (log.status !== 'error') {
+                this.untrack(log);
                 this.logs.delete(key);
                 return true;
             }
@@ -778,6 +789,13 @@ export class SyncLogManager {
                 showSyncNotice($("ui.log.file_write_error"), 5000, { tone: "error" });
             }
         });
+    }
+
+    public canRecover(log: SyncLog) {
+        const row = this.logs.get(log.id);
+        const server = this.openFailures.get(log.path || "")?.get(log.id);
+        return !!row && row.path === log.path && !row.resolvedAt && row.status === log.status &&
+            (server === undefined || server === this.plugin?.settings.api);
     }
 
     public getLogs(): SyncLog[] {

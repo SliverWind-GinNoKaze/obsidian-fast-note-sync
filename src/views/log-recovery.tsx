@@ -1,13 +1,15 @@
 import * as React from "react";
-import { Modal, TFile, TFolder, normalizePath } from "obsidian";
+import { Modal, TFolder, normalizePath, setIcon } from "obsidian";
 import type FastSync from "../main";
 import { $ } from "../i18n/lang";
-import { logRecovery, type Recovery } from "../lib/ui/log_recovery";
+import { displayLogMessage, folderFailureHint, deleteFailureHint, isLocalDeleteFailure, isOpenIssue, recoveryChoices, type Solution } from "../lib/ui/log_recovery";
 import { failedHttp, SyncLogManager, type SyncLog } from "../lib/sync/sync_log_manager";
 import { checkCanonicalAttachment } from "../lib/sync/operator_file";
-import { supportsResourceHeads, useResourceCommit } from "../lib/sync/vnext_protocol";
-import { retrySingleFile, startupInventorySync, startupSync } from "../lib/sync/operator";
-import { isPathInConfigSyncDirs, needsPortableFileNameFix, showSyncNotice } from "../lib/utils/helpers";
+import { trashLocalAttachment, runSingleFile, singleFileOptions, singleKind } from "../lib/sync/single_file";
+import { AboutModal } from "./about-modal";
+import { openAttachmentCheck } from "./attachment-check";
+import { retrySingleFile, startupFullSync, startupInventorySync, startupSync } from "../lib/sync/operator";
+import { isExternalDocumentPath, isPathInConfigSyncDirs, needsPortableFileNameFix, showSyncNotice } from "../lib/utils/helpers";
 import { RecycleBinModal } from "./recycle-bin-modal";
 import { FixRenameModal } from "./fix-rename-modal";
 import { ConfirmModal } from "./confirm-modal";
@@ -15,46 +17,67 @@ import { NoteHistoryModal, SettingHistoryModal } from "./note-history/history-mo
 import { LucideIcon } from "./note-history/lucide-icon";
 
 const labels = {
-    retry: ["refresh-cw", "ui.recovery.retry"],
-    variant: ["shield-check", "ui.recovery.variant"],
-    verify: ["file-search", "ui.recovery.verify"],
-    conflict: ["git-merge", "ui.conflict.menu_item"],
-    history: ["history", "ui.recovery.history"],
-    recycle: ["archive-restore", "ui.recycle_bin.title"],
-    rename: ["pencil", "ui.log.action_rename"],
-    scan: ["scan-search", "ui.recovery.scan"],
-    settings: ["settings", "ui.menu.settings"],
-    connect: ["plug-zap", "ui.recovery.connect"],
-    sync: ["refresh-cw", "ui.menu.default_sync"],
+    version: ["package-search", "ui.about.plugin_version", "ui.recovery.whyVersion"],
+    push: ["cloud-upload", "ui.single.push", "ui.recovery.whyPush"],
+    pull: ["cloud-download", "ui.single.pull", "ui.recovery.whyPull"],
+    retry: ["refresh-cw", "ui.recovery.retry", "ui.recovery.whyRetry"],
+    retryDelete: ["trash-2", "ui.recovery.retryDelete", "ui.recovery.whyRetryDelete"],
+    deleteLocal: ["trash-2", "ui.recovery.deleteLocal", "ui.recovery.whyDeleteLocal"],
+    variant: ["shield-check", "ui.recovery.variant", "ui.recovery.whyVariant"],
+    verify: ["file-search", "ui.recovery.check", "ui.recovery.whyVerify"],
+    conflict: ["git-merge", "ui.conflict.menu_item", "ui.recovery.whyConflict"],
+    history: ["history", "ui.log.action_history", "ui.recovery.whyHistory"],
+    recycle: ["archive-restore", "ui.recycle_bin.title", "ui.recovery.whyRecycle"],
+    rename: ["pencil", "ui.log.action_rename", "ui.recovery.whyRename"],
+    scan: ["scan-search", "ui.menu.inventory_sync", "ui.recovery.inventoryScope"],
+    settings: ["settings", "ui.menu.settings", "ui.recovery.whySettings"],
+    connect: ["plug-zap", "ui.recovery.connect", "ui.recovery.whyConnect"],
+    inventory: ["list-checks", "ui.menu.inventory_sync", "ui.recovery.inventoryScope"],
+    deep: ["layers", "ui.menu.full_sync", "ui.recovery.whyDeep"],
+    vaultPull: ["cloud-download", "ui.tools.pull", "ui.recovery.whyVaultPull"],
+    vaultPush: ["cloud-upload", "ui.tools.push", "ui.recovery.whyVaultPush"],
+    sync: ["refresh-cw", "ui.menu.default_sync", "ui.recovery.whySync"],
 } as const;
 
 function inspect(plugin: FastSync, log: SyncLog) {
-    const path = log.path && !/(^|[\\/])\.\.([\\/]|$)|^[\\/]|^[a-z]:/i.test(log.path) ? normalizePath(log.path) : "";
+    const path = log.path && !isExternalDocumentPath(log.path) && normalizePath(log.path) === log.path &&
+        !log.path.split("/").some(part => !part || part === ".") ? log.path : "";
     const file = path ? plugin.app.vault.getAbstractFileByPath(path) : null;
     const folder = file instanceof TFolder;
     const config = log.category === "config" || !!path && isPathInConfigSyncDirs(path, plugin);
     const conflict = !!path && (plugin.configConflictManager?.has(path) || plugin.syncState.conflictedPaths.has(path));
     const http = failedHttp(log.message);
     const connected = plugin.websocket.isAuth && plugin.websocket.isConnected();
-    return { path, file, folder, config, connected, conflict, http, local: !!file };
+    return { path, file, folder, config, connected, conflict, http, local: !!file,
+        syncEnabled: plugin.settings.syncEnabled, readonly: plugin.settings.readonlySyncEnabled };
 }
 
-export function recoveryFor(plugin: FastSync, log: SyncLog) {
-    if (log.resolvedAt || (log.status !== "error" && log.status !== "warning" && log.status !== "cancelled")) return;
-    return logRecovery(log, inspect(plugin, log));
-}
-
-async function execute(plugin: FastSync, log: SyncLog, action: Recovery) {
+export function recoveryFor(plugin: FastSync, log: SyncLog, localConfig = false) {
+    if (!isOpenIssue(log) || (log.vault && log.vault !== plugin.settings.vault)) return [];
     const state = inspect(plugin, log);
-    const {path, config, folder, file, connected} = state;
-    const vault = plugin.settings.vault, server = plugin.settings.api;
+    if (log.path && !state.path) return [];
+    const kind = state.path && singleKind(plugin, state.path);
+    const matches = log.category === "other" || log.category === "note" && kind === "note" ||
+        log.category === "attachment" && kind === "file" || log.category === "config" && kind === "setting";
+    const directions = matches && state.path && !state.folder ?
+        singleFileOptions(plugin, state.path, localConfig) : [];
+    return recoveryChoices(log, {...state, local: state.local || localConfig}, directions);
+}
+
+async function execute(plugin: FastSync, log: SyncLog, action: Solution, button: HTMLButtonElement, modal: Modal) {
+    const state = inspect(plugin, log);
+    const {path, config, folder, connected} = state;
+    const {vault, api: server, apiToken} = plugin.settings;
     const current = () => !plugin.unloaded && plugin.settings.vault === vault && plugin.settings.api === server &&
-        (!log.vault || log.vault === vault) && !log.resolvedAt;
+        plugin.settings.apiToken === apiToken && (!log.vault || log.vault === vault) && SyncLogManager.getInstance().canRecover(log);
     if (!current()) return;
+    if (action === "version") return new AboutModal(plugin.app, plugin, "plugin").open();
+    if (action === "push" || action === "pull") return runSingleFile(plugin, path, action, current);
+    if (action === "verify") return openAttachmentCheck(plugin, path);
     if (action === "settings") return plugin.activateSettings();
     if (action === "connect") return plugin.websocket.triggerReconnect();
     if (action === "conflict" || (action === "retry" && state.conflict)) return plugin.menuManager.openConflictResolverForPath(path);
-    if (action === "recycle") return new RecycleBinModal(plugin.app, plugin, "file").open();
+    if (action === "recycle") return new RecycleBinModal(plugin.app, plugin, /\.md$/i.test(path) || log.code === 430 ? "note" : "file").open();
     if (action === "history") {
         if (!path || folder || log.code === 444 || (!config && !/\.(md|markdown)$/i.test(path))) {
             return new NoteHistoryModal(plugin.app, plugin).open();
@@ -66,65 +89,109 @@ async function execute(plugin: FastSync, log: SyncLog, action: Recovery) {
         return new FixRenameModal(plugin, path, folder ? "folder" : log.category === "note" ? "note" : "attachment",
             needsPortableFileNameFix(path) ? "fix" : "rename", true).open();
     }
-    if (action === "scan" || action === "sync" || (action === "retry" && (!path || folder || log.category === "folder"))) {
-        if (action === "retry" && !connected) {
-            plugin.websocket.triggerReconnect();
-            return showSyncNotice($("ui.menu.reconnecting"), 2500, {tone:"info"});
-        }
-        const full = action === "scan" || folder || log.category === "folder";
-        const title = $(full ? "ui.menu.inventory_sync" : "ui.menu.default_sync");
-        const detail = $(full ? "ui.menu.inventory_sync_desc" : "ui.menu.default_sync_desc");
-        return new ConfirmModal(plugin.app, title, [path, detail].filter(Boolean).join("\n"), () => {
-            if (current()) void (full ? startupInventorySync(plugin) : startupSync(plugin));
+    if (action === "vaultPull" || action === "vaultPush") {
+        return plugin.menuManager.showOneWayModes(action === "vaultPull" ? "pull" : "push", button, run => {
+            if (!current() || !recoveryFor(plugin, log).includes(action)) return;
+            modal.close();
+            run();
+        });
+    }
+    if (action === "scan" || action === "inventory" || action === "deep" || action === "sync") {
+        const [title, detail, run] = action === "deep"
+            ? [$("ui.menu.full_sync"), $("ui.menu.full_sync_desc"), startupFullSync] as const
+            : action === "sync" ? [$("ui.menu.default_sync"), $("ui.menu.default_sync_desc"), startupSync] as const
+            : [$("ui.menu.inventory_sync"), $("ui.recovery.inventoryScope"), startupInventorySync] as const;
+        return new ConfirmModal(plugin.app, title, detail, () => {
+            if (current()) void run(plugin);
         }, title).open();
     }
-    if (action === "variant" || action === "verify" || (action === "retry" && log.action === "FileDeleteVariantCheckFailed")) {
-        if (!connected) return showSyncNotice($("ui.recovery.offline"), 3500, {tone:"warning"});
-        if (action === "variant" || log.action === "FileDeleteVariantCheckFailed") {
-            const result = await checkCanonicalAttachment(plugin, path);
-            if (!current()) return;
-            if (result === "keep") {
-                SyncLogManager.getInstance().resolveFailures(["FileDeleteVariantCheckFailed"], path, vault);
-                return showSyncNotice($("ui.log.file_delete_variant_skipped"), 5000, {tone:"success"});
+    if (action === "deleteLocal" || action === "retryDelete") {
+        if (await trashLocalAttachment(plugin, path, action, current) && current()) {
+            const manager = SyncLogManager.getInstance();
+            if (action === "retryDelete") {
+                manager.resolveFailuresMatching((target, row) => target === path && isLocalDeleteFailure(row), vault);
+            } else {
+                manager.resolveFailures(["FileDeleteVariantCheckFailed"], path, vault);
             }
-            return showSyncNotice($(result === "delete" ? "ui.recovery.missing" : "ui.log.file_delete_variant_check_failed"), 5000, {tone:"warning"});
+            showSyncNotice($("ui.recovery.trashedLocal"), 3500, {tone:"success"});
         }
-        if (!(file instanceof TFile) || plugin.settings.readonlySyncEnabled || !useResourceCommit(plugin) || !supportsResourceHeads(plugin)) {
-            const remote = await plugin.api.getFileInfo(path);
-            if (!current()) return;
-            if (!remote || remote.path !== path || remote.isRecycle) return showSyncNotice($("ui.recovery.missing"), 5000, {tone:"warning"});
-            const info = new Modal(plugin.app);
-            info.setTitle($("ui.recovery.verify"));
-            info.contentEl.createEl("p", {text:path});
-            info.contentEl.createEl("p", {text:$("ui.compare.local") + " · " + (file instanceof TFile ? file.stat.size + " B" : "—")});
-            info.contentEl.createEl("p", {text:$("ui.compare.remote") + " · " + remote.size + " B"});
-            info.contentEl.createEl("p", {text:$("ui.recovery.inspect")});
-            return info.open();
-        }
+        return;
     }
-    // Only the guarded attachment path may write after comparison and confirmation.
-    // 附件分歧沿用原有校验、备份和确认流程。
+    if (action === "variant") {
+        if (!connected) return showSyncNotice($("ui.recovery.offline"), 3500, {tone:"warning"});
+        const result = await checkCanonicalAttachment(plugin, path);
+        if (!current()) return;
+        if (result === "keep") {
+            SyncLogManager.getInstance().resolveFailures(["FileDeleteVariantCheckFailed"], path, vault);
+            return showSyncNotice($("ui.log.file_delete_variant_skipped"), 5000, {tone:"success"});
+        }
+        return showSyncNotice($(result === "delete" ? "ui.recovery.missing" : "ui.log.file_delete_variant_check_failed"), 5000, {tone:"warning"});
+    }
     return retrySingleFile(plugin, path, log.category);
 }
 
-export function LogRecoveryButton({plugin, log, action}: {plugin: FastSync; log: SyncLog; action: Recovery}) {
-    const [busy, setBusy] = React.useState(false);
-    const [icon, key] = labels[action];
-    const title = $(key);
-    const run = async () => {
-        if (busy) return;
-        setBusy(true);
-        try {
-            const latest = recoveryFor(plugin, log);
-            if (latest === action || latest === "conflict") await execute(plugin, log, latest);
-            else SyncLogManager.getInstance().refreshViews();
-        } catch (error) {
-            showSyncNotice($("ui.retry.failed", { name: log.path || title, error: error instanceof Error ? error.message : String(error) }), 4000, {tone:"error"});
-        } finally { setBusy(false); }
+function openSolutions(plugin: FastSync, log: SyncLog, title: string, detail: string) {
+    const {api, vault, apiToken} = plugin.settings;
+    const modal = new Modal(plugin.app);
+    const root = modal.contentEl;
+    root.addClass("fns-solutions");
+    modal.setTitle($("ui.recovery.choose"));
+    root.createEl("strong", {text:title});
+    if (log.path) root.createEl("code", {text:log.path});
+    if (detail && detail !== title) root.createDiv({text:detail, cls:"fns-solution-detail"});
+    const folderHint = folderFailureHint(log, failedHttp(log.message));
+    if (folderHint) root.createDiv({text:$(folderHint), cls:"fns-solution-detail"});
+    if (isLocalDeleteFailure(log)) {
+        root.createDiv({text:$(deleteFailureHint(displayLogMessage(log.message || "", log.path))), cls:"fns-solution-detail"});
+    }
+    if (["SyncFailed", "SyncTimeout", "MirrorFailed"].includes(log.action)) {
+        const checks = root.createDiv("fns-solution-checks");
+        checks.createEl("strong", {text:$("ui.recovery.checkFirst")});
+        checks.createDiv({text:$("ui.recovery.checkService")});
+        if (log.action === "SyncTimeout") checks.createDiv({text:$("ui.recovery.checkTimeout")});
+        if (log.action === "MirrorFailed") checks.createDiv({text:$("ui.recovery.checkMirror")});
+    }
+    const list = root.createDiv("fns-solution-list");
+    const current = () => !plugin.unloaded && plugin.settings.api === api && plugin.settings.vault === vault &&
+        plugin.settings.apiToken === apiToken && SyncLogManager.getInstance().canRecover(log);
+    const {path, config} = inspect(plugin, log);
+    let local = false;
+    const render = () => {
+        list.empty();
+        const choices = current() ? recoveryFor(plugin, log, local) : [];
+        if (!choices.length) list.createDiv({text:$("ui.single.changed")});
+        for (const action of choices) {
+            const [icon, key, why] = labels[action];
+            const button = list.createEl("button", {type:"button"});
+            if (action === "deleteLocal" || action === "retryDelete") button.addClass("fns-delete-local");
+            setIcon(button.createSpan(), icon);
+            const copy = button.createSpan();
+            copy.createEl("strong", {text:$(key)});
+            copy.createEl("small", {text:$(why)});
+            setIcon(button.createSpan(), "chevron-right");
+            button.onclick = () => {
+                if (!current() || !recoveryFor(plugin, log, local).includes(action)) return render();
+                if (!["verify", "history", "recycle", "vaultPull", "vaultPush"].includes(action)) modal.close();
+                void execute(plugin, log, action, button, modal).catch(error => showSyncNotice(
+                    $("ui.retry.failed", { name:path || title, error:error instanceof Error ? error.message : String(error) }),
+                    5000, {tone:"error"}));
+            };
+        }
     };
-    return <button type="button" className="fns-log-retry-btn" disabled={busy} title={title} aria-label={[title,log.path].filter(Boolean).join(" · ")}
-        onClick={event => { event.stopPropagation(); void run(); }}>
-        <LucideIcon icon={busy ? "loader-2" : icon} size={13} />
-        <span>{busy ? $("ui.recovery.busy") : title}</span>
+    render();
+    modal.open();
+    if (config && path && !path.startsWith(plugin.localStorageManager.syncPathPrefix)) {
+        void plugin.app.vault.adapter.stat(path).then(stat => {
+            if (stat?.type === "file" && root.isConnected && current()) { local = true; render(); }
+        }).catch(() => { /* No confirmed local copy to push. */ });
+    }
+}
+
+export function LogRecoveryButton({plugin, log, title, detail}: {plugin: FastSync; log: SyncLog; title: string; detail: string}) {
+    const label = $("ui.recovery.resolve");
+    return <button type="button" className="fns-log-retry-btn" title={label} aria-label={[label, log.path || title].join(" · ")}
+        onClick={event => { event.stopPropagation(); openSolutions(plugin, log, title, detail); }}>
+        <LucideIcon icon="wrench" size={12} />
+        <span>{label}</span>
     </button>;
 }

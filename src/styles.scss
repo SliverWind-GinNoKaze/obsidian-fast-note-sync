@@ -1,3 +1,6 @@
+@use "attachment-check";
+@use "solutions";
+
 .fast-note-sync-ribbon-icon {
   animation: rotate 2s linear infinite;
 
@@ -3840,6 +3843,7 @@ button.conflict-mode-btn {
   }
 
   .fns-sync-log-time {
+    position: relative;
     flex-shrink: 0;
     color: var(--fns-log-secondary, var(--text-muted));
     font-size: 12px;
@@ -3930,15 +3934,66 @@ button.conflict-mode-btn {
   }
 
 .fns-sync-log-item {
+    --fns-log-radius: 4px;
     --log-type-color: var(--color-blue);
 
     padding: 8px;
     margin-bottom: 4px;
     border: 0;
-    border-radius: 4px;
+    border-radius: var(--fns-log-radius);
     background-color: var(--background-secondary);
     box-shadow: inset 0 0 0 1px var(--background-modifier-border);
 
+
+    .fns-sync-log-item-header.has-recovery {
+      gap: 4px;
+      flex-wrap: nowrap;
+
+      .fns-sync-log-action {
+        flex: 1 1 0;
+        min-width: 0;
+      }
+
+      .fns-sync-log-header-right {
+        flex: none;
+        gap: 4px;
+        height: 1.35em;
+      }
+
+      &.has-type-tag { flex-wrap: wrap; }
+    }
+
+    button.fns-log-retry-btn {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      flex: none;
+      gap: 1px;
+      padding: 0 1px;
+      margin: 0;
+      height: 1.35em;
+      min-height: 0;
+      font-size: inherit;
+      font-weight: bold;
+      line-height: 1.35;
+      white-space: nowrap;
+      color: var(--text-accent);
+      border: 0;
+      box-shadow: none;
+      border-radius: var(--fns-log-radius);
+      background: color-mix(in srgb, var(--interactive-accent) 14%, transparent);
+
+      svg { width: 12px; height: 12px; }
+      &:hover, &:focus-visible { background: color-mix(in srgb, var(--interactive-accent) 24%, transparent); }
+
+      @media (pointer: coarse) {
+        &::after {
+          content: "";
+          position: absolute;
+          inset: -8px -3px;
+        }
+      }
+    }
 
     .fns-sync-log-item-header {
       display: flex;
@@ -3986,7 +4041,7 @@ button.conflict-mode-btn {
         line-height: 1.35;
       }
 
-      .is-mobile & {
+      .is-mobile &:not(.has-recovery) {
         flex-wrap: wrap;
 
         .fns-sync-log-action {
@@ -4017,24 +4072,6 @@ button.conflict-mode-btn {
         align-items: center;
         gap: 8px;
         margin-left: auto;
-
-        button.fns-log-retry-btn {
-          display: inline-flex;
-          align-items: center;
-          flex: none;
-          gap: 4px;
-          padding: 0 7px;
-          height: auto;
-          min-height: 26px;
-          font-size: var(--font-ui-smaller);
-          color: var(--text-normal);
-          box-shadow: none;
-          border: 1px solid var(--background-modifier-border);
-          background: var(--background-modifier-hover);
-          white-space: nowrap;
-
-          &:hover { color: var(--text-accent); border-color: var(--interactive-accent); }
-        }
 
         .fns-sync-log-progress-percentage {
           font-size: 10px;
@@ -4069,32 +4106,46 @@ button.conflict-mode-btn {
       }
     }
 
+    .fns-sync-log-path, .fns-sync-log-message {
+      display: flex;
+      align-items: flex-start;
+      gap: 6px;
+      margin-top: 4px;
+      padding-inline: 5px;
+      line-height: 1.45;
+
+      .fns-log-detail-icon {
+        flex: none;
+        width: 14px;
+        height: 1.45em;
+        color: var(--text-muted);
+        pointer-events: none;
+
+        svg { width: 14px; height: 14px; }
+      }
+    }
+
     .fns-sync-log-path {
       --fns-path-font-size: 12px;
 
-      display: flex;
-      align-items: center;
-      margin-top: 4px;
+      position: relative;
+      padding-block: 3px;
       border-radius: var(--radius-s);
       background-color: rgb(0 0 0 / 3%);
+      color: var(--text-muted);
+      font-size: var(--fns-path-font-size);
+      font-family: var(--font-monospace);
 
       button {
-        display: flex;
-        align-items: center;
-        gap: 6px;
-        padding: 2px 5px;
-        font-size: var(--fns-path-font-size);
+        padding: 0;
+        margin: 0;
         height: auto;
-        min-height: 24px;
+        min-height: 0;
         border: 0;
         box-shadow: none;
         background: transparent;
-        color: var(--text-muted);
+        color: inherit;
         cursor: pointer;
-
-        &:hover, &:focus-visible {
-          color: var(--text-accent-hover);
-        }
 
         &:focus-visible {
           outline: 2px solid var(--interactive-accent);
@@ -4102,42 +4153,54 @@ button.conflict-mode-btn {
         }
       }
 
-      .lucide-icon { flex: none; }
-
-      .lucide-icon svg {
-        width: calc(1em + 1px);
-        height: calc(1em + 1px);
+      // The path action covers the row. The separate directory action sits above it.
+      .fns-path-text {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
       }
 
-      .fns-path-jump { flex: none; min-width: 30px; }
+      .fns-path-label {
+        min-width: 0;
+        padding-inline-end: 13px;
+        overflow-wrap: anywhere;
+        pointer-events: none;
+
+        bdi { text-underline-offset: 0.18em; }
+      }
+
+      .fns-path-jump, .fns-path-label > .fns-path-open-icon {
+        display: inline-flex;
+        vertical-align: -1px;
+        margin-inline: 3px -13px;
+      }
+
+      .fns-path-jump {
+        position: relative;
+        pointer-events: auto;
+      }
+
+      .fns-path-open-icon svg { width: 10px; height: 10px; }
 
       @media (pointer: coarse) {
-        button { min-height: 44px; min-width: 44px; }
-      }
+        min-height: 44px;
+        padding-block: max(3px, 22px - 0.725em);
 
-      .fns-path-text {
-        flex: 1;
-        min-width: 0;
-        text-align: start;
-        white-space: normal;
-        font-family: var(--font-monospace);
-        line-height: 1.45;
-
-        bdi {
-          flex: 1;
-          min-width: 0;
-          overflow-wrap: anywhere;
-          text-underline-offset: 0.18em;
+        .fns-path-jump::after {
+          content: "";
+          position: absolute;
+          inset: -12px -6px;
         }
       }
 
+      &:hover, &:focus-within { color: var(--text-accent-hover); }
       &:hover bdi, &:focus-within bdi { text-decoration: underline; }
     }
 
     .fns-sync-log-message {
       overflow-wrap: anywhere;
       font-size: var(--font-ui-smaller);
-      margin-top: 4px;
       color: var(--text-normal);
     }
 
@@ -4588,7 +4651,9 @@ button.conflict-mode-btn {
   display: flex;
   justify-content: flex-start;
   align-items: center;
-  pointer-events: none;
+  pointer-events: auto;
+  cursor: pointer;
+  touch-action: manipulation;
   animation: fns-toast-fade-in 0.2s ease-out;
 
   &.fns-mobile-toast-hiding {
@@ -4641,6 +4706,34 @@ button.conflict-mode-btn {
   box-shadow: 0 0 6px rgb(76 175 80 / 60%);
   opacity: 1;
 }
+
+.fns-status-connection:not(.fns-hidden), .fns-mobile-status-dot.fns-mobile-sync-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+
+  svg { width: 16px; height: 16px; }
+}
+
+.fns-mobile-status-dot.fns-mobile-sync-icon {
+  width: 20px;
+  height: 20px;
+  background: var(--background-primary);
+  opacity: 1;
+  border: none;
+  box-shadow: none;
+  transition: none;
+}
+
+.fns-status-bar-progress[data-state="connected"] .fns-status-connection,
+.fns-mobile-sync-icon[data-sync-icon="wifi-sync"],
+.fns-status-action[data-sync-icon="wifi-sync"] { color: var(--interactive-accent); }
+
+[data-sync-icon="circle-check"] { color: var(--text-success); }
+[data-sync-icon="triangle-alert"] { color: var(--text-warning); }
+[data-sync-icon="circle-alert"] { color: var(--text-error); }
+[data-sync-icon="wifi-off"] { color: var(--text-muted); }
 
 @keyframes fns-toast-fade-in {
   from { opacity: 0; transform: translateX(16px); }
@@ -6248,7 +6341,7 @@ body.is-mobile .fns-recycle-bin-modal {
 
 .fns-status-bar-item { display: flex; align-items: center; }
 
-.fns-inline-icon, .fns-sync-log-message .lucide-icon {
+.fns-inline-icon {
   display: inline-flex;
   vertical-align: middle;
   margin-inline-end: var(--size-2-2);

@@ -35,6 +35,7 @@ assert.equal(logRows(raw,true), raw);
 assert.equal(logRows([{...ack,vault:"B"},start],false).length,2);
 assert.equal(logRows([{...ack,path:"other.json"},start],false).length,2);
 assert.equal(logRows([{...ack,status:"error"},start],false)[0].status,"error");
+assert.equal(logRows([{...ack,status:"error"},start],false)[0].id,ack.id);
 assert.equal(logRows([ack,{...start,status:"error"}],false).length,2);
 assert.deepEqual(logRows([{...ack,id:"4"},{...start,id:"3"},ack,start],false).map(r=>r.id),["3","1"]);
 assert.equal(logRows([{...ack,action:"NoteModifyAck"},{...start,action:"NoteModify"}],false).length,1);

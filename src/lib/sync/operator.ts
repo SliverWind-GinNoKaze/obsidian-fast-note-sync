@@ -123,7 +123,7 @@ function monitorRound(plugin: FastSync, context: string) {
 
 // A missing item is a scoped paged request, never a vault inventory.
 // 缺失文件复用分页和超时机制，但不参与全库清单结算。
-async function requestSinglePull(plugin: FastSync, path: string, type: "note" | "file" | "setting") {
+export async function requestSinglePull(plugin: FastSync, path: string, type: "note" | "file" | "setting", beforeWrite?: () => Promise<void>) {
   const state = plugin.syncState;
   if (plugin.unloaded || plugin.isSyncing || state.activeSyncContext || plugin.websocket.oneWayPending) return false;
   const context = generateUUID();
@@ -136,7 +136,7 @@ async function requestSinglePull(plugin: FastSync, path: string, type: "note" | 
   plugin.isSyncing = plugin.isSyncRequesting = true;
   state.activeSyncContext = context;
   plugin.currentSyncType = "incremental";
-  state.singlePull = { path, type };
+  state.singlePull = { path, type, beforeWrite };
   try {
     plugin.resetSyncTasks();
     plugin.syncPageStateMap.clear();
@@ -147,8 +147,9 @@ async function requestSinglePull(plugin: FastSync, path: string, type: "note" | 
     const strictPull = (type === "note" && strictNoteCommit) || ((type === "file" || type === "setting") && strictResourceCommit);
     const sent = await plugin.websocket.SendMessage(action, {
       ...payload, context, vault: plugin.settings.vault,
-      ...(strictPull ? { direction: "pull" } : {}),
-      lastTime: Number(plugin.localStorageManager.getMetadata(timestamp)) || 0,
+      ...(strictPull || beforeWrite ? { direction: "pull" } : {}),
+      // Only missing[] is needed. Exclude unrelated deltas without advancing any saved cursor.
+      lastTime: beforeWrite ? Number.MAX_SAFE_INTEGER : Number(plugin.localStorageManager.getMetadata(timestamp)) || 0,
       batchIndex: 0, totalBatches: 1,
     });
     if (state.activeSyncContext !== context) return false;
@@ -171,17 +172,27 @@ function finishSinglePull(plugin: FastSync, success: boolean) {
   plugin.syncPageStateMap.clear();
   plugin.progressTracker.forceComplete(success);
   plugin.syncTypeCompleteCount = 0;
+  if (pull?.beforeWrite) {
+    if (success) plugin.smartSync?.ackStructural?.(pull.path);
+    showSyncNotice($(success ? "ui.single.done" : "ui.single.failed", {path: pull.path}), 5000,
+      {tone: success ? "success" : "warning"});
+  }
   if (pull && success) {
     plugin.smartSync?.resetPathRetry?.(pull.path);
     SyncLogManager.getInstance().resolveFailures?.(
-      [
+      pull.beforeWrite ? [
+        "TransferRetry", "ScanRetry", "IndexRecovery",
+        ...(pull.type === "file" ? ["FileDownload", "FileDownloadConflict", "FileDownloadRecover", "FileSyncUpdate", "FileUpload", "FileCommit", "FileCommitAck", "FileUploadCheck", "FileUploadAck"]
+          : pull.type === "note" ? ["NoteModify", "NoteModifyConflict", "NoteSyncModify", "NoteCommit", "NoteCommitAck"]
+            : ["ConfigModify", "SettingModify", "SettingSyncModify", "SettingCommit", "SettingCommitAck", "ConfigModifyConflict"]),
+      ] : [
         "TransferRetry", "ScanRetry", "IndexRecovery",
         "ConfigModify", "SettingCommit", "SettingCommitAck", "SettingCommitDelete", "SettingCommitDeleteAck", "ConfigModifyConflict",
         "FileDownload", "FileUpload", "FileCommit", "FileCommitAck", "FileCommitRename", "FileCommitRenameAck", "FileCommitDelete", "FileCommitDeleteAck",
         "NoteModify", "NoteCommit", "NoteCommitAck", "NoteCommitRename", "NoteCommitRenameAck", "NoteCommitDelete", "NoteCommitDeleteAck", "NoteDeleteConflict",
         "FolderCommit", "FolderCommitAck", "FolderCommitRename", "FolderCommitRenameAck", "FolderCommitDelete", "FolderCommitDeleteAck",
       ],
-      pull.path
+      pull.path, plugin.settings.vault
     );
   }
   plugin.updateStatusBar($(success ? "ui.status.completed" : "ui.status.failed"));
@@ -863,7 +874,7 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
       for (const path of state.pendingSampledConfigChanges.keys()) plugin.smartSync?.retryTransfer(path, true);
       state.pendingSampledConfigChanges.clear();
     }
-    if (state.pendingSampledConfigChanges?.size && plugin.configSyncEnd &&
+    if (!state.singlePull && state.pendingSampledConfigChanges?.size && plugin.configSyncEnd &&
         !plugin.configSyncTasks.failed && !state.offlineGuardSkippedThisRound &&
         state.pendingSyncEndTimestamps.setting && !plugin.progressTracker.hasIncompleteDownload("setting") &&
         !plugin.settings.readonlySyncEnabled && !state.direction) {

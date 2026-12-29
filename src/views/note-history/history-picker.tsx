@@ -1,5 +1,8 @@
 import { FindBar } from "../find-bar";
-import { moment } from "obsidian";
+import { isExternalDocumentPath } from "../../lib/utils/helpers";
+import { singleKind } from "../../lib/sync/single_file";
+import { showFileActions } from "../file-actions";
+import { moment, Platform } from "obsidian";
 import { historyEntries, historyFolder, type HistoryEntry } from "../../lib/ui/history_browser";
 import * as React from "react";
 import type FastSync from "../../main";
@@ -54,12 +57,12 @@ export function HistoryPicker({ plugin, initialFolder }: { plugin: FastSync; ini
     const [local] = React.useState(() => {
         const files = new Set<string>();
         const active = plugin.app.workspace.getActiveFile();
-        if (active?.extension === "md") files.add(active.path);
+        if (active && !isExternalDocumentPath(active.path)) files.add(active.path);
         for (const log of SyncLogManager.getInstance().getLogs()) {
             if (log.vault && log.vault !== plugin.settings.vault) continue;
-            if (log.path && (log.category === "config" || log.path.endsWith(".md"))) files.add(log.path);
+            if (log.path && !isExternalDocumentPath(log.path) && (log.category === "config" || log.category === "attachment" || log.path.endsWith(".md"))) files.add(log.path);
         }
-        for (const file of plugin.app.vault.getMarkdownFiles()) files.add(file.path);
+        for (const file of plugin.app.vault.getFiles()) files.add(file.path);
         const cfgPrefix = plugin.app.vault.configDir + "/";
         for (const cfgPath of plugin.configHashManager?.getAllPaths?.() ?? []) {
             if (cfgPath && cfgPath.startsWith(cfgPrefix)) files.add(cfgPath);
@@ -73,15 +76,24 @@ export function HistoryPicker({ plugin, initialFolder }: { plugin: FastSync; ini
         const {signal} = controller;
         setStatus($("ui.history.loading"));
         const timer = window.setTimeout(() => {
-            void plugin.api.getNoteList(1, 20, false, term, signal).then(data => {
+            void Promise.allSettled([
+                plugin.api.getNoteList(1, 20, false, term, signal),
+                plugin.api.getFileList(1, 20, false, term, signal),
+            ]).then(results => {
                 if (signal.aborted) return;
-                setRemote((data.list || []).map(row => row.path));
-                setStatus("");
-            }).catch(() => { if (!signal.aborted) setStatus($("ui.history.offline")); });
+                const names: string[] = [];
+                for (const result of results) {
+                    if (result.status === "fulfilled") {
+                        for (const row of result.value.list || []) if (row.path) names.push(row.path);
+                    }
+                }
+                setRemote(names);
+                setStatus(results.every(result => result.status === "rejected") ? $("ui.history.offline") : "");
+            });
         }, 300);
         return () => { window.clearTimeout(timer); controller.abort(); };
     }, [plugin, term, path]);
-    const config = (name: string) => name.startsWith(plugin.app.vault.configDir + "/");
+    const config = (name: string) => singleKind(plugin, name) === "setting";
     const configDir = plugin.app.vault.configDir;
     const [directory, setDirectory] = React.useState<{path: string; files: string[]; folders: string[]}>();
     React.useEffect(() => {
@@ -100,7 +112,7 @@ export function HistoryPicker({ plugin, initialFolder }: { plugin: FastSync; ini
             if (name.toLowerCase().includes(needle)) hits.add(name);
             if (!explorer && !needle && hits.size >= 12) break;
         }
-        for (const name of remote) if (name) hits.add(name);
+        for (const name of remote) if (!isExternalDocumentPath(name)) hits.add(name);
         if (term.startsWith(configDir + "/") && !term.endsWith("/") && !term.split("/").includes("..")) hits.add(term);
         const folders: string[] = [];
         if (explorer && !folder && (!needle || configDir.toLowerCase().includes(needle))) folders.push(configDir);
@@ -113,10 +125,22 @@ export function HistoryPicker({ plugin, initialFolder }: { plugin: FastSync; ini
     const current = Math.min(index, Math.max(rows.length - 1, 0));
     const reset = () => { highlight(0); select(""); setLimit(100); list.current?.scrollTo(0, 0); };
     const navigate = (dir: string) => { setFolder(dir); reset(); };
-    const choose = (row: typeof rows[number]) => {
+    const actions = (row: HistoryEntry, anchor: HTMLElement) => {
+        const local = !!plugin.app.vault.getFileByPath(row.path) ||
+            (directory?.path === folder && directory?.files.includes(row.path));
+        const show = (exists: boolean) => showFileActions(plugin, row.path, anchor, exists, () => select(row.path));
+        if (local || !config(row.path) || row.path.startsWith(plugin.localStorageManager.syncPathPrefix)) return show(local);
+        void plugin.app.vault.adapter.stat(row.path).catch(() => null).then(stat => {
+            if (anchor.isConnected) show(stat?.type === "file");
+        });
+    };
+    const choose = (row: HistoryEntry, anchor?: HTMLElement) => {
         if (!row) return;
         if (row.folder) navigate(row.path);
-        else select(row.path);
+        else if (singleKind(plugin, row.path) === "file") {
+            const target = anchor ?? list.current?.querySelector<HTMLElement>(".is-selected");
+            if (target) actions(row, target);
+        } else select(row.path);
     };
     const move = (step: number) => {
         if (!rows.length) return;
@@ -128,7 +152,7 @@ export function HistoryPicker({ plugin, initialFolder }: { plugin: FastSync; ini
     const segments = folder ? folder.split("/") : [];
     const group = React.useId();
     return <>
-        <FindBar label={$("ui.history.search")} query={path || query} autoFocus disabled={!!path}
+        <FindBar label={$("ui.history.search")} query={path || query} autoFocus={!Platform.isMobile} disabled={!!path}
             position={path ? 1 : rows.length ? current + 1 : 0} count={path ? 1 : rows.length}
             change={value => {
                 reset(); setQuery(value);
@@ -162,16 +186,32 @@ export function HistoryPicker({ plugin, initialFolder }: { plugin: FastSync; ini
         </div>}
         {path ? <HistoryView key={path} plugin={plugin} filePath={path} kind={config(path) ? "setting" : "note"} /> :
             <div className="fns-history-options" ref={list}>
-                {rows.slice(0, limit).map((row,i) => <button type="button" key={row.path} title={row.path}
-                    className={i === current ? "is-selected" : ""} aria-current={i === current}
-                    onClick={() => choose(row)}>
-                    <LucideIcon icon={row.folder ? row.path === configDir ? "folder-cog" : "folder" : config(row.path) ? "settings" : "file-text"} />
-                    <span className="fns-history-name">
-                        <span>{explorer ? row.path.split("/").pop() : row.path}</span>
-                        {row.folder && row.path === configDir && <span className="fns-config-badge">{$("ui.history.config_folder")}</span>}
-                    </span>
-                    {explorer && <HistoryModified plugin={plugin} row={row} />}
-                </button>)}
+                {rows.slice(0, limit).map((row,i) => {
+                    const attachment = !row.folder && singleKind(plugin, row.path) === "file";
+                    return <div className="fns-file-row" key={row.path}
+                        onContextMenu={event => {
+                            if (row.folder) return;
+                            event.preventDefault();
+                            actions(row, event.currentTarget);
+                        }}>
+                        <button type="button" title={row.path} className={i === current ? "is-selected" : ""}
+                            aria-current={i === current} onClick={event => choose(row, event.currentTarget)}>
+                            <LucideIcon icon={row.folder ? row.path === configDir ? "folder-cog" : "folder" :
+                                attachment ? "paperclip" : config(row.path) ? "settings" : "file-text"} />
+                            <span className="fns-history-name">
+                                <span>{explorer ? row.path.split("/").pop() : row.path}</span>
+                                {row.folder && row.path === configDir && <span className="fns-config-badge">{$("ui.history.config_folder")}</span>}
+                                {attachment && <small>{$("ui.single.only")}</small>}
+                            </span>
+                            {explorer && <HistoryModified plugin={plugin} row={row} />}
+                        </button>
+                        {!row.folder && <button type="button" className="fns-file-more"
+                            aria-label={$("ui.single.menu") + " · " + row.path}
+                            onClick={event => actions(row, event.currentTarget)}>
+                            <LucideIcon icon="ellipsis" />
+                        </button>}
+                    </div>;
+                })}
                 {limit < rows.length && <button type="button" onClick={() => setLimit(limit + 100)}>
                     <LucideIcon icon="chevrons-down" />{limit} / {rows.length}
                 </button>}

@@ -257,6 +257,7 @@ export class MenuManager {
 
   updateRibbonIcon(status: boolean) {
     this.ribbonIconStatus = status;
+    this.statusBarManager?.setConnected(status);
     if (!this.ribbonIcon) return;
 
     // 手机端固定使用 wifi 图标，桌面端根据状态切换
@@ -359,6 +360,16 @@ export class MenuManager {
         pos === 'bottom-right' ? 'pos-br' : 'pos-bl';
     this.mobileStatusDot.addClass(posClass);
 
+    if (pos === "top-left" || pos === "top-right") {
+      this.mobileStatusDot.addClass("fns-mobile-sync-icon");
+      this.mobileStatusDot.setAttribute("role", "img");
+      this.paintSyncIcon(this.mobileStatusDot);
+      return;
+    }
+    this.mobileStatusDot.empty();
+    delete this.mobileStatusDot.dataset.syncIcon;
+    this.mobileStatusDot.removeAttribute("aria-label");
+    this.mobileStatusDot.removeAttribute("role");
     if (status) {
       this.mobileStatusDot.addClass("is-connected");
     } else {
@@ -370,6 +381,33 @@ export class MenuManager {
    * 注入或更新 view-actions 中的 FNS 状态图标（menu-bar 模式）
    * Inject or update FNS status icon in view-actions (menu-bar mode)
    */
+  refreshSyncIcons() {
+    if (!Platform.isMobile) return;
+    if (this.mobileStatusDot?.hasClass("fns-mobile-sync-icon")) this.paintSyncIcon(this.mobileStatusDot);
+    if (this.plugin.settings.mobileStatusDotPosition === "menu-bar") {
+      this.getMainDocument().querySelectorAll<HTMLElement>(".fns-status-action").forEach(btn => this.paintSyncIcon(btn));
+    }
+  }
+
+  private paintSyncIcon(el: HTMLElement) {
+    const visual = this.statusBarManager.mobileVisual();
+    if (el.dataset.syncIcon !== visual.icon) {
+      el.dataset.syncIcon = visual.icon;
+      el.empty();
+      if (visual.icon === "ring") {
+        const ring = el.createSpan("fast-note-sync-progress-bar");
+        ring.createSpan("fns-progress-ring");
+        ring.createSpan("fns-progress-ring-dot");
+      } else setIcon(el, visual.icon);
+      if (el.hasClass("fns-status-action")) {
+        el.createDiv("fns-ribbon-badge").toggleClass("fns-hidden",
+          !this.plugin.settings.showUpgradeBadge || !this.plugin.versionManager.hasNewVersion());
+      }
+    }
+    if (visual.icon === "ring") el.setCssProps({"--fns-ring-value": String(visual.pct)});
+    el.setAttribute("aria-label", el.hasClass("fns-status-action") ? $("ui.menu.ribbon_title") + " · " + visual.label : visual.label);
+  }
+
   updateMobileHeaderIcon(status: boolean) {
     this.mobileHeaderIconStatus = status;
     const title = $("ui.menu.ribbon_title");
@@ -395,7 +433,7 @@ export class MenuManager {
       if (!btn) {
         if (typeof view.addAction === "function") {
           let created: HTMLElement | null = null;
-          created = view.addAction(status ? "wifi" : "wifi-off", title, (e: MouseEvent) => {
+          created = view.addAction(status ? "wifi-sync" : "wifi-off", title, (e: MouseEvent) => {
             if (created) this.showRibbonMenu(e, created);
           });
           btn = created;
@@ -414,10 +452,7 @@ export class MenuManager {
       if (!btn) return;
 
       btn.addClass('fns-status-action', 'fns-ribbon-container');
-      btn.empty();
-      setIcon(btn, status ? 'wifi' : 'wifi-off');
-      btn.createDiv("fns-ribbon-badge");
-      btn.setAttribute('aria-label', title);
+      this.paintSyncIcon(btn);
     });
     this.refreshUpgradeBadge();
   }
@@ -513,6 +548,7 @@ export class MenuManager {
     [this.ribbonIcon, ...Array.from(this.getMainDocument().querySelectorAll('.fns-status-action'))].forEach(el => {
       if (!el) return;
       if (syncing) {
+        if (el.hasAttribute("data-sync-icon")) return;
         if (!el.querySelector('.fns-sync-spinner')) {
           const spinner = el.createDiv('fns-sync-spinner');
           setIcon(spinner, 'refresh-cw');
@@ -599,21 +635,21 @@ export class MenuManager {
     }
   }
 
-  private addOneWayModes(menu: Menu, direction: "pull" | "push") {
+  private addOneWayModes(menu: Menu, direction: "pull" | "push", beforeRun?: (run: () => void) => void) {
     for (const incremental of [true, false]) {
       menu.addItem(item => item.setTitle(oneWayLabel(direction, incremental))
         .setIcon(direction === "pull" ? "cloud-download" : "cloud-upload")
         .setDisabled(this.plugin.isSyncing || this.plugin.websocket.oneWayPending ||
           (direction === "push" && this.plugin.settings.readonlySyncEnabled))
-        .onClick(() => this.oneWay(direction, incremental)));
+        .onClick(() => this.oneWay(direction, incremental, beforeRun)));
     }
   }
 
-  showOneWayModes(direction: "pull" | "push", anchor: HTMLElement) {
+  showOneWayModes(direction: "pull" | "push", anchor: HTMLElement, beforeRun?: (run: () => void) => void) {
     if (this.syncModeMenuToggle.consumeToggleClose(anchor)) return;
     const menu = new Menu();
     this.syncModeMenuToggle.track(menu, anchor);
-    this.addOneWayModes(menu, direction);
+    this.addOneWayModes(menu, direction, beforeRun);
     const rect = anchor.getBoundingClientRect();
     menu.showAtPosition({x: rect.left, y: rect.bottom + 4});
   }

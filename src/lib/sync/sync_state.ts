@@ -166,7 +166,14 @@ export class SyncState {
   // Paths only. Never replay a stale broadcast, deletion or upload after a mirror.
   pullChanges?: Set<string>;
   mirror?: Awaited<ReturnType<typeof import("./mirror").prepareMirror>>;
-  singlePull?: { path: string; type: "note" | "file" | "setting" };
+  singlePull?: { path: string; type: "note" | "file" | "setting"; beforeWrite?: () => Promise<void> };
+
+  // Consent to replace one local copy never applies to live broadcasts or another round.
+  singlePullGuard(context: string | undefined, path: string, type: "note" | "file" | "setting") {
+    const pull = this.singlePull;
+    if (context && context === this.activeSyncContext && pull?.path === path && pull.type === type) return pull.beforeWrite;
+  }
+
   // 手动模式超时后只恢复一次原请求，不持久化。 / One-shot timeout recovery, scoped to this connection.
   currentManualSync?: ManualSyncRequest;
   pendingManualReplay?: ManualSyncRequest;

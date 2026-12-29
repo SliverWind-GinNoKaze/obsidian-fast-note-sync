@@ -55,6 +55,13 @@ Fast Note Sync Altered focuses on four everyday goals: **fast startup, smooth ty
 
 ---
 
+## What's new in 3.3.9
+
+- **Resolve sync issues** from the log. Review attachment backups, retry a deletion, or run a quick sync. Matching successful writes can resolve multiple related errors.
+- **Push or pull a single file** from its menu or the file manager, including eligible files without history. Push requires server support for resource versions and conditional commits.
+- **Connection and mobile status** show connectivity five seconds after success, a progress ring during mobile sync, and warnings or errors when attention is needed. Tap mobile notices to dismiss them.
+- **Compact logs** align timeline markers with timestamps and keep wrapped paths and messages in the same column.
+
 ## What's new in 3.3.8
 
 - **Sync log fidelity & status**: First-line log details now wrap in full instead of ellipsis truncation, with the time and action icon aligned to the first line; *Only failed* now includes unresolved conflicts; *Show abnormal only* is renamed *Show non-success only*; sync summary capsules distinguish failures from warnings, with per-category warning badges and an explicit warning status for conflicts, rate limits, and timeout/partial conditions; abnormal status-bar states now show an alert icon.

@@ -853,6 +853,14 @@ function createFullHarness(options = {}) {
     opFile,
     opFolder,
     operatorMod,
+    singleFile: (accept = () => true) => loadTs("lib/sync/single_file.ts", commonReq({
+      "./operator": operatorMod, "./operator_file": opFile, "./operator_note": opNote, "./operator_config": opConfig,
+      "../../views/confirm-modal": { ConfirmModal: class {
+        constructor(_, title, detail, yes, label, cancel, warning, no) {
+          this.open = () => accept(title, detail) ? yes() : no();
+        }
+      } },
+    })),
     conflictRes,
     statusBarMod,
     notices,
@@ -3123,6 +3131,8 @@ test("retrySingleFile sends strict pull for missing configs, invalidates single-
     realLogs.addLog("receive", "SettingCommitAck", "ui.log.conflict.rejected", "error", ".obsidian/app.json", "main");
     realLogs.addLog("receive", "FileCommitAck", "ui.log.conflict.attachment_changed", "error", "assets/a.png", "main");
     realLogs.addLog("receive", "FolderCommitAck", "ui.log.conflict.parent_missing", "error", "Proj/Sub", "main");
+    const warning = realLogs.addLog("receive", "FileDownloadConflict", "interrupted", "warning", "assets/a.png", "main");
+    assert.equal(realLogs.canRecover(realLogs.getLogs().find(row => row.id === warning)), true);
     assert.equal(realLogs.getUnreadFailedCount(), 5);
 
     realLogs.logReceivedMessage("NoteCommitAck", { code: 200, status: true, vault: "main", data: { path: "notes/f1.md" } }, "incremental");
@@ -3131,6 +3141,7 @@ test("retrySingleFile sends strict pull for missing configs, invalidates single-
     realLogs.logReceivedMessage("SettingCommitAck", { code: 200, status: true, vault: "main", data: { path: ".obsidian/app.json" } }, "incremental");
     realLogs.logReceivedMessage("FileCommitAck", { code: 200, status: true, vault: "main", data: { path: "assets/a.png" } }, "incremental");
     realLogs.logReceivedMessage("FolderCommitAck", { code: 200, status: true, vault: "main", data: { path: "Proj/Sub" } }, "incremental");
+    assert.ok(realLogs.getLogs().find(row => row.id === warning).resolvedAt);
     assert.equal(realLogs.getUnreadFailedCount(), 0, "all vNext commit ACKs clear their corresponding failure badges");
   } finally {
     realLogs.dispose();
@@ -4177,4 +4188,209 @@ test("attachment recovery creates only on confirmed absence and never adopts a r
   reject(h.sent.at(-1).data.clientOpId);
   assert.equal(vnextProtocol.getCachedRevision(h.plugin, "file", path), undefined);
   assert.equal(h.noteHashes.has(path), false);
+});
+
+async function scopedFileFixture() {
+  const { h, file, path, head, backups } = await attachmentRecoveryFixture([4, 5, 6]);
+  const vault = h.plugin.app.vault;
+  h.plugin.configConflictManager.isResolving = () => false;
+  h.plugin.concurrencyLimiter.waitForDownload = async () => true;
+  h.plugin.smartSync = { holdRepair: () => true, interruptedPath: () => true, checkpointDownloads: noop, retryTransfer: noop };
+  h.plugin.fileHashManager.requiresVerification = () => true;
+  h.plugin.configManager.updateFileState = noop;
+  vault.modifyBinary = async (entry, buf) => { entry.content = new Uint8Array(buf); };
+  vault.adapter.read = async key => (h.configFiles.get(key) ?? h.diskFiles.get(key)).content;
+  vault.adapter.readBinary = async key => backups.get(key) ?? (h.diskFiles.has(key)
+    ? vault.readBinary(h.diskFiles.get(key)) : new TextEncoder().encode(await vault.adapter.read(key)).buffer);
+  const exists = vault.adapter.exists;
+  vault.adapter.exists = async key => backups.has(key) || exists(key);
+  vault.adapter.remove = async key => backups.delete(key);
+  vault.adapter.copy = async (key, dest) => backups.set(dest, await vault.adapter.readBinary(key));
+  return {h, file, path, head, backups};
+}
+
+test("explicit pull replaces only the chosen interrupted attachment, archives the exact original and repairs the baseline", async () => {
+  const {h, file, path, head, backups} = await scopedFileFixture();
+  const api = h.singleFile();
+  await api.syncSingleFile(h.plugin, path, "pull");
+  const context = h.state.activeSyncContext;
+  assert.deepEqual(h.sent.map(m => m.action), ["FileSync"]);
+  assert.equal(h.sent[0].data.direction, "pull");
+  assert.deepEqual(Array.from(h.sent[0].data.missingFiles, f => f.path), [path]);
+  assert.equal(h.state.singlePullGuard("other", path, "file"), undefined);
+  assert.equal(h.state.singlePullGuard(context, "other.bin", "file"), undefined);
+  assert.equal(h.state.singlePullGuard(context, path, "note"), undefined);
+  assert.equal(h.state.direction, undefined);
+  assert.equal(h.noteHashes.has(path), false);
+  const sessionId = "11111111-1111-4111-8111-111111111111";
+  await h.opFile.receiveFileSyncUpdate({...head, context, pathHash: realHelpers.hashContent(path)}, h.plugin);
+  assert.equal(h.sent.at(-1).action, "FileChunkDownload");
+  await h.opFile.receiveFileSyncChunkDownload({path, sessionId, totalChunks:1, chunkSize:3, size:3}, h.plugin);
+  const frame = new Uint8Array(43);
+  frame.set(new TextEncoder().encode(sessionId));
+  frame.set([4,5,6],40);
+  await h.opFile.handleFileChunkDownload(frame.buffer, h.plugin);
+  assert.deepEqual([...file.content], [4,5,6]);
+  assert.deepEqual([...new Uint8Array([...backups].find(([key])=>key.endsWith("-local.bin"))[1])], [1,2,3]);
+  assert.equal(h.noteHashes.get(path), head.contentHash);
+  assert.equal(h.state.appliedFile.modify, 1);
+  assert.equal(h.metadata.get("lastFileSyncTime"), 234567);
+});
+
+test("single pull aborts on cancellation, same-size edits or switched vault and never authorizes a later round", async () => {
+  const {h, file, path} = await scopedFileFixture();
+  await h.singleFile(() => false).syncSingleFile(h.plugin, path, "pull");
+  assert.equal(h.sent.length, 0);
+  await h.singleFile().syncSingleFile(h.plugin, path, "pull");
+  const guard = h.state.singlePull.beforeWrite;
+  file.content = new Uint8Array([3,2,1]);
+  await assert.rejects(guard, /single.changed/);
+  h.plugin.settings.vault = "other";
+  await assert.rejects(guard, /single.changed/);
+  h.plugin.settings.vault = "main";
+  h.state.activeSyncContext = "later";
+  await assert.rejects(guard, /single.changed/);
+  assert.equal(h.noteHashes.has(path),false);
+});
+
+test("single-file push uses a guarded FileCommit even for interrupted paths and leaves settlement to the ACK", async () => {
+  const {h, path, head, backups} = await scopedFileFixture();
+  const api = h.singleFile();
+  assert.deepEqual([...api.singleFileOptions(h.plugin,path)],["pull","push"]);
+  h.plugin.settings.readonlySyncEnabled = true;
+  assert.deepEqual([...api.singleFileOptions(h.plugin,path)],["pull"]);
+  await assert.rejects(api.syncSingleFile(h.plugin,path,"push"), /unavailable/);
+  h.plugin.settings.readonlySyncEnabled = false;
+  assert.deepEqual([...api.singleFileOptions(h.plugin,"../secret")],[]);
+  h.state.conflictedPaths.add(path);
+  assert.deepEqual([...api.singleFileOptions(h.plugin,path)],[]);
+  h.state.conflictedPaths.clear();
+  await api.syncSingleFile(h.plugin, path, "push");
+  assert.deepEqual(h.sent.map(m=>m.action),["ResourceHeads","FileCommit"]);
+  assert.equal(h.sent[1].data.baseHash, head.revision);
+  assert.equal(h.sent[1].data.path, path);
+  assert.equal(h.noteHashes.has(path),false);
+  assert.deepEqual([...new Uint8Array([...backups.values()][0])],[4,5,6]);
+});
+
+for (const setting of [false,true]) {
+  const path = setting ? ".obsidian/app.json" : "note.md";
+  const local = '{"a":1}', remote = '{"a":2}';
+  const setup = async () => {
+    const {h, head, backups} = await scopedFileFixture();
+    const hashes = setting ? h.configHashes : h.noteHashes;
+    head.path = path;
+    head.revision = vnextProtocol.computeRevision(4000,2000,remote);
+    head.contentHash = realHelpers.hashContent(remote);
+    if (setting) h.configFiles.set(path,{content:local,mtime:3000,ctime:2000});
+    else h.diskFiles.set(path,new FakeTFile(path,local,3000,2000));
+    h.plugin.lastSyncMtime.set(path,3000);
+    hashes.set(path,realHelpers.hashContent(local));
+    return {h, head, hashes, backups};
+  };
+  test("explicit push bypasses a stale unchanged cache and pins the remote revision for "+path, async () => {
+    const {h,head,hashes} = await setup();
+    await h.singleFile().syncSingleFile(h.plugin,path,"push");
+    assert.deepEqual(h.sent.map(m=>m.action),["ResourceHeads",setting ? "SettingCommit" : "NoteCommit"]);
+    assert.equal(h.sent[1].data.baseHash,head.revision);
+    assert.equal(h.sent[1].data.content,local);
+    assert.equal(hashes.get(path),realHelpers.hashContent(local));
+  });
+  test("explicit pull backs up local content and settles the exact path for "+path, async () => {
+    const {h,head,hashes,backups} = await setup();
+    hashes.delete(path);
+    await h.singleFile().syncSingleFile(h.plugin,path,"pull");
+    const apply = setting ? h.opConfig.receiveConfigSyncModify : h.opNote.receiveNoteSyncModify;
+    await apply({...head,content:remote,context:h.state.activeSyncContext},h.plugin);
+    assert.equal(new TextDecoder().decode([...backups.values()][0]),local);
+    assert.equal(hashes.get(path),head.contentHash);
+    assert.equal((setting ? h.state.appliedConfig : h.state.appliedNote).modify,1);
+  });
+}
+
+test("variant deletion only trashes the confirmed local copy without sending a remote delete", async () => {
+  const {h, file, path} = await scopedFileFixture();
+  const p = h.plugin;
+  h.noteHashes.set(path,"old");
+  h.noteHashes.set("unrelated","keep");
+  p.lastSyncMtime.set(path,3000);
+  let removed = false;
+  p.app.vault.adapter.trashLocal = async target => {
+    assert.equal(target,path);
+    assert.equal(h.diskFiles.get(target),file);
+    assert.equal(p.lastSyncPathDeleted.has(path),true);
+    removed = h.diskFiles.delete(path);
+  };
+  const api = h.singleFile((title, detail) => {
+    assert.match(title,/deleteLocal/);
+    assert.ok(detail.includes(path));
+    return true;
+  });
+  assert.equal(await api.trashLocalAttachment(p,path,"deleteLocal",()=>true),true);
+  assert.equal(removed,true);
+  assert.equal(h.noteHashes.has(path),false);
+  assert.equal(h.noteHashes.get("unrelated"),"keep");
+  assert.equal(p.lastSyncMtime.has(path),false);
+  assert.deepEqual(h.sent,[]);
+});
+
+test("variant deletion stops on cancellation, stale consent, changed bytes or pending transfers", async () => {
+  const {h, file, path} = await scopedFileFixture();
+  const p = h.plugin;
+  let count = 0;
+  p.app.vault.adapter.trashLocal = async () => { count++; };
+  assert.equal(await h.singleFile(()=>false).trashLocalAttachment(p,path,"deleteLocal",()=>true),false);
+  let valid = true;
+  const stale = h.singleFile(()=>{valid=false; return true;});
+  await assert.rejects(stale.trashLocalAttachment(p,path,"deleteLocal",()=>valid),/single.changed/);
+  const edit = h.singleFile(()=>{file.content = new Uint8Array([3,2,1]); return true;});
+  await assert.rejects(edit.trashLocalAttachment(p,path,"deleteLocal",()=>true),/single.changed/);
+  p.pendingUploadHashes.set(path,"pending");
+  await assert.rejects(h.singleFile().trashLocalAttachment(p,path,"deleteLocal",()=>true),/unavailable/);
+  assert.equal(count,0);
+  assert.deepEqual(h.sent,[]);
+});
+
+test("local deletion retry requires a confirmed cloud deletion and the original sync baseline", async () => {
+  const {h,file,path,head} = await scopedFileFixture();
+  const p = h.plugin;
+  p.fileHashManager.requiresVerification = () => false;
+  const hash = realHelpers.hashContent(Buffer.from(file.content).toString("latin1"));
+  h.noteHashes.set(path,hash);
+  p.app.vault.adapter.trashLocal = async key => {
+    assert.equal(key,path);
+    assert.ok(p.lastSyncPathDeleted.has(key));
+    h.diskFiles.delete(key);
+  };
+  const retry = (accept) => h.singleFile(accept).trashLocalAttachment(p,path,"retryDelete",()=>true);
+  assert.equal(await retry(()=>false),false);
+  assert.equal(h.sent.length,0);
+  await assert.rejects(retry(),/deleteRestored/);
+  head.deleted = true;
+  head.exists = false;
+  head.revision = vnextProtocol.tombstoneRevision(head.lastTime);
+  h.noteHashes.set(path,"different");
+  await assert.rejects(retry(),/未核实/);
+  assert.equal(h.diskFiles.get(path),file);
+  h.noteHashes.set(path,hash);
+  assert.equal(await retry(),true);
+  assert.equal(h.diskFiles.has(path),false);
+  assert.equal(h.noteHashes.has(path),false);
+  assert.ok(h.sent.every(m=>m.action===wsAction.ResourceHeads));
+});
+
+test("local deletion failures preserve the system error and never overwrite the sync baseline", async () => {
+  const {h,file,path} = await scopedFileFixture();
+  const p = h.plugin;
+  const hash = realHelpers.hashContent(Buffer.from(file.content).toString("latin1"));
+  h.noteHashes.set(path,hash);
+  p.fileHashManager.requiresVerification = () => false;
+  p.app.fileManager = {trashFile: async () => {throw Object.assign(Error("blocked"),{code:"EACCES"});}};
+  await h.opFile.receiveFileSyncDelete({path},p);
+  const log=h.logs.find(l=>l.kind==="addLog" && l.args[1]==="FileDelete");
+  assert.equal(log.args[6].cause,"local_delete");
+  assert.match(log.args[2],/EACCES/);
+  assert.equal(h.diskFiles.get(path),file);
+  assert.equal(h.noteHashes.get(path),hash);
+  assert.deepEqual(h.sent,[]);
 });
