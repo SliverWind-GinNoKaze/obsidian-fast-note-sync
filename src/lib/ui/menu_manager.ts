@@ -579,6 +579,8 @@ export class MenuManager {
     this.getMainDocument().querySelectorAll('.fns-status-action .fns-ribbon-badge').forEach((el) => {
       (el as HTMLElement).toggleClass("fns-hidden", ribbonShow === "none");
     });
+    // 通知同步日志视图等订阅者实时刷新升级红点 / Notify SyncLogView and other subscribers
+    (this.plugin.app?.workspace as unknown as { trigger?: (name: string) => void } | undefined)?.trigger?.("fns:upgrade-badge-change");
   }
 
   updateStatusBar(text: string, current?: number, total?: number, counts?: StatusIssueCounts) {

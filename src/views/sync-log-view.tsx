@@ -813,6 +813,7 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
     React.useEffect(() => {
         const handleSettingsChange = () => {
             setShowUpgradeBadge(plugin.settings.showUpgradeBadge);
+            setHasUpgrade(plugin.versionManager.hasNewVersion());
             setAutomatic(autoEnabled());
         };
         (plugin.app.workspace as unknown as { on: (name: string, cb: () => void) => void }).on('fns:settings-change', handleSettingsChange);
@@ -830,10 +831,15 @@ export const SyncLogComponent = ({ plugin, viewLeaf }: { plugin: FastSync; viewL
             setHasUpgrade(plugin.versionManager.hasNewVersion());
         };
         checkUpgrade();
-        // 移除 3秒一次的定时器，仅在打开视图时检查。这符合 Obsidian 审核要求，避免不必要的后台数据查询。
-        // const timer = setInterval(checkUpgrade, 3000); 
-        // return () => clearInterval(timer);
-    }, [plugin.localStorageManager]);
+        const ws = plugin.app.workspace as unknown as {
+            on: (name: string, cb: () => void) => void;
+            off: (name: string, cb: () => void) => void;
+        };
+        ws.on('fns:upgrade-badge-change', checkUpgrade);
+        return () => {
+            ws.off('fns:upgrade-badge-change', checkUpgrade);
+        };
+    }, [plugin]);
 
     React.useEffect(() => {
         const manager = SyncLogManager.getInstance();
