@@ -1,3 +1,6 @@
+import type { UpgradePresentation } from "../../views/upgrade-progress";
+import { downloadUpgradeAsset, type UpgradeProgressCallback } from "./upgrade_download";
+import type { ServerUpgradeStatus } from "../api/http_api_service";
 import { requestUrl, normalizePath } from "obsidian";
 import { unzipSync } from "fflate";
 
@@ -18,6 +21,27 @@ const PLUGIN_VERSION_REGEX = /^v?\d+\.\d+\.\d+(-[a-zA-Z0-9.]+)?$/;
 
 function escapeRegExp(value: string): string {
     return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function checkUpgradeAborted(signal?: AbortSignal): void {
+    if (signal?.aborted) throw new Error("Upgrade aborted.");
+}
+
+function isNonRetryableUpgradeError(err: unknown): boolean {
+    return typeof err === "object" && err !== null && (err as { nonRetryable?: unknown }).nonRetryable === true;
+}
+
+function requestUrlAbortable(
+    params: Parameters<typeof requestUrl>[0],
+    signal?: AbortSignal
+): Promise<Awaited<ReturnType<typeof requestUrl>>> {
+    checkUpgradeAborted(signal);
+    if (!signal) return requestUrl(params);
+    return new Promise((resolve, reject) => {
+        const onAbort = () => reject(new Error("Upgrade aborted."));
+        signal.addEventListener("abort", onAbort, { once: true });
+        void requestUrl(params).then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+    });
 }
 
 function decodeAndValidateTag(raw: string | undefined): string | null {
@@ -155,6 +179,8 @@ export class ServerUpgradeWebGUIOnlyError extends Error {
 }
 
 export class VersionManager {
+    readonly upgradeDialogs = new Set<UpgradePresentation>();
+    private installingPlugin = false;
     private warnedOutdatedServerVersion = "";
 
     constructor(private plugin: FastSync) {
@@ -366,7 +392,7 @@ export class VersionManager {
      * to GitHub's non-API releases/latest page (rate-limit exempt), server /api/version,
      * cached metadata, and finally minRequiredVersion as a last-resort direct-download tag.
      */
-    public async resolveLatestPluginTag(minRequiredVersion?: string, preferAltered = false): Promise<string> {
+    public async resolveLatestPluginTag(minRequiredVersion?: string, preferAltered = false, signal?: AbortSignal): Promise<string> {
         const candidates: string[] = [];
         let lastError: unknown;
 
@@ -380,13 +406,14 @@ export class VersionManager {
         const satisfiesMin = (tag: string) => !minRequiredVersion || !isVersionNew(tag, minRequiredVersion);
 
         for (const repo of reposToQuery) {
+            checkUpgradeAborted(signal);
             let repoSatisfied = false;
             try {
-                const res = await requestUrl({
+                const res = await requestUrlAbortable({
                     url: `https://api.github.com/repos/${repo}/releases/latest`,
                     method: "GET",
                     headers: { Accept: "application/vnd.github+json" },
-                });
+                }, signal);
                 const tag = (res.json as { tag_name?: unknown })?.tag_name;
                 if (res.status === 200 && typeof tag === "string" && PLUGIN_VERSION_REGEX.test(tag.trim())) {
                     const cleanTag = tag.trim();
@@ -399,16 +426,18 @@ export class VersionManager {
                     lastError = new Error(`Latest release lookup failed: ${res.status}`);
                 }
             } catch (e) {
+                checkUpgradeAborted(signal);
                 lastError = e;
             }
 
+            checkUpgradeAborted(signal);
             if (!repoSatisfied) {
                 try {
-                    const htmlRes = await requestUrl({
+                    const htmlRes = await requestUrlAbortable({
                         url: `https://github.com/${repo}/releases/latest`,
                         method: "GET",
                         headers: { Accept: "text/html,application/xhtml+xml" },
-                    });
+                    }, signal);
                     const htmlTag = extractTagFromGithubLatestResponse(repo, htmlRes);
                     if (htmlTag) {
                         candidates.push(htmlTag);
@@ -417,22 +446,25 @@ export class VersionManager {
                         lastError = new Error(`Latest release page lookup failed: ${htmlRes.status}`);
                     }
                 } catch (e) {
+                    checkUpgradeAborted(signal);
                     if (!lastError) lastError = e;
                 }
             }
         }
 
+        checkUpgradeAborted(signal);
         if (!candidates.some(satisfiesMin)) {
             const apiBase = (this.plugin.settings?.api || "").trim().replace(/\/+$/, "");
             if (apiBase) {
                 try {
-                    const res = await requestUrl({ url: `${apiBase}/api/version`, method: "GET" });
+                    const res = await requestUrlAbortable({ url: `${apiBase}/api/version`, method: "GET" }, signal);
                     const body = res.json as { data?: { pluginVersionNewName?: unknown } } | undefined;
                     const serverTag = body?.data?.pluginVersionNewName;
                     if (res.status === 200 && typeof serverTag === "string" && PLUGIN_VERSION_REGEX.test(serverTag.trim())) {
                         candidates.push(serverTag.trim());
                     }
                 } catch (e) {
+                    checkUpgradeAborted(signal);
                     if (!lastError) lastError = e;
                 }
             }
@@ -604,6 +636,11 @@ export class VersionManager {
         if (staged.length === 0) {
             throw new Error("Downloaded archive contains no valid plugin files.");
         }
+        const hasManifest = staged.some(f => f.relativePath === "manifest.json");
+        const hasMain = staged.some(f => f.relativePath === "main.js");
+        if (!hasManifest || !hasMain) {
+            throw new Error("Downloaded archive is missing required manifest.json or main.js.");
+        }
         return staged;
     }
 
@@ -611,14 +648,16 @@ export class VersionManager {
         repo: string,
         tag: string,
         installedPluginId: string | undefined,
-        onProgress: (status: string) => void,
+        onProgress: UpgradeProgressCallback,
         signal?: AbortSignal
     ): Promise<Array<{ relativePath: string; bytes: Uint8Array }>> {
         const baseUrl = `https://github.com/${repo}/releases/download/${tag}`;
+        const download = (file: string) => downloadUpgradeAsset(
+            `${baseUrl}/${file}`, $("ui.version.downloading_file", { file }), onProgress, signal
+        );
 
         if (signal?.aborted) throw new Error("Upgrade aborted.");
-        onProgress($("ui.version.downloading_file", { file: "manifest.json" }));
-        const manifestRes = await requestUrl({ url: `${baseUrl}/manifest.json`, method: "GET" });
+        const manifestRes = await download("manifest.json");
         if (signal?.aborted) throw new Error("Upgrade aborted.");
         if (manifestRes.status !== 200) {
             throw new Error(`Failed to download manifest.json: ${manifestRes.status}`);
@@ -630,8 +669,7 @@ export class VersionManager {
         const normalizedManifestBytes = validateAndNormalizeManifest(rawManifestBytes, installedPluginId);
 
         if (signal?.aborted) throw new Error("Upgrade aborted.");
-        onProgress($("ui.version.downloading_file", { file: "main.js" }));
-        const mainRes = await requestUrl({ url: `${baseUrl}/main.js`, method: "GET" });
+        const mainRes = await download("main.js");
         if (signal?.aborted) throw new Error("Upgrade aborted.");
         if (mainRes.status !== 200) {
             throw new Error(`Failed to download main.js: ${mainRes.status}`);
@@ -649,7 +687,7 @@ export class VersionManager {
         // styles.css 为可选资产（404 忽略，不中断升级）
         if (signal?.aborted) throw new Error("Upgrade aborted.");
         try {
-            const stylesRes = await requestUrl({ url: `${baseUrl}/styles.css`, method: "GET" });
+            const stylesRes = await download("styles.css");
             if (signal?.aborted) throw new Error("Upgrade aborted.");
             if (stylesRes.status === 200) {
                 const stylesBytes = extractResponseBytes(stylesRes);
@@ -665,8 +703,18 @@ export class VersionManager {
         return staged;
     }
 
-    public async upgradePlugin(
-        onProgress: (status: string) => void,
+    public async upgradePlugin(onProgress: UpgradeProgressCallback, signal?: AbortSignal, tagOverride?: string, preferAltered = false): Promise<void> {
+        if (this.installingPlugin) throw new Error($("ui.version.upgrading_plugin"));
+        this.installingPlugin = true;
+        try {
+            await this.installPlugin(onProgress, signal, tagOverride, preferAltered);
+        } finally {
+            this.installingPlugin = false;
+        }
+    }
+
+    private async installPlugin(
+        onProgress: UpgradeProgressCallback,
         signal?: AbortSignal,
         tagOverride?: string,
         preferAltered = false
@@ -715,8 +763,6 @@ export class VersionManager {
         const installedPluginId = plugin.manifest?.id;
         dump(`Upgrade info: source=${source}, useAlteredFirst=${useAlteredFirst}, tag=${tag}, zipName=${zipFileName}, dir=${pluginDir}`);
 
-        onProgress($("ui.version.downloading_file", { file: zipFileName }));
-
         let stagedFiles: Array<{ relativePath: string; bytes: Uint8Array }> | null = null;
         let lastDownloadError: unknown = null;
 
@@ -724,16 +770,14 @@ export class VersionManager {
             if (signal?.aborted) throw new Error("Upgrade aborted.");
 
             // 1. 优先尝试下载并校验 .zip 压缩包
-            let zipResponse: Awaited<ReturnType<typeof requestUrl>> | null = null;
+            let zipResponse: Awaited<ReturnType<typeof downloadUpgradeAsset>> | null = null;
             for (const candidateUrl of buildZipUrls(candidateTag)) {
                 if (signal?.aborted) throw new Error("Upgrade aborted.");
                 dump(`Downloading from: ${candidateUrl}`);
                 try {
-                    // 插件升级涉及跨域下载，必须使用 requestUrl 以规避 CORS 限制
-                    const res = await requestUrl({
-                        url: candidateUrl,
-                        method: "GET",
-                    });
+                    const res = await downloadUpgradeAsset(
+                        candidateUrl, $("ui.version.downloading_file", { file: zipFileName }), onProgress, signal
+                    );
                     if (signal?.aborted) throw new Error("Upgrade aborted.");
                     if (res.status === 200) {
                         zipResponse = res;
@@ -780,29 +824,68 @@ export class VersionManager {
         }
 
         // 所有文件均已在内存中完成安全与完整性校验，再统一落盘
-        for (const { relativePath, bytes } of stagedFiles) {
-            if (signal?.aborted) throw new Error("Upgrade aborted.");
-
+        if (signal?.aborted) throw new Error("Upgrade aborted.");
+        if (plugin.unloaded) throw new Error("Plugin unloaded");
+        // Finish the entire write and reload once installation starts.
+        // 一旦开始安装，必须完成全部写入和重载。
+        const installing = { downloaded: 0, total: 0, cancellable: false };
+        onProgress($("ui.version.upgrading_plugin"), installing);
+        // Write code/style assets before manifest.json and restore originals if a write fails mid-install.
+        // 先写入 main.js/styles.css 再写入 manifest.json；若中途写盘失败则回滚已修改的文件。
+        const orderedFiles = [
+            ...stagedFiles.filter(f => f.relativePath !== "manifest.json"),
+            ...stagedFiles.filter(f => f.relativePath === "manifest.json"),
+        ];
+        const adapter = plugin.app.vault.adapter;
+        const backups: Array<{ path: string; existed: boolean; bytes?: ArrayBuffer }> = [];
+        for (const { relativePath } of orderedFiles) {
             const targetPath = `${pluginDir}/${relativePath}`;
-            dump(`Writing upgraded plugin file: ${targetPath}`);
+            const existed = typeof adapter.exists === "function" ? await adapter.exists(targetPath) : false;
+            if (existed && typeof adapter.readBinary === "function") {
+                backups.push({ path: targetPath, existed: true, bytes: await adapter.readBinary(targetPath) });
+            } else {
+                backups.push({ path: targetPath, existed });
+            }
+        }
+        const writtenPaths: string[] = [];
+        try {
+            for (const { relativePath, bytes } of orderedFiles) {
+                const targetPath = `${pluginDir}/${relativePath}`;
+                dump(`Writing upgraded plugin file: ${targetPath}`);
 
-            const pathParts = relativePath.split("/");
-            if (pathParts.length > 1) {
-                let currentPath = pluginDir;
-                for (let i = 0; i < pathParts.length - 1; i++) {
-                    currentPath += `/${pathParts[i]}`;
-                    if (!(await plugin.app.vault.adapter.exists(currentPath))) {
-                        dump(`Creating directory: ${currentPath}`);
-                        await plugin.app.vault.adapter.mkdir(currentPath);
+                const pathParts = relativePath.split("/");
+                if (pathParts.length > 1) {
+                    let currentPath = pluginDir;
+                    for (let i = 0; i < pathParts.length - 1; i++) {
+                        currentPath += `/${pathParts[i]}`;
+                        if (!(await adapter.exists(currentPath))) {
+                            dump(`Creating directory: ${currentPath}`);
+                            await adapter.mkdir(currentPath);
+                        }
                     }
                 }
-            }
 
-            await plugin.app.vault.adapter.writeBinary(targetPath, toExactArrayBuffer(bytes));
+                await adapter.writeBinary(targetPath, toExactArrayBuffer(bytes));
+                writtenPaths.push(targetPath);
+            }
+        } catch (writeErr) {
+            for (const writtenPath of writtenPaths.reverse()) {
+                const snap = backups.find(b => b.path === writtenPath);
+                try {
+                    if (snap?.existed && snap.bytes) {
+                        await adapter.writeBinary(writtenPath, snap.bytes);
+                    } else if (snap && !snap.existed && typeof adapter.remove === "function") {
+                        await adapter.remove(writtenPath);
+                    }
+                } catch (rollbackErr) {
+                    dump(`Plugin upgrade rollback failed for ${writtenPath}:`, rollbackErr);
+                }
+            }
+            throw writeErr;
         }
 
         dump("Plugin upgrade completed successfully, starting hot reload...");
-        onProgress($("ui.version.reloading_plugin"));
+        onProgress($("ui.version.reloading_plugin"), installing);
 
         const app = plugin.app as AppWithInternal;
         const plugins = app.plugins;
@@ -812,12 +895,10 @@ export class VersionManager {
 
         const id = plugin.manifest.id;
 
-        // 稍微延迟一下，确保 Notice 和状态更新能被识别；支持 AbortSignal 立即清理计时器
-        await sleepAbortable(500, signal);
-
-        if (signal?.aborted) throw new Error("Upgrade aborted.");
+        await sleepAbortable(500);
 
         // 执行热重载：禁用 -> 重新扫描 -> 启用
+        if (plugin.unloaded) return;
         await plugins.disablePlugin(id);
         await plugins.loadManifests();
         await plugins.enablePlugin(id);
@@ -825,100 +906,118 @@ export class VersionManager {
         showSyncNotice($("ui.version.upgrade_plugin_success"), 10000, { tone: "success" });
     }
 
-    /**
-     * 执行服务端升级核心逻辑 (请求升级、断连 WS、轮询 health 以重连)
-     */
-    public async upgradeServer(onProgress: (status: string) => void, signal?: AbortSignal): Promise<void> {
-        const plugin = this.plugin;
-        onProgress($("ui.version.upgrading"));
-
-        // 1. 断开 WebSocket
-        plugin.websocket.unRegister();
-
-        // 2. 发起升级请求
-        const upgradeRes = await plugin.api.adminUpgradeDetailed("latest");
-        if (signal?.aborted) {
-            void plugin.websocket.register(); // 尝试恢复连接
-            throw new Error("Upgrade aborted.");
-        }
-
-        if (!upgradeRes.ok) {
-            void plugin.websocket.register(); // 尝试恢复连接
-            if (upgradeRes.webGuiOnly) {
-                throw new ServerUpgradeWebGUIOnlyError($("ui.version.upgrade_webgui_only"));
+    // Closing a view stops observation only. Cancellation requires the task ID.
+    // 关闭弹窗只停止观察，取消操作必须指定任务 ID。
+    public async upgradeServer(
+        onProgress: (status: string, task?: ServerUpgradeStatus) => void,
+        signal?: AbortSignal,
+        existing?: ServerUpgradeStatus,
+    ): Promise<"cancelled" | "current" | "updated"> {
+        const { api, localStorageManager } = this.plugin;
+        let previous = (localStorageManager.getMetadata("serverVersion") as string) || "";
+        let task = existing;
+        let triggerMessage = "";
+        if (!task) {
+            checkUpgradeAborted(signal);
+            onProgress($("ui.version.upgrading"));
+            const result = await api.adminUpgradeDetailed("latest", signal);
+            if (!result.ok && !result.task?.cancellable && result.task?.phase !== "restarting") {
+                if (result.webGuiOnly) throw new ServerUpgradeWebGUIOnlyError($("ui.version.upgrade_webgui_only"));
+                throw new Error(result.message || $("ui.version.upgrade_fail"));
             }
-            throw new Error(upgradeRes.message || $("ui.version.upgrade_fail"));
+            task = result.task;
+            triggerMessage = result.message || "";
         }
-
-        onProgress($("ui.version.waiting_server"));
-
-        // 3. 递归轮询健康检查接口直到服务重启上线
-        return new Promise<void>((resolve, reject) => {
-            let pollTimeoutId: number | null = null;
-            let pollStopped = false;
-
-            const cleanup = () => {
-                pollStopped = true;
-                if (pollTimeoutId !== null) {
-                    window.clearTimeout(pollTimeoutId);
-                    pollTimeoutId = null;
-                }
-                window.clearTimeout(timeoutId);
-                if (signal) {
-                    signal.removeEventListener("abort", onAbort);
-                }
-            };
-
-            const onAbort = () => {
-                if (pollStopped) return;
-                cleanup();
-                void plugin.websocket.register();
-                reject(new Error("Upgrade aborted."));
-            };
-
-            // 超时保护 (2分钟)
-            const timeoutId = window.setTimeout(() => {
-                if (pollStopped) return;
-                cleanup();
-                void plugin.websocket.register();
-                reject(new Error("Upgrade timeout or failed to detect server restart."));
-            }, 120000);
-
-            // 在 AbortSignal 触发时取消
-            if (signal) {
-                if (signal.aborted) {
-                    onAbort();
-                    return;
-                }
-                signal.addEventListener("abort", onAbort, { once: true });
+        const normalize = (version: string) => version.trim().replace(/^v/i, "");
+        const markUpToDate = (ver?: string) => {
+            if (ver) localStorageManager.setMetadata("serverVersion", ver);
+            localStorageManager.setMetadata("serverVersionIsNew", false);
+            this.plugin.menuManager?.refreshUpgradeBadge();
+        };
+        const target = normalize(task?.version || this.getVersionData().server.latest || "");
+        if (task?.phase === "current") {
+            markUpToDate(task.version || undefined);
+            return "current";
+        }
+        const id = task?.id;
+        if (!id) {
+            if (/already\s+up\s+to\s+date|已是最新/i.test(triggerMessage)) {
+                markUpToDate(previous || target || undefined);
+                return "current";
             }
-
-            const scheduleNextPoll = () => {
-                if (pollStopped || signal?.aborted) return;
-                pollTimeoutId = window.setTimeout(() => {
-                    void (async () => {
-                        if (pollStopped || signal?.aborted) return;
-                        try {
-                            const isAlive = await plugin.api.checkHealth(signal);
-                            if (pollStopped || signal?.aborted) return;
-                            if (isAlive) {
-                                cleanup();
-                                // 4. 重连并完成
-                                void plugin.websocket.register();
-                                showSyncNotice($("ui.version.upgrade_success"), 2500, { tone: "success" });
-                                resolve();
-                            } else {
-                                scheduleNextPoll();
-                            }
-                        } catch {
-                            if (pollStopped || signal?.aborted) return;
-                            scheduleNextPoll();
-                        }
-                    })();
-                }, 3000);
-            };
-
-            scheduleNextPoll();
-        });
+            if (!previous && typeof api.runningServerVersion === "function") {
+                previous = await api.runningServerVersion(signal).catch(() => "");
+                if (previous && target && (normalize(previous) === target || isVersionNew(target, previous))) {
+                    markUpToDate(previous);
+                    return "current";
+                }
+            }
+        }
+        const labels = {
+            preparing: $("ui.version.upgrading"),
+            downloading: $("ui.version.downloading_server"),
+            extracting: $("ui.version.extracting"),
+            restarting: $("ui.version.waiting_server"),
+        };
+        const deadline = Date.now() + 12 * 60_000;
+        let interruptedAt = 0;
+        let disconnected = false;
+        // Keep sync connected during the download. The normal WS lifecycle handles a restart.
+        // 下载期间保持同步连接，重启后由现有 WS 生命周期处理重连。
+        while (Date.now() < deadline) {
+            checkUpgradeAborted(signal);
+            if (task) {
+                if (task.phase === "current") {
+                    markUpToDate(task.version || undefined);
+                    return "current";
+                }
+                if (task.phase === "idle") {
+                    if (!target || normalize(task.version) !== target) throw new Error($("ui.version.version_mismatch"));
+                    markUpToDate(task.version);
+                    return "updated";
+                }
+                if (task.id !== id) throw new Error($("ui.version.task_changed"));
+                if (task.phase === "failed") throw new Error(task.message || $("ui.version.upgrade_fail"));
+                if (task.phase === "cancelled") return "cancelled";
+                if (!disconnected) onProgress(labels[task.phase], task);
+            } else if (!disconnected) {
+                onProgress($("ui.version.legacy_upgrade"));
+            }
+            await sleepAbortable(id ? 900 : 3000, signal);
+            try {
+                if (id) {
+                    const next = await api.adminUpgradeStatus(signal);
+                    if (!next) {
+                        const err = new Error("Upgrade status unavailable") as Error & { nonRetryable?: boolean };
+                        if (task?.phase !== "restarting") err.nonRetryable = true;
+                        throw err;
+                    }
+                    task = next;
+                } else {
+                    const running = await api.runningServerVersion(signal);
+                    if (running && (previous ? isVersionNew(previous, running) : !!target) &&
+                        (!target || normalize(running) === target || isVersionNew(target, running))) {
+                        markUpToDate(running);
+                        return "updated";
+                    }
+                }
+                interruptedAt = 0;
+                disconnected = false;
+            } catch (error) {
+                checkUpgradeAborted(signal);
+                if (isNonRetryableUpgradeError(error)) throw error;
+                interruptedAt ||= Date.now();
+                if (Date.now() - interruptedAt > 90_000) throw error;
+                disconnected = true;
+                const waitTask = task
+                    ? (task.phase === "restarting"
+                        ? { ...task, downloaded: 0, total: 0, cancellable: false }
+                        : { ...task, cancellable: false })
+                    : undefined;
+                onProgress($("ui.version.waiting_server"), waitTask);
+                await sleepAbortable(1200, signal);
+            }
+        }
+        throw new Error($("ui.version.upgrade_timeout"));
     }
 }

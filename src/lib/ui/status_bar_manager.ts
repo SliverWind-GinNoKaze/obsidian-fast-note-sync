@@ -1,3 +1,4 @@
+import { createProgressRing } from "./progress_ring";
 // src/lib/ui/status_bar_manager.ts
 
 import { setIcon } from 'obsidian';
@@ -8,6 +9,11 @@ import { VersionBlockedModal } from '../../views/version-blocked-modal';
 
 type ProgressPhase = 'hash' | 'upload' | 'download' | 'idle';
 type StatusState = 'hidden' | 'syncing' | 'completed' | 'failed' | 'warning' | 'cancelled' | 'timeout' | 'message';
+
+export interface StatusIssueCounts {
+  failed?: number;
+  warned?: number;
+}
 
 /**
  * Manages the status bar progress indicator.
@@ -23,6 +29,11 @@ export class StatusBarManager {
   private statusBarPct: HTMLElement | null = null;
   private statusBarCheck: HTMLElement | null = null;
   private statusBarAlert: HTMLElement | null = null;
+  private statusBarCounts: HTMLElement | null = null;
+  private statusBarFailedBadge: HTMLElement | null = null;
+  private statusBarFailedCount: HTMLElement | null = null;
+  private statusBarWarnBadge: HTMLElement | null = null;
+  private statusBarWarnCount: HTMLElement | null = null;
 
   // Progress protection / 进度值保护，确保不回退
   private lastPct = 0;
@@ -35,6 +46,8 @@ export class StatusBarManager {
   private currentPhase: ProgressPhase = 'idle';
   private currentDetail = '';
   private currentText = '';
+  private currentFailedCount = 0;
+  private currentWarnedCount = 0;
 
   constructor(plugin: FastSync) {
     this.plugin = plugin;
@@ -55,22 +68,8 @@ export class StatusBarManager {
     this.statusBarPhaseLabel = this.statusBarItem.createSpan("fns-phase-label fns-hidden");
 
     // Create circular progress ring / 创建圆环进度指示器
-    this.statusBarProgressBar = this.statusBarItem.createDiv("fast-note-sync-progress-bar fns-hidden");
-    this.statusBarProgressBar.createSpan({
-      cls: "fns-progress-ring",
-      attr: { "aria-hidden": "true" },
-    });
-    // Windows 7 style moving white sheen clipped to the filled arc / 仅覆盖已填充弧段的 Windows 7 风格白色前进高光
-    const sheenClip = this.statusBarProgressBar.createSpan({
-      cls: "fns-progress-ring-sheen-clip",
-      attr: { "aria-hidden": "true" },
-    });
-    sheenClip.createSpan({ cls: "fns-progress-ring-sheen" });
-    // Pulsing center dot / 中心闪动圆点
-    this.statusBarProgressBar.createSpan({
-      cls: "fns-progress-ring-dot",
-      attr: { "aria-hidden": "true" },
-    });
+    this.statusBarProgressBar = createProgressRing(this.statusBarItem);
+    this.statusBarProgressBar.addClass("fns-hidden");
 
     // Create check icon / 创建完成图标（圆圈对勾）
     this.statusBarCheck = this.statusBarItem.createSpan("fast-note-sync-progress-check fns-status-bar-check fns-hidden");
@@ -79,6 +78,18 @@ export class StatusBarManager {
     // Create abnormal-state icon / 创建异常状态图标
     this.statusBarAlert = this.statusBarItem.createSpan("fast-note-sync-progress-alert fns-status-bar-alert fns-hidden");
     setIcon(this.statusBarAlert, "circle-alert");
+
+    // Create compact failure/warning counters / 创建紧凑的失败与告警数量指示器
+    this.statusBarCounts = this.statusBarItem.createSpan("fns-status-bar-counts fns-hidden");
+    this.statusBarFailedBadge = this.statusBarCounts.createSpan("fns-status-issue-count is-error fns-hidden");
+    const failedIcon = this.statusBarFailedBadge.createSpan("fns-status-issue-icon");
+    setIcon(failedIcon, "circle-alert");
+    this.statusBarFailedCount = this.statusBarFailedBadge.createSpan("fns-status-issue-num");
+
+    this.statusBarWarnBadge = this.statusBarCounts.createSpan("fns-status-issue-count is-warning fns-hidden");
+    const warnIcon = this.statusBarWarnBadge.createSpan("fns-status-issue-icon");
+    setIcon(warnIcon, "alert-triangle");
+    this.statusBarWarnCount = this.statusBarWarnBadge.createSpan("fns-status-issue-num");
 
     // Create percentage or text node / 创建百分比或文本节点
     this.statusBarPct = this.statusBarItem.createDiv("fast-note-sync-progress-text fns-progress-pct");
@@ -177,12 +188,19 @@ export class StatusBarManager {
     this.statusBarPct = null;
     this.statusBarCheck = null;
     this.statusBarAlert = null;
+    this.statusBarCounts = null;
+    this.statusBarFailedBadge = null;
+    this.statusBarFailedCount = null;
+    this.statusBarWarnBadge = null;
+    this.statusBarWarnCount = null;
     this.state = 'hidden';
     this.lastPct = 0;
     this.renderedPct = -1;
     this.currentPhase = 'idle';
     this.currentDetail = '';
     this.currentText = '';
+    this.currentFailedCount = 0;
+    this.currentWarnedCount = 0;
   }
 
   private localizeProgressDetail(detail: string): string {
@@ -263,6 +281,39 @@ export class StatusBarManager {
     }
   }
 
+  private setIssueCounts(failed: number, warned: number): void {
+    const f = Math.max(0, Math.floor(Number.isFinite(failed) ? failed : 0));
+    const w = Math.max(0, Math.floor(Number.isFinite(warned) ? warned : 0));
+    this.currentFailedCount = f;
+    this.currentWarnedCount = w;
+    const visible = f > 0 || w > 0;
+    this.statusBarCounts?.toggleClass("fns-hidden", !visible);
+    this.statusBarFailedBadge?.toggleClass("fns-hidden", f <= 0);
+    this.statusBarWarnBadge?.toggleClass("fns-hidden", w <= 0);
+    this.setText(this.statusBarFailedCount, f > 0 ? String(f) : "");
+    this.setText(this.statusBarWarnCount, w > 0 ? String(w) : "");
+  }
+
+  private extractIssueCounts(text: string, explicit?: StatusIssueCounts): { failed: number; warned: number } {
+    if (explicit) {
+      const failed = Math.max(0, Math.floor(Number.isFinite(explicit.failed) ? (explicit.failed ?? 0) : 0));
+      const warned = Math.max(0, Math.floor(Number.isFinite(explicit.warned) ? (explicit.warned ?? 0) : 0));
+      if (failed > 0 || warned > 0) return { failed, warned };
+    }
+    let failed = 0;
+    let warned = 0;
+    for (const seg of text.split(/\s*·\s*/).map(s => s.trim()).filter(Boolean)) {
+      const count = seg.match(/\d+/)?.[0];
+      if (!count) continue;
+      if (seg === $("ui.status.completed_with_failures", { count })) {
+        failed = Number(count);
+      } else if (seg === $("ui.status.completed_with_warnings", { count })) {
+        warned = Number(count);
+      }
+    }
+    return { failed, warned };
+  }
+
   /** Expose current visual state so the dashboard progress bar can match terminal colors. */
   getState(): StatusState {
     return this.state;
@@ -297,6 +348,8 @@ export class StatusBarManager {
     this.currentDetail = '';
     this.currentPhase = 'idle';
     this.currentText = '';
+    this.currentFailedCount = 0;
+    this.currentWarnedCount = 0;
     this.state = 'syncing';
     this.applyRingPct(0);
   }
@@ -346,6 +399,7 @@ export class StatusBarManager {
     this.setRingVisible(!completed);
     this.setCheckVisible(completed);
     this.setAlertVisible(false);
+    this.setIssueCounts(0, 0);
     this.applyRingPct(pct);
     this.setPctText(completed ? "" : this.progressText(pct));
   }
@@ -401,12 +455,24 @@ export class StatusBarManager {
     return 'message';
   }
 
-  private applyTerminalText(text: string): void {
+  private applyTerminalText(text: string, counts?: StatusIssueCounts): void {
     if (!this.statusBarItem) return;
-    const tone = this.classifyTerminalText(text);
-    // Avoid redundant DOM writes when state and text have not changed (prevents flicker)
-    // 状态与文本未变化时不重复写 DOM，避免闪烁
-    if (this.state === tone && this.currentText === text && !this.statusBarItem.hasClass("fns-hidden")) {
+    const resolved = this.extractIssueCounts(text, counts);
+    const hasCounts = resolved.failed > 0 || resolved.warned > 0;
+    const tone = resolved.failed > 0
+      ? 'failed'
+      : resolved.warned > 0
+      ? 'warning'
+      : this.classifyTerminalText(text);
+    // Avoid redundant DOM writes when state, text, and counts have not changed (prevents flicker)
+    // 状态、文本与数量均未变化时不重复写 DOM，避免闪烁
+    if (
+      this.state === tone &&
+      this.currentText === text &&
+      this.currentFailedCount === resolved.failed &&
+      this.currentWarnedCount === resolved.warned &&
+      !this.statusBarItem.hasClass("fns-hidden")
+    ) {
       return;
     }
     this.state = tone;
@@ -418,15 +484,28 @@ export class StatusBarManager {
     this.setRingVisible(false);
     this.setPhase('idle', false);
     this.setCheckVisible(tone === 'completed');
-    // Abnormal terminal states show an alert icon alongside the text.
-    // 异常终态显示告警图标与文本。
-    this.setAlertVisible(tone === 'failed' || tone === 'warning' || tone === 'cancelled' || tone === 'timeout', tone);
-    // Completed state shows the check-circle icon only, without a text label.
-    // 完成状态只显示圆圈对勾图标，不显示文字标签。
-    this.setPctText(tone === 'completed' ? "" : text);
+    if (hasCounts) {
+      // Failure/warning counts render as compact icon+number badges (both shown if both > 0).
+      // 有失败/告警数量时仅显示紧凑图标+数字（同时存在时一并展示）。
+      this.setAlertVisible(false);
+      this.setIssueCounts(resolved.failed, resolved.warned);
+      this.setPctText("");
+    } else {
+      this.setIssueCounts(0, 0);
+      // Abnormal terminal states without numeric counts show an alert icon alongside the text.
+      // 无数量统计的异常终态显示告警图标与文本。
+      this.setAlertVisible(tone === 'failed' || tone === 'warning' || tone === 'cancelled' || tone === 'timeout', tone);
+      // Completed state shows the check-circle icon only, without a text label.
+      // 完成状态只显示圆圈对勾图标，不显示文字标签。
+      this.setPctText(tone === 'completed' ? "" : text);
+    }
     this.statusBarItem.setAttribute(
       "title",
-      this.plugin.syncState?.versionBlocked ? $("ui.version_blocked.title") : $("ui.log.view_log")
+      this.plugin.syncState?.versionBlocked
+        ? $("ui.version_blocked.title")
+        : hasCounts && text
+        ? `${text} · ${$("ui.log.view_log")}`
+        : $("ui.log.view_log")
     );
     this.refreshItemAria();
     this.publishStatus();
@@ -473,10 +552,11 @@ export class StatusBarManager {
    * Classical update signature for backward compatibility.
    * 经典更新签名，用于向后兼容及零星单点调用。
    */
-  update(text: string, current?: number, total?: number): void {
+  update(text: string, current?: number, total?: number, counts?: StatusIssueCounts): void {
     if (!this.statusBarItem) return;
 
-    if (!text && current === undefined && total === undefined) {
+    const hasExplicitCounts = !!counts && ((counts.failed ?? 0) > 0 || (counts.warned ?? 0) > 0);
+    if (!text && !hasExplicitCounts && current === undefined && total === undefined) {
       this.showConnection();
       return;
     }
@@ -495,8 +575,8 @@ export class StatusBarManager {
       return;
     }
 
-    if (text) {
-      this.applyTerminalText(text);
+    if (text || hasExplicitCounts) {
+      this.applyTerminalText(text, counts);
       return;
     }
 
@@ -515,12 +595,15 @@ export class StatusBarManager {
     this.currentPhase = 'idle';
     this.currentDetail = '';
     this.currentText = '';
+    this.currentFailedCount = 0;
+    this.currentWarnedCount = 0;
     this.state = 'hidden';
     if (!this.statusBarItem) return;
 
     this.setRingVisible(false);
     this.setCheckVisible(false);
     this.setAlertVisible(false);
+    this.setIssueCounts(0, 0);
     this.setPhase('idle', false);
     this.applyRingPct(0);
     this.setPctText("");

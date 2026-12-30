@@ -282,11 +282,61 @@ export interface AdminCheckResult {
     upgradeViaWebGUIOnly?: boolean;
 }
 
+const upgradePhases = ["idle", "preparing", "downloading", "extracting", "restarting", "failed", "cancelled", "current"] as const;
+
+export interface ServerUpgradeStatus {
+    id: string;
+    phase: typeof upgradePhases[number];
+    version: string;
+    downloaded: number;
+    total: number;
+    cancellable: boolean;
+    message?: string;
+}
+
+function readUpgradeStatus(json: unknown): ServerUpgradeStatus | undefined {
+    const data = (json as { data?: Partial<ServerUpgradeStatus> } | null)?.data;
+    if (!data || !data.phase || !upgradePhases.includes(data.phase) || typeof data.version !== "string") return;
+    const { phase, version } = data;
+    const id = typeof data.id === "string" ? data.id : "";
+    if (!id && phase !== "idle" && phase !== "current") return;
+    const bytes = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : 0;
+    return {
+        id, phase, version, downloaded: bytes(data.downloaded), total: bytes(data.total),
+        cancellable: data.cancellable === true && ["preparing", "downloading", "extracting"].includes(phase),
+        message: typeof data.message === "string" ? data.message : undefined,
+    };
+}
+
 export interface AdminUpgradeResult {
+    task?: ServerUpgradeStatus;
     ok: boolean;
     code?: number;
     message?: string;
     webGuiOnly?: boolean;
+}
+
+export class UpgradeApiError extends Error {
+    readonly status: number;
+    readonly code?: number;
+    readonly nonRetryable: boolean;
+
+    constructor(message: string, status: number, code?: number) {
+        super(message || (status > 0 ? `HTTP ${status}` : "Upgrade request failed"));
+        this.name = "UpgradeApiError";
+        this.status = status;
+        this.code = code;
+        this.nonRetryable =
+            status === 401 ||
+            status === 403 ||
+            status === 404 ||
+            status === 405 ||
+            (code !== undefined && (code === 411 || (code >= 306 && code <= 315)));
+    }
+}
+
+function checkSignalAborted(signal?: AbortSignal): void {
+    if (signal?.aborted) throw new Error("Upgrade aborted.");
 }
 
 /**
@@ -481,30 +531,72 @@ export class HttpApiService {
      * 服务端自动升级（返回详细结果）
      * 调用 /api/admin/upgrade
      */
-    async adminUpgradeDetailed(version: string = "latest"): Promise<AdminUpgradeResult> {
+    async adminUpgradeDetailed(version: string = "latest", signal?: AbortSignal): Promise<AdminUpgradeResult> {
+        checkSignalAborted(signal);
         const endpoint = `/api/admin/upgrade?version=${encodeURIComponent(version)}`;
         try {
             const { status, json } = await this.request(endpoint, {
-                method: "GET"
+                method: "GET",
+                signal
             });
+            const message = this.extractApiErrorMessage(json, status);
             if (status === 200 && this.isSuccess(json)) {
-                return { ok: true };
+                return { ok: true, message, task: readUpgradeStatus(json) };
             }
             const res = (json && typeof json === "object") ? (json as Partial<ApiResponse>) : undefined;
             const code = typeof res?.code === "number" ? res.code : undefined;
-            const message = this.extractApiErrorMessage(json, status);
-            const webGuiOnly = code === 314 || /webgui\s+client\s+only|webgui-only/i.test(message);
-            return { ok: false, code, message, webGuiOnly };
+            const webGuiOnly = code === 314 || code === 315 || /webgui\s+client\s+only|webgui-only/i.test(message);
+            return { ok: false, code, message, webGuiOnly, task: readUpgradeStatus(json) };
         } catch (e) {
+            checkSignalAborted(signal);
             dumpError("adminUpgrade error:", e);
             return { ok: false, message: e instanceof Error ? e.message : String(e) };
         }
     }
 
-    /**
-     * 服务端自动升级
-     * 调用 /api/admin/upgrade
-     */
+    private async readUpgradeEndpoint(endpoint: string, signal?: AbortSignal, noAuth = false) {
+        checkSignalAborted(signal);
+        const controller = new AbortController();
+        const stop = () => controller.abort();
+        signal?.addEventListener("abort", stop, { once: true });
+        const timer = window.setTimeout(stop, 10000);
+        try {
+            return await this.request(endpoint, { method: "GET", signal: controller.signal, noAuth });
+        } finally {
+            window.clearTimeout(timer);
+            signal?.removeEventListener("abort", stop);
+        }
+    }
+
+    async adminUpgradeStatus(signal?: AbortSignal): Promise<ServerUpgradeStatus | null> {
+        const { status, json } = await this.readUpgradeEndpoint("/api/admin/upgrade/status", signal);
+        if (status === 404 || status === 405) return null;
+        const task = status === 200 && this.isSuccess(json) ? readUpgradeStatus(json) : undefined;
+        if (!task) {
+            const res = (json && typeof json === "object") ? (json as Partial<ApiResponse>) : undefined;
+            const code = typeof res?.code === "number" ? res.code : undefined;
+            throw new UpgradeApiError(this.extractApiErrorMessage(json, status), status, code);
+        }
+        return task;
+    }
+
+    async cancelServerUpgrade(id: string): Promise<void> {
+        if (!id) throw new Error("Missing upgrade ID");
+        const { status, json } = await this.request("/api/admin/upgrade/cancel?id=" + encodeURIComponent(id), { method: "POST" });
+        if (status !== 200 || !this.isSuccess(json)) {
+            const res = (json && typeof json === "object") ? (json as Partial<ApiResponse>) : undefined;
+            const code = typeof res?.code === "number" ? res.code : undefined;
+            throw new UpgradeApiError(this.extractApiErrorMessage(json, status), status, code);
+        }
+    }
+
+    // Compatibility with servers predating upgrade status. / 兼容没有升级进度接口的服务端。
+    async runningServerVersion(signal?: AbortSignal): Promise<string> {
+        const { status, json } = await this.readUpgradeEndpoint("/api/version", signal, true);
+        const version = (json as { data?: { version?: unknown } } | null)?.data?.version;
+        return status === 200 && typeof version === "string" ? version : "";
+    }
+
     async adminUpgrade(version: string = "latest"): Promise<boolean> {
         const res = await this.adminUpgradeDetailed(version);
         return res.ok;

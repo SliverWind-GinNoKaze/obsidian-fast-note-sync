@@ -1948,6 +1948,7 @@ export class SettingTab extends PluginSettingTab {
   private getDisplaySettingDefinitions(ctx: DeclarativeRowContext): DeclarativeSettingDef[] {
     let setFloatingActionValue: (value: string) => void = () => {}
     let posDesc = $("setting.remote.mobile_status_dot_pos_desc")
+    posDesc += "\n\n" + $("setting.remote.mobile_status_dot_pos_menu_116_hint")
     if (!Platform.isMobile) {
       posDesc += "\n\n" + $("setting.remote.mobile_status_dot_pos_hint")
     }
@@ -2184,6 +2185,9 @@ export class SettingTab extends PluginSettingTab {
         rawDesc: $("setting.remote.mobile_status_dot_pos_desc"),
         searchDesc: posDesc.replace(/\s+/g, " ").trim(),
         configure: (setting) => {
+          const infoEl = setting.settingEl.querySelector(".setting-item-info")
+          let menuBar116Hint: HTMLElement | null = null
+          const initialPos = this.plugin.settings.mobileStatusDotPosition || "top-right"
           setting.addDropdown((dropdown) =>
             dropdown
               .addOption("hidden", $("setting.remote.mobile_status_dot_pos_hidden"))
@@ -2192,16 +2196,23 @@ export class SettingTab extends PluginSettingTab {
               .addOption("bottom-right", $("setting.remote.mobile_status_dot_pos_br"))
               .addOption("bottom-left", $("setting.remote.mobile_status_dot_pos_bl"))
               .addOption("menu-bar", $("setting.remote.mobile_status_dot_pos_menu"))
-              .setValue(this.plugin.settings.mobileStatusDotPosition || "top-right")
+              .setValue(initialPos)
               .setDisabled(!Platform.isMobile)
               .onChange(async (value: string) => {
                 this.plugin.settings.mobileStatusDotPosition = value as "hidden" | "top-right" | "top-left" | "bottom-right" | "bottom-left" | "menu-bar"
+                menuBar116Hint?.toggleClass("fns-hidden", value !== "menu-bar")
                 await this.plugin.saveAndReloadServices()
                 this.plugin.menuManager?.updateRibbonIcon(this.plugin.websocket.isAuth)
               }),
           )
+          menuBar116Hint = infoEl?.createDiv("fns-setting-warning") ?? null
+          if (menuBar116Hint) {
+            setIcon(menuBar116Hint.createSpan(), "info")
+            menuBar116Hint.createSpan({ text: $("setting.remote.mobile_status_dot_pos_menu_116_hint") })
+            menuBar116Hint.toggleClass("fns-hidden", initialPos !== "menu-bar")
+          }
           if (!Platform.isMobile) {
-            const hint = setting.settingEl.querySelector(".setting-item-info")?.createDiv("fns-setting-warning")
+            const hint = infoEl?.createDiv("fns-setting-warning")
             if (hint) {
               setIcon(hint.createSpan(), "smartphone")
               hint.createSpan({ text: $("setting.remote.mobile_status_dot_pos_hint") })

@@ -1,6 +1,6 @@
 [简体中文](docs/README.zh-CN.md) / [English](README.md) / [日本語](docs/README.ja.md) / [한국어](docs/README.ko.md) / [繁體中文](docs/README.zh-TW.md)
 
-<h1 align="center">Fast Note Sync Altered (v3.3.300)</h1>
+<h1 align="center">Fast Note Sync Altered (v3.3.301)</h1>
 
 <p align="center">
   <strong>Fast, quiet, and reliable multi-device sync for Obsidian — built for daily writing on desktop, tablet, and mobile.</strong>
@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  Companion server: <a href="https://github.com/SliverWind-GinNoKaze/fast-note-sync-service">Fast Note Sync Service (Altered v3.10.300)</a> · Derived from Fast Note Sync by <a href="https://github.com/haierkeys">haierkeys</a>
+  Companion server: <a href="https://github.com/SliverWind-GinNoKaze/fast-note-sync-service">Fast Note Sync Service (Altered v3.10.301)</a> · Derived from Fast Note Sync by <a href="https://github.com/haierkeys">haierkeys</a>
 </p>
 
 > **Stability Milestone (`v3.3.300` + Server `v3.10.300`)**

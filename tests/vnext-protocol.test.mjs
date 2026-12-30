@@ -68,7 +68,9 @@ function loadTs(relPath, requireStub, extraGlobals = {}) {
     {
       module,
       exports: module.exports,
-      require: requireStub,
+      require: id => id === "./upgrade_download"
+        ? loadTs("lib/utils/upgrade_download.ts", requireStub, extraGlobals)
+        : requireStub(id),
       console,
       Number,
       String,
@@ -592,6 +594,7 @@ function createFullHarness(options = {}) {
     "../sync/operator_note": { ...opNote, scheduleNoteAckWatchdog: noop },
   }), { window: windowObj });
   const statusBarMod = loadTs("lib/ui/status_bar_manager.ts", commonReq({
+    "./progress_ring": { createProgressRing: el => el.createDiv() },
     "./status_bar_icons": { renderStatusBarIcon: noop, isStatusBarIconEnabled: () => true, STATUS_BAR_ICONS: {} },
     "../../views/log-modal": { LogModal: class {} },
     "../../views/conflict-modal": { ConflictModal: class {} },
@@ -1928,6 +1931,7 @@ test("VersionBlockedModal renders clickable release link, falls back to /api/ver
 
   const modalMod = loadTs("views/version-blocked-modal.ts", (id) => {
     switch (id) {
+      case "./upgrade-progress": return loadTs("views/upgrade-progress.ts", () => ({}));
       case "obsidian": return { Modal: FakeModal, Setting: FakeSetting };
       case "../i18n/lang": return { $: (k, p) => p ? `${k}:${JSON.stringify(p)}` : k };
       case "../lib/utils/helpers":
@@ -2617,8 +2621,12 @@ test("VersionManager & VersionBlockedModal route legacy updateSource='cnb' vault
     }
   }, {
     window: {
-      setTimeout: (fn) => { queueMicrotask(fn); return 1; },
-      clearTimeout: noop,
+      setTimeout: (fn, ms = 0) => {
+        if (ms >= 10000) return setTimeout(fn, ms);
+        queueMicrotask(fn);
+        return 0;
+      },
+      clearTimeout: (id) => { if (id) clearTimeout(id); },
     },
   });
 
@@ -2628,6 +2636,8 @@ test("VersionManager & VersionBlockedModal route legacy updateSource='cnb' vault
       text: opts.text ?? "",
       href: opts.href ?? "",
       children: [],
+      setAttribute(k, v) { this[k] = v; },
+      removeAttribute(k) { delete this[k]; },
       setText(t) { this.text = t; },
       empty() { this.children.length = 0; },
       createEl(childTag, childOpts) {
@@ -2670,6 +2680,7 @@ test("VersionManager & VersionBlockedModal route legacy updateSource='cnb' vault
   }
   const modalMod = loadTs("views/version-blocked-modal.ts", (id) => {
     switch (id) {
+      case "./upgrade-progress": return loadTs("views/upgrade-progress.ts", () => ({}));
       case "obsidian": return { Modal: FakeModal, Setting: FakeSetting };
       case "../i18n/lang": return { $: (k, p) => p ? `${k}:${JSON.stringify(p)}` : k };
       case "../lib/utils/helpers":
@@ -3768,7 +3779,12 @@ test("19. VersionManager & VersionBlockedModal survive GitHub API 403, fall back
     }
   }, {
     window: {
-      setTimeout: (fn) => {
+      setTimeout: (fn, ms = 0) => {
+        if (ms >= 10000) {
+          const handle = setTimeout(fn, ms);
+          activeTimers.add(handle);
+          return handle;
+        }
         const id = timerSeq++;
         activeTimers.add(id);
         queueMicrotask(() => {
@@ -3776,7 +3792,10 @@ test("19. VersionManager & VersionBlockedModal survive GitHub API 403, fall back
         });
         return id;
       },
-      clearTimeout: (id) => { activeTimers.delete(id); },
+      clearTimeout: (id) => {
+        activeTimers.delete(id);
+        if (typeof id === "object" || typeof id === "number") clearTimeout(id);
+      },
     },
   });
 
@@ -3786,6 +3805,8 @@ test("19. VersionManager & VersionBlockedModal survive GitHub API 403, fall back
       text: opts.text ?? "",
       href: opts.href ?? "",
       children: [],
+      setAttribute(k, v) { this[k] = v; },
+      removeAttribute(k) { delete this[k]; },
       setText(t) { this.text = t; },
       empty() { this.children.length = 0; },
       createEl(childTag, childOpts) {
@@ -3828,6 +3849,7 @@ test("19. VersionManager & VersionBlockedModal survive GitHub API 403, fall back
   }
   const modalMod = loadTs("views/version-blocked-modal.ts", (id) => {
     switch (id) {
+      case "./upgrade-progress": return loadTs("views/upgrade-progress.ts", () => ({}));
       case "obsidian": return { Modal: FakeModal, Setting: FakeSetting };
       case "../i18n/lang": return { $: (k, p) => p ? `${k}:${JSON.stringify(p)}` : k };
       case "../lib/utils/helpers":

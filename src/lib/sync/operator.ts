@@ -1090,7 +1090,9 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
 
     plugin.progressTracker.forceComplete(totalFailed === 0 && !offlineGuardSkippedThisRound);
 
-    const completionText = totalFailed > 0
+    const completionText = totalFailed > 0 && totalWarned > 0
+      ? `${$("ui.status.completed_with_failures", { count: String(totalFailed) })} · ${$("ui.status.completed_with_warnings", { count: String(totalWarned) })}`
+      : totalFailed > 0
       ? $("ui.status.completed_with_failures", { count: String(totalFailed) })
       : totalWarned > 0
       ? $("ui.status.completed_with_warnings", { count: String(totalWarned) })
@@ -1098,7 +1100,12 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
     if (plugin.settings.isShowNotice && (plugin.manualLogRound || totalFailed > 0 || totalWarned > 0 || offlineGuardSkippedThisRound)) {
       showSyncNotice(completionText, 2500, { tone: totalFailed > 0 ? "warning" : totalWarned > 0 ? "warning" : offlineGuardSkippedThisRound ? "warning" : "success" });
     }
-    plugin.updateStatusBar(completionText);
+    plugin.updateStatusBar(
+      completionText,
+      undefined,
+      undefined,
+      totalFailed > 0 || totalWarned > 0 ? { failed: totalFailed, warned: totalWarned } : undefined
+    );
 
     // 同步成功完成后，如果在此次同步中捕获到了需要手动合并解决的新冲突，则在此时一并弹出冲突文件列表视图
     if (plugin.syncState.newConflictedPathsThisRound.size > 0) {

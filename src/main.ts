@@ -46,7 +46,7 @@ import {
   type SyncControlKey,
 } from "./lib/settings/sync_rules_file";
 import { SsoImportModal } from "./views/sso-import-modal";
-import { StatusBarManager } from "./lib/ui/status_bar_manager";
+import { StatusBarManager, type StatusIssueCounts } from "./lib/ui/status_bar_manager";
 import { normalizeStatusBarIcons } from "./lib/ui/status_bar_icons"
 import { normalizeFloatingButtons } from "./lib/ui/floating_buttons";
 import { SyncProgressTracker } from "./lib/sync/sync_progress_tracker";
@@ -416,9 +416,9 @@ export default class FastSync extends Plugin {
     this.menuManager.updateRibbonIcon(status)
   }
 
-  updateStatusBar(text: string, current?: number, total?: number) {
+  updateStatusBar(text: string, current?: number, total?: number, counts?: StatusIssueCounts) {
     if (this.statusBarManager) {
-      this.statusBarManager.update(text, current, total);
+      this.statusBarManager.update(text, current, total, counts);
     }
   }
 
@@ -951,6 +951,7 @@ export default class FastSync extends Plugin {
   onunload() {
     setDiagnosticRedactionContext(null)
     this.isUnloaded = true
+    this.versionManager?.upgradeDialogs.forEach(dialog => dialog.dispose())
     this.settingTab?.cancelRemoteSave()
     this.smartSync.stop()
     if (this.syncTimer) {

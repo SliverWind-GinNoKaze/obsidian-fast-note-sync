@@ -1,5 +1,5 @@
 import { oneWayLabel } from "./sync_labels";
-import { Menu, MenuItem, setIcon, Platform, WorkspaceLeaf, normalizePath } from 'obsidian';
+import { Menu, MenuItem, setIcon, addIcon, requireApiVersion, Platform, WorkspaceLeaf, normalizePath } from 'obsidian';
 
 import { ConfirmModal } from "../../views/confirm-modal";
 import { startupSync, startupFullSync, startupInventorySync, resetSettingSyncTime, rebuildAllHashes, clearAllHashes, cancelSync } from '../sync/operator';
@@ -14,12 +14,53 @@ import { ConflictResolveModal } from '../../views/conflict-resolve-modal';
 import { normalizeConfigConflictPath } from '../sync/config_conflict_manager';
 import { $ } from "../../i18n/lang";
 import FastSync from "../../main";
-import { StatusBarManager } from './status_bar_manager';
+import { StatusBarManager, type StatusIssueCounts } from './status_bar_manager';
 import { isStatusBarIconEnabled } from './status_bar_icons';
 import { loadConflictData } from './conflict_resolution';
 import { clearRenameConflictSourceByNewPath } from '../sync/operator_note';
 
 
+
+const SYNC_RING_RADIUS = 35.5;
+const SYNC_RING_STROKE = 13;
+const SYNC_RING_DOT_RADIUS = 10.5;
+const SYNC_RING_CIRCUMFERENCE = Number((2 * Math.PI * SYNC_RING_RADIUS).toFixed(2));
+const SYNC_RING_STEP = 5;
+const registeredSyncRingSteps = new Set<number>();
+
+function quantizeSyncRingStep(pct: number): number {
+  const clamped = Math.max(0, Math.min(100, Number.isFinite(pct) ? pct : 0));
+  if (clamped === 0) return 0;
+  if (clamped < SYNC_RING_STEP) return SYNC_RING_STEP;
+  return Math.min(100, Math.round(clamped / SYNC_RING_STEP) * SYNC_RING_STEP);
+}
+
+function buildSyncRingSvg(step: number): string {
+  const track = `<circle cx="50" cy="50" r="${SYNC_RING_RADIUS}" fill="none" stroke="currentColor" stroke-width="${SYNC_RING_STROKE}" opacity="0.3"/>`;
+  let arc = "";
+  if (step >= 100) {
+    arc = `<circle cx="50" cy="50" r="${SYNC_RING_RADIUS}" fill="none" stroke="currentColor" stroke-width="${SYNC_RING_STROKE}"/>`;
+  } else if (step > 0) {
+    const filled = ((step / 100) * SYNC_RING_CIRCUMFERENCE).toFixed(2);
+    arc = `<circle cx="50" cy="50" r="${SYNC_RING_RADIUS}" fill="none" stroke="currentColor" stroke-width="${SYNC_RING_STROKE}" stroke-dasharray="${filled} ${SYNC_RING_CIRCUMFERENCE}" transform="rotate(-90 50 50)"/>`;
+  }
+  const dot = `<circle cx="50" cy="50" r="${SYNC_RING_DOT_RADIUS}" fill="currentColor" opacity="0.85"/>`;
+  return track + arc + dot;
+}
+
+function ensureSyncRingIcon(pct: number): string {
+  const step = quantizeSyncRingStep(pct);
+  const iconId = `fns-sync-ring-${step}`;
+  if (!registeredSyncRingSteps.has(step) && typeof addIcon === "function") {
+    addIcon(iconId, buildSyncRingSvg(step));
+    registeredSyncRingSteps.add(step);
+  }
+  return iconId;
+}
+
+function usesNativeChromeHeader(): boolean {
+  return typeof requireApiVersion === "function" && requireApiVersion("1.16.0") && typeof addIcon === "function";
+}
 
 export class MenuManager {
   private plugin: FastSync;
@@ -391,21 +432,29 @@ export class MenuManager {
 
   private paintSyncIcon(el: HTMLElement) {
     const visual = this.statusBarManager.mobileVisual();
-    if (el.dataset.syncIcon !== visual.icon) {
-      el.dataset.syncIcon = visual.icon;
+    const isHeaderAction = el.hasClass("fns-status-action");
+    const useNativeSvgRing = visual.icon === "ring" && isHeaderAction && usesNativeChromeHeader();
+    const targetIcon = useNativeSvgRing ? ensureSyncRingIcon(visual.pct ?? 0) : visual.icon;
+
+    if (el.dataset.syncIcon !== targetIcon) {
+      el.dataset.syncIcon = targetIcon;
       el.empty();
-      if (visual.icon === "ring") {
+      if (visual.icon === "ring" && !useNativeSvgRing) {
         const ring = el.createSpan("fast-note-sync-progress-bar");
         ring.createSpan("fns-progress-ring");
         ring.createSpan("fns-progress-ring-dot");
-      } else setIcon(el, visual.icon);
-      if (el.hasClass("fns-status-action")) {
+      } else {
+        setIcon(el, targetIcon);
+      }
+      if (isHeaderAction) {
         el.createDiv("fns-ribbon-badge").toggleClass("fns-hidden",
           !this.plugin.settings.showUpgradeBadge || !this.plugin.versionManager.hasNewVersion());
       }
     }
-    if (visual.icon === "ring") el.setCssProps({"--fns-ring-value": String(visual.pct)});
-    el.setAttribute("aria-label", el.hasClass("fns-status-action") ? $("ui.menu.ribbon_title") + " · " + visual.label : visual.label);
+    if (visual.icon === "ring" && !useNativeSvgRing) {
+      el.setCssProps({"--fns-ring-value": String(visual.pct)});
+    }
+    el.setAttribute("aria-label", isHeaderAction ? $("ui.menu.ribbon_title") + " · " + visual.label : visual.label);
   }
 
   updateMobileHeaderIcon(status: boolean) {
@@ -532,9 +581,9 @@ export class MenuManager {
     });
   }
 
-  updateStatusBar(text: string, current?: number, total?: number) {
+  updateStatusBar(text: string, current?: number, total?: number, counts?: StatusIssueCounts) {
     if (this.statusBarManager) {
-      this.statusBarManager.update(text, current, total);
+      this.statusBarManager.update(text, current, total, counts);
     }
   }
 

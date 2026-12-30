@@ -1,3 +1,4 @@
+import { UpgradePresentation, describeProgress } from "./upgrade-progress";
 import { App, Modal, Setting } from "obsidian";
 
 import type FastSync from "../main";
@@ -13,16 +14,32 @@ import type { VersionBlockedState } from "../lib/sync/vnext_protocol";
  */
 export class VersionBlockedModal extends Modal {
     private busy = false;
+    private cancelling = false;
     private isOpen = false;
     private abortController: AbortController | null = null;
+    private lastProgress: { downloaded: number; total: number; cancellable: boolean } = { downloaded: 0, total: 0, cancellable: true };
+    private outcomeTone: "info" | "success" | "error" = "info";
     private statusEl: HTMLElement | null = null;
+    private progressEl: HTMLProgressElement | null = null;
+    private minimizeBtn: HTMLButtonElement | null = null;
+    private idleButtons: HTMLButtonElement[] = [];
+    private cancelBtn: HTMLButtonElement | null = null;
     private upgradeBtn: HTMLButtonElement | null = null;
+
+    private presentation: UpgradePresentation;
 
     constructor(app: App, private plugin: FastSync, private blocked: VersionBlockedState) {
         super(app);
+        this.presentation = new UpgradePresentation(this, "plugin");
+    }
+
+    override open(): void {
+        if (!UpgradePresentation.restoreExisting(this.plugin.versionManager.upgradeDialogs, this.presentation.kind)) super.open();
     }
 
     onOpen(): void {
+        if (this.presentation.resume()) return;
+        this.plugin.versionManager.upgradeDialogs.add(this.presentation);
         if (this.abortController) {
             this.abortController.abort();
         }
@@ -56,15 +73,47 @@ export class VersionBlockedModal extends Modal {
 
         this.statusEl = contentEl.createEl("p", { cls: "setting-item-description" });
 
+        this.statusEl.setAttribute("role", "status");
+        this.progressEl = contentEl.createEl("progress", { cls: "fns-upgrade-meter", attr: { "aria-label": $("ui.version.upgrading_plugin") } });
+        this.progressEl.hidden = true;
+
         new Setting(contentEl)
+            .addButton((b) => {
+                this.cancelBtn = b.buttonEl;
+                this.cancelBtn.hidden = true;
+                b.setButtonText($("ui.button.cancel")).onClick(() => this.cancel());
+            })
+            .addButton((b) => {
+                this.minimizeBtn = b.buttonEl;
+                this.minimizeBtn.hidden = true;
+                b.setButtonText($("ui.version.minimize")).onClick(() => this.presentation.minimize());
+            })
             .addButton((b) => {
                 this.upgradeBtn = b.buttonEl;
                 b.setButtonText($("ui.version.upgrade_plugin")).setCta().onClick(() => { void this.upgrade(); });
             })
-            .addButton((b) => b.setButtonText($("ui.version_blocked.open_releases")).onClick(() => {
-                window.open(releasesUrl);
-            }))
-            .addButton((b) => b.setButtonText($("ui.version_blocked.later")).onClick(() => this.close()));
+            .addButton((b) => {
+                this.idleButtons.push(b.buttonEl);
+                b.setButtonText($("ui.version_blocked.open_releases")).onClick(() => { window.open(releasesUrl); });
+            })
+            .addButton((b) => {
+                this.idleButtons.push(b.buttonEl);
+                b.setButtonText($("ui.version_blocked.later")).onClick(() => this.close());
+            });
+    }
+
+    private toggleButtons(busy: boolean): void {
+        if (this.upgradeBtn) this.upgradeBtn.hidden = busy;
+        for (const button of this.idleButtons) button.hidden = busy;
+    }
+
+    private cancel(): void {
+        if (!this.busy || this.cancelling || this.cancelBtn?.hidden) return;
+        this.cancelling = true;
+        if (this.cancelBtn) this.cancelBtn.disabled = true;
+        this.setStatus($("ui.version.cancelling"));
+        this.presentation.update($("ui.version.cancelling"), this.lastProgress, () => this.cancel(), true);
+        this.abortController?.abort();
     }
 
     private setStatus(text: string): void {
@@ -74,17 +123,35 @@ export class VersionBlockedModal extends Modal {
 
     private async upgrade(): Promise<void> {
         if (this.busy || !this.isOpen) return;
-        const controller = this.abortController;
-        const signal = controller?.signal;
-        const isCurrent = () => this.isOpen && this.abortController === controller && !signal?.aborted;
+        const controller = this.abortController = new AbortController();
+        const signal = controller.signal;
+        const isCurrent = () => this.isOpen && this.abortController === controller && !signal.aborted;
         this.busy = true;
-        if (this.upgradeBtn) this.upgradeBtn.disabled = true;
+        this.cancelling = false;
+        this.outcomeTone = "info";
+        this.lastProgress = { downloaded: 0, total: 0, cancellable: true };
+        this.presentation.update($("ui.version.upgrading_plugin"), this.lastProgress, () => this.cancel(), false);
+        if (this.minimizeBtn) this.minimizeBtn.hidden = false;
+        if (this.cancelBtn) {
+            this.cancelBtn.hidden = false;
+            this.cancelBtn.disabled = false;
+        }
+        if (this.progressEl) {
+            this.progressEl.hidden = false;
+            this.progressEl.removeAttribute("value");
+        }
+        this.toggleButtons(true);
         try {
             const vm = this.plugin.versionManager;
             this.setStatus($("ui.version.upgrading_plugin"));
             const min = this.blocked.minClientVersion;
-            const tag = await vm.resolveLatestPluginTag(min, true);
-            if (!isCurrent()) return;
+            const tag = await vm.resolveLatestPluginTag(min, true, signal);
+            if (!isCurrent()) {
+                if (this.isOpen && this.abortController === controller && signal.aborted) {
+                    this.setStatus($("ui.version.cancelled"));
+                }
+                return;
+            }
             if (min && isVersionNew(tag, min)) {
                 // 最新发布版仍低于服务端要求：不做无意义升级，提示去发布页确认。
                 this.setStatus($("ui.version_blocked.no_compatible", { latest: tag, min }));
@@ -94,35 +161,68 @@ export class VersionBlockedModal extends Modal {
                 this.setStatus($("ui.version_blocked.already_latest", { latest: tag }));
                 return;
             }
-            await vm.upgradePlugin((s) => {
-                if (isCurrent()) this.setStatus(s);
+            await vm.upgradePlugin((s, progress) => {
+                if (!isCurrent()) return;
+                const nextProgress = progress ?? { downloaded: 0, total: 0, cancellable: true };
+                this.lastProgress = nextProgress;
+                this.presentation.update(s, nextProgress, () => this.cancel(), this.cancelling);
+                this.setStatus([s, describeProgress(nextProgress)].filter(Boolean).join(" · "));
+                if (this.cancelBtn) this.cancelBtn.hidden = nextProgress.cancellable === false;
+                if (this.progressEl) {
+                    if (nextProgress.total) {
+                        this.progressEl.max = nextProgress.total;
+                        this.progressEl.value = Math.min(nextProgress.downloaded, nextProgress.total);
+                    } else this.progressEl.removeAttribute("value");
+                }
             }, signal, tag, true);
             if (isCurrent()) {
-                this.close();
+                this.outcomeTone = "success";
+                this.presentation.dispose();
             }
         } catch (e) {
-            if (!isCurrent()) return;
-            dumpError("Upgrade from version-blocked modal failed:", e);
-            const msg = $("ui.version.upgrade_fail") + ": " + (e instanceof Error ? e.message : String(e));
-            this.setStatus(msg);
-            showSyncNotice(msg, 4000, { tone: "error" });
+            if (!this.isOpen || this.abortController !== controller) return;
+            if (signal.aborted) {
+                this.outcomeTone = "info";
+                this.setStatus($("ui.version.cancelled"));
+            } else {
+                dumpError("Upgrade from version-blocked modal failed:", e);
+                const msg = $("ui.version.upgrade_fail") + ": " + (e instanceof Error ? e.message : String(e));
+                this.outcomeTone = "error";
+                this.setStatus(msg);
+                if (!this.presentation.minimized) showSyncNotice(msg, 4000, { tone: "error" });
+            }
         } finally {
             if (this.abortController === controller) {
                 this.busy = false;
-                if (this.isOpen && this.upgradeBtn) this.upgradeBtn.disabled = false;
+                this.cancelling = false;
+                if (this.progressEl) this.progressEl.hidden = true;
+                if (this.cancelBtn) {
+                    this.cancelBtn.hidden = true;
+                    this.cancelBtn.disabled = false;
+                }
+                this.toggleButtons(false);
+                if (this.minimizeBtn) this.minimizeBtn.hidden = true;
+                this.presentation.finish(this.statusEl?.textContent ?? "", this.outcomeTone);
             }
         }
     }
 
     onClose(): void {
+        if (this.presentation.minimized) return;
+        this.plugin.versionManager.upgradeDialogs.delete(this.presentation);
         this.isOpen = false;
         this.busy = false;
+        this.cancelling = false;
         if (this.abortController) {
             this.abortController.abort();
             this.abortController = null;
         }
+        this.progressEl = null;
+        this.minimizeBtn = null;
+        this.cancelBtn = null;
         this.statusEl = null;
         this.upgradeBtn = null;
+        this.idleButtons = [];
         this.contentEl.empty();
     }
 }

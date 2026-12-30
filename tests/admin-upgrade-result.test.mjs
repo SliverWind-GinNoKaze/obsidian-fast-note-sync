@@ -47,6 +47,8 @@ vm.runInNewContext(transpiled, {
   require: requireStub,
   URL,
   URLSearchParams,
+  AbortController,
+  window: { setTimeout, clearTimeout },
   console,
   setTimeout,
   clearTimeout,
@@ -129,6 +131,54 @@ const createService = (responder) => {
   }));
   const res = await svc.adminUpgradeDetailed("latest");
   assert.equal(res.ok, true);
+}
+
+// Round-trip a job ID without accidentally cancelling another task.
+{
+  const task = { id: "a/b", phase: "downloading", version: "3.10.301", downloaded: 8, total: 16, cancellable: true };
+  const requests = [];
+  const svc = createService((endpoint, { method }) => {
+    requests.push([method, endpoint]);
+    return { status: 200, json: { code: 1, data: task } };
+  });
+  const { task: started } = await svc.adminUpgradeDetailed();
+  assert.equal(started.id, task.id);
+  assert.equal((await svc.adminUpgradeStatus()).downloaded, 8);
+  await svc.cancelServerUpgrade(started.id);
+  assert.deepEqual(requests.at(-1), ["POST", "/api/admin/upgrade/cancel?id=a%2Fb"]);
+  task.phase = "restarting";
+  assert.equal((await svc.adminUpgradeStatus()).cancellable, false);
+  await assert.rejects(svc.cancelServerUpgrade(""));
+  assert.equal(await createService(() => ({ status: 404 })).adminUpgradeStatus(), null);
+}
+
+// 6. code 315 (scope restricted) marks webGuiOnly: true, 401/403 throws nonRetryable UpgradeApiError, and minimal signal without throwIfAborted works
+{
+  const svc315 = createService(() => ({
+    status: 200,
+    json: { code: 315, message: "scope restricted", details: ["Token scope is restricted"] },
+  }));
+  const res315 = await svc315.adminUpgradeDetailed("latest");
+  assert.equal(res315.ok, false);
+  assert.equal(res315.code, 315);
+  assert.equal(res315.webGuiOnly, true);
+
+  const svc401 = createService(() => ({ status: 401, json: { code: 308, message: "token expired" } }));
+  await assert.rejects(
+    () => svc401.adminUpgradeStatus(),
+    (err) => err && err.nonRetryable === true && err.status === 401 && err.code === 308
+  );
+
+  const svc411 = createService(() => ({ status: 200, json: { code: 411, message: "not admin" } }));
+  await assert.rejects(
+    () => svc411.adminUpgradeStatus(),
+    (err) => err && err.nonRetryable === true && err.status === 200 && err.code === 411
+  );
+
+  // Minimal AbortSignal mock without throwIfAborted() (older Safari/WebView compatibility)
+  const minimalSignal = { aborted: true, addEventListener() {}, removeEventListener() {} };
+  await assert.rejects(() => svc401.adminUpgradeStatus(minimalSignal), /aborted/i);
+  await assert.rejects(() => svc401.adminUpgradeDetailed("latest", minimalSignal), /aborted/i);
 }
 
 console.log("admin-upgrade-result.test.mjs: all assertions passed");

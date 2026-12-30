@@ -4,24 +4,27 @@ import ts from "typescript";
 import fs from "node:fs";
 import vm from "node:vm";
 
-function fixture() {
+function fixture(translate) {
     const timers = new Map();
     const exports = {};
     const source = fs.readFileSync("src/lib/ui/status_bar_manager.ts","utf8");
     const {outputText} = ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}});
     vm.runInNewContext(outputText, {exports,require: () => ({
+        createProgressRing: parent=>parent.createDiv(),
         setIcon: (el,id) => el.icon=id, isStatusBarIconEnabled: s=>s.enabled,
-        $: key=>key, getLocale: ()=>"en",
+        $: translate ?? ((key)=>key), getLocale: ()=>"en",
     }),window:{
         setTimeout(cb,ms){timers.set(cb,ms);return cb},
         clearTimeout(id){timers.delete(id)}
     }});
-    function el(){
-        const attrs=new Map(), classes=new Set();
-        return {dataset:{},createSpan:el,createDiv:el,addEventListener(){},empty(){},remove(){},setText(){},setCssProps(){},
+    function el(cls=""){
+        const attrs=new Map(), classes=new Set(typeof cls==="string"?cls.split(/\s+/).filter(Boolean):[]);
+        const node={dataset:{},textContent:"",createSpan:el,createDiv:el,addEventListener(){},empty(){this.textContent=""},remove(){},
+            setText(v){this.textContent=String(v??"")},setCssProps(){},
             addClass:key=>classes.add(key),removeClass:key=>classes.delete(key),hasClass:key=>classes.has(key),
             toggleClass:(key,on)=>on?classes.add(key):classes.delete(key),
             setAttribute:(k,v)=>attrs.set(k,v),getAttribute:k=>attrs.get(k),hasAttribute:k=>attrs.has(k),removeAttribute:k=>attrs.delete(k)};
+        return node;
     }
     const item=el(), settings={enabled:true};
     const bar=new exports.StatusBarManager({settings,addStatusBarItem:()=>item});
@@ -114,4 +117,133 @@ test("both mobile corners follow the same progress, warnings and connection stat
         bar.setConnected(false);
         assert.equal(el.icon,"wifi-off");
     }
+});
+
+test("mobile menu-bar header uses SVG progress ring via addIcon on Obsidian >= 1.16 and keeps CSS ring on < 1.16",()=>{
+    for(const api116 of [false,true]){
+        const {bar}=fixture();
+        const source=fs.readFileSync("src/lib/ui/menu_manager.ts","utf8");
+        const exports={};
+        const registeredIcons=new Map();
+        vm.runInNewContext(ts.transpileModule(source,{compilerOptions:{
+            module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022
+        }}).outputText,{exports,require:()=>({
+            Platform:{isMobile:true},
+            requireApiVersion:(v)=>api116 && v==="1.16.0",
+            addIcon:(id,svg)=>registeredIcons.set(id,svg),
+            setIcon:(el,id)=>{el.icon=id;el.children.push("svg:"+id);},
+            $:(k)=>k,
+        })});
+        const menu=Object.create(exports.MenuManager.prototype);
+        const makeEl=(cls="")=>{
+            const node={
+                dataset:{},className:cls,children:[],
+                addClass(name){this.className+=" "+name},
+                hasClass(name){return this.className.split(/\s+/).includes(name)},
+                toggleClass(){},
+                empty(){this.children=[];this.icon=null},
+                createSpan(name){this.children.push(name);return this},
+                createDiv(name){const child=makeEl(name);this.children.push(name);return child},
+                setCssProps(props){this.pct=props["--fns-ring-value"]},
+                setAttribute(){},removeAttribute(){}
+            };
+            return node;
+        };
+        const headerBtn=makeEl("fns-status-action fns-ribbon-container");
+        menu.getMainDocument=()=>({
+            body:{querySelector:()=>null,querySelectorAll:()=>[]},
+            querySelectorAll:(sel)=>sel===".fns-status-action"?[headerBtn]:[]
+        });
+        menu.statusBarManager=bar;
+        menu.plugin={
+            settings:{mobileStatusDotPosition:"menu-bar",showUpgradeBadge:false},
+            versionManager:{hasNewVersion:()=>false},
+        };
+        bar.plugin.menuManager=menu;
+
+        bar.setConnected(true);
+        assert.equal(headerBtn.icon,"wifi-sync");
+        assert.equal(headerBtn.children[0],"svg:wifi-sync");
+
+        bar.update("",1,4);
+        if(api116){
+            assert.equal(headerBtn.icon,"fns-sync-ring-25");
+            assert.equal(headerBtn.children[0],"svg:fns-sync-ring-25","firstChild must remain SVG for native chrome uie()");
+            assert.ok(registeredIcons.has("fns-sync-ring-25"));
+            assert.match(registeredIcons.get("fns-sync-ring-25"),/stroke-dasharray="/);
+            assert.match(registeredIcons.get("fns-sync-ring-25"),/r="10\.5"/);
+            bar.update("",1,2);
+            assert.equal(headerBtn.icon,"fns-sync-ring-50");
+            assert.equal(registeredIcons.size,2);
+            // Re-updating within the same 5% bucket does not re-register or churn DOM
+            const countBefore=registeredIcons.size;
+            bar.render(51,"","upload");
+            assert.equal(headerBtn.icon,"fns-sync-ring-50");
+            assert.equal(registeredIcons.size,countBefore);
+        } else {
+            assert.equal(headerBtn.icon,null);
+            assert.ok(headerBtn.children.includes("fns-progress-ring"));
+            assert.equal(headerBtn.pct,"25");
+        }
+
+        bar.showCompleted();
+        assert.equal(headerBtn.icon,"circle-check");
+    }
+});
+
+test("status bar renders compact counts for warnings, failures, and both simultaneously",()=>{
+    const t=(key,params)=>{
+        if(key==="ui.status.completed_with_failures") return `Sync completed, ${params?.count} items failed`;
+        if(key==="ui.status.completed_with_warnings") return `Sync completed with ${params?.count} warnings`;
+        return key;
+    };
+    const {item,bar}=fixture(t);
+    bar.setConnected(true);
+
+    // Failures only: compact failure icon + count, verbose label hidden
+    bar.update(t("ui.status.completed_with_failures",{count:"2"}),undefined,undefined,{failed:2,warned:0});
+    assert.equal(item.dataset.state,"failed");
+    assert.ok(!bar.statusBarCounts.hasClass("fns-hidden"));
+    assert.ok(!bar.statusBarFailedBadge.hasClass("fns-hidden"));
+    assert.equal(bar.statusBarFailedCount.textContent,"2");
+    assert.ok(bar.statusBarWarnBadge.hasClass("fns-hidden"));
+    assert.ok(bar.statusBarAlert.hasClass("fns-hidden"));
+    assert.ok(bar.statusBarPct.hasClass("fns-hidden"));
+    assert.equal(bar.statusBarPct.textContent,"");
+    assert.match(item.getAttribute("title"),/2 items failed/);
+
+    // Warnings only: compact warning icon + count
+    bar.update(t("ui.status.completed_with_warnings",{count:"3"}),undefined,undefined,{failed:0,warned:3});
+    assert.equal(item.dataset.state,"warning");
+    assert.ok(!bar.statusBarCounts.hasClass("fns-hidden"));
+    assert.ok(bar.statusBarFailedBadge.hasClass("fns-hidden"));
+    assert.ok(!bar.statusBarWarnBadge.hasClass("fns-hidden"));
+    assert.equal(bar.statusBarWarnCount.textContent,"3");
+    assert.ok(bar.statusBarPct.hasClass("fns-hidden"));
+
+    // Both failures and warnings simultaneously: both badges shown
+    const combined=`${t("ui.status.completed_with_failures",{count:"2"})} · ${t("ui.status.completed_with_warnings",{count:"4"})}`;
+    bar.update(combined,undefined,undefined,{failed:2,warned:4});
+    assert.equal(item.dataset.state,"failed");
+    assert.ok(!bar.statusBarCounts.hasClass("fns-hidden"));
+    assert.ok(!bar.statusBarFailedBadge.hasClass("fns-hidden"));
+    assert.equal(bar.statusBarFailedCount.textContent,"2");
+    assert.ok(!bar.statusBarWarnBadge.hasClass("fns-hidden"));
+    assert.equal(bar.statusBarWarnCount.textContent,"4");
+    assert.ok(bar.statusBarPct.hasClass("fns-hidden"));
+    assert.equal(item.getAttribute("aria-label"),combined);
+
+    // String-only fallback without explicit counts also extracts compact badges
+    bar.update(t("ui.status.completed_with_warnings",{count:"6"}));
+    assert.equal(item.dataset.state,"warning");
+    assert.ok(!bar.statusBarWarnBadge.hasClass("fns-hidden"));
+    assert.equal(bar.statusBarWarnCount.textContent,"6");
+    assert.ok(bar.statusBarFailedBadge.hasClass("fns-hidden"));
+    assert.ok(bar.statusBarPct.hasClass("fns-hidden"));
+
+    // Starting a new sync clears compact counts cleanly
+    bar.render(20,"","upload");
+    assert.ok(bar.statusBarCounts.hasClass("fns-hidden"));
+    assert.ok(bar.statusBarFailedBadge.hasClass("fns-hidden"));
+    assert.ok(bar.statusBarWarnBadge.hasClass("fns-hidden"));
 });

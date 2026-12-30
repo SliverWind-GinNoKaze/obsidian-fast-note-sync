@@ -1196,42 +1196,48 @@ button.fns-status-bar-icon-toggle {
 }
 
 .fast-note-sync-status-bar-progress.is-syncing {
+  --fns-ring-cycle: 1s;
+
   .fns-progress-ring-sheen {
     opacity: 1;
-
-    // 白色前进高光加速到近似一闪而过 / Speed the white sheen up to an almost-flash sweep
-    animation: fns-ring-sheen 0.36s linear infinite;
+    animation: fns-ring-sheen var(--fns-ring-cycle) linear infinite, fns-sheen-visibility var(--fns-ring-cycle) step-end infinite;
   }
 
   .fns-progress-ring-dot {
-    animation: fns-ring-dot 0.7s ease-in-out infinite;
+    animation: fns-ring-dot var(--fns-ring-cycle) ease-in-out infinite;
   }
 }
 
+// 每秒扫过 200 毫秒，随后隐藏 800 毫秒。 / Sweep for 200 ms, then hide for 800 ms.
+@keyframes fns-sheen-visibility {
+  0% { opacity: 1; }
+  20%, 100% { opacity: 0; }
+}
+
 @keyframes fns-ring-sheen {
-  from { transform: rotate(-48deg); }
-  to { transform: rotate(calc(var(--fns-ring-value, 0) * 3.6deg)); }
+  0% { transform: rotate(-48deg); }
+  20%, 100% { transform: rotate(calc(var(--fns-ring-value, 0) * 3.6deg)); }
 }
 
 @keyframes fns-ring-dot {
-  0%, 100% {
+  0%, 20%, 100% {
     opacity: 0.35;
     transform: translate(-50%, -50%) scale(0.8);
   }
 
-  50% {
+  10% {
     opacity: 1;
     transform: translate(-50%, -50%) scale(1.2);
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .fast-note-sync-status-bar-progress .fns-progress-ring-sheen {
+  .fast-note-sync-status-bar-progress.is-syncing .fns-progress-ring-sheen {
     animation: none;
     opacity: 0;
   }
 
-  .fast-note-sync-status-bar-progress .fns-progress-ring-dot {
+  .fast-note-sync-status-bar-progress.is-syncing .fns-progress-ring-dot {
     animation: none;
     opacity: 0.85;
   }
@@ -1263,6 +1269,51 @@ button.fns-status-bar-icon-toggle {
 .fast-note-sync-status-bar-progress[data-state="cancelled"] .fast-note-sync-progress-alert,
 .fast-note-sync-status-bar-progress[data-state="timeout"] .fast-note-sync-progress-alert {
   color: var(--text-warning);
+}
+
+.fns-status-bar-counts {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+
+  &.fns-hidden {
+    display: none;
+  }
+}
+
+.fns-status-issue-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+
+  &.fns-hidden {
+    display: none;
+  }
+
+  &.is-error {
+    color: var(--text-error);
+  }
+
+  &.is-warning {
+    color: var(--text-warning);
+  }
+}
+
+.fns-status-issue-icon {
+  display: inline-flex;
+  align-items: center;
+
+  svg {
+    width: 16px;
+    height: 16px;
+  }
+}
+
+.fns-status-issue-num {
+  font-size: var(--font-ui-smaller);
+  font-weight: 600;
 }
 
 // Keep progress visible above the scrolling timeline.
@@ -4728,12 +4779,18 @@ button.conflict-mode-btn {
 
 .fns-status-bar-progress[data-state="connected"] .fns-status-connection,
 .fns-mobile-sync-icon[data-sync-icon="wifi-sync"],
-.fns-status-action[data-sync-icon="wifi-sync"] { color: var(--interactive-accent); }
+.fns-status-action[data-sync-icon="wifi-sync"],
+[data-sync-icon^="fns-sync-ring-"] { color: var(--interactive-accent); }
+
+.fns-status-bar-progress[data-state="disconnected"] .fns-status-connection { color: var(--text-error); }
 
 [data-sync-icon="circle-check"] { color: var(--text-success); }
-[data-sync-icon="triangle-alert"] { color: var(--text-warning); }
-[data-sync-icon="circle-alert"] { color: var(--text-error); }
-[data-sync-icon="wifi-off"] { color: var(--text-muted); }
+
+[data-sync-icon="triangle-alert"],
+[data-sync-icon="circle-x"] { color: var(--text-warning); }
+
+[data-sync-icon="circle-alert"],
+[data-sync-icon="wifi-off"] { color: var(--text-error); }
 
 @keyframes fns-toast-fade-in {
   from { opacity: 0; transform: translateX(16px); }
@@ -5194,6 +5251,175 @@ body .suggestion-container {
 
 .fns-about-view {
   padding: 10px;
+}
+
+.fns-upgrade-buttons {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.fns-upgrade-buttons button:not([hidden]) {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.fns-upgrade-buttons button[hidden] {
+  display: none;
+}
+
+.fns-notice-content,
+.fns-upgrade-notice {
+  --fns-notice-icon-size: 16px;
+}
+
+.fns-upgrade-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  white-space: normal;
+  line-height: 1.45;
+  cursor: pointer;
+}
+
+.fns-upgrade-notice .fast-note-sync-status-bar-progress {
+  font-size: var(--font-ui-medium);
+  line-height: 1.45;
+  block-size: 1lh;
+}
+
+.fns-upgrade-notice .fast-note-sync-progress-bar {
+  --fns-ring-size: var(--fns-notice-icon-size);
+}
+
+.fns-upgrade-notice-body {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: var(--font-ui-small);
+}
+
+.fns-upgrade-notice-body strong {
+  display: block;
+  line-height: 1.45;
+  font-size: var(--font-ui-medium);
+}
+
+.fns-upgrade-notice .fns-upgrade-buttons {
+  margin-top: 8px;
+}
+
+.fns-upgrade-amount {
+  font-variant-numeric: tabular-nums;
+}
+
+.fns-upgrade-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .fns-upgrade-notice .is-indeterminate {
+    animation: fns-upgrade-turn 1.2s linear infinite;
+  }
+}
+
+@keyframes fns-upgrade-turn {
+  to { transform: rotate(360deg); }
+}
+
+.fns-upgrade-progress {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  margin-bottom: 14px;
+  padding: 12px 16px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 10px;
+  background: var(--background-primary);
+  font-size: var(--font-ui-small);
+  overflow-wrap: anywhere;
+}
+
+.fns-upgrade-meter,
+.fns-upgrade-progress progress {
+  width: 100%;
+  margin-block: 8px;
+  accent-color: var(--interactive-accent);
+}
+
+@property --fns-sheen-x {
+  syntax: "<percentage>";
+  inherits: true;
+  initial-value: -16%;
+}
+
+@keyframes fns-bar-sweep {
+  0% { --fns-sheen-x: -16%; }
+  20%, 100% { --fns-sheen-x: 116%; }
+}
+
+:is(.fns-upgrade-meter, .fns-upgrade-progress progress)[value] {
+  appearance: none;
+  height: 8px;
+  border: 0;
+  border-radius: 8px;
+  overflow: clip;
+  background: var(--background-modifier-border);
+}
+
+:is(.fns-upgrade-meter, .fns-upgrade-progress progress)[value]::-webkit-progress-bar {
+  background: transparent;
+}
+
+:is(.fns-upgrade-meter, .fns-upgrade-progress progress)[value]::-webkit-progress-value {
+  border-radius: inherit;
+  background-color: var(--interactive-accent);
+}
+
+:is(.fns-upgrade-meter, .fns-upgrade-progress progress)[value]::-moz-progress-bar {
+  border-radius: inherit;
+  background-color: var(--interactive-accent);
+}
+
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  :is(.fns-upgrade-meter, .fns-upgrade-progress progress, .fns-overview[data-state="syncing"] .fns-track progress)[value],
+  .fns-mobile-progress-banner:not(.is-complete) .fns-mobile-progress-fill {
+    --fns-bar-highlight: linear-gradient(
+      90deg,
+      transparent calc(var(--fns-sheen-x) - 16%),
+      rgb(255 255 255 / 85%) var(--fns-sheen-x),
+      transparent calc(var(--fns-sheen-x) + 16%)
+    );
+
+    animation: fns-bar-sweep 1s linear infinite;
+  }
+
+  :is(.fns-upgrade-meter, .fns-upgrade-progress progress, .fns-overview[data-state="syncing"] .fns-track progress)[value]::-webkit-progress-value {
+    background-image: var(--fns-bar-highlight);
+  }
+
+  :is(.fns-upgrade-meter, .fns-upgrade-progress progress, .fns-overview[data-state="syncing"] .fns-track progress)[value]::-moz-progress-bar {
+    background-image: var(--fns-bar-highlight);
+  }
+
+  .fns-mobile-progress-banner:not(.is-complete) .fns-mobile-progress-fill {
+    background-image: var(--fns-bar-highlight);
+  }
+}
+
+.fns-upgrade-detail {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
 }
 
 .fns-version-section {
@@ -8613,12 +8839,12 @@ button.fns-floating-status[data-tone="active"] {
   .fns-floating-icon { display: none; }
   .fns-floating-ring { display: block; }
 
-  .fns-floating-ring-sheen::before { animation: fns-floating-ring-sheen 0.75s linear infinite; }
+  .fns-floating-ring-sheen::before { animation: fns-floating-ring-sheen 1s linear infinite, fns-sheen-visibility 1s step-end infinite; }
 }
 
 @keyframes fns-floating-ring-sheen {
-  from { transform: rotate(-56deg); }
-  to { transform: rotate(304deg); }
+  0% { transform: rotate(-56deg); }
+  20%, 100% { transform: rotate(304deg); }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -10191,8 +10417,8 @@ body.is-mobile .modal-container.fns-list-modal {
 }
 
 .fns-notice-icon svg {
-  width: 16px;
-  height: 16px;
+  width: var(--fns-notice-icon-size, 16px);
+  height: var(--fns-notice-icon-size, 16px);
 }
 
 .fns-notice-text {

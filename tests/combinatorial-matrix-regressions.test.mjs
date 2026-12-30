@@ -267,6 +267,7 @@ test("Server outdated reminder: existing users on <3.9.0 get warned once per ses
     return false;
   };
   const { VersionManager, MIN_COMPANION_SERVER_VERSION } = loadTsModule("src/lib/utils/version_manager.ts", {
+    "./upgrade_download": {},
     fflate: { unzipSync: () => ({}) },
     "./helpers": {
       dump: noop,
