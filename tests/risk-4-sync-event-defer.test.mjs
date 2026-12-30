@@ -471,3 +471,24 @@ test("flushDeferredVaultEvents replays file/note deletes before nested folder de
     "nested folder deletes flush strictly deepest-first (bottom-up)"
   );
 });
+
+test("EventManager exposes deferred rename origin and target so active sync does not resurrect old path", async () => {
+  const { em, plugin, vaultFiles, calls } = createHarness();
+  plugin.isSyncing = true;
+
+  const moved = new TFile("folder-b/note.md", "hello");
+  vaultFiles.set("folder-b/note.md", moved);
+  em.watchRename(moved, "folder-a/note.md");
+
+  assert.equal(em.hasDeferredRenameOrigin("folder-a/note.md"), true, "deferred rename origin must be shielded during active sync");
+  assert.equal(em.hasDeferredRenameTarget("folder-b/note.md"), true, "deferred rename target must be shielded during active sync");
+  assert.equal(em.hasDeferredRenameOrigin("other.md"), false);
+
+  plugin.isSyncing = false;
+  em.flushDeferredVaultEvents();
+  await flushMicrotasks();
+
+  assert.equal(em.hasDeferredRenameOrigin("folder-a/note.md"), false);
+  assert.equal(em.hasDeferredRenameTarget("folder-b/note.md"), false);
+  assert.deepEqual(calls.noteRename, [{ from: "folder-a/note.md", to: "folder-b/note.md" }]);
+});

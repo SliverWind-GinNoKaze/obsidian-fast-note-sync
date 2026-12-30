@@ -1582,6 +1582,21 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     dump("Sync already in progress, skipping");
     return;
   }
+  // A scan resets rename receipts. Let a live move finish before taking the inventory.
+  if (!direction && plugin.syncState.hasLiveNoteMove?.()) {
+    if (!manual) return;
+    const scope = manualRequest(plugin, isLoadLastTime, syncMode, deepScan);
+    for (let n = 0; n < 100 && plugin.syncState.hasLiveNoteMove(); n++) {
+      await sleep(50);
+      if (plugin.unloaded || !scope.inScope() || !plugin.websocket?.isAuth) return;
+    }
+    if (plugin.syncState.hasLiveNoteMove()) {
+      showSyncNotice("笔记移动仍在等待服务端确认，请稍后再同步", 2500, { tone: "info" });
+      return;
+    }
+    await handleSync(plugin, isLoadLastTime, syncMode, direction, deepScan, manual, replayed);
+    return;
+  }
   // Only manual requests may enter the reconnect queue. A fresh auth
   // already schedules its own reconciliation. Never infer auth from an icon.
   const connected = () => plugin.websocket?.isConnected
@@ -1962,6 +1977,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
           if (file instanceof TFolder) {
             if (file.path === "/") continue;
             if (isFolderSyncPathExcluded(file.path, plugin)) continue;
+            if (!direction && plugin.eventManager?.hasDeferredRenameTarget?.(file.path)) continue;
             const snapshotMtime = plugin.folderSnapshotManager.getMtime(file.path);
             // Without a prior watermark or snapshot this folder must be reported.
             // A snapshot set to the server-confirmed watermark is already accounted for (inclusive).
@@ -1975,6 +1991,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
 
           if (file instanceof TFile) {
             if (isPathExcluded(file.path, plugin)) continue;
+            if (!direction && plugin.eventManager?.hasDeferredRenameTarget?.(file.path)) continue;
             // A lost baseline cannot safely authorize a bidirectional push.
             if (!direction && plugin.fileHashManager.awaitingRepair?.(file.path)) {
               if (plugin.smartSync?.dirty(context, file.path) || recovery.retry(file.path)) plugin.smartSync?.holdRepair?.(file.path);
@@ -2234,6 +2251,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
             reportTracked();
           }
           if (localPathsSet.has(path) || isPathExcluded(path, plugin)) continue;
+          if (!plugin.syncState?.direction && plugin.eventManager?.hasDeferredRenameOrigin?.(path)) continue;
           const isNote = path.toLowerCase().endsWith(".md");
           // PR #315: 写盘被打断时本地文件可能不存在，这不是用户删除，不上报
           if (!isNote && hasPendingDownloadCommit?.(plugin, path)) continue;
@@ -2271,7 +2289,8 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
               reportTracked();
             }
             if (!localFolderPathsSet.has(path) && !isFolderSyncPathExcluded(path, plugin) &&
-                !pendingFolderRenameAffects?.(plugin, path) && !pendingFolderDeleteAffects?.(plugin, path)) {
+                !pendingFolderRenameAffects?.(plugin, path) && !pendingFolderDeleteAffects?.(plugin, path) &&
+                !(!plugin.syncState?.direction && plugin.eventManager?.hasDeferredRenameOrigin?.(path))) {
               const target = !plugin.syncState?.direction && plugin.smartSync?.interruptedUnder?.(path) ? missingFolders : delFolders;
               target.push({ path: path, pathHash: hashContent(path) });
             }
@@ -2296,6 +2315,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
             reportTracked();
           }
           if (!localPathsSet.has(path) && !isPathExcluded(path, plugin)) {
+            if (!plugin.syncState?.direction && plugin.eventManager?.hasDeferredRenameOrigin?.(path)) continue;
             const isNote = path.toLowerCase().endsWith(".md");
             if (isNote && isPendingRenameConflictSource?.(plugin, path)) continue;
             if (!isNote && plugin.settings?.cloudPreviewEnabled) {
@@ -2326,7 +2346,8 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
               reportTracked();
             }
             if (!localFolderPathsSet.has(path) && !isFolderSyncPathExcluded(path, plugin) &&
-                !pendingFolderRenameAffects?.(plugin, path) && !pendingFolderDeleteAffects?.(plugin, path)) {
+                !pendingFolderRenameAffects?.(plugin, path) && !pendingFolderDeleteAffects?.(plugin, path) &&
+                !(!plugin.syncState?.direction && plugin.eventManager?.hasDeferredRenameOrigin?.(path))) {
               missingFolders.push({ path: path, pathHash: hashContent(path) });
             }
           }
@@ -2341,7 +2362,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
         const seenMissing = new Set([...missingNotes, ...missingFiles].map(item => item.path));
         for (const path of retryMissing) {
           const existing = plugin.app.vault.getAbstractFileByPath?.(path) ?? plugin.app.vault.getFileByPath?.(path);
-          if (seenMissing.has(path) || isPathExcluded(path, plugin) || plugin.syncState.conflictedPaths.has(path) || isPendingRenameConflictSource?.(plugin, path) || existing) continue;
+          if (seenMissing.has(path) || isPathExcluded(path, plugin) || plugin.syncState.conflictedPaths.has(path) || isPendingRenameConflictSource?.(plugin, path) || plugin.eventManager?.hasDeferredRenameOrigin?.(path) || existing) continue;
           const isNote = path.toLowerCase().endsWith(".md");
           if (!isNote && plugin.settings.cloudPreviewEnabled) {
             const dot = path.lastIndexOf(".");

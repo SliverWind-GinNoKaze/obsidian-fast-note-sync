@@ -1,10 +1,10 @@
 import { moment, Platform, normalizePath, TFolder } from "obsidian";
 
-import { confirmUploadPrefix, failWindowDownload, handleFileChunkDownload, BINARY_PREFIX_FILE_SYNC, clearUploadQueue, clearAllFileAckWatchdogs, receiveFileUploadSessionNotFound, resetFileDownloadSessions, acceptFileClientOpError } from "./operator_file";
-import { clearAllNoteAckWatchdogs, clearRenameConflictSourceByNewPath, acceptNoteClientOpError } from "./operator_note";
+import { confirmUploadPrefix, failWindowDownload, handleFileChunkDownload, BINARY_PREFIX_FILE_SYNC, clearUploadQueue, clearAllFileAckWatchdogs, receiveFileUploadSessionNotFound, resetFileDownloadSessions, acceptFileClientOpError, fileRename } from "./operator_file";
+import { clearAllNoteAckWatchdogs, clearRenameConflictSourceByNewPath, registerRenameConflictSource, acceptNoteClientOpError, noteRename } from "./operator_note";
 import { clearEmptyNoteProbes, releaseEmptyNoteProbe, markEmptyNoteAutoFill } from "./empty_note_probe";
 import { cancelConfigWrite, clearAllConfigAckWatchdogs, clearConfigDeleteAck, acceptConfigClientOpError } from "./operator_config";
-import { clearPendingFolderRenames, clearPendingFolderRenamePath, clearPendingFolderDeletePath, acceptFolderClientOpError, folderModify, folderDeleteByPath, ensureFolderCommitted, notifyFolderCommitSettled } from "./operator_folder";
+import { clearPendingFolderRenames, clearPendingFolderRenamePath, clearPendingFolderDeletePath, getPendingFolderRenameOrigin, acceptFolderClientOpError, folderModify, folderRename, folderDeleteByPath, ensureFolderCommitted, notifyFolderCommitSettled } from "./operator_folder";
 import { dump, dumpError, hashContent, hashContentAsync, addRandomParam, showSyncNotice, safeStringify, conflictDirectory, conflictScope, ensureConflictDirectory, conflictBackupStem, isPathExcluded, isFolderSyncPathExcluded, configIsPathExcluded, clearNotifiedSyncFailures } from "../utils/helpers";
 import { enSendDTOToProtobuf, deReceivePacket } from "../../pb/protobuf_mapper";
 import { cancelSync, consumeQueuedManualSync, handleSync, receiveOperators, startupSync, startupFullSync, startupInventorySync, settleAllBatchSendSessionsOnClose, resetStalledSyncState } from "./operator";
@@ -53,6 +53,7 @@ import { $, logMessageLabel } from "../../i18n/lang";
 const ERROR_SYNC_CONFLICT = SYNC_CONFLICT_CODE;
 const MAX_FOLDER_PARENT_HEAL_ATTEMPTS = 2;
 const MAX_FOLDER_NOT_EMPTY_HEAL_ATTEMPTS = 4;
+const MAX_RENAME_HEAL_ATTEMPTS = 2;
 const FOLDER_NOT_EMPTY_HEAL_BACKOFF_MS = [300, 600, 1200, 2000];
 
 function isVaultFolder(entry: unknown): entry is TFolder {
@@ -246,6 +247,15 @@ export class WebSocketManager {
   // Bounded per-path counter & timers for silent FolderCommitDelete `folder_not_empty` auto-heal retries.
   private folderNotEmptyHealAttempts = new Map<string, number>();
   private folderNotEmptyHealTimers = new Map<string, { timer: number; release?: () => void }>();
+  // Bounded per-path counter for silent *CommitRename auto-heal retries (tombstone destination or identical-content stale revision).
+  private renameHealAttempts = new Map<string, number>();
+
+  private getRenameHealAttempts(): Map<string, number> {
+    if (!this.renameHealAttempts) {
+      this.renameHealAttempts = new Map<string, number>();
+    }
+    return this.renameHealAttempts;
+  }
 
   private getFolderParentHealAttempts(): Map<string, number> {
     if (!this.folderParentHealAttempts) {
@@ -466,6 +476,7 @@ export class WebSocketManager {
     clearAllConfigAckWatchdogs(this.plugin);
     clearPendingFolderRenames(this.plugin);
     this.folderParentHealAttempts?.clear();
+    this.renameHealAttempts?.clear();
     this.clearAllFolderNotEmptyHeals();
     clearPendingDeleteTracks?.(this.plugin);
     clearUploadQueue();
@@ -1045,6 +1056,18 @@ export class WebSocketManager {
         this.folderParentHealAttempts?.delete(normalizePath(path));
       } else if ((msgAction === WSAction.FolderCommitDeleteAck || msgAction === WSAction.FolderDeleteAck) && path) {
         this.cancelFolderNotEmptyHeal(normalizePath(path), true);
+      } else if (
+        (msgAction === WSAction.NoteCommitRenameAck ||
+          msgAction === WSAction.NoteRenameAck ||
+          msgAction === WSAction.FileCommitRenameAck ||
+          msgAction === WSAction.FileRenameAck ||
+          msgAction === WSAction.FolderCommitRenameAck ||
+          msgAction === WSAction.FolderRenameAck) &&
+        path
+      ) {
+        const normTarget = normalizePath(path);
+        const kindPrefix = msgAction.startsWith("Note") ? "note:" : msgAction.startsWith("File") ? "file:" : "folder:";
+        this.renameHealAttempts?.delete(`${kindPrefix}${normTarget}`);
       }
       void handler(payload, this.plugin);
       this.client.notifyActivity();
@@ -1066,6 +1089,34 @@ export class WebSocketManager {
       ? (payloadData.clientOpId ?? payloadData.ClientOpId ?? payloadData.ClientOpID)
       : undefined;
     const clientOpId = typeof rawClientOpId === "string" && rawClientOpId !== "" ? rawClientOpId : null;
+    // Capture pending rename origin BEFORE accept*ClientOpError / cleanupCommitErrorState clears it,
+    // so vNext rename conflict self-heal (tombstone target or identical-content stale source revision) knows oldPath.
+    let pendingRenameOldPath: string | undefined;
+    if (msgAction.includes("Rename")) {
+      const candidateNewPath = rawPathStr ? normalizePath(rawPathStr) : "";
+      if (msgAction.startsWith("Note")) {
+        const direct = candidateNewPath ? this.plugin.pendingNoteRenames?.get?.(candidateNewPath) : undefined;
+        if (direct && (!clientOpId || (direct as { clientOpId?: string }).clientOpId === clientOpId)) {
+          pendingRenameOldPath = direct.oldPath;
+        } else if (clientOpId && this.plugin.pendingNoteRenames) {
+          for (const entry of this.plugin.pendingNoteRenames.values()) {
+            if ((entry as { clientOpId?: string }).clientOpId === clientOpId) {
+              pendingRenameOldPath = entry.oldPath;
+              break;
+            }
+          }
+        }
+      } else if (msgAction.startsWith("File")) {
+        const list = this.plugin.pendingFileRenames ?? [];
+        const matched = list.find(item =>
+          (clientOpId && (item as { clientOpId?: string }).clientOpId === clientOpId) ||
+          (!clientOpId && candidateNewPath && normalizePath(item.newPath) === candidateNewPath)
+        );
+        if (matched) pendingRenameOldPath = matched.oldPath;
+      } else if (msgAction.startsWith("Folder") && candidateNewPath) {
+        pendingRenameOldPath = getPendingFolderRenameOrigin?.(this.plugin, candidateNewPath);
+      }
+    }
     if (clientOpId) {
       // Error ACKs echo clientOpId. Only let an error that belongs to the current
       // pending operation mutate state; stale/unknown opIds are ignored so newer
@@ -1222,6 +1273,7 @@ export class WebSocketManager {
         normalizedPath: normalizedPath ?? conflictPath,
         pushMeta,
         noteSnapshot,
+        pendingRenameOldPath,
       });
       return;
     }
@@ -1762,9 +1814,11 @@ export class WebSocketManager {
       normalizedPath: string;
       pushMeta: { wasSyncPush: boolean; pushPageIndex: number | undefined };
       noteSnapshot?: { mtime: number; size: number; commitBaseHash?: string; sentEmpty?: boolean };
+      pendingRenameOldPath?: string;
     }
   ): Promise<void> {
     const path = opts.normalizedPath || conflict.path;
+    const renameOldPath = opts.pendingRenameOldPath ? normalizePath(opts.pendingRenameOldPath) : "";
     const { wasSyncPush, pushPageIndex } = opts.pushMeta;
     const recordFailureIfPush = () => {
       if (!wasSyncPush) return;
@@ -1897,36 +1951,74 @@ export class WebSocketManager {
               size === file.stat.size &&
               !this.plugin.syncState.pendingNoteSendSnapshots.has(path)
             ) {
-              // Identical content: silently auto-converge with zero user interruption!
-              const confirmedHash = conflict.contentHash || await hashContentAsync(localContent);
-              this.plugin.fileHashManager?.setFileHash?.(path, confirmedHash, mtime, size);
-              this.plugin.lastSyncMtime?.set?.(path, conflict.lastTime || conflict.mtime || mtime);
-              this.plugin.pendingNoteModifies?.delete?.(path);
-              if (this.plugin.pendingNoteModifies) {
-                this.plugin.localStorageManager?.savePending?.("pendingNoteModifies", this.plugin.pendingNoteModifies);
+              // For NoteCommitRename: identical content means ZERO unseen remote edits on oldPath,
+              // NOT that the rename already happened! Retry noteRename with the freshly cached
+              // authoritative revision so oldPath is actually moved on the server instead of
+              // staying alive and getting pulled back as a duplicate on the next sync.
+              if (msgAction.includes("Rename")) {
+                const effectiveOldPath = renameOldPath || (conflict.path && normalizePath(conflict.path) !== path ? normalizePath(conflict.path) : "");
+                const healKey = `note:${path}`;
+                const healAttempts = this.getRenameHealAttempts();
+                const attempts = healAttempts.get(healKey) ?? 0;
+                if (
+                  effectiveOldPath &&
+                  effectiveOldPath !== path &&
+                  !vault.getFileByPath?.(effectiveOldPath) &&
+                  !this.plugin.settings.readonlySyncEnabled &&
+                  this.plugin.settings.syncEnabled &&
+                  typeof noteRename === "function" &&
+                  attempts < MAX_RENAME_HEAL_ATTEMPTS
+                ) {
+                  healAttempts.set(healKey, attempts + 1);
+                  dump("[vNext] Silently retrying NoteCommitRename after stale source revision (identical content):", {
+                    oldPath: effectiveOldPath,
+                    newPath: path,
+                    attempt: attempts + 1,
+                  });
+                  await noteRename(file, effectiveOldPath, this.plugin, false);
+                  return;
+                }
+                healAttempts.delete(healKey);
+              } else {
+                // Identical content on NoteCommit: silently auto-converge with zero user interruption!
+                const confirmedHash = conflict.contentHash || await hashContentAsync(localContent);
+                this.plugin.fileHashManager?.setFileHash?.(path, confirmedHash, mtime, size);
+                this.plugin.lastSyncMtime?.set?.(path, conflict.lastTime || conflict.mtime || mtime);
+                this.plugin.pendingNoteModifies?.delete?.(path);
+                if (this.plugin.pendingNoteModifies) {
+                  this.plugin.localStorageManager?.savePending?.("pendingNoteModifies", this.plugin.pendingNoteModifies);
+                }
+                this.plugin.syncState.dropConflict(
+                  path,
+                  () => this.plugin.localStorageManager?.setConflictedPaths?.(this.plugin.syncState.conflictedPaths),
+                  () => this.plugin.statusBarManager?.updateConflictBadge?.()
+                );
+                if (typeof clearRenameConflictSourceByNewPath === "function") {
+                  clearRenameConflictSourceByNewPath(this.plugin, path);
+                }
+                SyncLogManager.getInstance().resolveFailures?.(
+                  ["TransferRetry", "ScanRetry", "IndexRecovery", "NoteModify", "NoteModifyAck", "NoteCommit", "NoteCommitAck", "NoteModifyConflict", "NoteDeleteConflict", "NoteManualMergeConflict"],
+                  path,
+                  this.plugin.settings.vault
+                );
+                this.plugin.smartSync?.ackStructural?.(path);
+                if (wasSyncPush) this.plugin.recordSyncCompleted("note", pushPageIndex);
+                return;
               }
-              this.plugin.syncState.dropConflict(
-                path,
-                () => this.plugin.localStorageManager?.setConflictedPaths?.(this.plugin.syncState.conflictedPaths),
-                () => this.plugin.statusBarManager?.updateConflictBadge?.()
-              );
-              if (typeof clearRenameConflictSourceByNewPath === "function") {
-                clearRenameConflictSourceByNewPath(this.plugin, path);
-              }
-              SyncLogManager.getInstance().resolveFailures?.(
-                ["TransferRetry", "ScanRetry", "IndexRecovery", "NoteModify", "NoteModifyAck", "NoteCommit", "NoteCommitAck", "NoteModifyConflict", "NoteDeleteConflict", "NoteManualMergeConflict"],
-                path,
-                this.plugin.settings.vault
-              );
-              this.plugin.smartSync?.ackStructural?.(path);
-              if (wasSyncPush) this.plugin.recordSyncCompleted("note", pushPageIndex);
-              return;
             }
           } catch (error) {
             dump("[vNext] Unable to read local note during REVISION_CHANGED check:", error);
           }
         }
-        // Divergent note conflict: hand off cleanly to existing conflict resolution flow with authoritative snapshot
+        // Divergent note conflict: hand off cleanly to existing conflict resolution flow with authoritative snapshot.
+        // If this was a NoteCommitRename whose remote oldPath diverged, suppress oldPath from missingNotes
+        // resurrection until the conflict on newPath is resolved.
+        if (msgAction.includes("Rename")) {
+          const effectiveOldPath = renameOldPath || (conflict.path && normalizePath(conflict.path) !== path ? normalizePath(conflict.path) : "");
+          if (effectiveOldPath && effectiveOldPath !== path && typeof registerRenameConflictSource === "function") {
+            registerRenameConflictSource(this.plugin, effectiveOldPath, path);
+          }
+        }
         if (!conflict.contentOmitted && typeof conflict.content === "string") {
           const serverHash = conflict.contentHash || await hashContentAsync(conflict.content);
           await this.handleConflictError({
@@ -2281,6 +2373,72 @@ export class WebSocketManager {
           return;
         }
       }
+    }
+
+    // Silent bounded auto-heal for *CommitRename `target_exists` against a server tombstone:
+    // moving a note/file/folder onto a path that was deleted in an earlier session returns
+    // `target_exists` with `deleted: true` and `revision: "deleted:<ts>"` (already cached above).
+    // Retry the rename once with that authoritative targetBaseHash so the move succeeds cleanly
+    // instead of abandoning oldPath on the server and pulling it back as a duplicate on next sync.
+    if (
+      msgAction.includes("Rename") &&
+      conflict.cause === "target_exists" &&
+      conflict.deleted &&
+      isTombstoneRevision(conflict.revision) &&
+      path &&
+      renameOldPath &&
+      renameOldPath !== path &&
+      !this.plugin.unloaded &&
+      this.plugin.settings.syncEnabled &&
+      !this.plugin.settings.readonlySyncEnabled
+    ) {
+      const healKey = `${kind}:${path}`;
+      const healAttempts = this.getRenameHealAttempts();
+      const attempts = healAttempts.get(healKey) ?? 0;
+      const vault = this.plugin.app?.vault;
+      if (attempts < MAX_RENAME_HEAL_ATTEMPTS && !vault?.getAbstractFileByPath?.(renameOldPath)) {
+        if (kind === "note" && typeof noteRename === "function") {
+          const targetFile = vault?.getFileByPath?.(path);
+          if (targetFile) {
+            healAttempts.set(healKey, attempts + 1);
+            dump("[vNext] Silently retrying NoteCommitRename onto server tombstone:", {
+              oldPath: renameOldPath,
+              newPath: path,
+              targetBaseHash: conflict.revision,
+              attempt: attempts + 1,
+            });
+            await noteRename(targetFile, renameOldPath, this.plugin, false);
+            return;
+          }
+        } else if (kind === "file" && typeof fileRename === "function") {
+          const targetFile = vault?.getFileByPath?.(path);
+          if (targetFile) {
+            healAttempts.set(healKey, attempts + 1);
+            dump("[vNext] Silently retrying FileCommitRename onto server tombstone:", {
+              oldPath: renameOldPath,
+              newPath: path,
+              targetBaseHash: conflict.revision,
+              attempt: attempts + 1,
+            });
+            await fileRename(targetFile, renameOldPath, this.plugin, false);
+            return;
+          }
+        } else if (kind === "folder" && typeof folderRename === "function") {
+          const targetFolder = vault?.getAbstractFileByPath?.(path);
+          if (isVaultFolder(targetFolder)) {
+            healAttempts.set(healKey, attempts + 1);
+            dump("[vNext] Silently retrying FolderCommitRename onto server tombstone:", {
+              oldPath: renameOldPath,
+              newPath: path,
+              targetBaseHash: conflict.revision,
+              attempt: attempts + 1,
+            });
+            await folderRename(targetFolder, renameOldPath, this.plugin, false);
+            return;
+          }
+        }
+      }
+      healAttempts.delete(healKey);
     }
 
     // target_exists / folder_not_empty / parent_missing (unhealable or retries exhausted) / not_found / other

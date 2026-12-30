@@ -1146,6 +1146,7 @@ export class SmartSync {
       (p.settings.syncEnabled || p.settings.configSyncEnabled) && p.fileHashManager?.isReady() && p.websocket?.isRegister && p.websocket.isAuth &&
       !p.websocket.oneWayPending && !p.syncState.direction && !activeDocument.hidden &&
       !p.fileDownloadSessions.size && !p.syncState.pendingFileSendSnapshots.size &&
+      !p.syncState.hasLiveNoteMove?.() && !p.pendingNoteRenames?.size && !p.pendingFileRenames?.length &&
       Date.now() >= this.rateLimitUntil && Date.now() - this.lastEdit > 15_000;
   }
 

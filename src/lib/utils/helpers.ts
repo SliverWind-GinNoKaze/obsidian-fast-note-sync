@@ -1063,14 +1063,14 @@ export function captureRename(plugin: FastSync, file: TFile, oldPath: string, ne
       const source = plugin.app.vault.getFileByPath(oldPath)
       const dest = plugin.app.vault.getFileByPath(newPath)
       const sameBase = hashes.getPathHash(oldPath) === base
-      if (!source && sameBase) hashes.removeFileHash(oldPath)
-      const unchanged = known && sameBase && dest === file && file.stat.mtime === mtime && file.stat.size === size
+      if (!source?.stat && sameBase) hashes.removeFileHash(oldPath)
+      const unchanged = known && sameBase && dest === file && !!file.stat && file.stat.mtime === mtime && file.stat.size === size
       if (dest === file && hashes.getPathHash(newPath) === target && sameBase && base !== null) {
         hashes.setFileHash(newPath, base, unchanged ? mtime : -1, size, digest)
       }
-      plugin.smartSync?.ackStructural?.(!source && sameBase ? oldPath : undefined, dest === file ? newPath : undefined)
+      plugin.smartSync?.ackStructural?.(!source?.stat && sameBase ? oldPath : undefined, dest === file ? newPath : undefined)
       if (dest && !unchanged) plugin.smartSync?.retryTransfer(newPath)
-      if (source) plugin.smartSync?.retryTransfer(oldPath)
+      if (source?.stat) plugin.smartSync?.retryTransfer(oldPath)
     }
   }
 }

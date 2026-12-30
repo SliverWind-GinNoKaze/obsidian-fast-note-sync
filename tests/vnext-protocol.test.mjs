@@ -2612,6 +2612,181 @@ test("FolderCommitDeleteAck folder_not_empty silently auto-heals when descendant
   assert.equal(stuckErrors[0].args[2], "ui.log.conflict.folder_not_empty");
 });
 
+test("NoteCommitRename self-heals target tombstone, retries identical-content modified source, and uploads absent source cleanly", async () => {
+  const h = createFullHarness({ manifestVersion: "3.3.0" });
+  await h.wsManager.register();
+  h.wsManager.client.isOpen = true;
+  h.wsManager.handleStructuredMessage("Authorization", {
+    code: 200,
+    vault: "main",
+    data: makeVNextCapabilities(),
+  });
+
+  // --- Case 1: Moving onto a previously deleted path (server tombstone) silently retries with targetBaseHash ---
+  const note1 = new FakeTFile("dest/moved.md", "same body", 2000);
+  h.diskFiles.set("dest/moved.md", note1);
+  h.plugin.fileHashManager.setFileHash("src/orig.md", realHelpers.hashContent("same body"), 2000, 9);
+  const srcRev1 = vnextProtocol.computeRevision(1000, 2000, "same body");
+  vnextProtocol.setCachedRevision(h.plugin, "note", "src/orig.md", srcRev1);
+
+  const case1Payloads = [];
+  h.wsManager.SendMessage = async (action, data, _obsolete, beforeSend) => {
+    beforeSend?.();
+    if (action === "NoteCommitRename") {
+      case1Payloads.push({ ...data });
+      const attempt = case1Payloads.length;
+      queueMicrotask(() => {
+        if (attempt === 1) {
+          h.wsManager.handleStructuredMessage(wsAction.NoteCommitRenameAck, {
+            code: 441,
+            status: false,
+            vault: "main",
+            details: "REVISION_CHANGED",
+            data: {
+              path: "dest/moved.md",
+              clientOpId: data.clientOpId,
+              reason: "REVISION_CHANGED",
+              conflict: {
+                cause: "target_exists",
+                kind: "note",
+                path: "dest/moved.md",
+                exists: false,
+                deleted: true,
+                revision: "deleted:777888",
+                lastTime: 777888,
+              },
+            },
+          });
+        } else {
+          const movedRev = vnextProtocol.computeRevision(777889, 2000, "same body");
+          h.wsManager.handleStructuredMessage(wsAction.NoteCommitRenameAck, {
+            code: 200,
+            status: true,
+            vault: "main",
+            data: { path: "dest/moved.md", lastTime: 777889, clientOpId: data.clientOpId, revision: movedRev },
+          });
+        }
+      });
+    }
+    return true;
+  };
+
+  h.logs.length = 0;
+  await h.opNote.noteRename(note1, "src/orig.md", h.plugin, true);
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(case1Payloads.length, 2, "tombstone target_exists retries rename once");
+  assert.equal(case1Payloads[0].targetBaseHash, undefined);
+  assert.equal(case1Payloads[1].targetBaseHash, "deleted:777888");
+  assert.equal(case1Payloads[1].oldPath, "src/orig.md");
+  assert.equal(h.plugin.fileHashManager.getPathHash("src/orig.md"), null, "old path removed from fileHashManager after rename");
+  assert.equal(h.plugin.fileHashManager.getPathHash("dest/moved.md"), realHelpers.hashContent("same body"), "new path recorded in fileHashManager");
+  assert.equal(h.logs.filter((l) => l.kind === "addLog" && l.args[3] === "error").length, 0);
+
+  // --- Case 2: Stale source revision (441 modified) with identical content retries rename instead of abandoning oldPath ---
+  const note2 = new FakeTFile("folder/renamed.md", "unchanged text", 3000);
+  h.diskFiles.set("folder/renamed.md", note2);
+  h.plugin.fileHashManager.setFileHash("old/source.md", realHelpers.hashContent("unchanged text"), 3000, 14);
+  const staleRev = vnextProtocol.computeRevision(100, 3000, "unchanged text");
+  const freshRev = vnextProtocol.computeRevision(500, 3000, "unchanged text");
+  vnextProtocol.setCachedRevision(h.plugin, "note", "old/source.md", staleRev);
+
+  const case2Payloads = [];
+  h.wsManager.SendMessage = async (action, data, _obsolete, beforeSend) => {
+    beforeSend?.();
+    if (action === "NoteCommitRename") {
+      case2Payloads.push({ ...data });
+      const attempt = case2Payloads.length;
+      queueMicrotask(() => {
+        if (attempt === 1) {
+          h.wsManager.handleStructuredMessage(wsAction.NoteCommitRenameAck, {
+            code: 441,
+            status: false,
+            vault: "main",
+            details: "REVISION_CHANGED",
+            data: {
+              path: "folder/renamed.md",
+              clientOpId: data.clientOpId,
+              reason: "REVISION_CHANGED",
+              conflict: {
+                cause: "modified",
+                kind: "note",
+                path: "old/source.md",
+                exists: true,
+                deleted: false,
+                revision: freshRev,
+                lastTime: 500,
+                mtime: 3000,
+                content: "unchanged text",
+                contentHash: realHelpers.hashContent("unchanged text"),
+              },
+            },
+          });
+        } else {
+          const movedRev = vnextProtocol.computeRevision(501, 3000, "unchanged text");
+          h.wsManager.handleStructuredMessage(wsAction.NoteCommitRenameAck, {
+            code: 200,
+            status: true,
+            vault: "main",
+            data: { path: "folder/renamed.md", lastTime: 501, clientOpId: data.clientOpId, revision: movedRev },
+          });
+        }
+      });
+    }
+    return true;
+  };
+
+  h.logs.length = 0;
+  await h.opNote.noteRename(note2, "old/source.md", h.plugin, true);
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(case2Payloads.length, 2, "stale source revision with identical content retries rename instead of false auto-converge");
+  assert.equal(case2Payloads[0].baseHash, staleRev);
+  assert.equal(case2Payloads[1].baseHash, freshRev);
+  assert.equal(case2Payloads[1].oldPath, "old/source.md");
+  assert.equal(h.plugin.fileHashManager.getPathHash("old/source.md"), null, "old path removed from fileHashManager after retry succeeds");
+  assert.equal(h.plugin.fileHashManager.getPathHash("folder/renamed.md"), realHelpers.hashContent("unchanged text"));
+  assert.equal(h.logs.filter((l) => l.kind === "addLog" && l.args[3] === "error").length, 0);
+
+  // --- Case 3: Moving a note whose oldPath does not exist on server falls back to NoteCommit at newPath ---
+  const note3 = new FakeTFile("fresh/moved-new.md", "brand new", 4000);
+  h.diskFiles.set("fresh/moved-new.md", note3);
+  const case3Actions = [];
+  h.wsManager.SendMessage = async (action, data, _obsolete, beforeSend) => {
+    beforeSend?.();
+    case3Actions.push({ action, path: data.path, oldPath: data.oldPath, baseHash: data.baseHash });
+    if (action === "ResourceHeads") {
+      queueMicrotask(() => {
+        vnextProtocol.handleResourceHeadsAck(h.plugin, {
+          status: true,
+          context: data.context,
+          data: {
+            kind: "note",
+            items: [{ path: "fresh/never-uploaded.md", exists: false, deleted: false, revision: "absent" }],
+          },
+        });
+      });
+    } else if (action === "NoteCommit") {
+      queueMicrotask(() => {
+        const rev = vnextProtocol.computeRevision(900, 4000, "brand new");
+        h.wsManager.handleStructuredMessage(wsAction.NoteCommitAck, {
+          code: 200,
+          status: true,
+          vault: "main",
+          data: { path: data.path, lastTime: 900, clientOpId: data.clientOpId, revision: rev },
+        });
+      });
+    }
+    return true;
+  };
+
+  await h.opNote.noteRename(note3, "fresh/never-uploaded.md", h.plugin, true);
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(case3Actions.some((a) => a.action === "NoteCommitRename"), false, "must not send NoteCommitRename with baseHash='absent'");
+  assert.equal(case3Actions.some((a) => a.action === "NoteCommit" && a.path === "fresh/moved-new.md"), true, "falls back to NoteCommit upload at new path");
+});
+
 // =========================================================================
 // 14. Localized Ordinary-User UX for vNext Conflict Logs & Notices (All 5 Locales)
 // =========================================================================
@@ -4681,4 +4856,92 @@ test("local deletion failures preserve the system error and never overwrite the 
   assert.equal(h.diskFiles.get(path),file);
   assert.equal(h.noteHashes.get(path),hash);
   assert.deepEqual(h.sent,[]);
+});
+
+test("live edit then move waits for its exact ACK, rebases the move and retires only the old path", async () => {
+  const h = createFullHarness();
+  await h.wsManager.register();
+  h.wsManager.client.isOpen = true;
+  h.wsManager.handleStructuredMessage("Authorization", { code: 200, vault: "main", data: makeVNextCapabilities() });
+  const source = "draft/a.md", target = "done/b.md";
+  const file = new FakeTFile(source, "new", 3000);
+  h.diskFiles.set(source, file);
+  h.plugin.fileHashManager.setFileHash(source, realHelpers.hashContent("old"), 2000, 3);
+  vnextProtocol.setCachedRevision(h.plugin, "note", source, vnextProtocol.computeRevision(2001, 2000, "old"));
+  await h.opNote.noteModify(file, h.plugin, true);
+  const edit = h.sent.at(-1);
+  assert.equal(edit.action, "NoteCommit");
+  h.diskFiles.delete(source);
+  file.path = target;
+  h.diskFiles.set(target, file);
+  const moves = () => h.sent.filter(m => m.action === "NoteCommitRename");
+  await h.opNote.noteRename(file, source, h.plugin, true);
+  assert.equal(moves().length, 0, "do not send the pre-edit revision");
+  const revision = vnextProtocol.computeRevision(3010, 3000, "new");
+  // Desktop Obsidian exposes the old path as a stat-less placeholder while delivering the ACK.
+  h.diskFiles.set(source, Object.assign(new FakeTFile(source), { stat: null }));
+  h.plugin.app.vault.adapter.exists = async p => p !== source;
+  const ack = clientOpId => h.opNote.receiveNoteModifyAck({ path: source, clientOpId, revision }, h.plugin);
+  ack("stale");
+  assert.equal(moves().length, 0);
+  ack(edit.data.clientOpId);
+  await new Promise(r => setImmediate(r));
+  assert.equal(moves().length, 1);
+  assert.equal(moves()[0].data.baseHash, revision);
+  assert.equal(moves()[0].data.oldPath, source);
+  assert.equal(moves()[0].data.path, target);
+  h.opNote.receiveNoteRenameAck({ path: target, clientOpId: moves()[0].data.clientOpId,
+    revision: vnextProtocol.computeRevision(3020, 3000, "new") }, h.plugin);
+  ack(edit.data.clientOpId);
+  assert.equal(h.plugin.fileHashManager.getPathHash(source), null);
+  assert.equal(h.plugin.fileHashManager.getPathHash(target), realHelpers.hashContent("new"));
+  assert.equal(h.plugin.pendingNoteModifies.has(source), false);
+  assert.equal(h.plugin.pendingNoteRenames.size, 0);
+  assert.equal(moves().length, 1);
+});
+
+test("moves queued on a live create follow the same file, never a replacement or a different vault", async () => {
+  for (const scenario of ["chain", "replacement", "switched"]) {
+    const h = createFullHarness();
+    await h.wsManager.register();
+    h.wsManager.client.isOpen = true;
+    h.wsManager.handleStructuredMessage("Authorization", { code: 200, vault: "main", data: makeVNextCapabilities() });
+    const file = new FakeTFile("a.md", "one", 1000);
+    h.diskFiles.set(file.path, file);
+    await h.opNote.noteModify(file, h.plugin, true);
+    const edit = h.sent.at(-1);
+    const move = async target => {
+      const source = file.path;
+      h.diskFiles.delete(source);
+      file.path = target;
+      h.diskFiles.set(target, file);
+      await h.opNote.noteRename(file, source, h.plugin, true);
+    };
+    await move("b.md");
+    assert.equal(h.state.hasLiveNoteMove(), true);
+    await move("c.md");
+    if (scenario === "replacement") h.diskFiles.set(file.path, new FakeTFile(file.path, "another note"));
+    file.content = "two";
+    await h.opNote.noteModify(file, h.plugin, true);
+    assert.equal(h.sent.at(-1), edit, "target must not become a separate create");
+    if (scenario === "switched") h.plugin.settings.vault = "other";
+    const revision = vnextProtocol.computeRevision(1010, 1000, "one");
+    h.opNote.receiveNoteModifyAck({ path: "a.md", clientOpId: edit.data.clientOpId, revision }, h.plugin);
+    await new Promise(r => setImmediate(r));
+    const moves = h.sent.filter(m => m.action === "NoteCommitRename");
+    if (scenario !== "chain") {
+      assert.equal(moves.length, 0);
+      continue;
+    }
+    assert.equal(moves.length, 1);
+    assert.equal(moves[0].data.oldPath, "a.md");
+    assert.equal(moves[0].data.path, "c.md");
+    h.opNote.receiveNoteRenameAck({ path: "c.md", clientOpId: moves[0].data.clientOpId,
+      revision: vnextProtocol.computeRevision(1020, 1000, "one") }, h.plugin);
+    await new Promise(r => setImmediate(r));
+    assert.equal(h.sent.at(-1).action, "NoteCommit");
+    assert.equal(h.sent.at(-1).data.path, "c.md");
+    assert.equal(h.sent.at(-1).data.content, "two");
+    assert.equal(h.state.hasLiveNoteMove(), false);
+  }
 });

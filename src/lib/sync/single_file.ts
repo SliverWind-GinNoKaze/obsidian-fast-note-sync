@@ -32,7 +32,7 @@ export function singleFileOptions(p: FastSync, path: string, local?: boolean): D
     const kind = singleKind(p, path);
     if (kind === "setting" ? !p.settings.configSyncEnabled || !configShouldSyncFile(path, p)
         : !p.settings.syncEnabled || isPathExcluded(path, p)) return [];
-    if (file instanceof TFile && (file.stat.size > MAX_IN_MEMORY_FILE_SYNC_BYTES ||
+    if (file instanceof TFile && (!file.stat || file.stat.size > MAX_IN_MEMORY_FILE_SYNC_BYTES ||
         (kind === "note" ? file.stat.size > (p.settings.noteSyncLimit ?? 20) * 1048576 : isLargeBinarySyncRisk(file.stat.size, p)))) return [];
     if (kind === "note" && isPendingRenameConflictSource(p, path)) return [];
     const choices: Direction[] = [];

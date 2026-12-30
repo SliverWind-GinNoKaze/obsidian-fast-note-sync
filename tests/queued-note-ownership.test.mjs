@@ -72,3 +72,18 @@ for (const [action, receive] of [["modify",receiveNoteSyncModify],["delete",rece
     assert.equal(p.noteSyncTasks.failed,0);
   });
 }
+
+test("a destination write cannot overtake a queued rename while its source is busy", async () => {
+  const locks = new LockManager();
+  const order = [];
+  let unblock;
+  const gate = new Promise(resolve => { unblock = resolve; });
+  const edit = locks.withLock("a", async () => { await gate; order.push("edit"); });
+  const move = locks.withRenameLocks("a", "b", async () => { order.push("move"); });
+  const next = locks.withLock("b", async () => { order.push("target"); });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(order, []);
+  unblock();
+  await Promise.all([edit, move, next]);
+  assert.deepEqual(order, ["edit", "move", "target"]);
+});

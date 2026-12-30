@@ -401,6 +401,28 @@ export class EventManager {
     }
   }
 
+  public hasDeferredRenameOrigin(path: string): boolean {
+    const normalized = normalizePath(path)
+    if (!normalized || this.deferredVaultEvents.size === 0 || this.pendingRenameOrigin.size === 0) return false
+    for (const [target, origin] of this.pendingRenameOrigin) {
+      if (this.deferredVaultEvents.has(target) && normalizePath(origin) === normalized) {
+        return true
+      }
+    }
+    return false
+  }
+
+  public hasDeferredRenameTarget(path: string): boolean {
+    const normalized = normalizePath(path)
+    if (!normalized || this.deferredVaultEvents.size === 0 || this.pendingRenameOrigin.size === 0) return false
+    for (const target of this.pendingRenameOrigin.keys()) {
+      if (this.deferredVaultEvents.has(target) && normalizePath(target) === normalized) {
+        return true
+      }
+    }
+    return false
+  }
+
   public flushDeferredVaultEvents(): void {
     if (
       this.plugin.isSyncing ||

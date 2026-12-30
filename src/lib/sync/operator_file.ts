@@ -1516,6 +1516,17 @@ export const fileRename = async function (file: TAbstractFile, oldfile: string, 
         plugin.concurrencyLimiter.releaseSlot(normalizedNewPath, "file");
         return;
       }
+      // If the old path does not exist on the server at all (e.g. moved before initial upload settled),
+      // FileCommitRename cannot accept baseHash="absent"; upload the attachment directly at its new path.
+      if (resolved.head && !resolved.head.exists && !resolved.head.deleted) {
+        if (!plugin.app.vault.getFileByPath?.(normalizedOldPath)) {
+          plugin.fileHashManager?.removeFileHash?.(normalizedOldPath);
+          plugin.smartSync?.ackStructural?.(normalizedOldPath);
+        }
+        plugin.concurrencyLimiter.releaseSlot(normalizedNewPath, "file");
+        void fileModify(file, plugin, false);
+        return;
+      }
       const targetBaseHash = resolveRenameTargetBaseHash(plugin, "file", normalizedNewPath);
       renamePayload = {
         vault: plugin.settings.vault,

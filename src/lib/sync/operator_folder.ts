@@ -211,6 +211,11 @@ export function pendingFolderRenameAffects(plugin: FastSync, path: string): bool
     return false;
 }
 
+export function getPendingFolderRenameOrigin(plugin: FastSync, newPath: string): string | undefined {
+    if (!newPath) return undefined;
+    return pendingFolderRenames.get(plugin)?.get(normalizePath(newPath));
+}
+
 export function clearPendingFolderRenamePath(plugin: FastSync, path: string): void {
     if (!path) return;
     const normalized = normalizePath(path);

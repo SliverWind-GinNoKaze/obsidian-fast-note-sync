@@ -1,5 +1,5 @@
 import type { captureRename } from "../utils/helpers";
-import { normalizePath } from "obsidian";
+import { normalizePath, type TFile } from "obsidian";
 import type { FileDownloadSession, SyncMode } from "../utils/types";
 import type { ServerCommitProtocol, VersionBlockedState } from "./vnext_protocol";
 
@@ -31,6 +31,8 @@ interface UploadSnapshot {
   size: number;
   dirty?: boolean;
   onAccepted?: () => void;
+  // A move depends on this exact edit receipt, never on a path-only timer.
+  moveAfterAck?: { file: TFile; current: () => boolean };
   context?: string;
   /** Client operation ID attached to the request and echoed by the matching ACK. */
   clientOpId?: string;
@@ -143,6 +145,18 @@ export class SyncState {
   } | null = null;
   /** 发送 NoteModify 前捕获的本地文件快照，用于 NoteModifyAck 时检测在途编辑（Issue #304） */
   public pendingNoteSendSnapshots = new Map<string, UploadSnapshot>();
+  public startingNoteMoves = new Set<TFile>();
+
+  hasLiveNoteMove(): boolean {
+    if (this.startingNoteMoves.size) return true;
+    for (const snapshot of this.pendingNoteSendSnapshots.values()) {
+      if (snapshot.moveAfterAck?.current()) return true;
+    }
+    for (const move of this.pendingNoteRenames.values()) {
+      if (move.current?.()) return true;
+    }
+    return false;
+  }
   public pendingFileSendSnapshots = new Map<string, UploadSnapshot>();
   /** 本轮 FileSync 声明的本地附件快照，用于校验服务端按声明大小创建的上传会话 / Snapshots declared in this round's FileSync inventory */
   public declaredFileSnapshots = new Map<string, { contentHash: string; size: number; mtime: number }>();

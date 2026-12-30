@@ -53,7 +53,7 @@ function newNoteClientOpId(): string {
 }
 
 type RetiredAckEntry = { at: number; clientOpId?: string };
-type PendingNoteRename = ReturnType<typeof captureRename> & { clientOpId?: string };
+type PendingNoteRename = ReturnType<typeof captureRename> & { clientOpId?: string; movingFile?: TFile };
 const hasClientOpId = (value: unknown): value is string => typeof value === "string" && value.length > 0;
 
 // Ownership tokens for NoteDelete reservations and for note uploads currently
@@ -688,10 +688,17 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
     return;
   }
 
+  // Edits at the destination must follow the move. The rename ACK rechecks the latest bytes.
+  if (!push && useNoteCommit(plugin)) {
+    if (plugin.pendingNoteRenames?.has(normalizedPath) || plugin.syncState.startingNoteMoves?.has(file)) return;
+    for (const snapshot of plugin.syncState.pendingNoteSendSnapshots.values()) {
+      if (snapshot.moveAfterAck?.file === file && snapshot.moveAfterAck.current()) return;
+    }
+  }
   const { priority, bulk } = notePriority(plugin, normalizedPath);
   const sentToSocket = await plugin.lockManager.withLock(normalizedPath, async () => {
     const latestFile = plugin.app.vault.getFileByPath(normalizedPath);
-    if (!(latestFile instanceof TFile)) return;
+    if (!(latestFile instanceof TFile) || !latestFile.stat) return;
     if (plugin.syncState.conflictedPaths.has(normalizedPath)) return;
 
     if (latestFile.stat.size > (plugin.settings.noteSyncLimit ?? 20) * 1048576) return;
@@ -1099,12 +1106,45 @@ export const noteRename = async function (file: TAbstractFile, oldfile: string, 
     plugin.smartSync?.retryTransfer(normalizedNewPath);
     return;
   }
-  const pendingRename = captureRename(plugin, file, normalizedOldPath, normalizedNewPath);
+  const scope = captureRename(plugin, file, normalizedOldPath, normalizedNewPath);
+  const snapshots = plugin.syncState.pendingNoteSendSnapshots;
+  if (useNoteCommit(plugin)) {
+    // A second move of the same file continues from the first confirmed destination.
+    for (const move of plugin.pendingNoteRenames.values()) {
+      if ((move as PendingNoteRename).movingFile === file && move.current()) return;
+    }
+    // A -> B -> C while A is being committed. The same TFile now points at C.
+    for (const snapshot of snapshots.values()) {
+      if (snapshot.moveAfterAck?.file === file && snapshot.moveAfterAck.current()) return;
+    }
+  }
   const runLocked = (fn: () => Promise<void>) => typeof plugin.lockManager.withRenameLocks === "function"
     ? plugin.lockManager.withRenameLocks(normalizedOldPath, normalizedNewPath, fn)
     : plugin.lockManager.withLock(normalizedNewPath, fn, { maxRetries: 5, retryInterval: 50 });
+  const starting = plugin.syncState.startingNoteMoves;
+  if (eventEnter && starting?.has(file)) return;
+  let uploadInstead = false;
+  let sentMove = false;
+  const ownsStart = starting && !starting.has(file);
+  if (ownsStart) starting.add(file);
   await runLocked(async () => {
-    if (!pendingRename.current() || plugin.pendingNoteRenames.has(normalizedNewPath)) return;
+    if (!scope.current() || plugin.pendingNoteRenames.has(normalizedNewPath)) return;
+    // The path lock covers buffering only. Capture the baseline after the source edit settles.
+    const edit = snapshots?.get(normalizedOldPath);
+    if (useNoteCommit(plugin) && edit && !edit.context && edit.clientOpId) {
+      edit.moveAfterAck = { file, current: scope.current };
+      return;
+    }
+    // During a vault rename Obsidian can briefly return a placeholder with null stat.
+    // Confirm absence on disk before ignoring that exact placeholder, never a recreated file.
+    const sourceEntry = plugin.app.vault.getFileByPath?.(normalizedOldPath);
+    let placeholder: TFile | undefined;
+    if (sourceEntry && sourceEntry !== file && !sourceEntry.stat) {
+      if (!plugin.app.vault.adapter?.exists || await plugin.app.vault.adapter.exists(normalizedOldPath)) return;
+      placeholder = sourceEntry;
+    }
+    if (!file.stat || !scope.current()) return;
+    const pendingRename = captureRename(plugin, file, normalizedOldPath, normalizedNewPath);
     clearEmptyNoteConfirmedAbsent(plugin, normalizedOldPath);
     clearEmptyNoteConfirmedAbsent(plugin, normalizedNewPath);
     if (blocked()) return;
@@ -1121,8 +1161,11 @@ export const noteRename = async function (file: TAbstractFile, oldfile: string, 
     const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedNewPath, true, 20, "note");
     if (!acquired) return;
 
-    const obsolete = () => blocked() || file.path !== normalizedNewPath ||
-      (plugin.app.vault.getFileByPath?.(normalizedOldPath) ?? file) !== file ||
+    const recreated = () => {
+      const entry = plugin.app.vault.getFileByPath?.(normalizedOldPath);
+      return entry && entry !== file && (entry !== placeholder || !!entry.stat);
+    };
+    const obsolete = () => blocked() || file.path !== normalizedNewPath || !!recreated() ||
       plugin.app.vault.getFileByPath(normalizedNewPath) !== file || !pendingRename.current() || plugin.settings.readonlySyncEnabled || !plugin.settings.syncEnabled;
     if (obsolete()) {
       plugin.concurrencyLimiter.releaseSlot(normalizedNewPath, "note");
@@ -1135,6 +1178,17 @@ export const noteRename = async function (file: TAbstractFile, oldfile: string, 
       const resolved = await resolveCommitBaseHash(plugin, "note", normalizedOldPath, "rename", plugin.fileHashManager.getPathHash(normalizedOldPath));
       if (obsolete()) {
         plugin.concurrencyLimiter.releaseSlot(normalizedNewPath, "note");
+        return;
+      }
+      // If the old path does not exist on the server at all (e.g. moved before initial upload settled),
+      // NoteCommitRename cannot accept baseHash="absent"; upload the note directly at its new path.
+      if (resolved.head && !resolved.head.exists && !resolved.head.deleted) {
+        if (!plugin.app.vault.getFileByPath?.(normalizedOldPath)) {
+          plugin.fileHashManager?.removeFileHash?.(normalizedOldPath);
+          plugin.smartSync?.ackStructural?.(normalizedOldPath);
+        }
+        plugin.concurrencyLimiter.releaseSlot(normalizedNewPath, "note");
+        uploadInstead = true;
         return;
       }
       const targetBaseHash = resolveRenameTargetBaseHash(plugin, "note", normalizedNewPath);
@@ -1151,6 +1205,7 @@ export const noteRename = async function (file: TAbstractFile, oldfile: string, 
     }
 
     (pendingRename as PendingNoteRename).clientOpId = clientOpId;
+    if (useCommit) (pendingRename as PendingNoteRename).movingFile = file;
     // 将重命名信息存入 Map（key 为 newPath），等待服务端 NoteRenameAck 按 path 精确匹配后再更新 hashManager
     plugin.pendingNoteRenames.set(normalizedNewPath, pendingRename);
     const sent = await plugin.websocket.SendMessage(useCommit ? "NoteCommitRename" : "NoteRename", renamePayload, obsolete);
@@ -1159,6 +1214,7 @@ export const noteRename = async function (file: TAbstractFile, oldfile: string, 
       plugin.concurrencyLimiter.releaseSlot(normalizedNewPath, "note");
       return;
     }
+    sentMove = true;
     scheduleNoteOpAckWatchdog(plugin, `rename:${normalizedNewPath}`, () => {
       if (plugin.pendingNoteRenames.get(normalizedNewPath) !== pendingRename) return;
       dump(`[LiveAckWatchdog] NoteRenameAck timeout for ${normalizedNewPath}; releasing slot`);
@@ -1167,7 +1223,13 @@ export const noteRename = async function (file: TAbstractFile, oldfile: string, 
       plugin.smartSync?.retryTransfer(normalizedNewPath);
     });
     dump(`Note rename send`, data.path, data.pathHash);
-  });
+  }).finally(() => { if (ownsStart) starting.delete(file); });
+  if (!scope.current() || plugin.app.vault.getFileByPath(file.path) !== file) return;
+  if (uploadInstead) {
+    await noteModify(file, plugin, false);
+  } else if (!sentMove && file.path !== normalizedNewPath && file.path !== normalizedOldPath && useNoteCommit(plugin)) {
+    await noteRename(file, normalizedOldPath, plugin);
+  }
 };
 
 /**
@@ -2215,8 +2277,20 @@ export const receiveNoteModifyAck = function (data: { lastTime?: number; path?: 
     if (contentHash !== undefined) {
       const file = plugin.app.vault.getFileByPath(normalizedPath);
       // Issue #304: 比对发送前快照与当前文件 mtime/size，防止在途期间二次编辑被 v1 的 ACK 掩盖
-      const matchesSnapshot = !snapshot || (!snapshot.dirty && file !== null && file.stat.mtime === snapshot.mtime && file.stat.size === snapshot.size);
-      if (matchesSnapshot) {
+      const matchesSnapshot = !snapshot || (!snapshot.dirty && file?.stat && file.stat.mtime === snapshot.mtime && file.stat.size === snapshot.size);
+      const move = snapshot?.moveAfterAck;
+      if (move && !file?.stat && move.current() && plugin.app.vault.getFileByPath(move.file.path) === move.file) {
+        // The source no longer exists locally. Its accepted bytes are the server's rename base.
+        plugin.fileHashManager.setFileHash(normalizedPath, contentHash, -1, snapshot.size);
+        if (plugin.pendingNoteModifies.get(normalizedPath) === contentHash) {
+          plugin.pendingNoteModifies.delete(normalizedPath);
+          plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
+        }
+        void noteRename(move.file, normalizedPath, plugin).catch(error => {
+          dumpError("Failed to move note after upload receipt", error);
+          plugin.smartSync?.retryTransfer(move.file.path);
+        });
+      } else if (matchesSnapshot) {
         plugin.fileHashManager.setFileHash(normalizedPath, contentHash, file?.stat.mtime || 0, file?.stat.size || 0);
         plugin.pendingNoteModifies.delete(normalizedPath);
         plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
@@ -2230,7 +2304,7 @@ export const receiveNoteModifyAck = function (data: { lastTime?: number; path?: 
         // 文件在上传在途期间又被编辑：将 syncHashMap 推进到 v1（作为 v2 的 baseHash），保留 v1 快照时间戳使 v2 不命中缓存，并重触发 noteModify 上传 v2
         plugin.fileHashManager.setFileHash(normalizedPath, contentHash, snapshot.dirty ? -1 : snapshot.mtime, snapshot.size);
         dump(`[FastSync] Note edited while v1 upload was in-flight, re-queueing v2 upload: ${normalizedPath}`);
-        if (file instanceof TFile) {
+        if (file instanceof TFile && file.stat) {
           void noteModify(file, plugin, false);
         }
       }
@@ -2315,8 +2389,26 @@ export const receiveNoteRenameAck = function (data: { lastTime?: number; path?: 
   if (pending) {
     moveCachedRevision(plugin, "note", pending.oldPath, pending.newPath, data.revision);
     clearNoteOpAckWatchdog(plugin, `rename:${normalizePath(pending.newPath)}`);
+    const sourceHash = plugin.fileHashManager.getPathHash(pending.oldPath);
     pending.acknowledge();
     plugin.concurrencyLimiter.releaseSlot(pending.newPath, "note");
+    if (useNoteCommit(plugin) && pending.current?.()) {
+      const { newPath, current } = pending;
+      const dest = plugin.app.vault.getFileByPath(newPath);
+      const moving = (pending as PendingNoteRename).movingFile;
+      if (moving && moving.path !== newPath && !dest?.stat && plugin.app.vault.getFileByPath(moving.path) === moving) {
+        if (sourceHash) plugin.fileHashManager.setFileHash(newPath, sourceHash, -1, 0);
+        void noteRename(moving, newPath, plugin).catch(error => dumpError("Failed to continue note move", error));
+        return;
+      }
+      if (dest instanceof TFile && dest.stat && (!moving || dest === moving)) {
+        void safeReadNoteText(plugin.app, dest).then(hashContentAsync).then(hash => {
+          if (current() && plugin.app.vault.getFileByPath(newPath) === dest &&
+              !plugin.syncState.pendingNoteSendSnapshots.has(newPath) &&
+              hash !== plugin.fileHashManager.getPathHash(newPath)) return noteModify(dest, plugin);
+        }).catch(error => dumpError("Failed to verify moved note", error));
+      }
+    }
   }
 };
 
