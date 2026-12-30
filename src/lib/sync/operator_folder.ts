@@ -15,8 +15,15 @@ import {
     isTombstoneRevision,
     resolveCommitBaseHash,
     resolveRenameTargetBaseHash,
+    beginPendingDeleteTrack,
+    trackPendingFolderDelete,
+    notifyPendingDeleteSettled,
+    waitForDescendantDeletesSettled,
 } from "./vnext_protocol";
 import type FastSync from "../../main";
+
+// Re-export so EventManager can track burst delete leases without adding a new module import.
+export { beginPendingDeleteTrack };
 
 // Local folder events must win against any server/client clock skew until the
 // next server-confirmed FolderSync round replaces this marker with the watermark.
@@ -157,6 +164,7 @@ function getPendingFolderDeletes(plugin: FastSync): string[] {
 function addPendingFolderDelete(plugin: FastSync, path: string): void {
     const paths = getPendingFolderDeletes(plugin);
     if (!paths.includes(path)) paths.push(path);
+    trackPendingFolderDelete?.(plugin, path, true);
 }
 function takePendingFolderDelete(plugin: FastSync, path?: string): string {
     const paths = pendingFolderDeletes.get(plugin);
@@ -165,6 +173,7 @@ function takePendingFolderDelete(plugin: FastSync, path?: string): string {
     if (index < 0) return "";
     const removed = paths.splice(index, 1)[0];
     pendingFolderDeleteOpIds.get(plugin)?.delete(removed);
+    trackPendingFolderDelete?.(plugin, removed, false);
     return removed;
 }
 export function pendingFolderDeleteAffects(plugin: FastSync, path: string): boolean {
@@ -189,6 +198,7 @@ export function clearPendingFolderRenames(plugin: FastSync): void {
     pendingFolderDeletes.get(plugin)?.splice(0);
     inFlightFolderCommits.get(plugin)?.clear();
     notifyFolderCommitSettled(plugin, undefined, false);
+    notifyPendingDeleteSettled?.(plugin);
 }
 
 /** A live rename owns both directory trees until the server acknowledges it. */
@@ -211,14 +221,21 @@ export function clearPendingFolderRenamePath(plugin: FastSync, path: string): vo
 export function clearPendingFolderDeletePath(plugin: FastSync, path?: string): void {
     const paths = pendingFolderDeletes.get(plugin);
     if (!path) {
-        paths?.splice(0);
+        if (paths?.length) {
+            for (const p of paths) trackPendingFolderDelete?.(plugin, p, false);
+            paths.splice(0);
+        }
         pendingFolderDeleteOpIds.get(plugin)?.clear();
+        notifyPendingDeleteSettled?.(plugin);
         return;
     }
-    pendingFolderDeleteOpIds.get(plugin)?.delete(normalizePath(path));
-    if (!paths?.length) return;
-    const index = paths.indexOf(normalizePath(path));
-    if (index !== -1) paths.splice(index, 1);
+    const normalized = normalizePath(path);
+    pendingFolderDeleteOpIds.get(plugin)?.delete(normalized);
+    if (paths?.length) {
+        const index = paths.indexOf(normalized);
+        if (index !== -1) paths.splice(index, 1);
+    }
+    trackPendingFolderDelete?.(plugin, normalized, false);
 }
 
 // A queued folder operation must never run against the next vault or session.
@@ -463,49 +480,67 @@ export const folderDelete = async function (folder: TFolder, plugin: FastSync, e
         return;
     }
 
-    await plugin.lockManager.withLock(normalizedPath, async () => {
-        plugin.addIgnoredFile(normalizedPath);
-        try {
-            const useCommit = useResourceCommit(plugin);
-            let commitBaseHash = "";
-            if (useCommit) {
-                const resolved = await resolveCommitBaseHash(plugin, "folder", normalizedPath, "delete");
-                if (resolved.alreadyDeleted) {
-                    plugin.folderSnapshotManager?.removeFolder?.(normalizedPath);
-                    plugin.smartSync?.ackStructural?.(normalizedPath);
-                    return;
-                }
-                commitBaseHash = resolved.baseHash;
+    const existedBefore = Boolean(plugin.app?.vault?.getAbstractFileByPath?.(normalizedPath));
+    const releaseDeleteTrack = beginPendingDeleteTrack?.(plugin, normalizedPath);
+    try {
+        if (useResourceCommit(plugin)) {
+            await waitForDescendantDeletesSettled?.(plugin, normalizedPath);
+            if (
+                !canMutateFolder(plugin) ||
+                isFolderSyncPathExcluded(normalizedPath, plugin) ||
+                plugin.lastSyncPathDeleted.has(normalizedPath) ||
+                (!existedBefore && Boolean(plugin.app?.vault?.getAbstractFileByPath?.(normalizedPath)))
+            ) {
+                return;
             }
-            const clientOpId = newFolderClientOpId();
-            const opIds = getFolderOpIds(pendingFolderDeleteOpIds, plugin);
-            const data = useCommit
-                ? {
-                    vault: plugin.settings.vault,
-                    path: normalizedPath,
-                    oldPath: "",
-                    baseHash: commitBaseHash,
-                    clientOpId,
-                }
-                : {
-                    vault: plugin.settings.vault,
-                    path: normalizedPath,
-                    pathHash: hashContent(normalizedPath),
-                    clientOpId,
-                };
-            const sent = await plugin.websocket.SendMessage(useCommit ? "FolderCommitDelete" : "FolderDelete", data, undefined, () => {
-                addPendingFolderDelete(plugin, normalizedPath);
-                opIds.set(normalizedPath, clientOpId);
-            });
-            if (sent === false && (opIds.get(normalizedPath) === clientOpId || !opIds.has(normalizedPath))) {
-                opIds.delete(normalizedPath);
-                takePendingFolderDelete(plugin, normalizedPath);
-            }
-            dump(`Folder delete send`, normalizedPath);
-        } finally {
-            plugin.removeIgnoredFile(normalizedPath);
         }
-    }, { maxRetries: 3, retryInterval: 50 });
+
+        await plugin.lockManager.withLock(normalizedPath, async () => {
+            plugin.addIgnoredFile(normalizedPath);
+            try {
+                const useCommit = useResourceCommit(plugin);
+                let commitBaseHash = "";
+                if (useCommit) {
+                    const resolved = await resolveCommitBaseHash(plugin, "folder", normalizedPath, "delete");
+                    if (resolved.alreadyDeleted) {
+                        plugin.folderSnapshotManager?.removeFolder?.(normalizedPath);
+                        plugin.smartSync?.ackStructural?.(normalizedPath);
+                        return;
+                    }
+                    commitBaseHash = resolved.baseHash;
+                }
+                const clientOpId = newFolderClientOpId();
+                const opIds = getFolderOpIds(pendingFolderDeleteOpIds, plugin);
+                const data = useCommit
+                    ? {
+                        vault: plugin.settings.vault,
+                        path: normalizedPath,
+                        oldPath: "",
+                        baseHash: commitBaseHash,
+                        clientOpId,
+                    }
+                    : {
+                        vault: plugin.settings.vault,
+                        path: normalizedPath,
+                        pathHash: hashContent(normalizedPath),
+                        clientOpId,
+                    };
+                const sent = await plugin.websocket.SendMessage(useCommit ? "FolderCommitDelete" : "FolderDelete", data, undefined, () => {
+                    addPendingFolderDelete(plugin, normalizedPath);
+                    opIds.set(normalizedPath, clientOpId);
+                });
+                if (sent === false && (opIds.get(normalizedPath) === clientOpId || !opIds.has(normalizedPath))) {
+                    opIds.delete(normalizedPath);
+                    takePendingFolderDelete(plugin, normalizedPath);
+                }
+                dump(`Folder delete send`, normalizedPath);
+            } finally {
+                plugin.removeIgnoredFile(normalizedPath);
+            }
+        }, { maxRetries: 3, retryInterval: 50 });
+    } finally {
+        releaseDeleteTrack?.();
+    }
 };
 
 /**
@@ -518,49 +553,67 @@ export const folderDeleteByPath = async function (folderPath: string, plugin: Fa
     if (isFolderSyncPathExcluded(normalizedPath, plugin)) return;
     if (plugin.lastSyncPathDeleted.has(normalizedPath)) return;
 
-    await plugin.lockManager.withLock(normalizedPath, async () => {
-        plugin.addIgnoredFile(normalizedPath);
-        try {
-            const useCommit = useResourceCommit(plugin);
-            let commitBaseHash = "";
-            if (useCommit) {
-                const resolved = await resolveCommitBaseHash(plugin, "folder", normalizedPath, "delete");
-                if (resolved.alreadyDeleted) {
-                    plugin.folderSnapshotManager?.removeFolder?.(normalizedPath);
-                    plugin.smartSync?.ackStructural?.(normalizedPath);
-                    return;
-                }
-                commitBaseHash = resolved.baseHash;
+    const existedBefore = Boolean(plugin.app?.vault?.getAbstractFileByPath?.(normalizedPath));
+    const releaseDeleteTrack = beginPendingDeleteTrack?.(plugin, normalizedPath);
+    try {
+        if (useResourceCommit(plugin)) {
+            await waitForDescendantDeletesSettled?.(plugin, normalizedPath);
+            if (
+                !canMutateFolder(plugin) ||
+                isFolderSyncPathExcluded(normalizedPath, plugin) ||
+                plugin.lastSyncPathDeleted.has(normalizedPath) ||
+                (!existedBefore && Boolean(plugin.app?.vault?.getAbstractFileByPath?.(normalizedPath)))
+            ) {
+                return;
             }
-            const clientOpId = newFolderClientOpId();
-            const opIds = getFolderOpIds(pendingFolderDeleteOpIds, plugin);
-            const data = useCommit
-                ? {
-                    vault: plugin.settings.vault,
-                    path: normalizedPath,
-                    oldPath: "",
-                    baseHash: commitBaseHash,
-                    clientOpId,
-                }
-                : {
-                    vault: plugin.settings.vault,
-                    path: normalizedPath,
-                    pathHash: hashContent(normalizedPath),
-                    clientOpId,
-                };
-            const sent = await plugin.websocket.SendMessage(useCommit ? "FolderCommitDelete" : "FolderDelete", data, undefined, () => {
-                addPendingFolderDelete(plugin, normalizedPath);
-                opIds.set(normalizedPath, clientOpId);
-            });
-            if (sent === false && (opIds.get(normalizedPath) === clientOpId || !opIds.has(normalizedPath))) {
-                opIds.delete(normalizedPath);
-                takePendingFolderDelete(plugin, normalizedPath);
-            }
-            dump('Folder delete by path send', normalizedPath);
-        } finally {
-            plugin.removeIgnoredFile(normalizedPath);
         }
-    }, { maxRetries: 3, retryInterval: 50 });
+
+        await plugin.lockManager.withLock(normalizedPath, async () => {
+            plugin.addIgnoredFile(normalizedPath);
+            try {
+                const useCommit = useResourceCommit(plugin);
+                let commitBaseHash = "";
+                if (useCommit) {
+                    const resolved = await resolveCommitBaseHash(plugin, "folder", normalizedPath, "delete");
+                    if (resolved.alreadyDeleted) {
+                        plugin.folderSnapshotManager?.removeFolder?.(normalizedPath);
+                        plugin.smartSync?.ackStructural?.(normalizedPath);
+                        return;
+                    }
+                    commitBaseHash = resolved.baseHash;
+                }
+                const clientOpId = newFolderClientOpId();
+                const opIds = getFolderOpIds(pendingFolderDeleteOpIds, plugin);
+                const data = useCommit
+                    ? {
+                        vault: plugin.settings.vault,
+                        path: normalizedPath,
+                        oldPath: "",
+                        baseHash: commitBaseHash,
+                        clientOpId,
+                    }
+                    : {
+                        vault: plugin.settings.vault,
+                        path: normalizedPath,
+                        pathHash: hashContent(normalizedPath),
+                        clientOpId,
+                    };
+                const sent = await plugin.websocket.SendMessage(useCommit ? "FolderCommitDelete" : "FolderDelete", data, undefined, () => {
+                    addPendingFolderDelete(plugin, normalizedPath);
+                    opIds.set(normalizedPath, clientOpId);
+                });
+                if (sent === false && (opIds.get(normalizedPath) === clientOpId || !opIds.has(normalizedPath))) {
+                    opIds.delete(normalizedPath);
+                    takePendingFolderDelete(plugin, normalizedPath);
+                }
+                dump('Folder delete by path send', normalizedPath);
+            } finally {
+                plugin.removeIgnoredFile(normalizedPath);
+            }
+        }, { maxRetries: 3, retryInterval: 50 });
+    } finally {
+        releaseDeleteTrack?.();
+    }
 };
 
 /**

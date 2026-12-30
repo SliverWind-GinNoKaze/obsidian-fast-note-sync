@@ -1287,3 +1287,249 @@ export function resolveRenameTargetBaseHash(
   }
   return undefined;
 }
+
+// --- Nested folder bottom-up delete coordination ---
+// Tracks in-flight note/file/subfolder deletes per plugin so parent FolderCommitDelete
+// waits for strict descendants to settle on the server before retiring the parent directory.
+const RECENT_DESCENDANT_DELETE_TTL_MS = 15000;
+const RECENT_DESCENDANT_DELETE_MAX_ENTRIES = 512;
+const DEFAULT_DESCENDANT_WAIT_IDLE_MS = 5000;
+const DEFAULT_DESCENDANT_WAIT_MAX_MS = 30000;
+const DESCENDANT_WAIT_POLL_MS = 50;
+
+interface DescendantDeleteTrackerState {
+  activeRefs: Map<string, number>;
+  pendingFolderDeletes: Set<string>;
+  recentAncestorAt: Map<string, number>;
+  waiters: Set<() => void>;
+}
+
+const descendantDeleteTrackers = new WeakMap<FastSync, DescendantDeleteTrackerState>();
+
+function getDescendantDeleteTracker(plugin: FastSync): DescendantDeleteTrackerState {
+  let state = descendantDeleteTrackers.get(plugin);
+  if (!state) {
+    state = {
+      activeRefs: new Map<string, number>(),
+      pendingFolderDeletes: new Set<string>(),
+      recentAncestorAt: new Map<string, number>(),
+      waiters: new Set<() => void>(),
+    };
+    descendantDeleteTrackers.set(plugin, state);
+  }
+  return state;
+}
+
+function markAncestorsRecentDelete(state: DescendantDeleteTrackerState, normalizedPath: string): void {
+  if (!normalizedPath || !normalizedPath.includes("/")) return;
+  const now = Date.now();
+  const parts = normalizedPath.split("/").filter(Boolean);
+  for (let i = 1; i < parts.length; i++) {
+    state.recentAncestorAt.set(parts.slice(0, i).join("/"), now);
+  }
+  if (state.recentAncestorAt.size > RECENT_DESCENDANT_DELETE_MAX_ENTRIES) {
+    const cutoff = now - RECENT_DESCENDANT_DELETE_TTL_MS;
+    for (const [key, ts] of state.recentAncestorAt) {
+      if (ts < cutoff) state.recentAncestorAt.delete(key);
+    }
+    while (state.recentAncestorAt.size > RECENT_DESCENDANT_DELETE_MAX_ENTRIES) {
+      const oldest = state.recentAncestorAt.keys().next();
+      if (oldest.done) break;
+      state.recentAncestorAt.delete(oldest.value);
+    }
+  }
+}
+
+function wakeDescendantDeleteWaiters(state: DescendantDeleteTrackerState): void {
+  if (state.waiters.size === 0) return;
+  for (const wake of Array.from(state.waiters)) {
+    try {
+      wake();
+    } catch {
+      // Ignore waiter errors so remaining waiters still wake.
+    }
+  }
+}
+
+/**
+ * Acquire a reference-counted lease marking `path` as having an active local delete
+ * (debounced, deferred, waiting on lock/concurrency slot, or auto-healing).
+ * Returns an idempotent release function.
+ */
+export function beginPendingDeleteTrack(plugin: FastSync | undefined | null, path: string): () => void {
+  if (!plugin || !path) return () => {};
+  const normalized = normalizeRevisionPath(path, plugin);
+  if (!normalized) return () => {};
+  const state = getDescendantDeleteTracker(plugin);
+  state.activeRefs.set(normalized, (state.activeRefs.get(normalized) ?? 0) + 1);
+  markAncestorsRecentDelete(state, normalized);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const current = state.activeRefs.get(normalized) ?? 0;
+    if (current <= 1) state.activeRefs.delete(normalized);
+    else state.activeRefs.set(normalized, current - 1);
+    markAncestorsRecentDelete(state, normalized);
+    wakeDescendantDeleteWaiters(state);
+  };
+}
+
+/**
+ * Mirror pendingFolderDeletes membership into the shared delete tracker so
+ * ancestor folders wait for deeper child folders to receive their delete ACK.
+ */
+export function trackPendingFolderDelete(plugin: FastSync | undefined | null, path: string, active: boolean): void {
+  if (!plugin || !path) return;
+  const normalized = normalizeRevisionPath(path, plugin);
+  if (!normalized) return;
+  const state = getDescendantDeleteTracker(plugin);
+  markAncestorsRecentDelete(state, normalized);
+  if (active) {
+    state.pendingFolderDeletes.add(normalized);
+  } else {
+    state.pendingFolderDeletes.delete(normalized);
+    wakeDescendantDeleteWaiters(state);
+  }
+}
+
+/**
+ * Wake ancestor folder delete waiters after a descendant delete settles (ACK, error, timeout, or convergence).
+ */
+export function notifyPendingDeleteSettled(plugin: FastSync | undefined | null, path?: string): void {
+  if (!plugin) return;
+  const state = descendantDeleteTrackers.get(plugin);
+  if (!state) return;
+  if (path) {
+    const normalized = normalizeRevisionPath(path, plugin);
+    if (normalized) markAncestorsRecentDelete(state, normalized);
+  }
+  wakeDescendantDeleteWaiters(state);
+}
+
+/**
+ * Clear all tracked pending deletes on disconnect/reset and wake any waiters immediately.
+ */
+export function clearPendingDeleteTracks(plugin: FastSync | undefined | null): void {
+  if (!plugin) return;
+  const state = descendantDeleteTrackers.get(plugin);
+  if (!state) return;
+  state.activeRefs.clear();
+  state.pendingFolderDeletes.clear();
+  state.recentAncestorAt.clear();
+  wakeDescendantDeleteWaiters(state);
+}
+
+/**
+ * Count distinct strict descendant paths under `folderPath` that currently have
+ * a queued, in-flight, or awaiting-ACK delete.
+ */
+export function countPendingDescendantDeletes(plugin: FastSync | undefined | null, folderPath: string): number {
+  if (!plugin || !folderPath) return 0;
+  const normalized = normalizeRevisionPath(folderPath, plugin);
+  if (!normalized) return 0;
+  const prefix = normalized + "/";
+  const matched = new Set<string>();
+  const addMatching = (iter: Iterable<string> | undefined | null) => {
+    if (!iter) return;
+    for (const raw of iter) {
+      if (!raw) continue;
+      const candidate = normalizeRevisionPath(raw, plugin);
+      if (candidate.startsWith(prefix)) matched.add(candidate);
+    }
+  };
+  const state = descendantDeleteTrackers.get(plugin);
+  if (state) {
+    for (const [p, count] of state.activeRefs) {
+      if (count > 0 && p.startsWith(prefix)) matched.add(p);
+    }
+    addMatching(state.pendingFolderDeletes);
+  }
+  addMatching(plugin.pendingNoteDeleteAcks);
+  addMatching(plugin.pendingFileDeleteAcks);
+  addMatching(plugin.pendingDeleteNotePaths);
+  addMatching(plugin.pendingDeleteFilePaths);
+  addMatching(plugin.pendingDeleteFolderPaths);
+  return matched.size;
+}
+
+/**
+ * Returns true if any strict descendant under `folderPath` had delete activity recently.
+ * Used to distinguish nested-folder delete races from genuinely non-empty remote folders.
+ */
+export function hadRecentDescendantDelete(
+  plugin: FastSync | undefined | null,
+  folderPath: string,
+  withinMs = RECENT_DESCENDANT_DELETE_TTL_MS
+): boolean {
+  if (!plugin || !folderPath) return false;
+  const normalized = normalizeRevisionPath(folderPath, plugin);
+  if (!normalized) return false;
+  const state = descendantDeleteTrackers.get(plugin);
+  const ts = state?.recentAncestorAt.get(normalized);
+  if (typeof ts !== "number") return false;
+  return Date.now() - ts <= withinMs;
+}
+
+/**
+ * Wait until all strict descendant deletes under `folderPath` have settled.
+ * Returns immediately with zero timer overhead when no descendant deletes are pending.
+ * Progress-aware idle timeout resets whenever pending descendant count changes so large
+ * folder trees drain completely without premature timeouts.
+ */
+export async function waitForDescendantDeletesSettled(
+  plugin: FastSync,
+  folderPath: string,
+  opts?: { idleTimeoutMs?: number; maxWaitMs?: number; pollIntervalMs?: number }
+): Promise<boolean> {
+  let lastCount = countPendingDescendantDeletes(plugin, folderPath);
+  if (lastCount === 0) return true;
+
+  const idleTimeoutMs = opts?.idleTimeoutMs ?? DEFAULT_DESCENDANT_WAIT_IDLE_MS;
+  const maxWaitMs = opts?.maxWaitMs ?? DEFAULT_DESCENDANT_WAIT_MAX_MS;
+  const pollIntervalMs = opts?.pollIntervalMs ?? DESCENDANT_WAIT_POLL_MS;
+  const state = getDescendantDeleteTracker(plugin);
+  const startedAt = Date.now();
+  let lastProgressAt = startedAt;
+
+  while (lastCount > 0) {
+    if (
+      plugin.unloaded ||
+      plugin.settings?.syncEnabled === false ||
+      plugin.settings?.readonlySyncEnabled ||
+      (plugin.websocket && !plugin.websocket.isAuth)
+    ) {
+      return false;
+    }
+    const now = Date.now();
+    const remainingIdle = idleTimeoutMs - (now - lastProgressAt);
+    const remainingMax = maxWaitMs - (now - startedAt);
+    if (remainingIdle <= 0 || remainingMax <= 0) {
+      return false;
+    }
+    const waitMs = Math.max(1, Math.min(pollIntervalMs, remainingIdle, remainingMax));
+    await new Promise<void>((resolve) => {
+      let done = false;
+      let timer: number | null = null;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        state.waiters.delete(finish);
+        if (timer !== null) {
+          window.clearTimeout(timer);
+          timer = null;
+        }
+        resolve();
+      };
+      state.waiters.add(finish);
+      timer = window.setTimeout(finish, waitMs);
+    });
+    const currentCount = countPendingDescendantDeletes(plugin, folderPath);
+    if (currentCount === 0) return true;
+    if (currentCount !== lastCount) {
+      lastCount = currentCount;
+      lastProgressAt = Date.now();
+    }
+  }
+  return true;
+}

@@ -2,7 +2,7 @@ import { TAbstractFile, Platform, TFile, TFolder, Menu, MenuItem, normalizePath,
 
 import { noteModify, noteDelete, noteRename, noteDeleteByPath } from "../sync/operator_note";
 import { fileModify, fileDelete, fileRename, fileDeleteByPath } from "../sync/operator_file";
-import { folderModify, folderDelete, folderRename, folderDeleteByPath } from "../sync/operator_folder";
+import { folderModify, folderDelete, folderRename, folderDeleteByPath, beginPendingDeleteTrack } from "../sync/operator_folder";
 import { NoteHistoryModal } from "../../views/note-history/history-modal";
 import { dump, isExternalDocumentPath, isLargeBinarySyncRisk, isPathExcluded, configIsPathExcluded, getConfigSyncCustomDirs, isPathInConfigSyncDirs } from "./helpers";
 import { configShouldSyncFile } from "../sync/operator_config";
@@ -35,12 +35,19 @@ export class EventManager {
   private static readonly WAKE_CHECK_INTERVAL_MS = 15000
   private static readonly WAKE_JUMP_THRESHOLD_MS = 45000
   private static readonly HIDDEN_FORCE_RECONNECT_MS = 45000
+  // Give burst file/note deletes a short head start over parent folder deletes
+  // when deleting a nested folder tree locally.
+  private static readonly FOLDER_DELETE_BURST_DELAY_MS = 120
 
   private plugin: FastSync
   private rawEventTimers: Map<string, number> = new Map()
   private authRetryTimers = new Map<string, { timer: number; retry: () => void }>()
   // 同步轮次进行期间暂存的本地 vault 事件队列（按路径合并，避免与活跃同步竞态）
   private deferredVaultEvents: Map<string, () => void> = new Map()
+  // Track which deferred entries are folder deletes so flushDeferredVaultEvents replays bottom-up
+  private deferredFolderDeletePaths: Set<string> = new Set()
+  // Hold active delete leases across debounce/defer/authRetry so parent folders wait for descendants
+  private pendingDeleteLeases: Map<string, () => void> = new Map()
   // 保存待处理的重命名文件的路径，用于跳过同时触发的 modify 事件
   private pendingRenamePaths: Set<string> = new Set()
   // 追踪链式重命名的原始路径映射 (newPath -> originalOldPath)，用于 A -> B -> C 折叠为 A -> C
@@ -158,6 +165,34 @@ export class EventManager {
     }
   }
 
+  private holdDeleteLease(path: string): void {
+    const normalized = normalizePath(path)
+    if (!normalized || this.pendingDeleteLeases.has(normalized)) return
+    const release = typeof beginPendingDeleteTrack === "function"
+      ? beginPendingDeleteTrack(this.plugin, normalized)
+      : undefined
+    if (release) {
+      this.pendingDeleteLeases.set(normalized, release)
+    }
+  }
+
+  private releaseDeleteLease(path: string): void {
+    const normalized = normalizePath(path)
+    if (!normalized) return
+    const release = this.pendingDeleteLeases.get(normalized)
+    if (release) {
+      this.pendingDeleteLeases.delete(normalized)
+      release()
+    }
+  }
+
+  private clearAllDeleteLeases(): void {
+    for (const release of Array.from(this.pendingDeleteLeases.values())) {
+      release()
+    }
+    this.pendingDeleteLeases.clear()
+  }
+
   // Delayed edits and authentication retries belong to the previous remote.
   public clearPendingEvents() {
     this.rawEventTimers.forEach((timer) => window.clearTimeout(timer))
@@ -165,6 +200,8 @@ export class EventManager {
     this.authRetryTimers.forEach(({ timer }) => window.clearTimeout(timer))
     this.authRetryTimers.clear()
     this.deferredVaultEvents.clear()
+    this.deferredFolderDeletePaths.clear()
+    this.clearAllDeleteLeases()
     this.pendingRenamePaths.clear()
     this.pendingRenameOrigin.clear()
   }
@@ -358,6 +395,7 @@ export class EventManager {
     for (const [key, { timer }] of Array.from(this.authRetryTimers.entries())) {
       window.clearTimeout(timer)
       this.authRetryTimers.delete(key)
+      this.releaseDeleteLease(key)
       this.pendingRenameOrigin.delete(key)
       this.pendingRenamePaths.delete(key)
     }
@@ -376,8 +414,22 @@ export class EventManager {
     }
     if (this.deferredVaultEvents.size === 0) return
 
+    const folderDeletes = new Set(this.deferredFolderDeletePaths)
+    this.deferredFolderDeletePaths.clear()
     const entries = Array.from(this.deferredVaultEvents.entries())
     this.deferredVaultEvents.clear()
+    // Replay non-folder-delete events first, and folder deletes deepest-first
+    // so nested folder trees retire bottom-up cleanly.
+    entries.sort(([pathA], [pathB]) => {
+      const isFolderA = folderDeletes.has(pathA)
+      const isFolderB = folderDeletes.has(pathB)
+      if (isFolderA !== isFolderB) return isFolderA ? 1 : -1
+      if (isFolderA && isFolderB) {
+        const depthDiff = normalizePath(pathB).split("/").length - normalizePath(pathA).split("/").length
+        if (depthDiff !== 0) return depthDiff
+      }
+      return 0
+    })
     dump(`EventManager: flushing ${entries.length} deferred vault event(s)`)
     for (const [path, replay] of entries) {
       try {
@@ -399,6 +451,8 @@ export class EventManager {
   private deferModify(file: TAbstractFile, ctx?: unknown): void {
     const path = file.path
     if (this.isExternalPath(path)) return
+    this.releaseDeleteLease(path)
+    this.deferredFolderDeletePaths.delete(path)
     if (this.plugin.isIgnoredFile?.(path)) {
       this.deferredVaultEvents.delete(path)
       this.clearAuthRetryTimer(path)
@@ -428,27 +482,47 @@ export class EventManager {
     this.clearTimer(path)
     if (origin && origin !== path) {
       this.deferredVaultEvents.delete(path)
+      this.deferredFolderDeletePaths.delete(path)
+      this.releaseDeleteLease(path)
+      this.holdDeleteLease(origin)
+      if (file instanceof TFolder) this.deferredFolderDeletePaths.add(origin)
       dump(`EventManager: sync in progress, collapsing deferred rename+delete (${origin} -> ${path}) to delete ${origin}`)
       this.deferredVaultEvents.set(origin, () => {
         const normalizedOrigin = normalizePath(origin)
-        if (this.plugin.isIgnoredFile?.(origin) || this.plugin.lastSyncPathDeleted?.has(normalizedOrigin)) return
+        if (this.plugin.isIgnoredFile?.(origin) || this.plugin.lastSyncPathDeleted?.has(normalizedOrigin)) {
+          this.releaseDeleteLease(origin)
+          return
+        }
         if (this.plugin.app?.vault?.getAbstractFileByPath?.(origin)) {
+          this.releaseDeleteLease(origin)
           dump(`EventManager: deferred rename+delete skipped (origin recreated): ${origin}`)
           return
         }
-        if (file instanceof TFile) {
-          if (this.isMarkdownPath(origin)) void noteDeleteByPath(origin, this.plugin)
-          else void fileDeleteByPath(origin, this.plugin)
-        } else if (file instanceof TFolder) {
-          void folderDeleteByPath(origin, this.plugin)
-        }
+        void (async () => {
+          try {
+            if (file instanceof TFile) {
+              if (this.isMarkdownPath(origin)) await noteDeleteByPath(origin, this.plugin)
+              else await fileDeleteByPath(origin, this.plugin)
+            } else if (file instanceof TFolder) {
+              await folderDeleteByPath(origin, this.plugin)
+            }
+          } finally {
+            this.releaseDeleteLease(origin)
+          }
+        })()
       })
       return
     }
+    this.holdDeleteLease(path)
+    if (file instanceof TFolder) this.deferredFolderDeletePaths.add(path)
     dump(`EventManager: sync in progress, deferring delete for ${path}`)
     this.deferredVaultEvents.set(path, () => {
-      if (this.plugin.isIgnoredFile?.(path) || this.plugin.lastSyncPathDeleted?.has(normalizedPath)) return
+      if (this.plugin.isIgnoredFile?.(path) || this.plugin.lastSyncPathDeleted?.has(normalizedPath)) {
+        this.releaseDeleteLease(path)
+        return
+      }
       if (this.plugin.app?.vault?.getAbstractFileByPath?.(path)) {
+        this.releaseDeleteLease(path)
         dump(`EventManager: deferred delete skipped (path recreated during sync): ${path}`)
         return
       }
@@ -507,6 +581,7 @@ export class EventManager {
     this.clearAuthRetryTimer(key)
     if (attempt >= EventManager.MAX_AUTH_RETRIES) {
       dump(`EventManager: auth retry limit reached, dropping queued event for ${key}`)
+      this.releaseDeleteLease(key)
       this.pendingRenameOrigin.delete(key)
       return
     }
@@ -515,6 +590,7 @@ export class EventManager {
       this.authRetryTimers.delete(key)
       // 重试时重新校验同步模式设置
       if (this.plugin.settings.manualSyncEnabled || this.plugin.settings.readonlySyncEnabled) {
+        this.releaseDeleteLease(key)
         this.pendingRenameOrigin.delete(key)
         return
       }
@@ -542,6 +618,8 @@ export class EventManager {
   private watchModify = (file: TAbstractFile, ctx?: unknown) => {
     if (this.isExternalPath(file.path)) return
     if (this.plugin.settings.manualSyncEnabled || this.plugin.settings.readonlySyncEnabled) return
+    this.releaseDeleteLease(file.path)
+    this.deferredFolderDeletePaths.delete(file.path)
 
     // 内部写入/同步落盘产生的事件必须在排队 authRetry 之前拦截，并清除可能过期的延迟删除
     if (this.plugin.isIgnoredFile?.(file.path)) {
@@ -603,15 +681,19 @@ export class EventManager {
     if (this.plugin.isIgnoredFile?.(file.path) || this.plugin.lastSyncPathDeleted?.has(normalizedPath)) {
       this.clearAuthRetryTimer(file.path)
       this.deferredVaultEvents.delete(file.path)
+      this.deferredFolderDeletePaths.delete(file.path)
+      this.releaseDeleteLease(file.path)
       return
     }
 
     // 检查 WebSocket 认证状态：未认证时若未开启离线删除同步，不得把离线删除排队成重连后的在线删除（应由重连同步从远端恢复）
     if (!this.plugin.websocket || !this.plugin.websocket.isAuth) {
       if (!this.plugin.settings.offlineDeleteSyncEnabled) {
+        this.releaseDeleteLease(file.path)
         dump(`EventManager: WebSocket offline & offlineDeleteSyncEnabled=false, skipping delete retry for ${file.path}`)
         return
       }
+      this.holdDeleteLease(file.path)
       dump(`EventManager: WebSocket not authenticated, queuing delete retry for ${file.path}`)
       this.scheduleAuthRetry(file.path, () => this.watchDelete(file, ctx))
       return
@@ -619,6 +701,7 @@ export class EventManager {
     this.clearAuthRetryTimer(file.path)
 
     if (this.plugin.syncState?.direction === "pull") {
+      this.releaseDeleteLease(file.path)
       const changes = this.plugin.syncState.pullChanges
       if (changes && file instanceof TFile && !isPathExcluded(file.path, this.plugin)) changes.add(file.path)
       return
@@ -629,54 +712,84 @@ export class EventManager {
       return
     }
     this.deferredVaultEvents.delete(file.path)
+    this.deferredFolderDeletePaths.delete(file.path)
 
+    const deleteDelay = file instanceof TFolder ? EventManager.FOLDER_DELETE_BURST_DELAY_MS : 0
     const renameOrigin = this.pendingRenameOrigin.get(file.path)
     this.pendingRenameOrigin.delete(file.path)
     this.pendingRenamePaths.delete(file.path)
     if (renameOrigin && renameOrigin !== file.path) {
       this.clearTimer(file.path)
+      this.releaseDeleteLease(file.path)
+      this.holdDeleteLease(renameOrigin)
       dump(`EventManager: collapsing pending rename+delete (${renameOrigin} -> ${file.path}) to delete ${renameOrigin}`)
       this.runWithDelay(renameOrigin, async () => {
-        if (this.shouldDeferVaultEvent()) {
-          this.deferredVaultEvents.set(renameOrigin, () => {
-            const normalizedOrigin = normalizePath(renameOrigin)
-            if (this.plugin.isIgnoredFile?.(renameOrigin) || this.plugin.lastSyncPathDeleted?.has(normalizedOrigin)) return
-            if (this.plugin.app?.vault?.getAbstractFileByPath?.(renameOrigin)) return
-            if (file instanceof TFile) {
-              if (this.isMarkdownPath(renameOrigin)) void noteDeleteByPath(renameOrigin, this.plugin)
-              else void fileDeleteByPath(renameOrigin, this.plugin)
-            } else if (file instanceof TFolder) {
-              void folderDeleteByPath(renameOrigin, this.plugin)
-            }
-          })
-          return
+        let redeferred = false
+        try {
+          if (this.shouldDeferVaultEvent()) {
+            redeferred = true
+            if (file instanceof TFolder) this.deferredFolderDeletePaths.add(renameOrigin)
+            this.deferredVaultEvents.set(renameOrigin, () => {
+              const normalizedOrigin = normalizePath(renameOrigin)
+              if (this.plugin.isIgnoredFile?.(renameOrigin) || this.plugin.lastSyncPathDeleted?.has(normalizedOrigin)) {
+                this.releaseDeleteLease(renameOrigin)
+                return
+              }
+              if (this.plugin.app?.vault?.getAbstractFileByPath?.(renameOrigin)) {
+                this.releaseDeleteLease(renameOrigin)
+                return
+              }
+              void (async () => {
+                try {
+                  if (file instanceof TFile) {
+                    if (this.isMarkdownPath(renameOrigin)) await noteDeleteByPath(renameOrigin, this.plugin)
+                    else await fileDeleteByPath(renameOrigin, this.plugin)
+                  } else if (file instanceof TFolder) {
+                    await folderDeleteByPath(renameOrigin, this.plugin)
+                  }
+                } finally {
+                  this.releaseDeleteLease(renameOrigin)
+                }
+              })()
+            })
+            return
+          }
+          if (this.plugin.app?.vault?.getAbstractFileByPath?.(renameOrigin)) return
+          if (file instanceof TFile) {
+            if (this.isMarkdownPath(renameOrigin)) await noteDeleteByPath(renameOrigin, this.plugin)
+            else await fileDeleteByPath(renameOrigin, this.plugin)
+          } else if (file instanceof TFolder) {
+            await folderDeleteByPath(renameOrigin, this.plugin)
+          }
+        } finally {
+          if (!redeferred) this.releaseDeleteLease(renameOrigin)
         }
-        if (this.plugin.app?.vault?.getAbstractFileByPath?.(renameOrigin)) return
-        if (file instanceof TFile) {
-          if (this.isMarkdownPath(renameOrigin)) await noteDeleteByPath(renameOrigin, this.plugin)
-          else await fileDeleteByPath(renameOrigin, this.plugin)
-        } else if (file instanceof TFolder) {
-          await folderDeleteByPath(renameOrigin, this.plugin)
-        }
-      })
+      }, deleteDelay)
       return
     }
 
+    this.holdDeleteLease(file.path)
     this.runWithDelay(file.path, async () => {
-      if (this.shouldDeferVaultEvent()) {
-        this.deferDelete(file, ctx)
-        return
-      }
-      if (file instanceof TFile) {
-        if (this.isMarkdownPath(file.path)) {
-          await noteDelete(file, this.plugin, true)
-        } else {
-          await fileDelete(file, this.plugin, true)
+      let redeferred = false
+      try {
+        if (this.shouldDeferVaultEvent()) {
+          redeferred = true
+          this.deferDelete(file, ctx)
+          return
         }
-      } else if (file instanceof TFolder) {
-        await folderDelete(file, this.plugin, true)
+        if (file instanceof TFile) {
+          if (this.isMarkdownPath(file.path)) {
+            await noteDelete(file, this.plugin, true)
+          } else {
+            await fileDelete(file, this.plugin, true)
+          }
+        } else if (file instanceof TFolder) {
+          await folderDelete(file, this.plugin, true)
+        }
+      } finally {
+        if (!redeferred) this.releaseDeleteLease(file.path)
       }
-    })
+    }, deleteDelay)
   }
 
   private watchRename = (file: TAbstractFile, oldFile: string, ctx?: unknown) => {
@@ -687,6 +800,8 @@ export class EventManager {
       return
     }
     if (this.plugin.settings.manualSyncEnabled || this.plugin.settings.readonlySyncEnabled) return
+    this.releaseDeleteLease(file.path)
+    this.deferredFolderDeletePaths.delete(file.path)
 
     const normalizedNewPath = normalizePath(file.path)
     const normalizedOldPath = normalizePath(oldFile)

@@ -26,6 +26,8 @@ import {
   resolveRenameTargetBaseHash,
   getCachedRevision,
   isValidRevisionToken,
+  beginPendingDeleteTrack,
+  notifyPendingDeleteSettled,
 } from "./vnext_protocol";
 import type FastSync from "../../main";
 import { $ } from "../../i18n/lang";
@@ -298,6 +300,7 @@ export function clearAllNoteAckWatchdogs(plugin: FastSync): void {
     opTimers.clear();
   }
   noteAckDecay.get(plugin)?.clear();
+  notifyPendingDeleteSettled?.(plugin);
 }
 
 export function releasePendingNoteOpSlots(plugin: FastSync): void {
@@ -846,7 +849,9 @@ export const noteDelete = async function (file: TAbstractFile, plugin: FastSync,
     return;
   }
 
-  await plugin.lockManager.withLock(normalizedPath, async () => {
+  const releaseDeleteTrack = beginPendingDeleteTrack?.(plugin, normalizedPath);
+  try {
+    await plugin.lockManager.withLock(normalizedPath, async () => {
     const obsolete = () => !!plugin.app.vault.getFileByPath?.(normalizedPath) ||
       plugin.syncState.conflictedPaths.has(normalizedPath) || plugin.settings.readonlySyncEnabled || !plugin.settings.syncEnabled;
     if (obsolete()) return;
@@ -923,6 +928,7 @@ export const noteDelete = async function (file: TAbstractFile, plugin: FastSync,
       state.opIds.delete(normalizedPath);
       plugin.pendingNoteDeleteAcks.delete(normalizedPath);
       clearNoteOpAckWatchdog(plugin, `delete:${normalizedPath}`);
+      notifyPendingDeleteSettled?.(plugin, normalizedPath);
       plugin.fileHashManager?.removeFileHash?.(normalizedPath);
       if (!plugin.app.vault.getFileByPath?.(normalizedPath)) {
         plugin.smartSync?.ackStructural?.(normalizedPath);
@@ -933,7 +939,10 @@ export const noteDelete = async function (file: TAbstractFile, plugin: FastSync,
       plugin.smartSync?.retryTransfer(normalizedPath);
     });
     dump(`Note delete send`, normalizedPath);
-  }, { maxRetries: 3, retryInterval: 50 });
+    }, { maxRetries: 3, retryInterval: 50 });
+  } finally {
+    releaseDeleteTrack?.();
+  }
 };
 
 /**
@@ -949,7 +958,9 @@ export const noteDeleteByPath = async function (filePath: string, plugin: FastSy
   if (plugin.lastSyncPathDeleted.has(normalizedPath)) return;
   if (plugin.syncState.conflictedPaths.has(normalizedPath)) return;
 
-  await plugin.lockManager.withLock(normalizedPath, async () => {
+  const releaseDeleteTrack = beginPendingDeleteTrack?.(plugin, normalizedPath);
+  try {
+    await plugin.lockManager.withLock(normalizedPath, async () => {
     const obsolete = () => !!plugin.app.vault.getFileByPath?.(normalizedPath) ||
       plugin.syncState.conflictedPaths.has(normalizedPath) || plugin.settings.readonlySyncEnabled || !plugin.settings.syncEnabled;
     if (obsolete()) return;
@@ -1028,6 +1039,7 @@ export const noteDeleteByPath = async function (filePath: string, plugin: FastSy
       state.opIds.delete(normalizedPath);
       plugin.pendingNoteDeleteAcks.delete(normalizedPath);
       clearNoteOpAckWatchdog(plugin, `delete:${normalizedPath}`);
+      notifyPendingDeleteSettled?.(plugin, normalizedPath);
       plugin.fileHashManager?.removeFileHash?.(normalizedPath);
       if (!plugin.app.vault.getFileByPath?.(normalizedPath)) {
         plugin.smartSync?.ackStructural?.(normalizedPath);
@@ -1038,7 +1050,10 @@ export const noteDeleteByPath = async function (filePath: string, plugin: FastSy
       plugin.smartSync?.retryTransfer(normalizedPath);
     });
     dump(`Note delete by path send`, normalizedPath);
-  }, { maxRetries: 3, retryInterval: 50 });
+    }, { maxRetries: 3, retryInterval: 50 });
+  } finally {
+    releaseDeleteTrack?.();
+  }
 };
 
 /**
@@ -2375,6 +2390,7 @@ export const receiveNoteDeleteAck = function (data: { lastTime?: number; path?: 
     state?.opIds.delete(normalizedPath);
     plugin.fileHashManager.removeFileHash(normalizedPath);
     plugin.pendingNoteDeleteAcks.delete(normalizedPath);
+    notifyPendingDeleteSettled?.(plugin, normalizedPath);
     if (!plugin.app.vault.getFileByPath?.(normalizedPath)) {
       plugin.smartSync?.ackStructural?.(normalizedPath);
     }
@@ -2389,6 +2405,7 @@ export const receiveNoteDeleteAck = function (data: { lastTime?: number; path?: 
   if (!hasPending) return;
   plugin.fileHashManager.removeFileHash(normalizedPath);
   plugin.pendingNoteDeleteAcks.delete(normalizedPath);
+  notifyPendingDeleteSettled?.(plugin, normalizedPath);
   if (!plugin.app.vault.getFileByPath?.(normalizedPath)) {
     plugin.smartSync?.ackStructural?.(normalizedPath);
   }

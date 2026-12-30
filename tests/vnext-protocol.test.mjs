@@ -2346,6 +2346,272 @@ test("FolderCommitAck parent_missing silently auto-heals missing parent and boun
   assert.equal(finalErrorLogs[0].args[2], "ui.log.conflict.parent_missing");
 });
 
+test("Nested folder delete waits for descendant note/file/subfolder deletes and commits strictly bottom-up with zero errors", async () => {
+  const h = createFullHarness({ manifestVersion: "3.3.0" });
+  await h.wsManager.register();
+  h.wsManager.client.isOpen = true;
+  h.wsManager.handleStructuredMessage("Authorization", {
+    code: 200,
+    vault: "main",
+    data: makeVNextCapabilities(),
+  });
+
+  // Seed live server state for a realistic nested docs tree (e.g. docs/ch1/edit.assets/*.png + edit.md)
+  const serverNotes = new Set(["docs/ch1/edit.md"]);
+  const serverFiles = new Set(["docs/ch1/edit.assets/1.png", "docs/ch1/edit.assets/2.png"]);
+  const serverFolders = new Set(["docs", "docs/ch1", "docs/ch1/edit.assets"]);
+
+  for (const p of serverNotes) {
+    vnextProtocol.setCachedRevision(h.plugin, "note", p, vnextProtocol.computeRevision(100, 100, "md"));
+  }
+  for (const p of serverFiles) {
+    vnextProtocol.setCachedRevision(h.plugin, "file", p, vnextProtocol.computeRevision(100, 100, new Uint8Array([1])));
+  }
+  for (const p of serverFolders) {
+    vnextProtocol.setCachedRevision(h.plugin, "folder", p, vnextProtocol.computeRevision(100, 100, ""));
+  }
+
+  const wireOrder = [];
+  let seq = 2000;
+  h.wsManager.SendMessage = async (action, data, _obsolete, beforeSend) => {
+    beforeSend?.();
+    wireOrder.push(`${action}:${data.path}`);
+    // Simulate realistic async server latency (file/note deletes take slightly longer than folder deletes)
+    const latencyMs = action === "FolderCommitDelete" ? 5 : 25;
+    setTimeout(() => {
+      const ts = ++seq;
+      if (action === "NoteCommitDelete") {
+        serverNotes.delete(data.path);
+        h.wsManager.handleStructuredMessage(wsAction.NoteCommitDeleteAck, {
+          code: 200,
+          status: true,
+          vault: "main",
+          data: { path: data.path, lastTime: ts, clientOpId: data.clientOpId, revision: vnextProtocol.tombstoneRevision(ts) },
+        });
+      } else if (action === "FileCommitDelete") {
+        serverFiles.delete(data.path);
+        h.wsManager.handleStructuredMessage(wsAction.FileCommitDeleteAck, {
+          code: 200,
+          status: true,
+          vault: "main",
+          data: { path: data.path, lastTime: ts, clientOpId: data.clientOpId, revision: vnextProtocol.tombstoneRevision(ts) },
+        });
+      } else if (action === "FolderCommitDelete") {
+        const prefix = data.path + "/";
+        const hasChild =
+          Array.from(serverNotes).some((p) => p.startsWith(prefix)) ||
+          Array.from(serverFiles).some((p) => p.startsWith(prefix)) ||
+          Array.from(serverFolders).some((p) => p.startsWith(prefix));
+        if (hasChild) {
+          h.wsManager.handleStructuredMessage(wsAction.FolderCommitDeleteAck, {
+            code: 441,
+            status: false,
+            vault: "main",
+            details: "REVISION_CHANGED",
+            data: {
+              path: data.path,
+              clientOpId: data.clientOpId,
+              reason: "REVISION_CHANGED",
+              conflict: {
+                cause: "folder_not_empty",
+                kind: "folder",
+                path: data.path,
+                exists: true,
+                deleted: false,
+                revision: vnextProtocol.computeRevision(100, 100, ""),
+              },
+            },
+          });
+        } else {
+          serverFolders.delete(data.path);
+          h.wsManager.handleStructuredMessage(wsAction.FolderCommitDeleteAck, {
+            code: 200,
+            status: true,
+            vault: "main",
+            data: { path: data.path, lastTime: ts, clientOpId: data.clientOpId, revision: vnextProtocol.tombstoneRevision(ts) },
+          });
+        }
+      }
+    }, latencyMs);
+    return true;
+  };
+
+  // Hold EventManager-like burst leases first (simulating Obsidian emitting all delete events in one burst)
+  const leases = [
+    vnextProtocol.beginPendingDeleteTrack(h.plugin, "docs"),
+    vnextProtocol.beginPendingDeleteTrack(h.plugin, "docs/ch1"),
+    vnextProtocol.beginPendingDeleteTrack(h.plugin, "docs/ch1/edit.assets"),
+    vnextProtocol.beginPendingDeleteTrack(h.plugin, "docs/ch1/edit.assets/1.png"),
+    vnextProtocol.beginPendingDeleteTrack(h.plugin, "docs/ch1/edit.assets/2.png"),
+    vnextProtocol.beginPendingDeleteTrack(h.plugin, "docs/ch1/edit.md"),
+  ];
+
+  // Fire folder deletes BEFORE file/note deletes (worst-case parent-first order)
+  const ops = [
+    h.opFolder.folderDelete(new FakeTFolder("docs"), h.plugin).finally(leases[0]),
+    h.opFolder.folderDelete(new FakeTFolder("docs/ch1"), h.plugin).finally(leases[1]),
+    h.opFolder.folderDelete(new FakeTFolder("docs/ch1/edit.assets"), h.plugin).finally(leases[2]),
+    h.opFile.fileDelete(new FakeTFile("docs/ch1/edit.assets/1.png", new Uint8Array([1])), h.plugin).finally(leases[3]),
+    h.opFile.fileDelete(new FakeTFile("docs/ch1/edit.assets/2.png", new Uint8Array([2])), h.plugin).finally(leases[4]),
+    h.opNote.noteDelete(new FakeTFile("docs/ch1/edit.md", "md"), h.plugin).finally(leases[5]),
+  ];
+  await Promise.all(ops);
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(serverNotes.size, 0, "all nested notes must be deleted on server");
+  assert.equal(serverFiles.size, 0, "all nested files must be deleted on server");
+  assert.equal(serverFolders.size, 0, "all nested folders must be deleted on server");
+
+  const idxPng1 = wireOrder.indexOf("FileCommitDelete:docs/ch1/edit.assets/1.png");
+  const idxPng2 = wireOrder.indexOf("FileCommitDelete:docs/ch1/edit.assets/2.png");
+  const idxMd = wireOrder.indexOf("NoteCommitDelete:docs/ch1/edit.md");
+  const idxAssets = wireOrder.indexOf("FolderCommitDelete:docs/ch1/edit.assets");
+  const idxCh1 = wireOrder.indexOf("FolderCommitDelete:docs/ch1");
+  const idxDocs = wireOrder.indexOf("FolderCommitDelete:docs");
+
+  assert.ok(idxPng1 >= 0 && idxPng2 >= 0 && idxMd >= 0, "all descendant deletes sent");
+  assert.ok(idxPng1 < idxAssets && idxPng2 < idxAssets, "both asset files delete before edit.assets folder");
+  assert.ok(idxAssets < idxCh1 && idxMd < idxCh1, "edit.assets and edit.md delete before ch1 folder");
+  assert.ok(idxCh1 < idxDocs, "ch1 deletes before root docs folder");
+
+  const errorLogs = h.logs.filter((l) => l.kind === "addLog" && l.args[3] === "error");
+  assert.equal(errorLogs.length, 0, "zero error logs on clean nested folder deletion");
+});
+
+test("FolderCommitDeleteAck folder_not_empty silently auto-heals when descendant deletes recently ran and bounds retries", async () => {
+  const h = createFullHarness({ manifestVersion: "3.3.0" });
+  await h.wsManager.register();
+  h.wsManager.client.isOpen = true;
+  h.wsManager.handleStructuredMessage("Authorization", {
+    code: 200,
+    vault: "main",
+    data: makeVNextCapabilities(),
+  });
+
+  // --- Case A: Transient folder_not_empty after recent descendant delete heals silently on retry ---
+  const releaseDesc = vnextProtocol.beginPendingDeleteTrack(h.plugin, "book/ch1.assets/img.png");
+  releaseDesc(); // marks book and book/ch1.assets as having recent descendant delete activity
+
+  vnextProtocol.setCachedRevision(h.plugin, "folder", "book/ch1.assets", vnextProtocol.computeRevision(300, 300, ""));
+  let healCalls = 0;
+  h.wsManager.SendMessage = async (action, data, _obsolete, beforeSend) => {
+    beforeSend?.();
+    if (action === "FolderCommitDelete" && data.path === "book/ch1.assets") {
+      healCalls++;
+      const attempt = healCalls;
+      queueMicrotask(() => {
+        if (attempt === 1) {
+          h.wsManager.handleStructuredMessage(wsAction.FolderCommitDeleteAck, {
+            code: 441,
+            status: false,
+            vault: "main",
+            details: "REVISION_CHANGED",
+            data: {
+              path: "book/ch1.assets",
+              clientOpId: data.clientOpId,
+              reason: "REVISION_CHANGED",
+              conflict: {
+                cause: "folder_not_empty",
+                kind: "folder",
+                path: "book/ch1.assets",
+                exists: true,
+                deleted: false,
+                revision: vnextProtocol.computeRevision(301, 301, ""),
+              },
+            },
+          });
+        } else {
+          h.wsManager.handleStructuredMessage(wsAction.FolderCommitDeleteAck, {
+            code: 200,
+            status: true,
+            vault: "main",
+            data: {
+              path: "book/ch1.assets",
+              lastTime: 302,
+              clientOpId: data.clientOpId,
+              revision: vnextProtocol.tombstoneRevision(302),
+            },
+          });
+        }
+      });
+    }
+    return true;
+  };
+
+  h.logs.length = 0;
+  const drainHealTimers = async () => {
+    const firedMs = [];
+    for (let guard = 0; guard < 10; guard++) {
+      await new Promise((r) => setImmediate(r));
+      const pending = [...h.timers.entries()].filter(([, t]) => !t.interval && t.ms >= 300 && t.ms <= 2000);
+      if (pending.length === 0) break;
+      for (const [id, entry] of pending) {
+        h.timers.delete(id);
+        firedMs.push(entry.ms);
+        entry.fn();
+      }
+      await new Promise((r) => setImmediate(r));
+    }
+    return firedMs;
+  };
+
+  await h.opFolder.folderDelete(new FakeTFolder("book/ch1.assets"), h.plugin);
+  const caseATimers = await drainHealTimers();
+
+  assert.deepEqual(caseATimers, [300], "first silent retry uses 300ms backoff");
+  assert.equal(healCalls, 2, "transient folder_not_empty retries silently and succeeds on 2nd attempt");
+  assert.equal(
+    h.logs.filter((l) => l.kind === "addLog" && l.args[3] === "error").length,
+    0,
+    "silent auto-heal must not emit any error log"
+  );
+
+  // --- Case B: Persistent remote-only file keeps returning folder_not_empty -> bounded to max 4 retries then logs once ---
+  const releaseDesc2 = vnextProtocol.beginPendingDeleteTrack(h.plugin, "stuck/sub/old.md");
+  releaseDesc2();
+  vnextProtocol.setCachedRevision(h.plugin, "folder", "stuck/sub", vnextProtocol.computeRevision(400, 400, ""));
+
+  let stuckCalls = 0;
+  h.wsManager.SendMessage = async (action, data, _obsolete, beforeSend) => {
+    beforeSend?.();
+    if (action === "FolderCommitDelete" && data.path === "stuck/sub") {
+      stuckCalls++;
+      queueMicrotask(() => {
+        h.wsManager.handleStructuredMessage(wsAction.FolderCommitDeleteAck, {
+          code: 441,
+          status: false,
+          vault: "main",
+          details: "REVISION_CHANGED",
+          data: {
+            path: "stuck/sub",
+            clientOpId: data.clientOpId,
+            reason: "REVISION_CHANGED",
+            conflict: {
+              cause: "folder_not_empty",
+              kind: "folder",
+              path: "stuck/sub",
+              exists: true,
+              deleted: false,
+              revision: vnextProtocol.computeRevision(400 + stuckCalls, 400 + stuckCalls, ""),
+            },
+          },
+        });
+      });
+    }
+    return true;
+  };
+
+  h.logs.length = 0;
+  await h.opFolder.folderDelete(new FakeTFolder("stuck/sub"), h.plugin);
+  const caseBTimers = await drainHealTimers();
+
+  assert.deepEqual(caseBTimers, [300, 600, 1200, 2000], "bounded retries use progressive backoff");
+  assert.equal(stuckCalls, 5, "bounded retry: 1 initial attempt + max 4 silent auto-heal retries");
+  const stuckErrors = h.logs.filter((l) => l.kind === "addLog" && l.args[3] === "error");
+  assert.equal(stuckErrors.length, 1, "logs single localized folder_not_empty error after retries exhaust");
+  assert.equal(stuckErrors[0].args[2], "ui.log.conflict.folder_not_empty");
+});
+
 // =========================================================================
 // 14. Localized Ordinary-User UX for vNext Conflict Logs & Notices (All 5 Locales)
 // =========================================================================

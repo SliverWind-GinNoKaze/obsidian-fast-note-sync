@@ -2276,6 +2276,11 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
               target.push({ path: path, pathHash: hashContent(path) });
             }
           }
+          // Delete nested folders bottom-up (deepest first) to match tree dependencies.
+          delFolders.sort((a, b) => {
+            const depthDiff = b.path.split("/").length - a.path.split("/").length;
+            return depthDiff !== 0 ? depthDiff : b.path.localeCompare(a.path);
+          });
         }
       } else if (!indexedFiles && isLoadLastTime) {
         // 增量同步且未开启离线删除同步：检测缺失的文件（哈希表中有但本地不存在）

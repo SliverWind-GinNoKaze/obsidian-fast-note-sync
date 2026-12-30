@@ -439,3 +439,35 @@ test("operator checkSyncCompletion and non-silent cancelSync flush deferred vaul
   assert.equal(pSilent.isSyncing, false);
   assert.equal(flushCount, 2);
 });
+
+test("flushDeferredVaultEvents replays file/note deletes before nested folder deletes bottom-up", async () => {
+  const { em, plugin, calls } = createHarness();
+  plugin.isSyncing = true;
+
+  // Defer in worst-case parent-first order
+  em.watchDelete(new TFolder("docs"));
+  em.watchDelete(new TFolder("docs/ch1"));
+  em.watchDelete(new TFolder("docs/ch1/edit.assets"));
+  em.watchDelete(new TFile("docs/ch1/edit.assets/1.png", "bin"));
+  em.watchDelete(new TFile("docs/ch1/edit.md", "md"));
+
+  assert.deepEqual(calls.fileDelete, []);
+  assert.deepEqual(calls.noteDelete, []);
+  assert.deepEqual(calls.folderDelete, []);
+
+  plugin.isSyncing = false;
+  em.flushDeferredVaultEvents();
+  await flushMicrotasks();
+
+  // File & note deletes start immediately, while folder deletes wait for burst delay (120ms)
+  assert.deepEqual(calls.fileDelete, ["docs/ch1/edit.assets/1.png"]);
+  assert.deepEqual(calls.noteDelete, ["docs/ch1/edit.md"]);
+  assert.deepEqual(calls.folderDelete, [], "folder deletes must yield head start to file/note deletes");
+
+  await new Promise((r) => setTimeout(r, 170));
+  assert.deepEqual(
+    calls.folderDelete,
+    ["docs/ch1/edit.assets", "docs/ch1", "docs"],
+    "nested folder deletes flush strictly deepest-first (bottom-up)"
+  );
+});

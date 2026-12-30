@@ -4,7 +4,7 @@ import { confirmUploadPrefix, failWindowDownload, handleFileChunkDownload, BINAR
 import { clearAllNoteAckWatchdogs, clearRenameConflictSourceByNewPath, acceptNoteClientOpError } from "./operator_note";
 import { clearEmptyNoteProbes, releaseEmptyNoteProbe, markEmptyNoteAutoFill } from "./empty_note_probe";
 import { cancelConfigWrite, clearAllConfigAckWatchdogs, clearConfigDeleteAck, acceptConfigClientOpError } from "./operator_config";
-import { clearPendingFolderRenames, clearPendingFolderRenamePath, clearPendingFolderDeletePath, acceptFolderClientOpError, folderModify, ensureFolderCommitted, notifyFolderCommitSettled } from "./operator_folder";
+import { clearPendingFolderRenames, clearPendingFolderRenamePath, clearPendingFolderDeletePath, acceptFolderClientOpError, folderModify, folderDeleteByPath, ensureFolderCommitted, notifyFolderCommitSettled } from "./operator_folder";
 import { dump, dumpError, hashContent, hashContentAsync, addRandomParam, showSyncNotice, safeStringify, conflictDirectory, conflictScope, ensureConflictDirectory, conflictBackupStem, isPathExcluded, isFolderSyncPathExcluded, configIsPathExcluded, clearNotifiedSyncFailures } from "../utils/helpers";
 import { enSendDTOToProtobuf, deReceivePacket } from "../../pb/protobuf_mapper";
 import { cancelSync, consumeQueuedManualSync, handleSync, receiveOperators, startupSync, startupFullSync, startupInventorySync, settleAllBatchSendSessionsOnClose, resetStalledSyncState } from "./operator";
@@ -32,6 +32,12 @@ import {
   recordTombstoneRevision,
   isLiveRevision,
   isTombstoneRevision,
+  beginPendingDeleteTrack,
+  clearPendingDeleteTracks,
+  countPendingDescendantDeletes,
+  hadRecentDescendantDelete,
+  notifyPendingDeleteSettled,
+  waitForDescendantDeletesSettled,
   type ResourceKind,
   type ConflictCause,
   type ConflictSnapshot,
@@ -46,6 +52,8 @@ import { $, logMessageLabel } from "../../i18n/lang";
 // 冲突相关错误码
 const ERROR_SYNC_CONFLICT = SYNC_CONFLICT_CODE;
 const MAX_FOLDER_PARENT_HEAL_ATTEMPTS = 2;
+const MAX_FOLDER_NOT_EMPTY_HEAL_ATTEMPTS = 4;
+const FOLDER_NOT_EMPTY_HEAL_BACKOFF_MS = [300, 600, 1200, 2000];
 
 function isVaultFolder(entry: unknown): entry is TFolder {
   if (!entry || typeof entry !== "object") return false;
@@ -235,12 +243,55 @@ export class WebSocketManager {
   private _listeners: Map<string, Set<(...args: unknown[]) => void>> = new Map();
   // Bounded per-path counter for silent FolderCommit `parent_missing` auto-heal retries.
   private folderParentHealAttempts = new Map<string, number>();
+  // Bounded per-path counter & timers for silent FolderCommitDelete `folder_not_empty` auto-heal retries.
+  private folderNotEmptyHealAttempts = new Map<string, number>();
+  private folderNotEmptyHealTimers = new Map<string, { timer: number; release?: () => void }>();
 
   private getFolderParentHealAttempts(): Map<string, number> {
     if (!this.folderParentHealAttempts) {
       this.folderParentHealAttempts = new Map<string, number>();
     }
     return this.folderParentHealAttempts;
+  }
+
+  private getFolderNotEmptyHealAttempts(): Map<string, number> {
+    if (!this.folderNotEmptyHealAttempts) {
+      this.folderNotEmptyHealAttempts = new Map<string, number>();
+    }
+    return this.folderNotEmptyHealAttempts;
+  }
+
+  private getFolderNotEmptyHealTimers(): Map<string, { timer: number; release?: () => void }> {
+    if (!this.folderNotEmptyHealTimers) {
+      this.folderNotEmptyHealTimers = new Map<string, { timer: number; release?: () => void }>();
+    }
+    return this.folderNotEmptyHealTimers;
+  }
+
+  private cancelFolderNotEmptyHeal(path: string, resetAttempts = false): void {
+    const normalized = path ? normalizePath(path) : "";
+    if (!normalized) return;
+    const timers = this.folderNotEmptyHealTimers;
+    const existing = timers?.get(normalized);
+    if (existing) {
+      window.clearTimeout(existing.timer);
+      timers.delete(normalized);
+      existing.release?.();
+    }
+    if (resetAttempts) {
+      this.folderNotEmptyHealAttempts?.delete(normalized);
+    }
+  }
+
+  private clearAllFolderNotEmptyHeals(): void {
+    if (this.folderNotEmptyHealTimers) {
+      for (const entry of Array.from(this.folderNotEmptyHealTimers.values())) {
+        window.clearTimeout(entry.timer);
+        entry.release?.();
+      }
+      this.folderNotEmptyHealTimers.clear();
+    }
+    this.folderNotEmptyHealAttempts?.clear();
   }
 
   /**
@@ -415,6 +466,8 @@ export class WebSocketManager {
     clearAllConfigAckWatchdogs(this.plugin);
     clearPendingFolderRenames(this.plugin);
     this.folderParentHealAttempts?.clear();
+    this.clearAllFolderNotEmptyHeals();
+    clearPendingDeleteTracks?.(this.plugin);
     clearUploadQueue();
     // Limiter is created by startLocalServices(); an imported device reads its connection
     // before services start, so resetting the connection must tolerate a not-yet-created limiter.
@@ -990,6 +1043,8 @@ export class WebSocketManager {
       }
       if (msgAction === WSAction.FolderCommitAck && path) {
         this.folderParentHealAttempts?.delete(normalizePath(path));
+      } else if ((msgAction === WSAction.FolderCommitDeleteAck || msgAction === WSAction.FolderDeleteAck) && path) {
+        this.cancelFolderNotEmptyHeal(normalizePath(path), true);
       }
       void handler(payload, this.plugin);
       this.client.notifyActivity();
@@ -1107,7 +1162,9 @@ export class WebSocketManager {
             this.plugin.lastSyncMtime?.delete?.(normalizedPath);
           } else if (kind === "folder") {
             this.plugin.folderSnapshotManager?.removeFolder?.(normalizedPath);
+            this.cancelFolderNotEmptyHeal(normalizedPath, true);
           }
+          notifyPendingDeleteSettled?.(this.plugin, normalizedPath);
           this.plugin.smartSync?.ackStructural?.(normalizedPath);
         }
         if (pushMeta.wasSyncPush) {
@@ -1298,6 +1355,9 @@ export class WebSocketManager {
       }
       this.plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
       this.plugin.pendingNoteDeleteAcks.delete(normalizedPath);
+      if (msgAction.includes("Delete")) {
+        notifyPendingDeleteSettled?.(this.plugin, normalizedPath);
+      }
       if (msgAction.includes("Rename")) {
         this.plugin.pendingNoteRenames.delete(normalizedPath);
       }
@@ -1363,6 +1423,9 @@ export class WebSocketManager {
     if (msgAction.startsWith("File")) {
       this.plugin.syncState.pendingFileSendSnapshots.delete(normalizedPath);
       this.plugin.pendingFileDeleteAcks.delete(normalizedPath);
+      if (msgAction.includes("Delete")) {
+        notifyPendingDeleteSettled?.(this.plugin, normalizedPath);
+      }
       if (msgAction.includes("Rename")) {
         const idx = this.plugin.pendingFileRenames.findIndex(item => normalizePath(item.newPath) === normalizedPath);
         if (idx !== -1) this.plugin.pendingFileRenames.splice(idx, 1);
@@ -1596,6 +1659,9 @@ export class WebSocketManager {
       }
       this.plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
       this.plugin.pendingNoteDeleteAcks.delete(normalizedPath);
+      if (msgAction.includes("Delete")) {
+        notifyPendingDeleteSettled?.(this.plugin, normalizedPath);
+      }
       if (msgAction.includes("Rename")) {
         this.plugin.pendingNoteRenames.delete(normalizedPath);
       }
@@ -1638,6 +1704,9 @@ export class WebSocketManager {
       kind = "file";
       this.plugin.syncState.pendingFileSendSnapshots.delete(normalizedPath);
       this.plugin.pendingFileDeleteAcks.delete(normalizedPath);
+      if (msgAction.includes("Delete")) {
+        notifyPendingDeleteSettled?.(this.plugin, normalizedPath);
+      }
       if (msgAction.includes("Rename")) {
         const idx = this.plugin.pendingFileRenames.findIndex(item => normalizePath(item.newPath) === normalizedPath);
         if (idx !== -1) this.plugin.pendingFileRenames.splice(idx, 1);
@@ -2117,6 +2186,100 @@ export class WebSocketManager {
       }
       if (childPath) {
         healAttempts.delete(childPath);
+      }
+    }
+
+    // Silent bounded auto-heal for FolderCommitDelete `folder_not_empty`:
+    // when deleting a nested folder tree, descendant note/file/subfolder deletes
+    // may still be settling on the server. Wait for them and retry silently before
+    // surfacing an error, while immediately reporting genuinely non-empty remote
+    // folders that had no local descendant deletions.
+    if (
+      kind === "folder" &&
+      conflict.cause === "folder_not_empty" &&
+      msgAction.includes("Delete") &&
+      path
+    ) {
+      const normalizedFolderPath = normalizePath(path);
+      const stillAbsentLocally = !this.plugin.app?.vault?.getAbstractFileByPath?.(normalizedFolderPath);
+      const hasDescendantActivity =
+        (countPendingDescendantDeletes?.(this.plugin, normalizedFolderPath) ?? 0) > 0 ||
+        (hadRecentDescendantDelete?.(this.plugin, normalizedFolderPath) ?? false);
+      const canHeal = Boolean(
+        normalizedFolderPath &&
+        stillAbsentLocally &&
+        hasDescendantActivity &&
+        !this.plugin.unloaded &&
+        this.plugin.settings.syncEnabled &&
+        !this.plugin.settings.readonlySyncEnabled &&
+        !isFolderSyncPathExcluded(normalizedFolderPath, this.plugin) &&
+        typeof folderDeleteByPath === "function"
+      );
+      const healAttempts = this.getFolderNotEmptyHealAttempts();
+      const attempts = normalizedFolderPath ? (healAttempts.get(normalizedFolderPath) ?? 0) : 0;
+
+      if (canHeal && attempts < MAX_FOLDER_NOT_EMPTY_HEAL_ATTEMPTS) {
+        healAttempts.set(normalizedFolderPath, attempts + 1);
+        const backoffMs =
+          FOLDER_NOT_EMPTY_HEAL_BACKOFF_MS[attempts] ??
+          FOLDER_NOT_EMPTY_HEAL_BACKOFF_MS[FOLDER_NOT_EMPTY_HEAL_BACKOFF_MS.length - 1];
+        this.cancelFolderNotEmptyHeal(normalizedFolderPath, false);
+        const releaseHealTrack = beginPendingDeleteTrack?.(this.plugin, normalizedFolderPath);
+        dump("[vNext] Silently auto-healing folder_not_empty for nested folder delete:", {
+          path: normalizedFolderPath,
+          attempt: attempts + 1,
+          maxAttempts: MAX_FOLDER_NOT_EMPTY_HEAL_ATTEMPTS,
+          backoffMs,
+        });
+        const timers = this.getFolderNotEmptyHealTimers();
+        const timer = window.setTimeout(() => {
+          const currentEntry = timers.get(normalizedFolderPath);
+          if (currentEntry?.timer === timer) {
+            timers.delete(normalizedFolderPath);
+          }
+          void (async () => {
+            try {
+              if (
+                this.plugin.unloaded ||
+                !this.plugin.settings.syncEnabled ||
+                this.plugin.settings.readonlySyncEnabled ||
+                !this.client.isAuth ||
+                isFolderSyncPathExcluded(normalizedFolderPath, this.plugin) ||
+                this.plugin.app?.vault?.getAbstractFileByPath?.(normalizedFolderPath)
+              ) {
+                healAttempts.delete(normalizedFolderPath);
+                return;
+              }
+              await waitForDescendantDeletesSettled?.(this.plugin, normalizedFolderPath);
+              if (
+                this.plugin.unloaded ||
+                !this.plugin.settings.syncEnabled ||
+                this.plugin.settings.readonlySyncEnabled ||
+                !this.client.isAuth ||
+                isFolderSyncPathExcluded(normalizedFolderPath, this.plugin) ||
+                this.plugin.app?.vault?.getAbstractFileByPath?.(normalizedFolderPath)
+              ) {
+                healAttempts.delete(normalizedFolderPath);
+                return;
+              }
+              await folderDeleteByPath(normalizedFolderPath, this.plugin);
+            } catch (error: unknown) {
+              dump("[vNext] folder_not_empty auto-heal retry failed:", { path: normalizedFolderPath, error });
+            } finally {
+              releaseHealTrack?.();
+            }
+          })();
+        }, backoffMs);
+        timers.set(normalizedFolderPath, { timer, release: releaseHealTrack });
+        return;
+      }
+      if (normalizedFolderPath) {
+        this.cancelFolderNotEmptyHeal(normalizedFolderPath, true);
+        if (hasDescendantActivity && !stillAbsentLocally) {
+          // Folder was recreated locally while an older nested delete was settling; no error needed.
+          if (wasSyncPush) this.plugin.recordSyncCompleted("folder", pushPageIndex);
+          return;
+        }
       }
     }
 
