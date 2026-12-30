@@ -1,6 +1,6 @@
 [简体中文](README.zh-CN.md) / [English](../README.md) / [日本語](README.ja.md) / [한국어](README.ko.md) / [繁體中文](README.zh-TW.md)
 
-<h1 align="center">Fast Note Sync Altered（v3.3.301）</h1>
+<h1 align="center">Fast Note Sync Altered（v3.3.302）</h1>
 
 <p align="center">
   <strong>快速、无感、稳妥的 Obsidian 多端实时同步插件——为桌面端、平板和手机的日常写作打磨。</strong>
@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  配套服务端：<a href="https://github.com/SliverWind-GinNoKaze/fast-note-sync-service">Fast Note Sync Service（Altered v3.10.301）</a> · 基于 <a href="https://github.com/haierkeys">haierkeys</a> 的 Fast Note Sync 衍生
+  配套服务端：<a href="https://github.com/SliverWind-GinNoKaze/fast-note-sync-service">Fast Note Sync Service（Altered v3.10.302）</a> · 基于 <a href="https://github.com/haierkeys">haierkeys</a> 的 Fast Note Sync 衍生
 </p>
 
 > **稳定性里程碑（`v3.3.300` + 服务端 `v3.10.300`）**
