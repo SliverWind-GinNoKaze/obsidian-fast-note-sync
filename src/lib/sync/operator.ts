@@ -1977,7 +1977,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
           if (file instanceof TFolder) {
             if (file.path === "/") continue;
             if (isFolderSyncPathExcluded(file.path, plugin)) continue;
-            if (!direction && plugin.eventManager?.hasDeferredRenameTarget?.(file.path)) continue;
+            if (!direction && (plugin.eventManager?.hasDeferredRenameTarget?.(file.path) || plugin.syncOutbox?.protected(file.path))) continue;
             const snapshotMtime = plugin.folderSnapshotManager.getMtime(file.path);
             // Without a prior watermark or snapshot this folder must be reported.
             // A snapshot set to the server-confirmed watermark is already accounted for (inclusive).
@@ -1991,7 +1991,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
 
           if (file instanceof TFile) {
             if (isPathExcluded(file.path, plugin)) continue;
-            if (!direction && plugin.eventManager?.hasDeferredRenameTarget?.(file.path)) continue;
+            if (!direction && (plugin.eventManager?.hasDeferredRenameTarget?.(file.path) || plugin.syncOutbox?.protected(file.path))) continue;
             // A lost baseline cannot safely authorize a bidirectional push.
             if (!direction && plugin.fileHashManager.awaitingRepair?.(file.path)) {
               if (plugin.smartSync?.dirty(context, file.path) || recovery.retry(file.path)) plugin.smartSync?.holdRepair?.(file.path);
@@ -2251,7 +2251,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
             reportTracked();
           }
           if (localPathsSet.has(path) || isPathExcluded(path, plugin)) continue;
-          if (!plugin.syncState?.direction && plugin.eventManager?.hasDeferredRenameOrigin?.(path)) continue;
+          if (!plugin.syncState?.direction && (plugin.eventManager?.hasDeferredRenameOrigin?.(path) || plugin.syncOutbox?.protected(path))) continue;
           const isNote = path.toLowerCase().endsWith(".md");
           // PR #315: 写盘被打断时本地文件可能不存在，这不是用户删除，不上报
           if (!isNote && hasPendingDownloadCommit?.(plugin, path)) continue;
@@ -2290,7 +2290,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
             }
             if (!localFolderPathsSet.has(path) && !isFolderSyncPathExcluded(path, plugin) &&
                 !pendingFolderRenameAffects?.(plugin, path) && !pendingFolderDeleteAffects?.(plugin, path) &&
-                !(!plugin.syncState?.direction && plugin.eventManager?.hasDeferredRenameOrigin?.(path))) {
+                !(!plugin.syncState?.direction && (plugin.eventManager?.hasDeferredRenameOrigin?.(path) || plugin.syncOutbox?.protected(path)))) {
               const target = !plugin.syncState?.direction && plugin.smartSync?.interruptedUnder?.(path) ? missingFolders : delFolders;
               target.push({ path: path, pathHash: hashContent(path) });
             }
@@ -2315,7 +2315,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
             reportTracked();
           }
           if (!localPathsSet.has(path) && !isPathExcluded(path, plugin)) {
-            if (!plugin.syncState?.direction && plugin.eventManager?.hasDeferredRenameOrigin?.(path)) continue;
+            if (!plugin.syncState?.direction && (plugin.eventManager?.hasDeferredRenameOrigin?.(path) || plugin.syncOutbox?.protected(path))) continue;
             const isNote = path.toLowerCase().endsWith(".md");
             if (isNote && isPendingRenameConflictSource?.(plugin, path)) continue;
             if (!isNote && plugin.settings?.cloudPreviewEnabled) {
@@ -2347,7 +2347,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
             }
             if (!localFolderPathsSet.has(path) && !isFolderSyncPathExcluded(path, plugin) &&
                 !pendingFolderRenameAffects?.(plugin, path) && !pendingFolderDeleteAffects?.(plugin, path) &&
-                !(!plugin.syncState?.direction && plugin.eventManager?.hasDeferredRenameOrigin?.(path))) {
+                !(!plugin.syncState?.direction && (plugin.eventManager?.hasDeferredRenameOrigin?.(path) || plugin.syncOutbox?.protected(path)))) {
               missingFolders.push({ path: path, pathHash: hashContent(path) });
             }
           }
@@ -2362,7 +2362,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
         const seenMissing = new Set([...missingNotes, ...missingFiles].map(item => item.path));
         for (const path of retryMissing) {
           const existing = plugin.app.vault.getAbstractFileByPath?.(path) ?? plugin.app.vault.getFileByPath?.(path);
-          if (seenMissing.has(path) || isPathExcluded(path, plugin) || plugin.syncState.conflictedPaths.has(path) || isPendingRenameConflictSource?.(plugin, path) || plugin.eventManager?.hasDeferredRenameOrigin?.(path) || existing) continue;
+          if (seenMissing.has(path) || isPathExcluded(path, plugin) || plugin.syncState.conflictedPaths.has(path) || isPendingRenameConflictSource?.(plugin, path) || (plugin.eventManager?.hasDeferredRenameOrigin?.(path) || plugin.syncOutbox?.protected(path)) || existing) continue;
           const isNote = path.toLowerCase().endsWith(".md");
           if (!isNote && plugin.settings.cloudPreviewEnabled) {
             const dot = path.lastIndexOf(".");

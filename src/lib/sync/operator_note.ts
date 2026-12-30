@@ -636,6 +636,7 @@ export function scheduleNoteAckWatchdog(
     const nextDecay = (decays.get(normalizedPath) ?? 0) + 1;
     decays.set(normalizedPath, nextDecay);
     dump(`[LiveAckWatchdog] NoteModifyAck timeout (${nextDecay}x) for ${normalizedPath}; releasing slot & decaying priority`);
+    plugin.syncOutbox?.wake();
     plugin.smartSync?.retryTransfer(normalizedPath);
     if (snapshot.dirty && plugin.websocket?.isAuth) {
       const latest = plugin.app.vault.getFileByPath(normalizedPath);
@@ -690,6 +691,7 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
 
   // Edits at the destination must follow the move. The rename ACK rechecks the latest bytes.
   if (!push && useNoteCommit(plugin)) {
+    if (plugin.syncOutbox?.protected(normalizedPath)) return;
     if (plugin.pendingNoteRenames?.has(normalizedPath) || plugin.syncState.startingNoteMoves?.has(file)) return;
     for (const snapshot of plugin.syncState.pendingNoteSendSnapshots.values()) {
       if (snapshot.moveAfterAck?.file === file && snapshot.moveAfterAck.current()) return;
@@ -806,6 +808,7 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
         clientOpId,
         ...(useCommit && commitBase ? { commitBaseHash: commitBase.baseHash, sentEmpty: content === "" } : {}),
       };
+      if (!push && useCommit) plugin.syncOutbox?.edit(normalizedPath, contentHash);
       plugin.syncState.pendingNoteSendSnapshots.set(normalizedPath, sentSnapshot);
 
       let sent;
@@ -886,6 +889,7 @@ export const noteDelete = async function (file: TAbstractFile, plugin: FastSync,
         return;
       }
       if (resolved.alreadyDeleted) {
+        plugin.syncOutbox?.ackDelete(normalizedPath);
         plugin.fileHashManager?.removeFileHash?.(normalizedPath);
         plugin.lastSyncMtime?.delete?.(normalizedPath);
         plugin.smartSync?.ackStructural?.(normalizedPath);
@@ -994,6 +998,7 @@ export const noteDeleteByPath = async function (filePath: string, plugin: FastSy
         return;
       }
       if (resolved.alreadyDeleted) {
+        plugin.syncOutbox?.ackDelete(normalizedPath);
         plugin.fileHashManager?.removeFileHash?.(normalizedPath);
         plugin.lastSyncMtime?.delete?.(normalizedPath);
         plugin.smartSync?.ackStructural?.(normalizedPath);
@@ -1066,7 +1071,8 @@ export const noteDeleteByPath = async function (filePath: string, plugin: FastSy
 /**
  * 笔记重命名事件处理
  */
-export const noteRename = async function (file: TAbstractFile, oldfile: string, plugin: FastSync, eventEnter: boolean = false) {
+export const noteRename = async function (file: TAbstractFile, oldfile: string, plugin: FastSync,
+    eventEnter: boolean = false, replacement?: TFile) {
   if (plugin.smartSync?.holdRepair?.(normalizePath(file.path)) || plugin.smartSync?.holdRepair?.(normalizePath(oldfile))) return;
   if (plugin.settings.syncEnabled == false || plugin.settings.readonlySyncEnabled) return;
   if (!(file instanceof TFile)) return;
@@ -1106,6 +1112,7 @@ export const noteRename = async function (file: TAbstractFile, oldfile: string, 
     plugin.smartSync?.retryTransfer(normalizedNewPath);
     return;
   }
+  if (useNoteCommit(plugin)) plugin.syncOutbox?.move(normalizedOldPath, normalizedNewPath);
   const scope = captureRename(plugin, file, normalizedOldPath, normalizedNewPath);
   const snapshots = plugin.syncState.pendingNoteSendSnapshots;
   if (useNoteCommit(plugin)) {
@@ -1163,6 +1170,9 @@ export const noteRename = async function (file: TAbstractFile, oldfile: string, 
 
     const recreated = () => {
       const entry = plugin.app.vault.getFileByPath?.(normalizedOldPath);
+      // Replay may have verified an explicit recreation against the original
+      // server bytes. Only that exact replacement may coexist with this move.
+      if (replacement) return entry !== replacement || !replacement.stat;
       return entry && entry !== file && (entry !== placeholder || !!entry.stat);
     };
     const obsolete = () => blocked() || file.path !== normalizedNewPath || !!recreated() ||
@@ -1188,6 +1198,7 @@ export const noteRename = async function (file: TAbstractFile, oldfile: string, 
           plugin.smartSync?.ackStructural?.(normalizedOldPath);
         }
         plugin.concurrencyLimiter.releaseSlot(normalizedNewPath, "note");
+        plugin.syncOutbox?.ackMove(normalizedOldPath, normalizedNewPath);
         uploadInstead = true;
         return;
       }
@@ -1207,6 +1218,7 @@ export const noteRename = async function (file: TAbstractFile, oldfile: string, 
     (pendingRename as PendingNoteRename).clientOpId = clientOpId;
     if (useCommit) (pendingRename as PendingNoteRename).movingFile = file;
     // 将重命名信息存入 Map（key 为 newPath），等待服务端 NoteRenameAck 按 path 精确匹配后再更新 hashManager
+    if (useCommit) plugin.syncOutbox?.sending(normalizedOldPath, normalizedNewPath);
     plugin.pendingNoteRenames.set(normalizedNewPath, pendingRename);
     const sent = await plugin.websocket.SendMessage(useCommit ? "NoteCommitRename" : "NoteRename", renamePayload, obsolete);
     if (!sent) {
@@ -1220,6 +1232,7 @@ export const noteRename = async function (file: TAbstractFile, oldfile: string, 
       dump(`[LiveAckWatchdog] NoteRenameAck timeout for ${normalizedNewPath}; releasing slot`);
       plugin.pendingNoteRenames.delete(normalizedNewPath);
       plugin.concurrencyLimiter.releaseSlot(normalizedNewPath, "note");
+      plugin.syncOutbox?.wake();
       plugin.smartSync?.retryTransfer(normalizedNewPath);
     });
     dump(`Note rename send`, data.path, data.pathHash);
@@ -1368,6 +1381,13 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
       if (!current()) return;
       const file = plugin.app.vault.getFileByPath(normalizedPath);
       const replace = plugin.syncState?.singlePullGuard?.(data.context, normalizedPath, "note");
+      // A late delta cannot cancel a queued local move. Recheck the server via
+      // conditional writes before retiring it, including when the ACK is lost.
+      if (!replace && !plugin.syncState.direction && (plugin.syncOutbox?.deferPush(normalizedPath, data.revision) ||
+          (!file?.stat && isPendingRenameConflictSource(plugin, normalizedPath)))) {
+        plugin.websocket?.confirmApplied?.(data.receipt);
+        return;
+      }
       if (replace && (typeof data.content !== "string" || await hashContentAsync(data.content) !== data.contentHash)) {
         throw Error($("ui.single.invalid"));
       }
@@ -2275,6 +2295,7 @@ export const receiveNoteModifyAck = function (data: { lastTime?: number; path?: 
     plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
 
     if (contentHash !== undefined) {
+      if (!wasSyncPush) plugin.syncOutbox?.ackEdit(normalizedPath, contentHash);
       const file = plugin.app.vault.getFileByPath(normalizedPath);
       // Issue #304: 比对发送前快照与当前文件 mtime/size，防止在途期间二次编辑被 v1 的 ACK 掩盖
       const matchesSnapshot = !snapshot || (!snapshot.dirty && file?.stat && file.stat.mtime === snapshot.mtime && file.stat.size === snapshot.size);
@@ -2387,7 +2408,10 @@ export const receiveNoteRenameAck = function (data: { lastTime?: number; path?: 
     }
   }
   if (pending) {
-    moveCachedRevision(plugin, "note", pending.oldPath, pending.newPath, data.revision);
+    plugin.syncOutbox?.ackMove(pending.oldPath, pending.newPath, plugin.fileHashManager.getPathHash(pending.oldPath));
+    // The server retires the source and creates the target at the same timestamp.
+    // A deliberate recreation must use this tombstone, never an unseen deletion.
+    moveCachedRevision(plugin, "note", pending.oldPath, pending.newPath, data.revision, useNoteCommit(plugin) ? data.lastTime : undefined);
     clearNoteOpAckWatchdog(plugin, `rename:${normalizePath(pending.newPath)}`);
     const sourceHash = plugin.fileHashManager.getPathHash(pending.oldPath);
     pending.acknowledge();
@@ -2403,9 +2427,10 @@ export const receiveNoteRenameAck = function (data: { lastTime?: number; path?: 
       }
       if (dest instanceof TFile && dest.stat && (!moving || dest === moving)) {
         void safeReadNoteText(plugin.app, dest).then(hashContentAsync).then(hash => {
-          if (current() && plugin.app.vault.getFileByPath(newPath) === dest &&
-              !plugin.syncState.pendingNoteSendSnapshots.has(newPath) &&
-              hash !== plugin.fileHashManager.getPathHash(newPath)) return noteModify(dest, plugin);
+          if (!current() || plugin.app.vault.getFileByPath(newPath) !== dest ||
+              plugin.syncState.pendingNoteSendSnapshots.has(newPath)) return;
+          if (hash !== plugin.fileHashManager.getPathHash(newPath)) return noteModify(dest, plugin);
+          plugin.syncOutbox?.verified(newPath, hash);
         }).catch(error => dumpError("Failed to verify moved note", error));
       }
     }
@@ -2472,6 +2497,7 @@ export const receiveNoteDeleteAck = function (data: { lastTime?: number; path?: 
     recordTombstoneOrInvalidate(plugin, "note", normalizedPath, data.lastTime);
   }
   const hasPending = plugin.pendingNoteDeleteAcks?.has?.(normalizedPath) === true;
+  if (hasPending) plugin.syncOutbox?.ackDelete(normalizedPath);
   const owner = state?.owners.get(normalizedPath);
   if (!state || owner === undefined) {
     // An ACK for a retired delete must be consumed without touching newer state.

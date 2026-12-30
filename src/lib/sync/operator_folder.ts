@@ -315,6 +315,7 @@ async function sendFolderModifyCore(folder: TFolder, plugin: FastSync): Promise<
             const opIds = getFolderOpIds(pendingFolderModifyOpIds, plugin);
             opIds.set(normalizedPath, clientOpId);
             try {
+                if (useCommit) plugin.syncOutbox?.folderSent(normalizedPath);
                 const sent = await plugin.websocket.SendMessage(useCommit ? "FolderCommit" : "FolderModify", data, undefined, () => {
                     plugin.folderSnapshotManager.setFolderMtime(normalizedPath, dirtyMarker);
                 });
@@ -508,6 +509,7 @@ export const folderDelete = async function (folder: TFolder, plugin: FastSync, e
                 if (useCommit) {
                     const resolved = await resolveCommitBaseHash(plugin, "folder", normalizedPath, "delete");
                     if (resolved.alreadyDeleted) {
+                        plugin.syncOutbox?.ackDelete(normalizedPath);
                         plugin.folderSnapshotManager?.removeFolder?.(normalizedPath);
                         plugin.smartSync?.ackStructural?.(normalizedPath);
                         return;
@@ -531,6 +533,7 @@ export const folderDelete = async function (folder: TFolder, plugin: FastSync, e
                         clientOpId,
                     };
                 const sent = await plugin.websocket.SendMessage(useCommit ? "FolderCommitDelete" : "FolderDelete", data, undefined, () => {
+                    if (useCommit) plugin.syncOutbox?.folderSent(normalizedPath);
                     addPendingFolderDelete(plugin, normalizedPath);
                     opIds.set(normalizedPath, clientOpId);
                 });
@@ -581,6 +584,7 @@ export const folderDeleteByPath = async function (folderPath: string, plugin: Fa
                 if (useCommit) {
                     const resolved = await resolveCommitBaseHash(plugin, "folder", normalizedPath, "delete");
                     if (resolved.alreadyDeleted) {
+                        plugin.syncOutbox?.ackDelete(normalizedPath);
                         plugin.folderSnapshotManager?.removeFolder?.(normalizedPath);
                         plugin.smartSync?.ackStructural?.(normalizedPath);
                         return;
@@ -604,6 +608,7 @@ export const folderDeleteByPath = async function (folderPath: string, plugin: Fa
                         clientOpId,
                     };
                 const sent = await plugin.websocket.SendMessage(useCommit ? "FolderCommitDelete" : "FolderDelete", data, undefined, () => {
+                    if (useCommit) plugin.syncOutbox?.folderSent(normalizedPath);
                     addPendingFolderDelete(plugin, normalizedPath);
                     opIds.set(normalizedPath, clientOpId);
                 });
@@ -695,6 +700,10 @@ export const folderRename = async function (folder: TFolder, oldPath: string, pl
             }
             const pendingMap = getPendingFolderRenames(plugin);
             const renameOpIds = getFolderOpIds(pendingFolderRenameOpIds, plugin);
+            if (useCommit) {
+                plugin.syncOutbox?.sending(normalizedOldPath, normalizedNewPath);
+                plugin.syncOutbox?.folderSent(normalizedNewPath);
+            }
             pendingMap.set(normalizedNewPath, normalizedOldPath);
             renameOpIds.set(normalizedNewPath, clientOpId);
             const sent = await plugin.websocket.SendMessage(useCommit ? "FolderCommitRename" : "FolderRename", renamePayload, undefined, () => {
@@ -721,6 +730,10 @@ export const receiveFolderSyncModify = async function (data: { path: string, mti
     const normalizedPath = normalizePath(data.path);
     if (isFolderSyncPathExcluded(normalizedPath, plugin)) {
         plugin.recordSyncCompleted('folder', data.pageIndex, data.context ?? "");
+        return;
+    }
+    if (!plugin.syncState?.direction && plugin.syncOutbox?.deferPush(normalizedPath, data.revision, "folder")) {
+        plugin.recordSyncCompleted("folder", data.pageIndex, data.context ?? "");
         return;
     }
     dump(`Receive folder modify:`, normalizedPath, data.pathHash);
@@ -1045,6 +1058,7 @@ export const receiveFolderModifyAck = function (data?: { lastTime?: number; path
     }
     if (normalizedPath && plugin) {
         applyOrInvalidateRevision(plugin, "folder", normalizedPath, data?.revision);
+        plugin.syncOutbox?.folderCreated(normalizedPath);
         notifyFolderCommitSettled(plugin, normalizedPath, true);
     }
     if (normalizedPath && (!plugin?.app?.vault?.getAbstractFileByPath || plugin.app.vault.getAbstractFileByPath(normalizedPath))) {
@@ -1099,7 +1113,8 @@ export const receiveFolderRenameAck = function (data?: { lastTime?: number; path
         }
     }
     if (newPath) {
-        moveCachedRevision(plugin, "folder", oldPath ?? "", newPath, data?.revision);
+        if (oldPath) plugin.syncOutbox?.ackMove(oldPath, newPath);
+        moveCachedRevision(plugin, "folder", oldPath ?? "", newPath, data?.revision, data?.lastTime);
         if (oldPath) plugin.folderSnapshotManager?.removeFolder(oldPath);
         const exists = !plugin.app?.vault?.getAbstractFileByPath || !!plugin.app.vault.getAbstractFileByPath(newPath);
         plugin.smartSync?.ackStructural?.(oldPath, exists ? newPath : undefined);
@@ -1140,6 +1155,7 @@ export const receiveFolderDeleteAck = function (data?: { lastTime?: number; path
         deletedPath = takePendingFolderDelete(plugin, normalizedPath || undefined) || normalizedPath;
     }
     if (deletedPath) {
+        plugin.syncOutbox?.ackDelete(deletedPath);
         if (data?.revision) {
             applyOrInvalidateRevision(plugin, "folder", deletedPath, data.revision);
         } else {

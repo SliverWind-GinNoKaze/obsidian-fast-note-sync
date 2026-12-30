@@ -29,6 +29,7 @@ import { WebSocketManager } from "./lib/sync/websocket_manager";
 import { registerPaletteCommands } from "./lib/ui/commands";
 import { MenuManager } from "./lib/ui/menu_manager";
 import { LockManager } from "./lib/sync/lock_manager";
+import { SyncOutbox } from "./lib/sync/sync_outbox";
 import { SmartSync } from "./lib/sync/smart_sync";
 import { handleSync, cancelSync, cancelDisabledRound } from "./lib/sync/operator";
 import { cleanupConfigReloadTimer, clearAllConfigAckWatchdogs } from "./lib/sync/operator_config";
@@ -113,6 +114,7 @@ export default class FastSync extends Plugin {
       "IndexRecovery", "未能确认同步基准，请先备份并核对两端版本。\n", paths)
   }
 
+  readonly syncOutbox = new SyncOutbox(this)
   readonly smartSync = new SmartSync(this, full => {
     void handleSync(this, !full && this.localStorageManager.getMetadata("isInitSync") === true, "auto", undefined, false, false)
   })
@@ -953,6 +955,7 @@ export default class FastSync extends Plugin {
     this.isUnloaded = true
     this.versionManager?.upgradeDialogs.forEach(dialog => dialog.dispose())
     this.settingTab?.cancelRemoteSave()
+    this.syncOutbox.stop()
     this.smartSync.stop()
     if (this.syncTimer) {
       window.clearTimeout(this.syncTimer)

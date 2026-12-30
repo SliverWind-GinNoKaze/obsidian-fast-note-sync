@@ -1,7 +1,7 @@
 import { TAbstractFile, Platform, TFile, TFolder, Menu, MenuItem, normalizePath, EventRef } from "obsidian";
 
 import { noteModify, noteDelete, noteRename, noteDeleteByPath } from "../sync/operator_note";
-import { fileModify, fileDelete, fileRename, fileDeleteByPath } from "../sync/operator_file";
+import { fileModify, fileDelete, fileRename, fileDeleteByPath, hasPendingDownloadCommit } from "../sync/operator_file";
 import { folderModify, folderDelete, folderRename, folderDeleteByPath, beginPendingDeleteTrack } from "../sync/operator_folder";
 import { NoteHistoryModal } from "../../views/note-history/history-modal";
 import { dump, isExternalDocumentPath, isLargeBinarySyncRisk, isPathExcluded, configIsPathExcluded, getConfigSyncCustomDirs, isPathInConfigSyncDirs } from "./helpers";
@@ -650,6 +650,8 @@ export class EventManager {
       return
     }
 
+    if (this.plugin.syncOutbox && file instanceof TFile && (this.isMarkdownPath(file.path) || !isLargeBinarySyncRisk(file.stat?.size ?? 0, this.plugin))) this.plugin.syncOutbox?.edit(file.path)
+    else if (file instanceof TFolder) this.plugin.syncOutbox?.edit(file.path, undefined, "folder")
     // 检查 WebSocket 认证状态：未认证时排队重试，避免断连/重连瞬间静默丢事件
     if (!this.plugin.websocket || !this.plugin.websocket.isAuth) {
       dump(`EventManager: WebSocket not authenticated, queuing modify retry for ${file.path}`)
@@ -708,6 +710,8 @@ export class EventManager {
       return
     }
 
+    if (file instanceof TFile) this.plugin.syncOutbox?.remove(normalizedPath)
+    else if (file instanceof TFolder) this.plugin.syncOutbox?.remove(normalizedPath, "folder")
     // 检查 WebSocket 认证状态：未认证时若未开启离线删除同步，不得把离线删除排队成重连后的在线删除（应由重连同步从远端恢复）
     if (!this.plugin.websocket || !this.plugin.websocket.isAuth) {
       if (!this.plugin.settings.offlineDeleteSyncEnabled) {
@@ -827,10 +831,12 @@ export class EventManager {
 
     const normalizedNewPath = normalizePath(file.path)
     const normalizedOldPath = normalizePath(oldFile)
+    const movingDownload = this.plugin.syncOutbox && file instanceof TFile &&
+      !this.isMarkdownPath(file.path) && hasPendingDownloadCommit(this.plugin, normalizedOldPath)
     if (
       this.plugin.isIgnoredFile?.(file.path) ||
       this.plugin.lastSyncPathRenamed?.has(normalizedNewPath) ||
-      this.plugin.isIgnoredFile?.(oldFile) ||
+      (!movingDownload && this.plugin.isIgnoredFile?.(oldFile)) ||
       this.plugin.lastSyncPathDeleted?.has(normalizedOldPath)
     ) {
       this.clearAuthRetryTimer(oldFile)
@@ -838,6 +844,11 @@ export class EventManager {
       return
     }
 
+    if (file instanceof TFolder && this.plugin.syncOutbox?.moveFolder(file, normalizedOldPath)) return
+    if (file instanceof TFile && (this.isMarkdownPath(normalizedOldPath) === this.isMarkdownPath(normalizedNewPath))) {
+      this.plugin.syncOutbox?.move(normalizedOldPath, normalizedNewPath)
+      if (movingDownload && this.plugin.syncOutbox?.protected(normalizedNewPath)) return
+    }
     // 解析链式重命名起点 (A -> B -> C 折叠为 A -> C)
     const effectiveOldPath = this.pendingRenameOrigin.get(oldFile) ?? oldFile
 
@@ -922,7 +933,7 @@ export class EventManager {
           // 对比新文件名和旧文件名后缀是否一致（基于 basename，忽略目录中的点），不一致时按删除 + 新建处理
           const oldExt = this.extractExtension(effectiveOldPath)
           const newExt = (file.extension || "").toLowerCase()
-          const isDiffFileType = newExt !== oldExt
+          const isDiffFileType = newExt !== oldExt && (newExt === "md" || oldExt === "md" || !this.plugin.syncOutbox?.protected(file.path))
           if (isDiffFileType) {
             // Never delete the old remote path when its replacement cannot be uploaded.
             if (isPathExcluded(file.path, this.plugin) || (newExt === "md"

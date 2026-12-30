@@ -904,6 +904,7 @@ export class WebSocketManager {
           };
           const probe = data.data?.syncSequence === true ? () => watch(true) : undefined;
           if ((data.data?.syncReceipts === true || data.data?.syncWindow === true) && !(probe && this.plugin.settings.changeSequence)) watch(false);
+          this.plugin.syncOutbox?.wake();
           this.plugin.smartSync?.connect(probe);
         }
         void this.StartHandle();
@@ -1215,6 +1216,7 @@ export class WebSocketManager {
             this.plugin.folderSnapshotManager?.removeFolder?.(normalizedPath);
             this.cancelFolderNotEmptyHeal(normalizedPath, true);
           }
+          if (kind !== "setting") this.plugin.syncOutbox?.ackDelete(normalizedPath);
           notifyPendingDeleteSettled?.(this.plugin, normalizedPath);
           this.plugin.smartSync?.ackStructural?.(normalizedPath);
         }
@@ -1228,6 +1230,7 @@ export class WebSocketManager {
       if (kind === "folder" && classified.kind === "already_exists" && !msgAction.includes("Delete") && !msgAction.includes("Rename")) {
         const pushMeta = this.cleanupCommitErrorState(msgAction, normalizedPath, rawPathStr, data.context, pageIndex, false);
         if (normalizedPath) {
+          this.plugin.syncOutbox?.folderCreated(normalizedPath);
           this.folderParentHealAttempts?.delete(normalizedPath);
           this.plugin.folderSnapshotManager?.setFolderMtime?.(normalizedPath, conflict.lastTime || Date.now());
           this.plugin.smartSync?.ackStructural?.(normalizedPath);
@@ -1817,8 +1820,13 @@ export class WebSocketManager {
       pendingRenameOldPath?: string;
     }
   ): Promise<void> {
-    const path = opts.normalizedPath || conflict.path;
-    const renameOldPath = opts.pendingRenameOldPath ? normalizePath(opts.pendingRenameOldPath) : "";
+    const requested = opts.normalizedPath || conflict.path;
+    // An edit can be rejected after its file moved. Attach both versions to the
+    // surviving note and suppress stale source replay until the user resolves it.
+    const movedTo = kind === "note" && msgAction === WSAction.NoteCommitAck
+      ? this.plugin.syncOutbox?.destination(requested) : undefined;
+    const path = movedTo ?? requested;
+    const renameOldPath = movedTo ? requested : opts.pendingRenameOldPath ? normalizePath(opts.pendingRenameOldPath) : "";
     const { wasSyncPush, pushPageIndex } = opts.pushMeta;
     const recordFailureIfPush = () => {
       if (!wasSyncPush) return;
@@ -1955,7 +1963,7 @@ export class WebSocketManager {
               // NOT that the rename already happened! Retry noteRename with the freshly cached
               // authoritative revision so oldPath is actually moved on the server instead of
               // staying alive and getting pulled back as a duplicate on the next sync.
-              if (msgAction.includes("Rename")) {
+              if (movedTo || msgAction.includes("Rename")) {
                 const effectiveOldPath = renameOldPath || (conflict.path && normalizePath(conflict.path) !== path ? normalizePath(conflict.path) : "");
                 const healKey = `note:${path}`;
                 const healAttempts = this.getRenameHealAttempts();
@@ -2013,7 +2021,7 @@ export class WebSocketManager {
         // Divergent note conflict: hand off cleanly to existing conflict resolution flow with authoritative snapshot.
         // If this was a NoteCommitRename whose remote oldPath diverged, suppress oldPath from missingNotes
         // resurrection until the conflict on newPath is resolved.
-        if (msgAction.includes("Rename")) {
+        if (movedTo || msgAction.includes("Rename")) {
           const effectiveOldPath = renameOldPath || (conflict.path && normalizePath(conflict.path) !== path ? normalizePath(conflict.path) : "");
           if (effectiveOldPath && effectiveOldPath !== path && typeof registerRenameConflictSource === "function") {
             registerRenameConflictSource(this.plugin, effectiveOldPath, path);
@@ -2157,6 +2165,7 @@ export class WebSocketManager {
               }));
               if (scope === conflictScope(this.plugin)) {
                 this.plugin.syncState.conflictedPaths.add(path);
+                this.plugin.syncOutbox?.conflict(path);
                 this.plugin.syncState.newConflictedPathsThisRound.add(path);
                 this.plugin.localStorageManager?.setConflictedPaths?.(this.plugin.syncState.conflictedPaths);
                 this.plugin.statusBarManager?.updateConflictBadge?.();
@@ -2367,6 +2376,7 @@ export class WebSocketManager {
       }
       if (normalizedFolderPath) {
         this.cancelFolderNotEmptyHeal(normalizedFolderPath, true);
+        this.plugin.syncOutbox?.keepPopulatedFolder(normalizedFolderPath);
         if (hasDescendantActivity && !stillAbsentLocally) {
           // Folder was recreated locally while an older nested delete was settling; no error needed.
           if (wasSyncPush) this.plugin.recordSyncCompleted("folder", pushPageIndex);
@@ -2588,6 +2598,7 @@ export class WebSocketManager {
       this.plugin.syncState.conflictedPaths.add(path);
       this.plugin.syncState.newConflictedPathsThisRound.add(path);
       this.plugin.localStorageManager.setConflictedPaths(this.plugin.syncState.conflictedPaths);
+      this.plugin.syncOutbox?.conflict(path);
       this.plugin.statusBarManager.updateConflictBadge();
     } else {
       if (path !== "") {

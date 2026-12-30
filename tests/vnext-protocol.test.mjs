@@ -827,6 +827,10 @@ function createFullHarness(options = {}) {
     },
   });
 
+  if (options.outbox) {
+    const { SyncOutbox } = loadTs("lib/sync/sync_outbox.ts", commonReq({ "./operator_note": opNote, "./operator_file": opFile, "./operator_folder": opFolder }), { window: windowObj });
+    plugin.syncOutbox = new SyncOutbox(plugin);
+  }
   const wsManager = new wsManagerMod.WebSocketManager(plugin);
   wsManager.StartHandle = async () => { startHandleCalls++; };
   wsManager.SendMessage = async (action, data, before, after) => {
@@ -4944,4 +4948,321 @@ test("moves queued on a live create follow the same file, never a replacement or
     assert.equal(h.sent.at(-1).data.content, "two");
     assert.equal(h.state.hasLiveNoteMove(), false);
   }
+});
+
+async function outboxHarness(previous, cloud = {}) {
+  const h = createFullHarness({ outbox: true });
+  if (previous) for (const [key, value] of previous.storage) h.storage.set(key, value);
+  await h.wsManager.register();
+  h.wsManager.client.isOpen = true;
+  h.wsManager.handleStructuredMessage("Authorization", { code: 200, vault: "main", data: makeVNextCapabilities() });
+  const send = h.wsManager.SendMessage;
+  h.wsManager.SendMessage = async (action, data, ...args) => {
+    if (action !== "ResourceHeads") return send(action, data, ...args);
+    const items = data.paths.map(path => {
+      const bytes = cloud[path];
+      if (bytes?.revision) return { path, ...bytes };
+      return bytes == null ? { path, exists: false, deleted: false, revision: "absent" } :
+        { path, exists: true, deleted: false, contentHash: realHelpers.hashContent(bytes), revision: vnextProtocol.computeRevision(3010, 3000, bytes) };
+    });
+    queueMicrotask(() => vnextProtocol.handleResourceHeadsAck(h.plugin, { status: true, context: data.context, data: { kind: data.kind, items } }));
+    return true;
+  };
+  h.plugin.app.vault.create = async (p, body) => h.diskFiles.set(p, new FakeTFile(p, body));
+  h.queue = h.plugin.syncOutbox;
+  h.outbox = () => [...h.storage].filter(([key]) => key.startsWith("fns-note-outbox-v1-")).flatMap(([, value]) => JSON.parse(value));
+  return h;
+}
+
+async function queueMove(h) {
+  const file = new FakeTFile("a.md", "new", 3000);
+  h.diskFiles.set("a.md", file);
+  h.plugin.fileHashManager.setFileHash("a.md", realHelpers.hashContent("old"), 2000, 3);
+  vnextProtocol.setCachedRevision(h.plugin, "note", "a.md", vnextProtocol.computeRevision(2001, 2000, "old"));
+  await h.opNote.noteModify(file, h.plugin, true);
+  const edit = h.sent.at(-1);
+  assert.equal(edit.action, "NoteCommit");
+  h.diskFiles.delete(file.path);
+  file.path = "b.md";
+  h.diskFiles.set(file.path, file);
+  await h.opNote.noteRename(file, "a.md", h.plugin, true);
+  assert.equal(h.queue.protected("a.md"), true);
+  return edit;
+}
+
+test("outbox: delayed old-path pushes do not retire the outstanding edit or recreate the source", async () => {
+  const h = await outboxHarness();
+  const edit = await queueMove(h);
+  for (const content of ["old", "new", "another device"]) {
+    h.wsManager.handleStructuredMessage("NoteSyncModify", { code: 200, status: true, vault: "main", data: {
+      path: "a.md", content, contentHash: realHelpers.hashContent(content), mtime: 2000,
+      revision: vnextProtocol.computeRevision(2001, 2000, content),
+    } });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(h.diskFiles.has("a.md"), false);
+    assert.equal(h.state.hasLiveNoteMove(), true);
+  }
+  h.opNote.receiveNoteModifyAck({ path: "a.md", clientOpId: edit.data.clientOpId, revision: vnextProtocol.computeRevision(3010, 3000, "new") }, h.plugin);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.sent.at(-1).action, "NoteCommitRename");
+  assert.equal(h.sent.at(-1).data.path, "b.md");
+});
+
+test("outbox: edit timeout, late ACK and restart reconcile conditional moves from server heads", async () => {
+  const h = await outboxHarness(null, { "a.md": "new" });
+  const edit = await queueMove(h);
+  const timer = [...h.timers.values()].find(t => t.ms === 30000 && String(t.fn).includes("pendingNoteSendSnapshots"));
+  timer.fn();
+  h.opNote.receiveNoteModifyAck({ path: "a.md", clientOpId: edit.data.clientOpId, revision: vnextProtocol.computeRevision(3010, 3000, "new") }, h.plugin);
+  assert.equal(h.outbox()[0].to, "b.md");
+  await h.queue.recover();
+  assert.equal(h.sent.at(-1).action, "NoteCommitRename");
+  assert.equal(h.sent.at(-1).data.baseHash, vnextProtocol.computeRevision(3010, 3000, "new"));
+  for (const cloud of [{ "b.md": "new" }, { "a.md": "old" }, { "a.md": "other" }]) {
+    const restored = await outboxHarness(h, cloud);
+    restored.diskFiles.set("b.md", new FakeTFile("b.md", "new"));
+    await restored.queue.recover();
+    if (cloud["b.md"]) {
+      await restored.queue.recover();
+      assert.deepEqual(restored.outbox(), []);
+      assert.equal(restored.sent.some(m => m.action.startsWith("NoteCommit")), false);
+    } else {
+      const move = restored.sent.at(-1);
+      assert.equal(move.action, "NoteCommitRename");
+      assert.equal(move.data.baseHash, cloud["a.md"] === "other" ? vnextProtocol.STALE_BASE_REVISION : vnextProtocol.computeRevision(3010, 3000, "old"));
+    }
+  }
+});
+
+test("outbox: persistent edits and deletes are isolated by account and do not replay in read-only mode", async () => {
+  const h = await outboxHarness();
+  h.queue.edit("draft.md");
+  h.plugin.fileHashManager.setFileHash("del.md", realHelpers.hashContent("previous"), 2000, 8);
+  h.queue.remove("del.md");
+  assert.equal(h.outbox().length, 2);
+  const restored = await outboxHarness(h, { "del.md": "remote" });
+  restored.diskFiles.set("draft.md", new FakeTFile("draft.md", "after reboot"));
+  restored.plugin.settings.apiToken = "another";
+  await restored.queue.recover();
+  restored.plugin.settings.apiToken = "tok-1";
+  restored.plugin.settings.readonlySyncEnabled = true;
+  await restored.queue.recover();
+  assert.equal(restored.sent.some(m => m.action.startsWith("NoteCommit")), false);
+  restored.plugin.settings.readonlySyncEnabled = false;
+  await restored.queue.recover();
+  assert.equal(restored.sent.find(m => m.action === "NoteCommit").data.content, "after reboot");
+  assert.equal(restored.sent.find(m => m.action === "NoteCommitDelete").data.baseHash, vnextProtocol.STALE_BASE_REVISION);
+});
+
+test("outbox: a concurrent edit conflict belongs to the surviving destination", async () => {
+  const h = await outboxHarness();
+  const edit = await queueMove(h);
+  const revision = vnextProtocol.computeRevision(3100, 3090, "remote");
+  h.wsManager.handleStructuredMessage(wsAction.NoteCommitAck, {
+    code: 441, status: false, vault: "main", details: "REVISION_CHANGED",
+    data: { path: "a.md", clientOpId: edit.data.clientOpId, reason: "REVISION_CHANGED",
+      conflict: { cause: "modified", kind: "note", path: "a.md", exists: true, deleted: false,
+        revision, content: "remote", mtime: 3090, contentHash: realHelpers.hashContent("remote") } },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual([...h.state.conflictedPaths], ["b.md"]);
+  assert.equal(h.plugin.pendingNoteModifies.has("a.md"), false);
+  assert.equal(h.opNote.isPendingRenameConflictSource(h.plugin, "a.md"), true);
+  assert.equal(h.diskFiles.get("b.md").content, "new");
+  assert.equal(h.diskFiles.has("a.md"), false);
+  assert.equal(h.outbox().length, 0);
+});
+
+test("outbox: recreate after an accepted move uses its own source tombstone", async () => {
+  const h = await outboxHarness();
+  const edit = await queueMove(h);
+  h.opNote.receiveNoteModifyAck({ path: "a.md", clientOpId: edit.data.clientOpId, revision: vnextProtocol.computeRevision(3010, 3000, "new") }, h.plugin);
+  await new Promise(resolve => setImmediate(resolve));
+  const move = h.sent.at(-1);
+  h.opNote.receiveNoteRenameAck({ path: "b.md", lastTime: 3020, clientOpId: move.data.clientOpId,
+    revision: vnextProtocol.computeRevision(3020, 3000, "new") }, h.plugin);
+  const replacement = new FakeTFile("a.md", "replacement");
+  h.diskFiles.set("a.md", replacement);
+  await h.opNote.noteModify(replacement, h.plugin, true);
+  assert.equal(h.sent.at(-1).data.baseHash, "deleted:3020");
+  assert.equal(h.sent.at(-1).data.content, "replacement");
+});
+
+test("outbox: a lost first rename ACK resumes at the intermediate path after restart", async () => {
+  const h = await outboxHarness();
+  h.plugin.fileHashManager.setFileHash("one.md", realHelpers.hashContent("same"), 1, 4);
+  h.queue.move("one.md", "two.md");
+  h.queue.sending("one.md", "two.md");
+  h.queue.move("two.md", "three.md");
+  const restored = await outboxHarness(h, { "two.md": "same" });
+  restored.diskFiles.set("three.md", new FakeTFile("three.md", "edited again"));
+  await restored.queue.recover();
+  assert.equal(restored.outbox()[0].from, "two.md");
+  await restored.queue.recover();
+  const sent = restored.sent.at(-1);
+  assert.equal(sent.action, "NoteCommitRename");
+  assert.equal(sent.data.oldPath, "two.md");
+  assert.equal(sent.data.path, "three.md");
+});
+
+test("outbox: a transient read error cannot block unrelated edits or retire their queue entries", async () => {
+  const h = await outboxHarness();
+  for (const path of ["stalled.md", "ready.md"]) {
+    h.diskFiles.set(path, new FakeTFile(path, "next"));
+    h.queue.edit(path);
+  }
+  const vault = h.plugin.app.vault, originalRead = vault.read;
+  vault.read = async file => {
+    if (file.path === "stalled.md") throw Error("unavailable");
+    return originalRead(file);
+  };
+  await h.queue.recover();
+  assert.deepEqual(h.sent.filter(m => m.action === "NoteCommit").map(m => m.data.path), ["ready.md"]);
+  assert.equal(h.outbox().length, 2);
+});
+
+test("outbox: recreation before a move is sent preserves the original move and queues the replacement", async () => {
+  const h = await outboxHarness(null, { "before.md": "original" });
+  h.plugin.fileHashManager.setFileHash("before.md", realHelpers.hashContent("original"), 1, 8);
+  h.diskFiles.set("after.md", new FakeTFile("after.md", "original"));
+  h.queue.move("before.md", "after.md");
+  h.diskFiles.set("before.md", new FakeTFile("before.md", "different"));
+  h.queue.edit("before.md");
+  await h.queue.recover();
+  const move = h.sent.at(-1);
+  assert.equal(move.action, "NoteCommitRename");
+  assert.equal(move.data.baseHash, vnextProtocol.computeRevision(3010, 3000, "original"));
+  h.opNote.receiveNoteRenameAck({ path: "after.md", lastTime: 3040, clientOpId: move.data.clientOpId,
+    revision: vnextProtocol.computeRevision(3040, 3000, "original") }, h.plugin);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.outbox().some(job => job.from === "before.md" && job.to === "before.md"), true);
+  assert.equal(h.diskFiles.get("before.md").content, "different");
+});
+
+const binaryHead = async bytes => ({
+  exists: true, deleted: false, lastTime: 5000, mtime: 4000, size: bytes.byteLength,
+  contentHash: await realHelpers.hashArrayBuffer(bytes.buffer), revision: vnextProtocol.computeRevision(5000, 4000, bytes),
+});
+
+test("outbox: restore an attachment move after restart and reject a stale rename ACK", async () => {
+  const bytes = new Uint8Array([1, 2, 3]), head = await binaryHead(bytes);
+  const h = await outboxHarness();
+  h.noteHashes.set("a.dat", head.contentHash);
+  vnextProtocol.setCachedRevision(h.plugin, "file", "a.dat", head.revision);
+  h.queue.move("a.dat", "b.dat");
+  const r = await outboxHarness(h, { "a.dat": head });
+  r.diskFiles.set("b.dat", new FakeTFile("b.dat", bytes));
+  await r.queue.recover();
+  const move = r.sent.at(-1);
+  assert.equal(move.action, "FileCommitRename");
+  assert.equal(move.data.baseHash, head.revision);
+  r.opFile.receiveFileRenameAck({ path: "b.dat", clientOpId: "wrong" }, r.plugin);
+  assert.equal(r.queue.protected("a.dat"), true);
+  r.opFile.receiveFileRenameAck({ path: "b.dat", clientOpId: move.data.clientOpId, revision: head.revision }, r.plugin);
+  assert.equal(r.queue.protected("a.dat"), false);
+  assert.equal(r.outbox()[0].revision, head.revision);
+  const cold = await outboxHarness(r, { "b.dat": head });
+  cold.diskFiles.set("b.dat", new FakeTFile("b.dat", bytes));
+  await cold.queue.recover();
+  assert.deepEqual(cold.outbox(), []);
+  assert.equal(cold.sent.some(m => m.action === "FileCommit"), false);
+});
+
+test("outbox: offline deletion cannot remove a remotely changed attachment", async () => {
+  const original = await binaryHead(new Uint8Array([1, 2, 3]));
+  const changed = await binaryHead(new Uint8Array([1, 2, 4]));
+  const h = await outboxHarness();
+  h.noteHashes.set("a.dat", original.contentHash);
+  vnextProtocol.setCachedRevision(h.plugin, "file", "a.dat", original.revision);
+  h.queue.remove("a.dat");
+  for (const head of [original, changed]) {
+    const r = await outboxHarness(h, { "a.dat": head });
+    await r.queue.recover();
+    const del = r.sent.find(m => m.action === "FileCommitDelete");
+    if (head === changed) { assert.equal(del, undefined); continue; }
+    assert.equal(del.data.baseHash, original.revision);
+    r.opFile.receiveFileDeleteAck({ path: "a.dat", revision: "deleted:6000", clientOpId: del.data.clientOpId }, r.plugin);
+    assert.deepEqual(r.outbox(), []);
+  }
+});
+
+test("outbox: lost empty folder rename ACK settles on restart without repeating the move", async () => {
+  const h = await outboxHarness();
+  h.queue.move("docs", "moved", "folder");
+  h.queue.sending("docs", "moved");
+  const restored = await outboxHarness(h, { "moved": { exists: true, deleted: false, revision: vnextProtocol.computeRevision(1, 1, "") } });
+  restored.folderEntries.set("moved", new FakeTFolder("moved"));
+  await restored.queue.recover();
+  assert.deepEqual(restored.outbox(), []);
+  assert.equal(restored.sent.some(m => m.action.startsWith("FolderCommit")), false);
+});
+
+test("outbox: nested directory move persists the whole plan, protects both ends and keeps parent deletes last", async () => {
+  const h = await outboxHarness();
+  const root = new FakeTFolder("new"), sub = Object.assign(new FakeTFolder("new/sub"), { name: "sub" });
+  root.children.push(sub);
+  sub.children.push(Object.assign(new FakeTFile("new/sub/img.png"), { name: "img.png" }),
+    Object.assign(new FakeTFile("new/sub/body.md"), { name: "body.md" }));
+  assert.equal(h.queue.moveFolder(root, "old"), true);
+  const restored = await outboxHarness(h, { old: "folder", "old/sub": "folder" });
+  assert.equal(restored.queue.protected("old/sub/img.png"), true);
+  assert.equal(restored.queue.protected("new/sub/body.md"), true);
+  assert.equal(restored.outbox().filter(job => job.kind === "folder").length, 4);
+  await restored.queue.recover();
+  assert.equal(restored.sent.some(m => m.action === "FolderCommitDelete"), false);
+});
+
+test("outbox: offline moves retire old folders only after their targets exist, independent of offline deletion", async () => {
+  const h = await outboxHarness();
+  h.plugin.settings.offlineDeleteSyncEnabled = false;
+  h.wsManager.client.isAuth = false;
+  h.queue.remove("unrelated", "folder");
+  const root = new FakeTFolder("mid");
+  root.children.push(Object.assign(new FakeTFolder("mid/sub"), { name: "sub" }));
+  h.queue.moveFolder(root, "old");
+  root.path = "new";
+  h.queue.moveFolder(root, "mid");
+  assert.equal(h.outbox().some(x => x.from === "unrelated"), false);
+  assert.equal(h.outbox().find(x => x.from === "old/sub").retireTo, "new/sub");
+  assert.equal(h.outbox().some(x => x.from.startsWith("mid")), false);
+  const cloud = { old: "folder", "old/sub": "folder" };
+  const r = await outboxHarness(h, cloud);
+  for (const path of ["new", "new/sub"]) {
+    r.folderEntries.set(path, new FakeTFolder(path));
+    r.queue.folderCreated(path);
+  }
+  await r.queue.recover();
+  assert.equal(r.sent.some(m => m.action === "FolderCommitDelete"), false);
+  cloud.new = cloud["new/sub"] = "folder";
+  await r.queue.recover();
+  assert.deepEqual(r.sent.filter(m => m.action === "FolderCommitDelete").map(m => m.data.path), ["old/sub"]);
+  r.queue.keepPopulatedFolder("old/sub");
+  assert.equal(r.outbox().some(x => x.from === "old" || x.from === "old/sub"), false);
+});
+
+test("outbox: a late upload does not cancel a pending delete and legacy note rows still load", async () => {
+  const h = await outboxHarness();
+  h.queue.edit("a.dat", "first");
+  h.queue.remove("a.dat");
+  h.queue.edit("a.dat", "late");
+  assert.equal(h.outbox()[0].remove, true);
+  const key = [...h.storage.keys()].find(k => k.startsWith("fns-note-outbox-v1-"));
+  h.storage.set(key, JSON.stringify([{ from: "a.md", to: "b.md" }]));
+  const restored = await outboxHarness(h);
+  assert.equal(restored.queue.protected("a.md"), true);
+});
+
+test("outbox: divergent attachment replay retains local work without retrying a stale commit", async () => {
+  const initial = await binaryHead(new Uint8Array([1, 2, 3]));
+  const remote = await binaryHead(new Uint8Array([4, 5, 6]));
+  const h = await outboxHarness();
+  h.noteHashes.set("a.dat", initial.contentHash);
+  vnextProtocol.setCachedRevision(h.plugin, "file", "a.dat", initial.revision);
+  h.queue.edit("a.dat");
+  const r = await outboxHarness(h, { "a.dat": remote });
+  r.diskFiles.set("a.dat", new FakeTFile("a.dat", new Uint8Array([7, 8, 9])));
+  await r.queue.recover();
+  await r.queue.recover();
+  assert.equal(r.sent.some(m => m.action.startsWith("FileCommit")), false);
+  assert.equal(r.outbox()[0].blocked, true);
 });

@@ -968,3 +968,38 @@ test("#346 a second write interruption preserves the recovery budget only for th
     opFile.resetFileDownloadSessions(fx.plugin, false);
   }
 });
+
+for (const orphan of ["matching", "distinct"]) test(`streaming: local rename stops appends and checks the ${orphan} old-path file`, async () => {
+  const { opFile } = loadOperatorFile();
+  const fx = makeFilePlugin();
+  const path = "media/partial.bin", to = "media/moved.bin", sid = "33333333-3333-4333-8333-333333333333";
+  const chunkSize = 2 * 1024 * 1024, size = 3 * chunkSize;
+  const revision = "sha256:" + "c".repeat(64);
+  const info = { path, contentHash: "sample", size, mtime: 5000, ctime: 4000 };
+  const vault = fx.plugin.app.vault, append = vault.appendBinary;
+  fx.plugin.syncOutbox = { protected: () => false, deferPush: noop, movingFile: (a, b) => a === path && b === to, wake: noop };
+  vault.appendBinary = async (...args) => {
+    await append(...args);
+    const file = fx.files.get(path);
+    file.path = to;
+    fx.files.delete(path);
+    fx.files.set(to, file);
+    opFile.movePartialDownload(fx.plugin, path, to);
+    const stray = new Uint8Array(args[1].slice(0));
+    if (orphan === "distinct") stray[stray.length - 1] ^= 1;
+    fx.files.set(path, new FakeTFile(path, stray, 3000, 3000));
+  };
+  await opFile.receiveFileSyncUpdate({ ...info, pathHash: "ph", lastTime: 5000, revision }, fx.plugin);
+  await opFile.receiveFileSyncChunkDownload({ ...info, sessionId: sid, chunkSize, totalChunks: 3, window: false }, fx.plugin);
+  for (let i = 0; i < 3; i++) await opFile.handleFileChunkDownload(makeBinaryFrame(sid, i, new Uint8Array(chunkSize).fill(i)), fx.plugin);
+  assert.equal(fx.appendCalls.length, 1);
+  assert.equal(fx.files.get(to).bytes.byteLength, 2 * chunkSize);
+  assert.equal(fx.files.has(path), orphan === "distinct");
+  assert.equal(opFile.hasPendingDownloadCommit(fx.plugin, path), false);
+  assert.equal(opFile.hasPendingDownloadCommit(fx.plugin, to), true);
+  assert.equal(opFile.replacedPartialDownload(fx.plugin, to), false);
+  assert.equal(opFile.partialDownloadNeedsReview(fx.plugin, to), true);
+  assert.equal(await opFile.recoverInterruptedDownloads(fx.plugin, to), 0);
+  assert.equal(fx.hashMap.has(path) || fx.hashMap.has(to), false);
+  assert.equal(JSON.parse(fx.pendingStore.get("pendingDownloadCommits").get(to)).revision, revision);
+});
