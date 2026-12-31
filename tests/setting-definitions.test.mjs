@@ -410,6 +410,7 @@ function loadSettingsUnderLocale(localeCode, { isMobile = false, isTablet = fals
 function createMockPlugin(overrides = {}) {
   return {
     unloaded: false,
+    uiProfile: { enabled: false },
     manifest: { version: "3.2.18", id: "fast-note-sync" },
     settings: {
       syncEnabled: true,
@@ -562,6 +563,9 @@ test("Chinese locale setting definitions cover all 7 tabs, unique IDs, Altered s
       }
       allSearchable.push(item);
     }
+  }
+  for (const id of ["display-share-profile", "display-transfer-profile", "display-desktop-status-icon-pos", "display-mobile-status-dot-pos"]) {
+    assert.ok(seenIds.has(id), id);
   }
   assert.deepEqual(seenTabOrder, expectedTabs, "should expose all 7 tabs in canonical order");
 

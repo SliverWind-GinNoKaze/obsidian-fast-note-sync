@@ -1385,6 +1385,8 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
         if (data.context && plugin.syncState.appliedConfig) plugin.syncState.appliedConfig.modify++;
         if (isSyncRulesFilePath(plugin, normalizedPath)) {
             await plugin.reloadSyncRulesFromFile();
+        } else if (normalizedPath === plugin.uiProfilePath) {
+            await plugin.reloadUiProfile();
         }
 
         if (!current()) return;
@@ -1886,6 +1888,7 @@ export const receiveConfigSyncDelete = orderedConfigChange(async function (data:
         recordTombstoneOrInvalidate(plugin, "setting", normalizedPath, data.lastTime);
         if (plugin.configManager && !isVirtual) {
             plugin.configManager.removeFileState(normalizedPath);
+            if (normalizedPath === plugin.uiProfilePath) await plugin.reloadUiProfile();
         }
         if (plugin.configHashManager && plugin.configHashManager.isReady()) {
             plugin.configHashManager.removeFileHash(normalizedPath);

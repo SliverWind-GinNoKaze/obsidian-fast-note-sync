@@ -18,7 +18,8 @@ import {
 import { createRoot, Root } from "react-dom/client";
 import { unzipSync } from "fflate";
 
-import { DEFAULT_CONFLICT_WINDOW_SECONDS, parseRules, SyncRule, getPluginDir, debounce, enableToastSwipe, showSyncNotice, dump, dumpError } from "./lib/utils/helpers";
+import { encodeUi, decodeUi, uiSnapshot } from "./lib/settings/ui_profile";
+import { configIsPathExcluded, DEFAULT_CONFLICT_WINDOW_SECONDS, parseRules, SyncRule, getPluginDir, debounce, enableToastSwipe, showSyncNotice, dump, dumpError } from "./lib/utils/helpers";
 import { resetSettingSyncTime, rebuildAllHashes, clearAllHashes } from "./lib/sync/operator";
 import { SettingsView, SupportView } from "./views/settings-view";
 import { RuleEditorModal } from "./views/rule-editor-modal";
@@ -118,6 +119,7 @@ export interface PluginSettings {
   /** 插件更新源 */
   updateSource: "altered" | "github" | "cnb"
   /** 手机端状态点位置 */
+  desktopStatusIconPosition: "hidden" | "top-right" | "top-left" | "bottom-right" | "bottom-left"
   mobileStatusDotPosition: "hidden" | "top-right" | "top-left" | "bottom-right" | "bottom-left" | "menu-bar"
   /** 是否显示更新红点提示（侧边栏及图标） */
   showUpgradeBadge: boolean
@@ -220,6 +222,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   sharedPaths: [],
   showShareIcon: true,
   updateSource: "altered",
+  desktopStatusIconPosition: "hidden",
   mobileStatusDotPosition: "menu-bar",
   showUpgradeBadge: true,
   concurrencyControlEnabled: true,
@@ -1951,13 +1954,65 @@ export class SettingTab extends PluginSettingTab {
 
   private getDisplaySettingDefinitions(ctx: DeclarativeRowContext): DeclarativeSettingDef[] {
     let setFloatingActionValue: (value: string) => void = () => {}
-    let posDesc = $("setting.remote.mobile_status_dot_pos_desc")
-    posDesc += "\n\n" + $("setting.remote.mobile_status_dot_pos_menu_116_hint")
-    if (!Platform.isMobile) {
-      posDesc += "\n\n" + $("setting.remote.mobile_status_dot_pos_hint")
-    }
+    const mobileHint = tr("可在电脑上预设手机位置，通过统一界面或一次性导入应用到手机。", "Apply this preference on mobile via shared display settings or a one-time import.")
+    const posDesc = [$("setting.remote.mobile_status_dot_pos_desc"), $("setting.remote.mobile_status_dot_pos_menu_116_hint"), mobileHint].join(" ")
+    const plugin = this.plugin
 
     return [
+      buildRenderedSettingDef(ctx, "DISPLAY", {
+        id: "display-share-profile",
+        name: tr("跨设备统一界面", "Share display settings across devices"),
+        rawDesc: tr("开启后，以本机界面为起点。其他设备收到 fns-ui.json 后自动应用，后续修改双向同步。关闭后各设备恢复自己的设置。需要开启配置同步。", "Use this display on all devices receiving fns-ui.json. Changes sync both ways. Turn off to restore each device’s preferences. Requires configuration sync."),
+        configure: (setting) => {
+          setting.addToggle(toggle => toggle.setValue(plugin.uiProfile.enabled).onChange(async enabled => {
+            if (enabled && (!plugin.settings.configSyncEnabled || plugin.settings.readonlySyncEnabled ||
+                configIsPathExcluded(plugin.uiProfilePath, plugin))) {
+              toggle.setValue(false)
+              showSyncNotice(tr("请开启可上传的配置同步，并允许同步 fns-ui.json。", "Enable writable config sync and allow fns-ui.json."), 5000, {tone:"error"})
+              return
+            }
+            toggle.setDisabled(true)
+            try {
+              await plugin.saveUiProfile(enabled)
+            } catch {
+              toggle.setValue(plugin.uiProfile.enabled)
+              showSyncNotice(tr("无法保存，请检查 fns-ui.json 是否已变更。", "Could not save. Check for changes to fns-ui.json."), 5000, {tone:"error"})
+              await plugin.reloadUiProfile()
+            } finally {
+              toggle.setDisabled(false)
+            }
+          }))
+        },
+      }),
+      buildRenderedSettingDef(ctx, "DISPLAY", {
+        id: "display-transfer-profile",
+        name: tr("一次性导入界面", "One-time display transfer"),
+        rawDesc: tr("在来源设备复制，发送到另一台设备后复制全文，再点击导入。仅覆盖本机显示偏好，不包含账号、同步规则和快捷操作。统一期间仅可复制。", "Copy on the source, transfer the text and import from the clipboard. Only local display preferences change. Import is disabled while sharing."),
+        configure: (setting) => {
+          setting.addButton(btn => btn.setButtonText(tr("复制", "Copy")).onClick(async () => {
+            try {
+              await navigator.clipboard.writeText(encodeUi(plugin.settings))
+              showSyncNotice(tr("界面设置已复制。", "Display settings copied."), 2500, {tone:"info"})
+            } catch {
+              showSyncNotice(tr("复制失败，请检查剪贴板权限。", "Check clipboard permissions."), 4000, {tone:"error"})
+            }
+          }))
+          setting.addButton(btn => btn.setButtonText(tr("从剪贴板导入", "Import from clipboard")).setDisabled(plugin.uiProfile.enabled).onClick(async () => {
+            try {
+              const profile = decodeUi(await navigator.clipboard.readText())
+              if (!profile || plugin.uiProfile.enabled) throw new Error("Cannot import")
+              const previous = uiSnapshot(plugin.settings)
+              Object.assign(plugin.settings, profile)
+              try { await plugin.saveSettings() }
+              catch (error) { Object.assign(plugin.settings, previous); throw error }
+              plugin.refreshProfileUi()
+              showSyncNotice(tr("已导入本机界面。", "Display preferences imported."), 2500, {tone:"info"})
+            } catch {
+              showSyncNotice(tr("导入失败，请检查剪贴板权限和配置内容。", "Import failed. Check clipboard access and data."), 4000, {tone:"error"})
+            }
+          }))
+        },
+      }),
       buildRenderedSettingDef(ctx, "DISPLAY", {
         id: "display-show-notice",
         name: $("setting.general.show_notice"),
@@ -2184,6 +2239,27 @@ export class SettingTab extends PluginSettingTab {
         },
       }),
       buildRenderedSettingDef(ctx, "DISPLAY", {
+        id: "display-desktop-status-icon-pos",
+        visible: () => !Platform.isMobile,
+        name: tr("电脑端服务连通状态显示", "Desktop connection status icon"),
+        rawDesc: tr("选择本机悬浮状态图标的位置，不影响侧边栏和状态栏。", "Position the floating icon on this computer independently of the ribbon and status bar."),
+        configure: (setting) => {
+          setting.addDropdown((dropdown) => dropdown
+            .addOption("hidden", $("setting.remote.mobile_status_dot_pos_hidden"))
+            .addOption("top-right", tr("右上", "Top right"))
+            .addOption("top-left", tr("左上", "Top left"))
+            .addOption("bottom-right", tr("右下", "Bottom right"))
+            .addOption("bottom-left", tr("左下", "Bottom left"))
+            .setValue(this.plugin.settings.desktopStatusIconPosition ?? "hidden")
+            .onChange(async (value) => {
+              const settings = this.plugin.settings
+              settings.desktopStatusIconPosition = value as typeof settings.desktopStatusIconPosition
+              this.plugin.menuManager?.updateDesktopStatusIcon()
+              await this.plugin.saveSettings()
+            }))
+        },
+      }),
+      buildRenderedSettingDef(ctx, "DISPLAY", {
         id: "display-mobile-status-dot-pos",
         name: $("setting.remote.mobile_status_dot_pos"),
         rawDesc: $("setting.remote.mobile_status_dot_pos_desc"),
@@ -2201,12 +2277,11 @@ export class SettingTab extends PluginSettingTab {
               .addOption("bottom-left", $("setting.remote.mobile_status_dot_pos_bl"))
               .addOption("menu-bar", $("setting.remote.mobile_status_dot_pos_menu"))
               .setValue(initialPos)
-              .setDisabled(!Platform.isMobile)
               .onChange(async (value: string) => {
                 this.plugin.settings.mobileStatusDotPosition = value as "hidden" | "top-right" | "top-left" | "bottom-right" | "bottom-left" | "menu-bar"
                 menuBar116Hint?.toggleClass("fns-hidden", value !== "menu-bar")
-                await this.plugin.saveAndReloadServices()
-                this.plugin.menuManager?.updateRibbonIcon(this.plugin.websocket.isAuth)
+                await this.plugin.saveSettings()
+                if (Platform.isMobile) this.plugin.menuManager?.updateRibbonIcon(this.plugin.websocket.isAuth)
               }),
           )
           menuBar116Hint = infoEl?.createDiv("fns-setting-warning") ?? null
@@ -2219,7 +2294,7 @@ export class SettingTab extends PluginSettingTab {
             const hint = infoEl?.createDiv("fns-setting-warning")
             if (hint) {
               setIcon(hint.createSpan(), "smartphone")
-              hint.createSpan({ text: $("setting.remote.mobile_status_dot_pos_hint") })
+              hint.createSpan({ text: mobileHint })
             }
           }
         },

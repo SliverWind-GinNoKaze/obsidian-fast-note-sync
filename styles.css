@@ -4453,6 +4453,26 @@ button.conflict-mode-btn.is-active {
   left: 2px;
 }
 
+.fns-desktop-status-icon {
+  z-index: var(--layer-status-bar, 15);
+}
+.fns-desktop-status-icon.pos-top-right {
+  top: calc(var(--header-height, 40px) + 6px);
+  right: 12px;
+}
+.fns-desktop-status-icon.pos-top-left {
+  top: calc(var(--header-height, 40px) + 6px);
+  left: 12px;
+}
+.fns-desktop-status-icon.pos-bottom-right {
+  bottom: 32px;
+  right: 12px;
+}
+.fns-desktop-status-icon.pos-bottom-left {
+  bottom: 32px;
+  left: 12px;
+}
+
 .fns-mobile-status-dot.is-connected {
   background-color: #4caf50;
   box-shadow: 0 0 6px rgba(76, 175, 80, 0.6);

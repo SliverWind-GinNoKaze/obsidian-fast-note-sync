@@ -48,6 +48,7 @@ import {
 } from "./lib/settings/sync_rules_file";
 import { SsoImportModal } from "./views/sso-import-modal";
 import { StatusBarManager, type StatusIssueCounts } from "./lib/ui/status_bar_manager";
+import { UiProfile } from "./lib/settings/ui_profile";
 import { normalizeStatusBarIcons } from "./lib/ui/status_bar_icons"
 import { normalizeFloatingButtons } from "./lib/ui/floating_buttons";
 import { SyncProgressTracker } from "./lib/sync/sync_progress_tracker";
@@ -1002,6 +1003,38 @@ export default class FastSync extends Plugin {
     delete (window as Window & { FastSyncDebug?: unknown }).FastSyncDebug
   }
 
+  readonly uiProfile = new UiProfile()
+  get uiProfilePath() { return this.app.vault.configDir + "/fns-ui.json" }
+
+  refreshProfileUi() {
+    this.applyMobileToastTop()
+    this.menuManager?.refreshStatusBarIcons()
+    this.menuManager?.refreshUpgradeBadge()
+    this.menuManager?.updateRibbonIcon(this.websocket?.isAuth ?? false)
+    this.shareIndicatorManager?.regenerateCss()
+    this.app.workspace.trigger("fns:settings-change")
+    this.settingTab?.refresh()
+  }
+
+  async reloadUiProfile(initial = false, force = false) {
+    try {
+      await this.uiProfile.load(this.app.vault.adapter, this.uiProfilePath, this.settings, initial, force)
+      if (!initial) this.refreshProfileUi()
+    } catch (error) {
+      dumpError("Cannot load fns-ui.json", error)
+      showSyncNotice(tr("无法加载统一界面，请检查 fns-ui.json。", "Could not load fns-ui.json."), 5000, { tone: "error" })
+    }
+  }
+
+  async saveUiProfile(enabled?: boolean) {
+    await this.uiProfile.save(this.app.vault.adapter, this.uiProfilePath, this.settings, () => {
+      if (this.settings.configSyncEnabled) {
+        void this.configManager?.handleRawEvent(this.uiProfilePath, true).catch(error => dumpError("UI sync failed", error))
+      }
+    }, enabled)
+    if (enabled !== undefined) this.refreshProfileUi()
+  }
+
   async loadSettings() {
     const data = await this.loadData() as LegacySettings | null
     this.settings = Object.assign({}, DEFAULT_SETTINGS, data, {
@@ -1190,6 +1223,7 @@ export default class FastSync extends Plugin {
       hasMigration = true
     }
 
+    await this.reloadUiProfile(true)
     if (this.setupHold) this.settings.manualSyncEnabled = true;
     if (this.importedConnection) {
       this.importedSavedConfigSync = this.settings.configSyncEnabled;
@@ -1463,6 +1497,7 @@ export default class FastSync extends Plugin {
 
     const settingsToSave: Record<string, unknown> = {
       ...restSettings,
+      ...this.uiProfile.localSettings,
       apiToken: persistTokenEnc,
       api: persistApi,
       vault: persistVault,
@@ -1474,6 +1509,15 @@ export default class FastSync extends Plugin {
     }
 
     await this.saveData(settingsToSave)
+    if (this.uiProfile.enabled) {
+      try {
+        await this.saveUiProfile()
+      } catch (error) {
+        dumpError("UI profile write failed", error)
+        showSyncNotice(tr("统一界面未保存，请检查配置文件。", "Shared display settings were not saved."), 5000, { tone: "error" })
+        await this.reloadUiProfile(false, true)
+      }
+    }
   }
 
   async saveAndReloadServices(setItem: string = "", beforeReload?: () => void) {

@@ -78,13 +78,13 @@ test("progress, warning, failure, disconnect and unload supersede completion",()
     assert.equal(timers.size,0);
 });
 
-test("both mobile corners follow the same progress, warnings and connection state",()=>{
+for (const isMobile of [true,false]) test(`${isMobile?"mobile":"desktop"} corners follow progress, warnings and connection state`,()=>{
     const {bar}=fixture();
     const source=fs.readFileSync("src/lib/ui/menu_manager.ts","utf8");
     const exports={};
     vm.runInNewContext(ts.transpileModule(source,{compilerOptions:{
         module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022
-    }}).outputText,{exports,require:()=>({Platform:{isMobile:true},setIcon:(el,id)=>el.icon=id})});
+    }}).outputText,{exports,require:()=>({Platform:{isMobile},setIcon:(el,id)=>el.icon=id})});
     const menu=Object.create(exports.MenuManager.prototype);
     const el={
         dataset:{},className:"",children:[],
@@ -93,17 +93,30 @@ test("both mobile corners follow the same progress, warnings and connection stat
         empty(){this.children=[];this.icon=null},
         createSpan(name){this.children.push(name);return this},
         setCssProps(props){this.pct=props["--fns-ring-value"]},
-        setAttribute(){},removeAttribute(){}
+        setAttribute(){},removeAttribute(){},remove(){this.removed=true}
     };
-    menu.getMainDocument=()=>({body:{querySelector:()=>el,querySelectorAll:()=>[el]}});
+    menu.getMainDocument=()=>({body:{createDiv:()=>el,querySelector:()=>el,querySelectorAll:()=>[el]}});
     menu.cleanupMobileHeaderIcons=()=>{};
     menu.statusBarManager=bar;
     menu.plugin={settings:{}};
     bar.plugin.menuManager=menu;
-    for(const pos of ["top-left","top-right"]){
-        menu.plugin.settings.mobileStatusDotPosition=pos;
-        menu.updateMobileStatusDot(false);
-        assert.ok(el.hasClass(pos==="top-left"?"pos-tl":"pos-tr"));
+    if (!isMobile) {
+        menu.plugin.settings.mobileStatusDotPosition="menu-bar";
+        menu.updateDesktopStatusIcon();
+        assert.equal(menu.floatingStatusEl,null);
+    }
+    const positions=["top-left","top-right"];
+    if (!isMobile) positions.push("bottom-left","bottom-right");
+    for(const pos of positions){
+        if (isMobile) {
+            menu.plugin.settings.mobileStatusDotPosition=pos;
+            menu.updateMobileStatusDot(false);
+            assert.ok(el.hasClass(pos==="top-left"?"pos-tl":"pos-tr"));
+        } else {
+            menu.plugin.settings.desktopStatusIconPosition=pos;
+            menu.updateDesktopStatusIcon();
+            assert.ok(el.hasClass("pos-"+pos));
+        }
         assert.equal(el.icon,"wifi-off");
         bar.setConnected(true);
         assert.equal(el.icon,"wifi-sync");
@@ -116,6 +129,12 @@ test("both mobile corners follow the same progress, warnings and connection stat
         assert.equal(el.icon,"circle-alert");
         bar.setConnected(false);
         assert.equal(el.icon,"wifi-off");
+    }
+    if (!isMobile) {
+        menu.plugin.settings.desktopStatusIconPosition="hidden";
+        menu.updateDesktopStatusIcon();
+        assert.ok(el.removed);
+        assert.equal(menu.plugin.settings.mobileStatusDotPosition,"menu-bar");
     }
 });
 

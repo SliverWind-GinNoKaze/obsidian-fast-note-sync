@@ -78,7 +78,7 @@ export class MenuManager {
   public conflictStatusBarItem: HTMLElement;
   public concurrencyStatusBarItem: HTMLElement;
   private conflictStatusBarBadge: HTMLElement | null = null;
-  private mobileStatusDot: HTMLElement | null = null;
+  private floatingStatusEl: HTMLElement | null = null;
   private mobileHeaderIconStatus: boolean = false;
   private ribbonMutationTimer: number | null = null;
   private ribbonObserver: MutationObserver | null = null;
@@ -299,6 +299,7 @@ export class MenuManager {
   updateRibbonIcon(status: boolean) {
     this.ribbonIconStatus = status;
     this.statusBarManager?.setConnected(status);
+    if (!Platform.isMobile) this.updateDesktopStatusIcon();
     if (!this.ribbonIcon) return;
 
     // 手机端固定使用 wifi 图标，桌面端根据状态切换
@@ -342,6 +343,20 @@ export class MenuManager {
     this.refreshUpgradeBadge();
   }
 
+  updateDesktopStatusIcon() {
+    if (Platform.isMobile) return;
+    const pos = this.plugin.settings.desktopStatusIconPosition;
+    if (!pos || pos === "hidden") {
+      this.floatingStatusEl?.remove();
+      this.floatingStatusEl = null;
+      return;
+    }
+    const icon = this.floatingStatusEl ??= this.getMainDocument().body.createDiv();
+    icon.className = `fns-mobile-status-dot fns-mobile-sync-icon fns-desktop-status-icon pos-${pos}`;
+    icon.setAttribute("role", "img");
+    this.paintSyncIcon(icon);
+  }
+
   /**
    * 更新手机端悬浮连接状态小点
    * Update mobile floating connection status dot
@@ -352,9 +367,9 @@ export class MenuManager {
 
     // menu-bar 模式：注入到 view-actions，不使用浮动点 / Menu-bar mode: inject into view-actions, skip floating dot
     if (pos === 'menu-bar') {
-      if (this.mobileStatusDot) {
-        this.mobileStatusDot.remove();
-        this.mobileStatusDot = null;
+      if (this.floatingStatusEl) {
+        this.floatingStatusEl.remove();
+        this.floatingStatusEl = null;
       }
       doc.body.querySelectorAll(".fns-mobile-status-dot").forEach(el => el.remove());
       this.updateMobileHeaderIcon(status);
@@ -365,22 +380,22 @@ export class MenuManager {
     this.cleanupMobileHeaderIcons();
 
     // 尝试寻找 DOM 中已经存在的点，防止重复创建 (Try to find existing dot in DOM to prevent duplicates)
-    if (!this.mobileStatusDot) {
-      this.mobileStatusDot = doc.body.querySelector(".fns-mobile-status-dot");
+    if (!this.floatingStatusEl) {
+      this.floatingStatusEl = doc.body.querySelector(".fns-mobile-status-dot");
     }
 
     if (pos === 'hidden') {
-      if (this.mobileStatusDot) {
-        this.mobileStatusDot.remove();
-        this.mobileStatusDot = null;
+      if (this.floatingStatusEl) {
+        this.floatingStatusEl.remove();
+        this.floatingStatusEl = null;
       }
       // 确保彻底清理 DOM 中可能残留的其它的点 (Ensure thorough cleanup of any remaining dots in DOM)
       doc.body.querySelectorAll(".fns-mobile-status-dot").forEach(el => el.remove());
       return;
     }
 
-    if (!this.mobileStatusDot) {
-      this.mobileStatusDot = doc.body.createDiv("fns-mobile-status-dot");
+    if (!this.floatingStatusEl) {
+      this.floatingStatusEl = doc.body.createDiv("fns-mobile-status-dot");
     }
 
     // 检查是否有多个点存在（可能由于插件重载或意外情况产生），只保留一个
@@ -388,33 +403,33 @@ export class MenuManager {
     const allDots = doc.body.querySelectorAll(".fns-mobile-status-dot");
     if (allDots.length > 1) {
       allDots.forEach(el => {
-        if (el !== this.mobileStatusDot) el.remove();
+        if (el !== this.floatingStatusEl) el.remove();
       });
     }
 
     // 更新位置类 / Update position classes
     // 注意：这里需要移除所有可能的位置类，而不仅仅是重置 className
     // Note: Need to remove all possible position classes, not just reset className
-    this.mobileStatusDot.className = "fns-mobile-status-dot"; // 重置 / Reset
+    this.floatingStatusEl.className = "fns-mobile-status-dot"; // 重置 / Reset
     const posClass = pos === 'top-right' ? 'pos-tr' :
       pos === 'top-left' ? 'pos-tl' :
         pos === 'bottom-right' ? 'pos-br' : 'pos-bl';
-    this.mobileStatusDot.addClass(posClass);
+    this.floatingStatusEl.addClass(posClass);
 
     if (pos === "top-left" || pos === "top-right") {
-      this.mobileStatusDot.addClass("fns-mobile-sync-icon");
-      this.mobileStatusDot.setAttribute("role", "img");
-      this.paintSyncIcon(this.mobileStatusDot);
+      this.floatingStatusEl.addClass("fns-mobile-sync-icon");
+      this.floatingStatusEl.setAttribute("role", "img");
+      this.paintSyncIcon(this.floatingStatusEl);
       return;
     }
-    this.mobileStatusDot.empty();
-    delete this.mobileStatusDot.dataset.syncIcon;
-    this.mobileStatusDot.removeAttribute("aria-label");
-    this.mobileStatusDot.removeAttribute("role");
+    this.floatingStatusEl.empty();
+    delete this.floatingStatusEl.dataset.syncIcon;
+    this.floatingStatusEl.removeAttribute("aria-label");
+    this.floatingStatusEl.removeAttribute("role");
     if (status) {
-      this.mobileStatusDot.addClass("is-connected");
+      this.floatingStatusEl.addClass("is-connected");
     } else {
-      this.mobileStatusDot.removeClass("is-connected");
+      this.floatingStatusEl.removeClass("is-connected");
     }
   }
 
@@ -423,9 +438,8 @@ export class MenuManager {
    * Inject or update FNS status icon in view-actions (menu-bar mode)
    */
   refreshSyncIcons() {
-    if (!Platform.isMobile) return;
-    if (this.mobileStatusDot?.hasClass("fns-mobile-sync-icon")) this.paintSyncIcon(this.mobileStatusDot);
-    if (this.plugin.settings.mobileStatusDotPosition === "menu-bar") {
+    if (this.floatingStatusEl?.hasClass("fns-mobile-sync-icon")) this.paintSyncIcon(this.floatingStatusEl);
+    if (Platform.isMobile && this.plugin.settings.mobileStatusDotPosition === "menu-bar") {
       this.getMainDocument().querySelectorAll<HTMLElement>(".fns-status-action").forEach(btn => this.paintSyncIcon(btn));
     }
   }
@@ -551,9 +565,9 @@ export class MenuManager {
     this.conflictStatusBarItem?.remove();
     this.conflictStatusBarBadge = null;
 
-    if (this.mobileStatusDot) {
-      this.mobileStatusDot.remove();
-      this.mobileStatusDot = null;
+    if (this.floatingStatusEl) {
+      this.floatingStatusEl.remove();
+      this.floatingStatusEl = null;
     }
     // 确保彻底清理 DOM 中可能残留的其它的点 (Ensure thorough cleanup of any remaining dots in DOM)
     this.getMainDocument().body.querySelectorAll(".fns-mobile-status-dot").forEach(el => el.remove());

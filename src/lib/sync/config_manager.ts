@@ -350,6 +350,7 @@ export class ConfigManager {
         }
         throw error;
       }
+      if (normalized === this.plugin.uiProfilePath) await this.plugin.reloadUiProfile();
       const knownPaths = new Set([...this.fileStates.keys(), ...(this.plugin.configHashManager?.getAllPaths() ?? [])]);
       for (const cachedPath of knownPaths) {
         if ((cachedPath === normalized || cachedPath.startsWith(normalized + "/")) && configShouldSyncFile(cachedPath, this.plugin)) {
@@ -377,6 +378,8 @@ export class ConfigManager {
     await configModify(normalized, this.plugin, eventEnter);
     if (isSyncRulesFilePath(this.plugin, normalized)) {
       await this.plugin.reloadSyncRulesFromFile();
+    } else if (normalized === this.plugin.uiProfilePath) {
+      await this.plugin.reloadUiProfile();
     }
     this.fileStates.set(normalized, stat.mtime);
   }
