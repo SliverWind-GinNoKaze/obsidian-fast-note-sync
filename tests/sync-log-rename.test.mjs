@@ -256,3 +256,35 @@ console.log("sync-log-rename.test.mjs: all checks passed");
   assert.ok(!closed("other"));
   batch.dispose();
 }
+
+{
+  const manager = new SyncLogManager();
+  const plugin = {settings:{vault:"Work",api:"https://one.example"},syncState:{activeSyncContext:"A"},getClientName:()=>"local"};
+  manager.init(plugin);
+  const add = (id, status, action = "ConfigModify", extra = {}) =>
+    manager.addOrUpdateLog({id, type:"send", path:"settings.json", action, status, ...extra}, {skipPersist:true});
+  const row = id => manager.getLogs().find(log=>log.id === id);
+  const counts = {config:1,note:0,attachment:0,folder:0};
+  add("error","error");
+  add("warning","warning");
+  const ids = manager.roundIssues("A", counts, counts);
+  assert.deepEqual([...ids],["error","warning"]);
+  assert.equal(manager.roundIssues("B", counts, counts), undefined);
+  assert.equal(manager.roundIssues("A", {...counts, config:2}, counts), undefined);
+  add("summary","error","SyncSummary",{type:"info",path:undefined,failureIds:ids});
+  plugin.syncState.activeSyncContext = "B";
+  add("later","error");
+  const verified = new Set(manager.openPathIssues().filter(log => log.issueContext === "A"));
+  plugin.settings.api = "https://other.example";
+  assert.equal(manager.resolveFailuresMatching((_, log) => verified.has(log)), 0);
+  plugin.settings.api = "https://one.example";
+  assert.equal(manager.resolveFailuresMatching((_, log) => verified.has(log) && log.status === "warning"), 1);
+  assert.ok(row("warning").resolvedAt);
+  assert.ok(!row("summary").resolvedAt && !row("error").resolvedAt && !row("later").resolvedAt);
+  assert.equal(manager.resolveFailuresMatching((_, log) => verified.has(log)), 1);
+  assert.ok(row("summary").resolvedAt);
+  assert.equal(row("error").status,"error");
+  assert.equal(row("warning").status,"warning");
+  assert.ok(!row("later").resolvedAt);
+  manager.dispose();
+}

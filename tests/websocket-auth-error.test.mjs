@@ -122,7 +122,7 @@ vm.runInNewContext(transpiled, {
   exports: module.exports,
   console,
   TextDecoder,
-  window: { setTimeout, clearTimeout },
+  window: { setTimeout, clearTimeout, sessionStorage: { removeItem() {} } },
   setTimeout,
   clearTimeout,
 }, { filename: sourcePath });
@@ -349,3 +349,59 @@ for (const direction of ["pull", "push"]) {
 }
 
 console.log("WebSocket authorization and one-way sync assertions passed");
+
+// Idle protection is local and sticky. Restart, ordinary reconnect and a
+// connection-only setup retry must not silently grant permission to sync.
+{
+  const day = 86400000;
+  const old = Date.now() - 8 * day;
+  const values = new Map([["lastSyncSuccessTime", old]]);
+  const create = () => {
+    const plugin = {
+      syncState: new stateModule.exports.SyncState(),
+      app: { vault: { getName: () => "fixture" } },
+      localStorageManager: {
+        getMetadata: key => values.get(key),
+        setMetadata: (key, value) => values.set(key, String(value)),
+      },
+    };
+    const ws = new module.exports.WebSocketManager(plugin);
+    ws.client.isRegister = true;
+    ws.client.register = () => { ws.client.isRegister = true; };
+    ws.unRegister = stop => { assert.equal(stop, true); ws.client.isRegister = false; };
+    ws.refreshIdlePause();
+    return { plugin, ws };
+  };
+  const { ws, plugin } = create();
+  assert.equal(ws.isRegister, true, "disabled by default");
+  values.set("idlePauseDays", "7");
+  values.delete("lastSyncSuccessTime");
+  ws.refreshIdlePause();
+  assert.equal(ws.isRegister, true, "allow first sync");
+  values.set("lastSyncSuccessTime", old);
+  plugin.isSyncing = true;
+  ws.refreshIdlePause();
+  assert.equal(ws.isRegister, true, "do not abort in-flight work");
+  plugin.isSyncing = false;
+  assert.equal(ws.checkIdlePause(), true);
+  assert.equal(ws.isRegister, false);
+  values.set("idlePauseDays", "0");
+  const restarted = create().ws;
+  assert.equal(restarted.isRegister, false, "changing policy does not unlock a paused vault");
+  await restarted.register();
+  await restarted.resume(true);
+  assert.equal(restarted.isRegister, false);
+  values.set("idlePauseDays", "7");
+  await restarted.resume();
+  assert.equal(restarted.isRegister, true);
+  assert.equal(values.get("lastSyncSuccessTime"), old);
+  assert.equal(restarted.checkIdlePause(), false);
+  restarted.clearIdleTimer();
+  const later = create().ws;
+  assert.equal(later.isRegister, true, "resume survives restart");
+  values.set("idleResumeTime", old);
+  values.set("lastSyncSuccessTime", Date.now());
+  later.refreshIdlePause();
+  assert.equal(later.isRegister, true, "success starts a fresh period");
+  later.clearIdleTimer();
+}

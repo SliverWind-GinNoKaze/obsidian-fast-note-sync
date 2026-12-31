@@ -29,7 +29,8 @@ function display(plugin: FastSync): SyncDisplay {
     const pct = Math.floor(plugin.progressTracker.getOverallPct());
     return { icon: "refresh-cw", tone: "active", label: `${pct}% ${stage}`, progress: pct };
   }
-  if (!plugin.websocket.isRegister) return { icon: "pause", tone: "idle", label: $("ui.menu.enable_sync") };
+  if (!plugin.websocket.isRegister) return { icon: "pause", tone: "idle",
+    label: plugin.websocket.idlePaused ? $("ui.status.idle_paused") : $("ui.menu.enable_sync") };
   if (!plugin.websocket.isAuth) return { icon: "wifi-off", tone: "error", label: $("setting.remote.disconnected") };
   if (plugin.syncState.conflictedPaths.size || plugin.syncOutbox?.attachmentConflicts?.().length || (plugin.configConflictManager?.getCount() || 0) > 0) return { icon: "alert-triangle", tone: "warning", label: $("ui.menu.conflicts") };
   const barState = plugin.statusBarManager?.getState();

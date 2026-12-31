@@ -631,7 +631,8 @@ function liveConfigGuard(plugin: FastSync, path: string) {
 }
 
 export const configModify = async function (path: string, plugin: FastSync, eventEnter: boolean = false, content?: string,
-    resolverGuard?: (content: string) => boolean, resolveMeta?: ConfigConflictResolveMeta) {
+    resolverGuard?: (content: string) => boolean, resolveMeta?: ConfigConflictResolveMeta,
+    onSkip?: (reason: "unchanged" | "busy" | "excluded" | "conflict" | "encoding") => void) {
     if (plugin.settings.configSyncEnabled == false || plugin.settings.readonlySyncEnabled) return;
     const isVirtual = path.startsWith(plugin.localStorageManager.syncPathPrefix);
     const normalizedPath = isVirtual ? path : normalizePath(path);
@@ -641,6 +642,7 @@ export const configModify = async function (path: string, plugin: FastSync, even
     }
     if (eventEnter && plugin.ignoredConfigFiles.has(normalizedPath)) return;
     if (!configShouldSyncFile(normalizedPath, plugin)) {
+        onSkip?.("excluded");
         if (resolverGuard) dumpError("[ConfigConflict] configModify rejected (excluded by config sync rules):", normalizedPath);
         return;
     }
@@ -653,6 +655,7 @@ export const configModify = async function (path: string, plugin: FastSync, even
     if (!resolverGuard && plugin.configConflictManager?.isBlocked(normalizedPath)) {
         // An external editor may have resolved the conflict without opening the dialog.
         await plugin.configConflictManager.reconcileLocalCopy?.(normalizedPath);
+        onSkip?.(plugin.configConflictManager.has?.(normalizedPath) ? "conflict" : "unchanged");
         if (plugin.configConflictManager.has?.(normalizedPath)) {
             dump(`ConfigModify skipped (unresolved config conflict): ${normalizedPath}`);
         }
@@ -669,6 +672,7 @@ export const configModify = async function (path: string, plugin: FastSync, even
             dumpError("[ConfigConflict] configModify rejected (active config write still in flight):", normalizedPath);
             return false;
         }
+        onSkip?.("busy");
         previous.queued = { content };
         plugin.smartSync?.configChanged?.(normalizedPath);
         return false;
@@ -704,6 +708,7 @@ export const configModify = async function (path: string, plugin: FastSync, even
                     mtime = res.snapshot.mtime;
                     ctime = res.snapshot.ctime;
                 } else if (res.status === "busy") {
+                    onSkip?.("busy");
                     const attempt = (transientConfigReadAttempts.get(normalizedPath) ?? 0) + 1;
                     if (attempt <= MAX_SILENT_CONFIG_RETRIES) {
                         transientConfigReadAttempts.set(normalizedPath, attempt);
@@ -721,6 +726,7 @@ export const configModify = async function (path: string, plugin: FastSync, even
             } catch (error) {
                 if (isInvalidUtf8ConfigError(error)) {
                     transientConfigReadAttempts.delete(normalizedPath);
+                    onSkip?.("encoding");
                     dump(`[ConfigModify] Skipping non-UTF-8 config file: ${normalizedPath}`);
                     SyncLogManager.getInstance().addLog('send', 'ConfigModify', `跳过非 UTF-8 配置文件 · ${normalizedPath}`, 'warning', normalizedPath);
                     return;
@@ -757,6 +763,7 @@ export const configModify = async function (path: string, plugin: FastSync, even
             if (plugin.configManager && !isVirtual) {
                 plugin.configManager.updateFileState(normalizedPath, mtime);
             }
+            onSkip?.("unchanged");
             dump(`Config modify intercepted (content unchanged): ${normalizedPath}`);
             return;
         }

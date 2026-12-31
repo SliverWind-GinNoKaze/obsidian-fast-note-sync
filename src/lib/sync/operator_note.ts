@@ -695,14 +695,15 @@ function notePriority(plugin: FastSync, path: string): { priority: number; bulk:
  * 笔记修改事件处理
  */
 export const noteModify = async function (file: TAbstractFile, plugin: FastSync, eventEnter: boolean = false,
-    push?: {baseHash: string; current: (content: string) => boolean}) {
+    push?: {baseHash: string; current: (content: string) => boolean},
+    onSkip?: (reason: "unchanged" | "busy" | "excluded") => void) {
   if (!push && plugin.smartSync?.holdRepair?.(normalizePath(file.path))) return;
   if (plugin.settings.syncEnabled == false || plugin.settings.readonlySyncEnabled) return;
   if (!(file instanceof TFile)) return;
   const normalizedPath = normalizePath(file.path);
   if (!normalizedPath.toLowerCase().endsWith(".md")) return;
   if (eventEnter && plugin.isIgnoredFile(normalizedPath)) return;
-  if (isPathExcluded(normalizedPath, plugin)) return;
+  if (isPathExcluded(normalizedPath, plugin)) { onSkip?.("excluded"); return; }
 
   // Issue #276: 处于未解决冲突状态的笔记禁止自动上传，避免静默覆盖其他设备
   if (plugin.syncState.conflictedPaths.has(normalizedPath) || isPendingRenameConflictSource(plugin, normalizedPath)) {
@@ -729,6 +730,7 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
     const inFlight = plugin.syncState.pendingNoteSendSnapshots.get(normalizedPath);
     if (inFlight) {
       inFlight.dirty = true;
+      onSkip?.("busy");
       return;
     }
 
@@ -768,6 +770,7 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
       if (finalSize > (plugin.settings.noteSyncLimit ?? 20) * 1048576) return;
 
       if (!push && contentHash === baseHash && (lastSyncMtime !== undefined && lastSyncMtime === finalMtime)) {
+        onSkip?.("unchanged");
         dump(`Note modify intercepted (content hash & mtime match): ${normalizedPath}`);
         return;
       }

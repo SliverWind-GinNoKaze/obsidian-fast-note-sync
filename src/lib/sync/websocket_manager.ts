@@ -368,6 +368,7 @@ export class WebSocketManager {
         );
       },
       preConnectProbe: async () => {
+        if (this.checkIdlePause()) return false;
         const needProbe = this.plugin.settings.autoRedirectEnabled || this.plugin.settings.wsPreProbeEnabled;
         if (needProbe) {
           return await this.plugin.api.probeApiRedirect(this.plugin.runApi);
@@ -375,6 +376,7 @@ export class WebSocketManager {
         return true;
       },
       onOpen: (client) => {
+        if (this.checkIdlePause()) return;
         client.Send(WSAction.ClientReceiveAuth, this.plugin.settings.apiToken);
         dump("Service authorization");
         this.clearAuthTimeout();
@@ -526,6 +528,55 @@ export class WebSocketManager {
   public addActivityListener(listener: () => void) {
     this.client.addActivityListener(listener);
   }
+  // This device only. Never advance the real sync clock or the offline deletion guard on resume.
+  private idleDeadline = Infinity;
+  private idleTimer?: number;
+  public idlePaused = false;
+
+  public clearIdleTimer() {
+    if (this.idleTimer !== undefined) window.clearTimeout(this.idleTimer);
+    this.idleTimer = undefined;
+  }
+
+  private scheduleIdleCheck(delay: number) {
+    this.clearIdleTimer();
+    this.idleTimer = window.setTimeout(() => {
+      this.idleTimer = undefined;
+      if (!this.plugin.unloaded) this.refreshIdlePause();
+    }, Math.min(delay, 86400000));
+  }
+
+  public refreshIdlePause() {
+    this.clearIdleTimer();
+    const store = this.plugin.localStorageManager;
+    const days = Number(store.getMetadata("idlePauseDays"));
+    const last = Math.max(Number(store.getMetadata("lastSyncSuccessTime")) || 0,
+      Number(store.getMetadata("idleResumeTime")) || 0);
+    this.idleDeadline = Number.isSafeInteger(days) && days > 0 && last > 0 ? last + days * 86400000 : Infinity;
+    this.idlePaused = store.getMetadata("idlePauseLocked") === "1";
+    if (!this.checkIdlePause() && Number.isFinite(this.idleDeadline) && this.idleTimer === undefined) {
+      this.scheduleIdleCheck(Math.max(1000, this.idleDeadline - Date.now()));
+    }
+  }
+
+  public checkIdlePause(): boolean {
+    if (this.temporary || (!this.idlePaused && Date.now() < (this.idleDeadline ?? Infinity))) return false;
+    const p = this.plugin;
+    if (!this.idlePaused && (p.isSyncing || p.syncState.activeSyncContext ||
+        p.fileDownloadSessions?.size || p.syncState.pendingFileSendSnapshots?.size ||
+        p.syncState.pendingNoteSendSnapshots?.size || p.syncState.pendingConfigPushPaths?.size)) {
+      if (this.idleTimer === undefined) this.scheduleIdleCheck(30000);
+      return false;
+    }
+    const newlyPaused = !this.idlePaused;
+    this.idlePaused = true;
+    this.clearIdleTimer();
+    if (newlyPaused) p.localStorageManager.setMetadata("idlePauseLocked", "1");
+    if (this.isRegister) this.unRegister(true);
+    if (newlyPaused) showSyncNotice($("ui.menu.idle_paused"), 6000, { tone: "warning" });
+    return true;
+  }
+
   public pause() {
     this.connectOnly = false;
     window.sessionStorage.setItem("fast-note-sync:paused:" + this.plugin.app.vault.getName(), "1");
@@ -534,12 +585,21 @@ export class WebSocketManager {
   private connectOnly = false;
   public resume(connectOnly = false) {
     if (this.temporary) return;
+    if (this.idlePaused) {
+      if (connectOnly) return;
+      const store = this.plugin.localStorageManager;
+      store.setMetadata("idleResumeTime", Date.now());
+      store.setMetadata("idlePauseLocked", "0");
+      this.refreshIdlePause();
+      if (this.idlePaused) return;
+    }
     this.connectOnly = connectOnly;
     this.plugin.syncState.versionBlocked = null;
     window.sessionStorage.removeItem("fast-note-sync:paused:" + this.plugin.app.vault.getName());
     return this.register();
   }
   public register() {
+    if (this.checkIdlePause()) return Promise.resolve();
     this.plugin.syncState.versionBlocked = null;
     return this.client.register();
   }
@@ -664,6 +724,7 @@ export class WebSocketManager {
     }
   }
   public SendMessage(action: WSAction.WSSendAction, data: unknown, before?: () => boolean, after?: () => void, context?: string): Promise<boolean> {
+    if (this.checkIdlePause()) return Promise.resolve(false);
     if (LIVE_EDIT_ACTIONS.has(action) && (this.plugin.syncState.direction === "pull" || (this.temporary && !context))) return Promise.resolve(false);
     const injectedData = this.injectContext(action, data, context);
     return this.client.SendMessage(action, injectedData, before, () => {
@@ -674,6 +735,7 @@ export class WebSocketManager {
     });
   }
   public Send(action: WSAction.WSSendAction, data: unknown, after?: () => void, context?: string): boolean {
+    if (this.checkIdlePause()) return false;
     if (LIVE_EDIT_ACTIONS.has(action) && (this.plugin.syncState.direction === "pull" || (this.temporary && !context))) return false;
     const injectedData = this.injectContext(action, data, context);
     return this.client.Send(action, injectedData, () => {
@@ -716,6 +778,7 @@ export class WebSocketManager {
   }
 
   private handleStructuredMessage(msgAction: string, data: unknown) {
+    if (this.checkIdlePause()) return;
     if (!this.isStructuredMessageData(data)) {
       return;
     }

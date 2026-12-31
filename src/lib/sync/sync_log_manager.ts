@@ -54,6 +54,7 @@ export interface SyncLog {
     cause?: string;
     automatic?: boolean;
     resolvedAt?: number;
+    issueContext?: string;
     failureIds?: readonly string[];
     id: string;
     timestamp: number;
@@ -272,7 +273,9 @@ export class SyncLogManager {
                     this.failedCount++;
                 }
             }
-            if (statusChanged) updatedLog.resolvedAt = undefined;
+            if (statusChanged) {
+                updatedLog.resolvedAt = undefined;
+            }
             this.logs.set(log.id, updatedLog);
             if (["error", "warning"].includes(updatedLog.status) && !updatedLog.resolvedAt) this.track(updatedLog);
 
@@ -326,6 +329,7 @@ export class SyncLogManager {
                 this.persistToFile(newLog);
             }
         }
+        if (log.failureIds?.length && this.settleSummaries(vault)) this.notifyFailedCountListeners();
         const event = this.logs.get(log.id);
         if (event?.status === "success" && event.path && event.type === "receive" && this.openFailures.has(event.path)) {
             const action = event.action;
@@ -408,7 +412,24 @@ export class SyncLogManager {
         if (scan?.status === "error" && scan.failureIds?.length === count) return scan.failureIds;
     }
 
+    // Only associate a summary when all counted issues have unambiguous detail rows.
+    public roundIssues(context: string | null, errors: Record<SummaryCategory, number>, warnings: Record<SummaryCategory, number>) {
+        if (!context) return;
+        const ids: string[] = [];
+        const remaining = { error: {...errors}, warning: {...warnings} };
+        for (const row of this.logs.values()) {
+            if (row.issueContext !== context || row.vault !== this.plugin?.settings.vault || !row.path ||
+                (row.status !== "error" && row.status !== "warning")) continue;
+            if (row.category === "summary" || row.category === "other") return;
+            if (remaining[row.status][row.category] <= 0) return;
+            remaining[row.status][row.category]--;
+            ids.push(row.id);
+        }
+        if (ids.length && [...Object.values(remaining.error), ...Object.values(remaining.warning)].every(n => n === 0)) return ids;
+    }
+
     private track(log: SyncLog, server = this.plugin?.settings.api || "") {
+        log.issueContext ??= this.plugin?.syncState?.activeSyncContext ?? undefined;
         const path = log.path || "";
         let rows = this.openFailures.get(path);
         if (!rows) {
@@ -423,6 +444,33 @@ export class SyncLogManager {
         const rows = this.openFailures.get(path);
         rows?.delete(log.id);
         if (!rows?.size) this.openFailures.delete(path);
+    }
+
+    // Snapshot the actual rows so a later failure at the same path cannot inherit a prior check.
+    public openPathIssues() {
+        const pending: SyncLog[] = [];
+        for (const [path, rows] of this.openFailures) {
+            if (!path) continue;
+            for (const [id, server] of rows) {
+                const log = this.logs.get(id);
+                if (log && !log.resolvedAt && log.vault === this.plugin?.settings.vault &&
+                    server === (this.plugin?.settings.api || "")) pending.push(log);
+            }
+        }
+        return pending;
+    }
+
+    private settleSummaries(vault?: string) {
+        let unread = false;
+        for (const [id, server] of this.openFailures.get("") ?? []) {
+            const row = this.logs.get(id);
+            if (!row?.failureIds?.length || row.vault !== vault || server !== (this.plugin?.settings.api || "")) continue;
+            if (!row.failureIds.every(child => !!this.logs.get(child)?.resolvedAt)) continue;
+            this.logs.set(id, {...row, resolvedAt: Date.now()});
+            this.untrack(row);
+            if (this.unreadFailures.delete(id)) unread = true;
+        }
+        return unread;
     }
 
     // Preserve the historical error and its original message in "failed only".
@@ -440,16 +488,7 @@ export class SyncLogManager {
             changed = true;
         }
         // A summary is recoverable only when every counted failure has direct evidence.
-        if (changed) {
-            for (const [id,server] of this.openFailures.get("") ?? []) {
-                const row = this.logs.get(id);
-                if (!row?.failureIds?.length || row.vault !== vault || server !== (this.plugin?.settings.api || "")) continue;
-                if (!row.failureIds.every(child => !!this.logs.get(child)?.resolvedAt)) continue;
-                this.logs.set(id,{...row,resolvedAt:Date.now()});
-                this.untrack(row);
-                if (this.unreadFailures.delete(id)) unread = true;
-            }
-        }
+        if (changed && this.settleSummaries(vault)) unread = true;
         if (unread) this.notifyFailedCountListeners();
         if (changed) this.notify();
     }
@@ -471,7 +510,7 @@ export class SyncLogManager {
             if (!path) continue;
             for (const [id, server] of Array.from(rows.entries())) {
                 const log = this.logs.get(id);
-                if (!log || log.vault !== vault || server !== currentServer || log.status !== "error" || log.resolvedAt) continue;
+                if (!log || log.vault !== vault || server !== currentServer || !["error", "warning"].includes(log.status) || log.resolvedAt) continue;
                 if (!predicate(path, log)) continue;
                 this.logs.set(id, { ...log, resolvedAt: now });
                 this.untrack(log);
@@ -481,15 +520,7 @@ export class SyncLogManager {
         }
 
         if (resolvedCount > 0) {
-            for (const [id, server] of Array.from((this.openFailures.get("") ?? new Map<string, string>()).entries())) {
-                const row = this.logs.get(id);
-                if (!row?.failureIds?.length || row.vault !== vault || server !== currentServer) continue;
-                if (!row.failureIds.every(child => !!this.logs.get(child)?.resolvedAt)) continue;
-                this.logs.set(id, { ...row, resolvedAt: now });
-                this.untrack(row);
-                if (this.unreadFailures.delete(id)) unread = true;
-            }
-            if (unread) this.notifyFailedCountListeners();
+            if (this.settleSummaries(vault) || unread) this.notifyFailedCountListeners();
             this.notify();
         }
         return resolvedCount;

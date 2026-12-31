@@ -721,3 +721,34 @@ test("dual-compatibility refresh(), refreshState(), isOpen guard, and legacy dis
   assert.equal(refreshDomStateCalls, 1, "declarative refreshState() should invoke refreshDomState()");
   assert.equal(displayCalls, 2, "declarative mode should not invoke legacy display()");
 });
+
+test("idle pause days control validates whole days and applies changes to local metadata only", () => {
+  for (const mobile of [false,true]) {
+    const {SettingTab} = loadSettingsUnderLocale("zh-cn", {isMobile:mobile});
+    const plugin = createMockPlugin();
+    const saved = new Map();
+    let refreshed = 0, change;
+    plugin.localStorageManager = {
+      getMetadata: key => saved.get(key),
+      setMetadata: (key, value) => saved.set(key, String(value)),
+    };
+    plugin.websocket.refreshIdlePause = () => refreshed++;
+    const tab = new SettingTab({vault:{configDir:".obsidian"}}, plugin);
+    const item = tab.getSettingDefinitions().flatMap(g => g.items).find(i => i.id === "sync-idle-pause-days");
+    const input = createMockEl("input");
+    input.addEventListener = (name, fn) => { if (name === "change") change = fn; };
+    const cleanup = item.render({
+      settingEl:createMockEl("setting-item"),
+      addText: cb => cb({inputEl:input,setValue: value => { input.value = value; }}),
+    });
+    assert.equal(input.value, "0");
+    for (const [n, valid] of [[7,true],[-1,false],[1.5,false],[NaN,false],[Number.MAX_SAFE_INTEGER+1,true],[0,true]]) {
+      input.valueAsNumber = n;
+      input.validity = {valid};
+      change();
+      assert.equal(saved.get("idlePauseDays"), n === 0 ? "0" : "7");
+    }
+    assert.equal(refreshed, 2);
+    cleanup?.();
+  }
+});

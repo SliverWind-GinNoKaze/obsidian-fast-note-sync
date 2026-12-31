@@ -6,6 +6,7 @@ import type FastSync from "../../main";
 
 type MetadataField =
     | 'lastNoteSyncTime' | 'lastFileSyncTime' | 'lastConfigSyncTime' | 'lastFolderSyncTime'
+    | 'idlePauseDays' | 'idlePauseLocked' | 'idleResumeTime'
     | 'lastSyncSuccessTime' | 'lastNoteSyncSuccessTime' | 'lastFileSyncSuccessTime' | 'conflictScopeTime'
     | 'clientName' | 'isInitSync' | 'serverVersion' | 'serverChangelog'
     | 'serverVersionIsNew' | 'serverVersionNewName' | 'serverVersionNewLink' | 'serverVersionNewChangelogContent'

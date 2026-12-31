@@ -495,6 +495,8 @@ export default class FastSync extends Plugin {
     if (window.sessionStorage.getItem("fast-note-sync:paused:" + this.app.vault.getName())) this.websocket.isRegister = false
 
     await this.loadSettings()
+    this.websocket.refreshIdlePause()
+    this.register(() => this.websocket.clearIdleTimer())
     await this.syncOutbox.prepareMobile()
 
     // PR #335: 注册诊断日志脱敏上下文（每次脱敏时现取，支持运行期改设置立即生效）

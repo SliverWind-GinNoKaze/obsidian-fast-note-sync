@@ -2,11 +2,11 @@ import { prepareMirror } from "./mirror";
 import { TFolder, TFile, normalizePath } from "obsidian";
 
 import { retryAttachment, fileModify, invalidateFileRevision, receiveFileUpload, receiveFileSyncUpdate, receiveFileSyncDelete, receiveFileSyncMtime, receiveFileSyncChunkDownload, receiveFileSyncEnd, checkAndUploadAttachments, receiveFileSyncRename, receiveFileRenameAck, receiveFileUploadAck, receiveFileDeleteAck, isPluginUnloading, resetFileDownloadSessions, failStalledFileDownloadSessions, clearUploadQueue, releasePendingFileOpSlots, hasPendingDownloadCommit, recoverInterruptedDownloads, resetDownloadCommitAttempts } from "./operator_file";
-import { attachmentVersionHash, COMPLETE_SAMPLE_LIMIT, hashQueue, hashContent, hashContentAsync, dump, dumpError, isPathExcluded, isFolderSyncPathExcluded, configIsPathExcluded, isPathInConfigSyncDirs, getConfigSyncCustomDirs, generateUUID, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, hashFileWithSize, readFileSnapshot, readVaultNoteText, formatFileSize, yieldToMain, conflictDirectory, conflictBackupStem, sleep } from "../utils/helpers";
-import { configModify, invalidateConfigRevision, receiveConfigSyncModify, receiveConfigUpload, receiveConfigSyncMtime, receiveConfigSyncDelete, receiveConfigSyncEnd, configRead, readStableConfigSnapshot, configAllPaths, configShouldSyncFile, receiveConfigSyncClear, receiveConfigModifyAck, receiveConfigDeleteAck, releasePendingConfigDeleteAckSlots, hasPendingConfigUploadWait, isConfigUploadRefused, hasRefusedConfigUpload, clearConfigUploadRefusals, liveConfigWriteSlotPaths, releaseRoundConfigWrites } from "./operator_config";
+import { isExternalDocumentPath, attachmentVersionHash, COMPLETE_SAMPLE_LIMIT, hashQueue, hashContent, hashContentAsync, dump, dumpError, isPathExcluded, isFolderSyncPathExcluded, configIsPathExcluded, isPathInConfigSyncDirs, getConfigSyncCustomDirs, generateUUID, showSyncNotice, isLargeBinarySyncRisk, describeBinarySyncLimit, hashFileWithSize, readFileSnapshot, readVaultNoteText, formatFileSize, yieldToMain, conflictDirectory, conflictBackupStem, sleep } from "../utils/helpers";
+import { configModify, hasActiveConfigWrite, invalidateConfigRevision, receiveConfigSyncModify, receiveConfigUpload, receiveConfigSyncMtime, receiveConfigSyncDelete, receiveConfigSyncEnd, configRead, readStableConfigSnapshot, configAllPaths, configShouldSyncFile, receiveConfigSyncClear, receiveConfigModifyAck, receiveConfigDeleteAck, releasePendingConfigDeleteAckSlots, hasPendingConfigUploadWait, isConfigUploadRefused, hasRefusedConfigUpload, clearConfigUploadRefusals, liveConfigWriteSlotPaths, releaseRoundConfigWrites } from "./operator_config";
 import { noteModify, invalidateNoteRevision, receiveNoteSyncModify, receiveNoteUpload, receiveNoteSyncMtime, receiveNoteSyncDelete, receiveNoteSyncEnd, receiveNoteSyncRename, receiveNoteModifyAck, receiveNoteRenameAck, receiveNoteDeleteAck, releasePendingNoteOpSlots, isPendingRenameConflictSource } from "./operator_note";
 import { probeEmptyNoteInsteadOfUpload } from "./empty_note_probe";
-import { supportsResourceHeads, useNoteCommit, useResourceCommit } from "./vnext_protocol";
+import { type ResourceHeadItem, computeRevisionAsync, hydrateResourceHeads, supportsResourceHeads, useNoteCommit, useResourceCommit } from "./vnext_protocol";
 import { SyncMode, SnapFile, SnapFolder, SyncEndData, PathHashFile, NoteSyncData, FileSyncData, ConfigSyncData, FolderSyncData } from "../utils/types";
 import { receiveFolderSyncModify, receiveFolderSyncDelete, receiveFolderSyncRename, receiveFolderSyncEnd, receiveFolderModifyAck, receiveFolderRenameAck, receiveFolderDeleteAck, pendingFolderRenameAffects, pendingFolderDeleteAffects } from "./operator_folder";
 import { FileCloudPreview } from "../storage/file_cloud_preview";
@@ -201,6 +201,77 @@ function finishSinglePull(plugin: FastSync, success: boolean) {
   consumeQueuedManualSync(plugin);
 }
 
+const contentIssues = {
+  note: ["NoteModify", "NoteSyncModify", "NoteModifyCheck", "NoteCommit", "NoteCommitAck", "NoteModifyAck"],
+  setting: ["ConfigModify", "SettingSyncModify", "SettingModify", "SettingModifyCheck", "SettingCommit", "SettingCommitAck", "SettingModifyAck"],
+  file: ["FileUploadCheck", "FileUpload", "FileUploadAck", "FileCommit", "FileCommitAck", "FileDownload", "FileSyncUpdate"],
+};
+
+async function matchesRemote(p: FastSync, path: string, head: ResourceHeadItem | undefined, current: () => boolean, background = false) {
+  if (!head?.exists || head.deleted || head.path !== path || head.lastTime === undefined || !current()) return false;
+  const adapter = p.app.vault.adapter;
+  const before = await adapter.stat(path);
+  if (!before || before.type !== "file" || !current()) return false;
+  if (background && (before.size > COMPLETE_SAMPLE_LIMIT || isLargeBinarySyncRisk(before.size, p))) return false;
+  const bytes = await adapter.readBinary(path);
+  const revision = await computeRevisionAsync(head.lastTime, head.mtime ?? 0, bytes);
+  if (revision !== head.revision || !current()) return false;
+  const after = await adapter.stat(path);
+  return current() && p.websocket.isAuth && after?.type === "file" &&
+    before.mtime === after.mtime && before.size === after.size && bytes.byteLength === after.size &&
+    !p.configConflictManager?.isBlocked?.(path) && !p.syncState.conflictedPaths?.has(path);
+}
+
+// A successful round alone is not evidence for an individual path. Check a bounded
+// rotating sample of unresolved content errors, even if the normal scan skipped them.
+const issueOffset = new WeakMap<FastSync, number>();
+export async function verifyOpenIssues(p: FastSync, active: SyncType[]) {
+  if (!p.websocket?.isAuth || !supportsResourceHeads?.(p)) return;
+  const logs = SyncLogManager.getInstance();
+  const issues = logs.openPathIssues?.();
+  if (!issues?.length) return;
+  const scope = manualRequest(p, true, "auto", false);
+  const socket = p.websocket.ws;
+  const current = () => !p.unloaded && !p.isSyncing && scope.inScope() && socket === p.websocket.ws && p.websocket.isAuth;
+  const verified = new Set<typeof issues[number]>();
+  const start = (issueOffset.get(p) ?? 0) % issues.length;
+  const batch = issues.slice(start, start + 8);
+  issueOffset.set(p, (start + batch.length) % issues.length);
+  for (const kind of ["note", "setting", "file"] as const) {
+    if (!active.includes(kind) || !current()) continue;
+    const eligible = (path: string) => {
+      if (isExternalDocumentPath(path) || normalizePath(path) !== path || path.split("/").some(part => !part || part === "." || part === "..")) return false;
+      const state = p.syncState;
+      if (kind === "setting") return p.settings.configSyncEnabled && configShouldSyncFile(path, p) &&
+        !path.startsWith(p.localStorageManager.syncPathPrefix) && !p.pendingConfigModifies?.has(path) &&
+        !state.pendingConfigDeleteAcks.has(path) && !hasActiveConfigWrite(p, path);
+      if (!p.settings.syncEnabled || isPathInConfigSyncDirs(path, p) || isPathExcluded(path, p) ||
+          (kind === "note") !== /\.md$/i.test(path) || p.syncOutbox?.protected?.(path)) return false;
+      if (kind === "note") return !state.pendingNoteSendSnapshots.has(path) && !state.pendingNoteDeleteAcks.has(path) &&
+        !Array.from(state.pendingNoteRenames.values()).some(move => move.oldPath === path || move.newPath === path);
+      // Download sessions are keyed by session ID (or a temporary key), not by path.
+      return !state.pendingFileSendSnapshots.has(path) && !state.pendingFileDeleteAcks.has(path) &&
+        !state.pendingFileRenames.some(move => move.oldPath === path || move.newPath === path) &&
+        !hasPendingDownloadCommit(p, path) &&
+        !Array.from(state.fileDownloadSessions.values()).some(session => normalizePath(session.path) === path);
+    };
+    const rows = batch.filter(row => row.path &&
+      (contentIssues[kind].includes(row.action) || row.action === "TransferRetry") && eligible(row.path));
+    const paths = [...new Set(rows.map(row => row.path!))];
+    if (!paths.length) continue;
+    const heads = await hydrateResourceHeads(p, kind, paths);
+    for (const path of paths) {
+      if (!current()) return;
+      try {
+        if (await matchesRemote(p, path, heads.get(path), () => current() && eligible(path), true)) {
+          for (const row of rows) if (row.path === path) verified.add(row);
+        }
+      } catch { /* An unreadable or changing path stays open. */ }
+    }
+  }
+  if (verified.size && current()) logs.resolveFailuresMatching((_, row) => verified.has(row));
+}
+
 /**
  * 仅针对单个失败/暂停重试的文件执行定向同步，不触发全库扫描。
  * Retry synchronization for a single failed/paused path without running a full vault scan.
@@ -234,6 +305,13 @@ export const retrySingleFile = async (
     return false;
   }
 
+  const { api, apiToken, vault } = plugin.settings;
+  const socket = plugin.websocket?.ws;
+  const current = () => !plugin.unloaded && plugin.settings.api === api && plugin.settings.apiToken === apiToken &&
+    plugin.settings.vault === vault && plugin.websocket?.ws === socket && !plugin.isSyncing;
+  type Skip = "unchanged" | "busy" | "excluded" | "conflict" | "encoding";
+  let skip: Skip | undefined;
+  const skipped = (reason: Skip) => { skip = reason; };
   let temporaryHold = false;
   try {
     let sent = false;
@@ -243,13 +321,14 @@ export const retrySingleFile = async (
         return false;
       }
       const exists = await configRead(normalizedPath, () => plugin.app.vault.adapter.exists(normalizedPath));
+      if (!current()) return false;
       if (exists) {
         if (plugin.settings.readonlySyncEnabled) {
           showSyncNotice($("ui.retry.readonly_cannot_upload", { name: shortName }), 2500, { tone: "warning" });
           return false;
         }
         invalidateConfigRevision?.(plugin, normalizedPath);
-        sent = await configModify(normalizedPath, plugin, false) === true;
+        sent = await configModify(normalizedPath, plugin, false, undefined, undefined, undefined, skipped) === true;
       } else {
         return await requestSinglePull(plugin, normalizedPath, "setting");
       }
@@ -272,6 +351,10 @@ export const retrySingleFile = async (
           showSyncNotice($("ui.retry.verified", { name: shortName }), 3000, { tone: "success" });
           return true;
         }
+        if (result === "blocked") {
+          showSyncNotice($("ui.single.unavailable"), 4000, { tone: "warning" });
+          return false;
+        }
         sent = result === "sent";
       } else {
         if (plugin.fileHashManager?.awaitingRepair?.(normalizedPath)) {
@@ -289,7 +372,7 @@ export const retrySingleFile = async (
           }
           if (isNote) {
             invalidateNoteRevision?.(plugin, normalizedPath);
-            sent = await noteModify(abstractFile, plugin, false) === true;
+            sent = await noteModify(abstractFile, plugin, false, undefined, skipped) === true;
           } else {
             invalidateFileRevision?.(plugin, normalizedPath);
             sent = await fileModify(abstractFile, plugin, false, "force") === true;
@@ -300,6 +383,30 @@ export const retrySingleFile = async (
       }
     }
 
+    if (!current()) return false;
+    if (skip === "unchanged") {
+      // A cache hit proves nothing about the peer. Compare the full local bytes
+      // against a fresh server revision without authorizing a write to either side.
+      if (supportsResourceHeads?.(plugin)) {
+        const kind = isConfig ? "setting" : "note";
+        const head = (await hydrateResourceHeads(plugin, kind, [normalizedPath])).get(normalizedPath);
+        if (!current() || !plugin.websocket.isAuth) return false;
+        if (head?.exists && !head.deleted && head.path === normalizedPath && head.lastTime !== undefined) {
+          if (await matchesRemote(plugin, normalizedPath, head, current)) {
+            plugin.smartSync?.resetPathRetry?.(normalizedPath);
+            SyncLogManager.getInstance().resolveFailures?.([...contentIssues[kind], "TransferRetry", "ScanRetry", "IndexRecovery"], normalizedPath, vault);
+            showSyncNotice($("ui.retry.equal", {name: shortName}), 3500, {tone:"success"});
+            return true;
+          }
+        }
+      }
+      showSyncNotice($("ui.retry.unverified", {name: shortName}), 5000, {tone:"warning"});
+      return false;
+    }
+    if (!sent && skip) {
+      showSyncNotice($(`ui.retry.${skip}`, {name: shortName}), 4500, {tone:"warning"});
+      return false;
+    }
     // 发送不等于同步完成，收到 ACK 后才清除失败日志。
     // Only a matching ACK can resolve a failed upload.
     if (!sent) {
@@ -1011,7 +1118,10 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
       type: 'info',
       action: 'SyncSummary',
       status: totalFailed > 0 ? "error" : totalWarned > 0 ? "warning" : plugin.syncState.offlineGuardSkippedThisRound ? "cancelled" : "success",
-      failureIds: totalFailed ? SyncLogManager.getInstance().scanFailuresFor?.(plugin.syncState.activeSyncContext,totalFailed) : undefined,
+      failureIds: totalFailed || totalWarned
+        ? SyncLogManager.getInstance().roundIssues?.(plugin.syncState.activeSyncContext, failedByCategory, warnedByCategory)
+          ?? (!totalWarned ? SyncLogManager.getInstance().scanFailuresFor?.(plugin.syncState.activeSyncContext, totalFailed) : undefined)
+        : undefined,
       message: summaryMessage,
       timestamp: Date.now()
     });
@@ -1140,6 +1250,8 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
         else if (storage.getMetadata(field) == null) storage.setMetadata(field, storage.getMetadata("lastSyncSuccessTime") ?? 0);
       }
       storage.setMetadata("lastSyncSuccessTime", successTime);
+      plugin.websocket?.refreshIdlePause?.();
+      void verifyOpenIssues(plugin, activeTypes).catch(error => dump("Log verification deferred", error));
     }
 
     // PR #315: 同步一轮结束后先恢复上次写盘被打断的附件，再按需执行云预览检查
@@ -1573,6 +1685,10 @@ function scanRecovery(plugin: FastSync, context: string, mirror: boolean) {
 
 /** 启动全量/增量同步 */
 export const handleSync = async function (plugin: FastSync, isLoadLastTime: boolean = true, syncMode: SyncMode = "auto", direction?: "pull" | "push", deepScan = false, manual = true, replayed = false) {
+  if (!direction && plugin.websocket?.checkIdlePause?.()) {
+    if (manual) showSyncNotice($("ui.menu.idle_paused"), 4000, { tone: "warning" });
+    return;
+  }
   if ((!direction && plugin.websocket?.oneWayPending) || plugin.isSyncing) {
     if (manual && !direction && plugin.isSyncing && !plugin.websocket?.oneWayPending) {
       const queued = plugin.syncState.queuedManualSync;
@@ -1683,7 +1799,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     if (!connected()) {
       if (plugin.websocket.isRegister === false) {
         release();
-        showSyncNotice($("ui.menu.disable_sync_desc"), 2500, { tone: "info" });
+        showSyncNotice(plugin.websocket.idlePaused ? $("ui.menu.idle_paused") : $("ui.menu.disable_sync_desc"), 2500, { tone: "info" });
         return;
       }
       // WebSocket 处于断开/退避状态，立即触发重连，连接成功后自动执行同步

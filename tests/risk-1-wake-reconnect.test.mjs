@@ -550,3 +550,79 @@ test("lastReceiveAt updates on incoming text/binary frames and reconnectIfStale 
 
   h.eventManager.stop();
 });
+
+test("idle pause blocks wake reconnect before the timer fires, until explicit resume", async () => {
+  const h = createHarness();
+  const values = new Map([["lastSyncSuccessTime", h.getNow()], ["idlePauseDays", "1"]]);
+  h.plugin.localStorageManager = {
+    getMetadata: key => values.get(key),
+    setMetadata: (key, value) => values.set(key, String(value)),
+  };
+  h.wsManager.refreshIdlePause();
+  await h.wsManager.register();
+  const first = h.createdSockets[0];
+  first.triggerOpen();
+  h.advanceTime(86400000);
+  h.dispatchWindow("online");
+  await h.flushMicrotasks();
+  assert.equal(h.createdSockets.length, 1);
+  assert.equal(h.wsManager.isRegister, false);
+  assert.equal(values.get("idlePauseLocked"), "1");
+  await h.wsManager.resume();
+  assert.equal(h.createdSockets.length, 2);
+  assert.equal(h.wsManager.isRegister, true);
+  h.wsManager.clearIdleTimer();
+  h.eventManager.stop();
+});
+
+test("idle timer closes a running connection after a full day, never before", async () => {
+  const h = createHarness();
+  const values = new Map([["lastSyncSuccessTime", h.getNow()], ["idlePauseDays", "1"]]);
+  h.plugin.localStorageManager = {
+    getMetadata: key => values.get(key),
+    setMetadata: (key, value) => values.set(key, String(value)),
+  };
+  h.wsManager.refreshIdlePause();
+  await h.wsManager.register();
+  h.advanceTime(86400000 - 1);
+  assert.equal(h.wsManager.checkIdlePause(), false);
+  h.advanceTime(1);
+  h.flushTimeouts();
+  assert.equal(h.wsManager.isRegister, false);
+  assert.equal(values.get("idlePauseLocked"), "1");
+  h.eventManager.stop();
+});
+
+test("idle pause defers to active transfers and restarts the deadline on success or manual resume", async () => {
+  const h = createHarness();
+  const day = 86400000;
+  const last = h.getNow();
+  const values = new Map([["lastSyncSuccessTime", last], ["idlePauseDays", "3"]]);
+  h.plugin.localStorageManager = {
+    getMetadata: key => values.get(key),
+    setMetadata: (key, value) => values.set(key, String(value)),
+  };
+  h.wsManager.refreshIdlePause();
+  await h.wsManager.register();
+  h.advanceTime(3 * day);
+  h.plugin.syncState.pendingFileSendSnapshots.set("busy.bin", {});
+  h.flushTimeouts();
+  assert.equal(h.wsManager.isRegister, true);
+  h.plugin.syncState.pendingFileSendSnapshots.clear();
+  const success = h.getNow();
+  values.set("lastSyncSuccessTime", success);
+  h.wsManager.refreshIdlePause();
+  h.advanceTime(3 * day - 1);
+  assert.equal(h.wsManager.checkIdlePause(), false);
+  h.advanceTime(1);
+  assert.equal(h.wsManager.checkIdlePause(), true);
+  await h.wsManager.resume();
+  assert.equal(h.wsManager.isRegister, true);
+  assert.equal(values.get("lastSyncSuccessTime"), success);
+  h.advanceTime(3 * day - 1);
+  assert.equal(h.wsManager.checkIdlePause(), false);
+  h.advanceTime(1);
+  assert.equal(h.wsManager.checkIdlePause(), true);
+  assert.equal(h.wsManager.isRegister, false);
+  h.eventManager.stop();
+});

@@ -365,6 +365,7 @@ test("saveSettings persistent clears api/token/vault while omitted empty fields 
     ["vault", "OldVault"],
   ]);
   const plugin = {
+    uiProfile: { enabled: false, localSettings: {} },
     settings: {
       api: "", apiToken: "", vault: "",
       syncEnabled: true, configSyncEnabled: false,
@@ -865,6 +866,8 @@ function loadSettingModule() {
         return { DEFAULT_STATUS_BAR_ICONS: {}, renderStatusBarIconToggles: noop };
       case "./lib/ui/floating_buttons":
         return { DEFAULT_FLOATING_BUTTONS: {}, renderFloatingButtonToggles: noop };
+      case "./lib/settings/ui_profile":
+        return {};
       case "./lib/ui/floating_panel_sections":
         return { renderFloatingPanelSectionToggles: noop };
       case "./lib/ui/shortcut_controls":
@@ -1022,6 +1025,7 @@ test("saveSettings preserves sync control fields in data.json and notifies when 
   const meta = new Map();
   let writeAttempts = 0;
   const plugin = {
+    uiProfile: { enabled: false, localSettings: {} },
     settings: {
       api: "https://sync.example", apiToken: "token", vault: "Vault",
       syncEnabled: true, configSyncEnabled: false, offlineSyncStrategy: "default",

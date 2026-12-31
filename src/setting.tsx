@@ -2733,6 +2733,34 @@ export class SettingTab extends PluginSettingTab {
         },
       }),
       buildRenderedSettingDef(ctx, "SYNC", {
+        id: "sync-idle-pause-days",
+        name: $("setting.sync.idle_pause_days"),
+        rawDesc: $("setting.sync.idle_pause_days_desc"),
+        configure: (setting) => {
+          setting.addText((text) => {
+            const input = text.inputEl
+            input.type = "number"
+            input.min = "0"
+            input.step = "1"
+            input.inputMode = "numeric"
+            input.required = true
+            input.setAttribute("aria-label", $("setting.sync.idle_pause_days"))
+            const store = this.plugin.localStorageManager
+            const restore = () => text.setValue(String(Number(store.getMetadata("idlePauseDays")) || 0))
+            restore()
+            input.addEventListener("change", () => {
+              const days = input.valueAsNumber
+              if (!input.validity.valid || !Number.isSafeInteger(days) || days < 0) {
+                restore()
+                return
+              }
+              store.setMetadata("idlePauseDays", days)
+              this.plugin.websocket.refreshIdlePause()
+            })
+          })
+        },
+      }),
+      buildRenderedSettingDef(ctx, "SYNC", {
         id: "sync-auto-pause-minimized",
         name: $("setting.sync.auto_pause_minimized"),
         rawDesc: $("setting.sync.auto_pause_minimized_desc"),

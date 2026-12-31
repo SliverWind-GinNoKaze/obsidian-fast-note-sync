@@ -347,7 +347,7 @@ const SyncSummaryCard = ({ log, jump }: { log: SyncLog; jump: LogJump }) => {
         if (!failed && !warned && !counts.upload && !counts.modify && !counts.delete) return null;
         const name = $(`ui.log.category_${category}`);
         const badge = (kind: "error" | "warning" | "upload" | "modify" | "delete", count: number, icon: string) => {
-            if (!count) return null;
+            if (!Number.isSafeInteger(count) || count <= 0) return null;
             const behavior = kind === "modify" ? "download" : kind;
             const action = kind === "error" ? $("ui.log.filter_only_failed")
                 : kind === "warning" ? $("ui.log.filter_only_abnormal")
