@@ -67,14 +67,52 @@ const BATCH_SCHEMES: Array<{ id: ConflictBatchMode; icon: string; labelKey: Para
     { id: "smaller", icon: "file-down", labelKey: "ui.conflict.batch_mode_smaller" },
 ];
 
-type ConflictTab = "notes" | "configs";
+type ConflictTab = "notes" | "configs" | "attachments";
+type Attachment = ReturnType<FastSync["syncOutbox"]["attachmentConflicts"]>[number];
+
+function AttachmentRow({ plugin, item }: { plugin: FastSync; item: Attachment }) {
+    const [confirm, setConfirm] = React.useState(false);
+    const [busy, setBusy] = React.useState(false);
+    const resolve = async (choice: "local" | "delete") => {
+        if (busy) return;
+        if (!plugin.websocket?.isAuth) {
+            showSyncNotice($("ui.conflict.offline_error"), 4000, { tone: "error" });
+            return;
+        }
+        setBusy(true);
+        try {
+            if (!await plugin.syncOutbox.resolveAttachment(item, choice)) {
+                showSyncNotice($("ui.conflict.attachment_retry"), 5000, { tone: "warning" });
+            }
+        } catch {
+            showSyncNotice($("ui.conflict.attachment_retry"), 5000, { tone: "error" });
+        } finally {
+            setConfirm(false);
+            setBusy(false);
+        }
+    };
+    return <div className="fns-ws-clients-item">
+        <strong style={{ overflowWrap: "anywhere" }}>{item.path}</strong>
+        <div className="fns-conflict-row-desc">{confirm ? $("ui.conflict.attachment_confirm") : $("ui.conflict.attachment_deleted")}</div>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 8 }}>
+            {confirm ? <>
+                <button disabled={busy} onClick={() => setConfirm(false)}>{$("ui.button.cancel")}</button>
+                <button disabled={busy} className="mod-warning" onClick={() => void resolve("delete")}>{$("ui.conflict.attachment_remove")}</button>
+            </> : <>
+                <button disabled={busy} className="mod-cta" onClick={() => void resolve("local")}>{$("ui.conflict.batch_mode_local")}</button>
+                <button disabled={busy} onClick={() => setConfirm(true)}>{$("ui.conflict.accept_remote_delete")}</button>
+            </>}
+        </div>
+    </div>;
+}
 
 const ConflictListView = ({ plugin, titleEl }: { plugin: FastSync; titleEl: HTMLElement }) => {
     // 动态同步笔记冲突与配置冲突列表，检测到发生解决或新增时刷新
     const [conflicts, setConflicts] = React.useState<string[]>(() => Array.from(plugin.syncState.conflictedPaths));
     const [configConflicts, setConfigConflicts] = React.useState<string[]>(() => plugin.configConflictManager?.getPaths() ?? []);
+    const [attachments, setAttachments] = React.useState(() => plugin.syncOutbox?.attachmentConflicts?.() ?? []);
     const [activeTab, setActiveTab] = React.useState<ConflictTab>(() =>
-        plugin.syncState.conflictedPaths.size > 0 || (plugin.configConflictManager?.getCount() || 0) === 0 ? "notes" : "configs");
+        conflicts.length ? "notes" : attachments.length ? "attachments" : configConflicts.length ? "configs" : "notes");
     const [batchMode, setBatchMode] = React.useState<ConflictBatchMode>("local");
     const [processing, setProcessing] = React.useState(false);
     const [progress, setProgress] = React.useState<{ done: number; total: number } | null>(null);
@@ -161,6 +199,8 @@ const ConflictListView = ({ plugin, titleEl }: { plugin: FastSync; titleEl: HTML
                 }
                 return prev;
             });
+            const files = plugin.syncOutbox?.attachmentConflicts?.() ?? [];
+            setAttachments(prev => JSON.stringify(prev) === JSON.stringify(files) ? prev : files);
             const currentConfigs = plugin.configConflictManager?.getPaths() ?? [];
             setConfigConflicts((prev) => {
                 if (currentConfigs.length !== prev.length || currentConfigs.some((val, idx) => val !== prev[idx])) {
@@ -181,7 +221,11 @@ const ConflictListView = ({ plugin, titleEl }: { plugin: FastSync; titleEl: HTML
         await plugin.menuManager.openConflictResolverForPath(path);
     };
 
-    const totalCount = conflicts.length + configConflicts.length;
+    React.useEffect(() => {
+        if (activeTab === "attachments" && !attachments.length) setActiveTab(configConflicts.length ? "configs" : "notes");
+    }, [activeTab, attachments.length, configConflicts.length]);
+
+    const totalCount = conflicts.length + configConflicts.length + attachments.length;
 
     return (
         <div className="fns-ws-clients-view">
@@ -222,6 +266,14 @@ const ConflictListView = ({ plugin, titleEl }: { plugin: FastSync; titleEl: HTML
                     <span>{$("ui.conflict.tab_configs")}</span>
                     <span className="fns-conflict-tab-count">{configConflicts.length}</span>
                 </button>
+                {attachments.length > 0 && <button type="button" role="tab"
+                    aria-selected={activeTab === "attachments"}
+                    className={`fns-conflict-tab${activeTab === "attachments" ? " is-active" : ""}`}
+                    onClick={() => setActiveTab("attachments")}>
+                    <LucideIcon icon="paperclip" size={15} />
+                    <span>{$("ui.conflict.tab_attachments")}</span>
+                    <span className="fns-conflict-tab-count">{attachments.length}</span>
+                </button>}
             </div>
 
             {activeTab === "notes" && conflicts.length > 0 && (
@@ -258,7 +310,9 @@ const ConflictListView = ({ plugin, titleEl }: { plugin: FastSync; titleEl: HTML
             )}
 
             <div className="fns-ws-clients-list">
-                {activeTab === "notes" ? (
+                {activeTab === "attachments" ? attachments.map(item =>
+                    <AttachmentRow key={JSON.stringify(item)} item={item} plugin={plugin} />
+                ) : activeTab === "notes" ? (
                     conflicts.length === 0 ? (
                         <div className="fns-ws-clients-empty-state">
                             <div className="fns-empty-state fns-padding-60 fns-text-center fns-muted-text">

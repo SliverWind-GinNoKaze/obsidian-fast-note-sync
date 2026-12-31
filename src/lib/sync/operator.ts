@@ -1019,7 +1019,11 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
     // C9: 在 resetSyncTasks（会连带重置 offlineGuardSkippedThisRound 与 pendingSyncEndTimestamps）之前
     // 先取走本轮状态并按类型在 failed === 0 时推进延迟的 last*SyncTime（P0-6）
     const offlineGuardSkippedThisRound = plugin.syncState.offlineGuardSkippedThisRound;
-    const pendingTs = direction || offlineGuardSkippedThisRound ? {} : plugin.syncState.pendingSyncEndTimestamps;
+    const pendingTs = direction || offlineGuardSkippedThisRound ? {} : { ...plugin.syncState.pendingSyncEndTimestamps };
+    for (const kind of ["note", "file", "folder"] as const) {
+      const end = pendingTs[kind];
+      if (end) pendingTs[kind] = plugin.smartSync?.checkpoint?.(plugin.syncState.activeSyncContext ?? "", kind, end) ?? end;
+    }
     const activeTypes = plugin.progressTracker.getActiveTypes();
     const vaultActive = activeTypes.includes("note") || activeTypes.includes("file") || activeTypes.includes("folder");
     const configActive = activeTypes.includes("setting");
@@ -1584,7 +1588,10 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
   }
   // A scan resets rename receipts. Let a live move finish before taking the inventory.
   if (!direction && plugin.syncState.hasLiveNoteMove?.()) {
-    if (!manual) return;
+    if (!manual) {
+      plugin.smartSync?.scheduleCatchUp?.();
+      return;
+    }
     const scope = manualRequest(plugin, isLoadLastTime, syncMode, deepScan);
     for (let n = 0; n < 100 && plugin.syncState.hasLiveNoteMove(); n++) {
       await sleep(50);

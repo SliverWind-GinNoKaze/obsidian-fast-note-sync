@@ -3662,8 +3662,13 @@ const assembleDownload = async function (session: FileDownloadSession, plugin: F
             await plugin.app.vault.createBinary(normalizedPath, finalBytes.buffer as ArrayBuffer, timeOptions);
           }
         } else {
+          // Hash the incoming plaintext, not a subsequent read of a possibly
+          // edited local file. Keep memory bounded even on mobile.
+          const streamedHash = session.size > COMPLETE_SAMPLE_LIMIT
+            ? (await import("@noble/hashes/sha2.js")).sha256.create() : undefined;
           const first = await readDownloadChunk(plugin, session, rt, 0, true);
           if (!first) throw new Error("Missing downloaded chunk 0");
+          streamedHash?.update(new Uint8Array(first));
           let targetFile = plugin.app.vault.getFileByPath(normalizedPath);
           if (targetFile) {
             await plugin.app.vault.modifyBinary(targetFile, first);
@@ -3712,6 +3717,7 @@ const assembleDownload = async function (session: FileDownloadSession, plugin: F
               commitAborted = true;
               return;
             }
+            streamedHash?.update(new Uint8Array(chunk));
             await vaultWithAppend.appendBinary!(targetFile, chunk, i === session.totalChunks - 1 ? timeOptions : undefined);
             if (targetFile.path !== normalizedPath) { await interrupted(chunk); return; }
           }
@@ -3720,6 +3726,11 @@ const assembleDownload = async function (session: FileDownloadSession, plugin: F
           if (!written || written.size !== session.size) {
             throw new Error(`Written file size mismatch: got ${written?.size}, expected ${session.size}`);
           }
+          if (targetFile.path !== normalizedPath || plugin.app.vault.getFileByPath(normalizedPath) !== targetFile) {
+            commitAborted = true;
+            return;
+          }
+          if (streamedHash) digest = Array.from(streamedHash.digest(), b => b.toString(16).padStart(2, "0")).join("");
         }
 
         if (replace && streamCommit && (await hashFileAsync(plugin.app, normalizedPath, session.contentHash) !== session.contentHash || !canContinueLocalCommit())) {
@@ -4051,7 +4062,11 @@ export const receiveFileUploadAck = function (data: { lastTime?: number; path?: 
   if (normalizedPath) {
     const snapshot = plugin.syncState.pendingFileSendSnapshots.get(normalizedPath);
     plugin.syncState.pendingFileSendSnapshots.delete(normalizedPath);
-    if (snapshot) plugin.syncOutbox?.ackEdit(normalizedPath, snapshot.hash);
+    if (snapshot) {
+      const stat = snapshot.retryManifest && plugin.app.vault.getFileByPath(normalizedPath)?.stat;
+      const confirmed = stat && !snapshot.dirty && stat.size === snapshot.size && stat.mtime === snapshot.mtime;
+      plugin.syncOutbox?.ackEdit(normalizedPath, snapshot.hash, confirmed ? snapshot.retryManifest : undefined);
+    }
     if (plugin.pendingUploadHashes.has(normalizedPath)) {
       const file = plugin.app.vault.getFileByPath(normalizedPath);
       if (snapshot) {

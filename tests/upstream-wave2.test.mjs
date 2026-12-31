@@ -3,7 +3,8 @@
 // #333 deduped failure notices, #335 deep log redaction & sync diagnostics, and 5-locale i18n).
 // Run with: node --test tests/upstream-wave2.test.mjs
 import assert from "node:assert/strict";
-import { webcrypto } from "node:crypto";
+import { webcrypto, createHash } from "node:crypto";
+import { sha256 } from "@noble/hashes/sha2.js";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
@@ -130,6 +131,7 @@ function loadOperatorFile({ isMobile = false, rec = createLogRecorder() } = {}) 
     return {};
   });
   const opFile = loadTs("lib/sync/operator_file.ts", (id) => {
+    if (id === "@noble/hashes/sha2.js") return { sha256 };
     if (id === "obsidian") return { TFile: FakeTFile, TAbstractFile: Object, normalizePath, Platform: { isMobile } };
     if (id === "./remote_path_guard") return guardMod;
     if (id === "./download_window") return dwMod;
@@ -295,7 +297,7 @@ function makeFilePlugin({ isMobile = false, readonlySyncEnabled = false, failApp
       getPathHash: (p) => hashMap.get(normalizePath(p))?.hash ?? null,
       getValidHash: () => null,
       getValidHashEntry: () => null,
-      setFileHash: (p, hash, mtime, size) => hashMap.set(normalizePath(p), { hash, mtime, size }),
+      setFileHash: (p, hash, mtime, size, digest) => hashMap.set(normalizePath(p), { hash, mtime, size, digest }),
       removeFileHash: (p) => hashMap.delete(normalizePath(p)),
       requiresVerification: () => false,
     },
@@ -1002,4 +1004,22 @@ for (const orphan of ["matching", "distinct"]) test(`streaming: local rename sto
   assert.equal(await opFile.recoverInterruptedDownloads(fx.plugin, to), 0);
   assert.equal(fx.hashMap.has(path) || fx.hashMap.has(to), false);
   assert.equal(JSON.parse(fx.pendingStore.get("pendingDownloadCommits").get(to)).revision, revision);
+});
+
+test("streaming >15 MiB retains the complete plaintext digest for later safe deletion", async () => {
+  const { opFile } = loadOperatorFile();
+  const fx = makeFilePlugin();
+  const path = "media/boundary.bin", sessionId = "11111111-1111-4111-8111-111111111112";
+  const chunkSize = 5 * 1024 * 1024;
+  const info = { path, size: 3 * chunkSize + 1, mtime: 5000, ctime: 4000, contentHash: "sample" };
+  await opFile.receiveFileSyncUpdate({ ...info, pathHash: "ph", lastTime: 5000 }, fx.plugin);
+  await opFile.receiveFileSyncChunkDownload({ ...info, sessionId, chunkSize, totalChunks: 4, window: false }, fx.plugin);
+  const expected = createHash("sha256");
+  for (let i = 0; i < 4; i++) {
+    const bytes = new Uint8Array(i === 3 ? 1 : chunkSize).fill(11 + i);
+    expected.update(bytes);
+    await opFile.handleFileChunkDownload(makeBinaryFrame(sessionId, i, bytes), fx.plugin);
+  }
+  assert.equal(fx.appendCalls.length, 3);
+  assert.equal(fx.hashMap.get(path)?.digest, expected.digest("hex"));
 });

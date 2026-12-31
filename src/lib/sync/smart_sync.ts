@@ -20,6 +20,8 @@ type Round = {
   configRetryAdded: boolean;
   missingRetries: string[];
   rewind?: Replay;
+  live?: Map<string, number>;
+  overlap?: Replay;
   configs?: Map<string, number>;
   configInventory?: boolean;
   context: string;
@@ -172,6 +174,8 @@ export class SmartSync {
   private observedKinds?: { epoch: string; seq: number; from: number; kinds: Set<Kind>; known: boolean; complete: boolean };
   private configDeferred = false;
   private idleKick: number | null = null;
+  private catchUpTimer?: number;
+  private pageFailures = 0;
   private checkRemote?: () => void;
   private reconcile: (full: boolean) => void;
 
@@ -485,6 +489,66 @@ export class SmartSync {
     return { replay: true, epoch: this.applied?.epoch ?? "", after: this.applied?.seq ?? 0 };
   }
 
+  // A live rename can arrive after SyncEnd but before an older inventory
+  // page. Fence both names for this round, without retaining the payload.
+  liveChange(kind: Kind, path: string, oldPath: unknown, stamp: unknown) {
+    const r = this.round;
+    if (!r?.completeScope || r.context !== this.plugin.syncState.activeSyncContext ||
+        r.scope !== this.scope || this.plugin.syncState.direction || kind === "setting") return;
+    const time = typeof stamp === "number" && Number.isSafeInteger(stamp) && stamp > 0 ? stamp : 0;
+    const overlap = r.overlap ??= {};
+    overlap[kind] = Math.min(overlap[kind] ?? Infinity, Math.max(0, time - 1));
+    if (!time) return;
+    const live = r.live ??= new Map<string, number>();
+    for (const name of [path, oldPath]) {
+      if (typeof name !== "string" || !name || live.size >= MAX_DIRTY) continue;
+      const key = kind + ":" + normalizePath(name);
+      live.set(key, Math.max(time, live.get(key) ?? 0));
+    }
+  }
+
+  stalePage(context: string, kind: Kind, path: string, stamp: unknown) {
+    const r = this.round;
+    return !!r?.live && r.context === context && typeof stamp === "number" && stamp > 0 &&
+      (r.live.get(kind + ":" + normalizePath(path)) ?? 0) > stamp;
+  }
+
+  // Do not advance past a concurrent delivery until the next scan verifies
+  // it. A crash before the follow-up must also leave a safe checkpoint.
+  checkpoint(context: string, kind: Kind, end: number) {
+    const floor = this.round?.context === context ? this.round.overlap?.[kind] : undefined;
+    return floor === undefined ? end : Math.min(end, floor);
+  }
+
+  // A note moved while the server was filling a page. The server rejects
+  // that incomplete inventory (439); retry from the last committed cursor.
+  retryIncompletePage(context: string) {
+    const r = this.round;
+    if (!r?.completeScope || r.context !== context || this.plugin.manualLogRound ||
+        this.pageFailures >= 3) return;
+    this.scheduleCatchUp(750 * 2 ** this.pageFailures++);
+  }
+
+  scheduleCatchUp(delay = 750) {
+    const p = this.plugin;
+    if (this.catchUpTimer !== undefined || p.settings.manualSyncEnabled || !p.settings.syncEnabled) return;
+    const socket = p.websocket.ws, scope = this.scopeKey();
+    const check = () => {
+      this.catchUpTimer = undefined;
+      if (!this.started || p.unloaded || scope !== this.scopeKey() || socket !== p.websocket.ws ||
+          !p.websocket.isAuth || !p.settings.syncEnabled || p.settings.manualSyncEnabled ||
+          p.websocket.oneWayPending || p.syncState.direction) return;
+      if (p.isSyncing || p.syncState.hasLiveNoteMove?.() || p.pendingFileRenames?.length ||
+          p.fileDownloadSessions.size || p.syncState.pendingFileSendSnapshots.size ||
+          p.syncState.pendingNoteSendSnapshots?.size || Date.now() < this.rateLimitUntil) {
+        this.catchUpTimer = window.setTimeout(check, 1000);
+        return;
+      }
+      this.reconcile(false);
+    };
+    this.catchUpTimer = window.setTimeout(check, delay);
+  }
+
   cursor(context: string, kind: Kind, value: number) {
     const floor = this.round?.context === context ? this.round.rewind?.[kind] : undefined;
     return floor === undefined ? value : Math.min(value, floor);
@@ -620,7 +684,16 @@ export class SmartSync {
       const prev = typeof oldPath === "string" && oldPath ? this.normalize(oldPath) : "";
       if (prev) {
         if (this.plugin.lastSyncPathRenamed?.has(path) ||
-            (this.plugin.isIgnoredFile?.(path) && this.plugin.isIgnoredFile?.(prev))) return;
+            (this.plugin.isIgnoredFile?.(path) && this.plugin.isIgnoredFile?.(prev))) {
+          // A remote move may retire empty parents without broadcasting a
+          // separate folder deletion. Let the server confirm each tombstone.
+          const slash = prev.lastIndexOf("/");
+          if (slash > 0 && !this.plugin.syncState.direction && !this.plugin.websocket?.oneWayPending) {
+            const parent = this.plugin.app.vault.getAbstractFileByPath?.(prev.slice(0, slash));
+            if (parent instanceof TFolder && parent.children.length === 0) this.scheduleCatchUp();
+          }
+          return;
+        }
         const trackNew = !!path && !this.isStructuralExcluded(path, isFolder);
         const trackOld = prev !== path && !this.isStructuralExcluded(prev, isFolder);
         if (!trackNew && !trackOld) return;
@@ -759,6 +832,9 @@ export class SmartSync {
   }
 
   disconnect() {
+    this.pageFailures = 0;
+    if (this.catchUpTimer !== undefined) window.clearTimeout(this.catchUpTimer);
+    this.catchUpTimer = undefined;
     this.vaultGeneration++;
     this.configGeneration++;
     this.trusted = false;
@@ -998,6 +1074,8 @@ export class SmartSync {
 
     const vaultOk = typeof outcome === "boolean" ? outcome : outcome.vault;
     const configOk = typeof outcome === "boolean" ? outcome : outcome.config;
+    if (round.completeScope && vaultOk) this.pageFailures = 0;
+    if (round.overlap && vaultOk) this.scheduleCatchUp();
     const vaultSettled = vaultOk && round.vaultGeneration === this.vaultGeneration;
     const configSettled = configOk && round.configGeneration === this.configGeneration;
     let shouldSave = false;

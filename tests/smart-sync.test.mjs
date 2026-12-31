@@ -5,6 +5,7 @@ import { runInNewContext } from "node:vm";
 import ts from "typescript";
 
 const noop = () => {};
+class TFolder { children = []; }
 class TFile {
   constructor(path) {
     this.path = path;
@@ -22,7 +23,7 @@ function harness(store = new Map(), verified = false, overrides = {}) {
   let clock = 0;
   const window = { setTimeout: (fn,ms) => { if(ms===16) queueMicrotask(fn); return 1; }, clearTimeout: noop, setInterval: () => 2 };
   runInNewContext(code, { exports, window, document, activeDocument: document, Date: { now: () => clock },
-    require: () => ({ TFile, dumpError: noop, hashContent: String, hashContentAsync: async text => text,
+    require: () => ({ TFile, TFolder, normalizePath: String, dumpError: noop, hashContent: String, hashContentAsync: async text => text,
       isPathExcluded: () => false, isLargeBinarySyncRisk: () => false }) });
   const file = new TFile("x.md");
   const on = (e, fn) => { events[e] = fn; };
@@ -617,4 +618,58 @@ test("a single failed path does not invalidate healthy vault and config inventor
   h.s.finish("missing",true);
   h.events.modify(new TFile("vanished.md"));
   assert.equal(h.s.begin("vanished",true,true,false),null);
+});
+
+test("live rename supersedes older inventory at both paths and holds the checkpoint for a follow-up", () => {
+  const { s, plugin } = harness();
+  plugin.syncState.activeSyncContext = "r";
+  s.begin("r", true, true, false);
+  s.liveChange("note", "new.md", "old.md", 150);
+  s.liveChange("note", "new.md", undefined, 160);
+  assert.equal(s.stalePage("r", "note", "old.md", 120), true);
+  assert.equal(s.stalePage("r", "note", "new.md", 150), true);
+  assert.equal(s.stalePage("r", "note", "new.md", 165), false);
+  assert.equal(s.stalePage("r", "note", "other.md", 120), false);
+  assert.equal(s.stalePage("old", "note", "old.md", 120), false);
+  assert.equal(s.checkpoint("r", "note", 200), 149);
+  assert.equal(s.checkpoint("r", "file", 200), 200);
+  s.finish("r", true);
+  assert.equal(s.stalePage("r", "note", "old.md", 120), false);
+  assert.equal(s.catchUpTimer, 1);
+  s.disconnect();
+  assert.equal(s.catchUpTimer, undefined);
+});
+
+test("incomplete automatic note pages retry with bounded backoff, never during manual sync", () => {
+  const { s, plugin } = harness();
+  const delays = [];
+  s.scheduleCatchUp = ms => delays.push(ms);
+  s.begin("r", true, true, false);
+  s.retryIncompletePage("old");
+  plugin.manualLogRound = true;
+  s.retryIncompletePage("r");
+  plugin.manualLogRound = false;
+  for (let i = 0; i < 5; i++) s.retryIncompletePage("r");
+  assert.deepEqual(delays, [750, 1500, 3000]);
+  s.finish("r", true);
+  s.begin("next", true, true, false);
+  s.retryIncompletePage("next");
+  assert.equal(delays.at(-1), 750);
+});
+
+test("remote move checks for retired parents only when the source directory became empty", () => {
+  const { s, plugin, events, file } = harness();
+  const parent = new TFolder();
+  plugin.app.vault.getAbstractFileByPath = path => path === "old" ? parent : null;
+  plugin.lastSyncPathRenamed = new Set([file.path]);
+  parent.children.push(new TFile("old/keep.md"));
+  events.rename(file, "old/x.md");
+  assert.equal(s.catchUpTimer, undefined);
+  parent.children.length = 0;
+  events.rename(file, "old/x.md");
+  assert.equal(s.catchUpTimer, 1);
+  s.disconnect();
+  plugin.settings.manualSyncEnabled = true;
+  events.rename(file, "old/x.md");
+  assert.equal(s.catchUpTimer, undefined);
 });

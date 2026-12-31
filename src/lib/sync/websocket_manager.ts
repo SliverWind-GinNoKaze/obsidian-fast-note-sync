@@ -927,6 +927,9 @@ export class WebSocketManager {
       // A failed inventory or page has no successful SyncEnd to wait for.
       // Stop only this round. Keep the local changes and previous checkpoints.
       if (incomingContext && /^(Note|File|Folder|Setting)Sync(Page|PageAck)?$/.test(msgAction)) {
+        if (msgAction === "NoteSync" && data.code === 439 && !this.plugin.syncState.direction) {
+          this.plugin.smartSync?.retryIncompletePage?.(incomingContext);
+        }
         cancelSync(this.plugin, true, true, "failure");
         this.plugin.updateStatusBar($("ui.status.failed"));
         SyncLogManager.getInstance().addLog("receive", msgAction, normalizeNoticeValue(data.message), "error");
@@ -1044,6 +1047,16 @@ export class WebSocketManager {
         return;
       }
 
+      if (!direction && !pull && path && kind !== "setting" &&
+          /^(Note|File|Folder)Sync(Modify|Delete|Rename|Update)$/.test(msgAction)) {
+        const item = data.data as { oldPath?: unknown; lastTime?: unknown };
+        if (!incomingContext && pageIndex === undefined) {
+          this.plugin.smartSync?.liveChange?.(kind, path, item.oldPath, item.lastTime);
+        } else if (incomingContext && this.plugin.smartSync?.stalePage?.(incomingContext, kind, path, item.lastTime)) {
+          this.plugin.recordSyncCompleted(kind, pageIndex, incomingContext);
+          return;
+        }
+      }
       let payload: unknown = data.data;
       if (typeof data.data === 'object' && data.data !== null) {
         const merged = { ...data.data };

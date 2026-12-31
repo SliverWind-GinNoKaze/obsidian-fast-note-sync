@@ -4374,8 +4374,23 @@ button.conflict-mode-btn.is-active {
   align-items: center;
   pointer-events: auto;
   cursor: pointer;
-  touch-action: manipulation;
+  touch-action: pan-y pinch-zoom;
   animation: fns-toast-fade-in 0.2s ease-out;
+  translate: var(--fns-swipe-x, 0) 0;
+  transition: translate 150ms ease-out, opacity 150ms ease-out;
+}
+.fns-mobile-toast.is-swiping {
+  transition: none;
+}
+.fns-mobile-toast.is-swiped {
+  pointer-events: none;
+  opacity: 0;
+  animation: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .fns-mobile-toast {
+    transition: none;
+  }
 }
 .fns-mobile-toast.fns-mobile-toast-hiding {
   animation: fns-toast-fade-out 0.3s ease-in forwards;
@@ -8446,6 +8461,9 @@ button.fns-floating-status.has-active-menu {
 button.fns-floating-status.has-active-menu {
   z-index: calc(var(--layer-popover, 50) + 1);
 }
+.is-phone button.fns-floating-status.has-active-menu {
+  z-index: var(--layer-popover, 50);
+}
 button.fns-floating-status.has-active-menu .fns-floating-label {
   display: none;
 }
@@ -8768,6 +8786,10 @@ button.fns-floating-status[data-tone=error] {
   padding-inline: var(--size-4-2);
 }
 
+.fns-floating-popup.fns-short-popup .fns-popup-actions {
+  position: static;
+}
+
 .fns-floating-popup .fns-popup-actions button.fns-ball-action.is-primary + button.fns-ball-action {
   margin-inline-start: 6px;
 }
@@ -8875,15 +8897,6 @@ button.fns-floating-status[data-tone=error] {
   margin: var(--size-4-3);
   padding: var(--size-4-1) var(--size-4-2);
 }
-.fns-floating-popup .fns-popup-summary .fns-tool-row {
-  min-inline-size: 0;
-  white-space: normal;
-  height: auto;
-  padding-inline: var(--size-2-2);
-}
-.fns-floating-popup .fns-popup-summary .fns-tool-row span:first-child {
-  flex: none;
-}
 
 .fns-popup-summary .fns-sync-meta {
   flex-wrap: wrap;
@@ -8966,6 +8979,41 @@ button.fns-floating-status[data-tone=error] {
 
 .fns-popup-summary progress {
   width: 100%;
+}
+
+.fns-popup-summary > .fns-tool-row:is(div, button) {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  min-inline-size: 0;
+  height: auto;
+  min-height: var(--input-height);
+  padding: var(--size-4-2) var(--size-2-2);
+  white-space: normal;
+  color: var(--text-normal);
+  font-size: var(--font-ui-small);
+  font-weight: var(--font-normal);
+  line-height: var(--line-height-tight);
+  text-align: start;
+}
+.fns-popup-summary > .fns-tool-row:is(div, button).fns-hidden {
+  display: none;
+}
+.fns-popup-summary > .fns-tool-row:is(div, button) span:first-child {
+  flex: none;
+}
+.fns-popup-summary > .fns-tool-row:is(div, button) span:first-child svg {
+  width: 18px;
+  height: 18px;
+}
+.fns-popup-summary > .fns-tool-row:is(div, button) span:nth-child(2) {
+  min-width: 0;
+}
+.fns-popup-summary > .fns-tool-row:is(div, button) span:last-child {
+  min-width: 0;
+}
+.is-mobile .fns-popup-summary > .fns-tool-row:is(div, button) {
+  min-height: 44px;
 }
 
 .fns-dashboard-detail {

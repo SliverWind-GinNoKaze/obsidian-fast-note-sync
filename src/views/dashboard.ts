@@ -31,7 +31,7 @@ function display(plugin: FastSync): SyncDisplay {
   }
   if (!plugin.websocket.isRegister) return { icon: "pause", tone: "idle", label: $("ui.menu.enable_sync") };
   if (!plugin.websocket.isAuth) return { icon: "wifi-off", tone: "error", label: $("setting.remote.disconnected") };
-  if (plugin.syncState.conflictedPaths.size || (plugin.configConflictManager?.getCount() || 0) > 0) return { icon: "alert-triangle", tone: "warning", label: $("ui.menu.conflicts") };
+  if (plugin.syncState.conflictedPaths.size || plugin.syncOutbox?.attachmentConflicts?.().length || (plugin.configConflictManager?.getCount() || 0) > 0) return { icon: "alert-triangle", tone: "warning", label: $("ui.menu.conflicts") };
   const barState = plugin.statusBarManager?.getState();
   if (barState === "failed") return { icon: "circle-alert", tone: "error", label: $("ui.status.failed") };
   if (barState === "warning" || barState === "timeout") return { icon: "alert-triangle", tone: "warning", label: $("ui.status.warning") };
@@ -675,14 +675,16 @@ function renderPanel(el: HTMLElement, plugin: FastSync, close?: () => void, prev
     text(detail, busy ? plugin.progressTracker.getDetailText() : "");
     const time = Number(plugin.localStorageManager.getMetadata("lastSyncSuccessTime"));
     text(last.value, time ? new Date(time).toLocaleString() : "—");
+    const fileConflictCount = plugin.syncOutbox?.attachmentConflicts?.().length ?? 0;
     const noteConflictCount = plugin.syncState.conflictedPaths.size;
     const configConflictCount = plugin.configConflictManager?.getCount() || 0;
-    text(conflicts, String(noteConflictCount + configConflictCount));
+    text(conflicts, String(noteConflictCount + configConflictCount + fileConflictCount));
     if (conflicts.parentElement) {
       conflicts.parentElement.setAttribute("title", $("ui.conflict.tooltip", {
-        count: String(noteConflictCount + configConflictCount),
+        count: String(noteConflictCount + configConflictCount + fileConflictCount),
         notes: String(noteConflictCount),
         configs: String(configConflictCount),
+        files: String(fileConflictCount),
       }));
     }
     text(failures, String(SyncLogManager.getInstance().getUnreadFailedCount()));

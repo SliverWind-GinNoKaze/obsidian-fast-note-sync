@@ -494,6 +494,7 @@ export default class FastSync extends Plugin {
     if (window.sessionStorage.getItem("fast-note-sync:paused:" + this.app.vault.getName())) this.websocket.isRegister = false
 
     await this.loadSettings()
+    await this.syncOutbox.prepareMobile()
 
     // PR #335: 注册诊断日志脱敏上下文（每次脱敏时现取，支持运行期改设置立即生效）
     setDiagnosticRedactionContext(() => {
@@ -956,6 +957,7 @@ export default class FastSync extends Plugin {
     this.versionManager?.upgradeDialogs.forEach(dialog => dialog.dispose())
     this.settingTab?.cancelRemoteSave()
     this.syncOutbox.stop()
+    this.syncOutbox.closeMobile()
     this.smartSync.stop()
     if (this.syncTimer) {
       window.clearTimeout(this.syncTimer)
@@ -1230,6 +1232,7 @@ export default class FastSync extends Plugin {
         // Reload only (loadSettings persists only when migration is needed); avoid unconditional rewrite loops
         const previous = this.settings
         await this.loadSettings()
+        await this.syncOutbox?.prepareMobile?.()
         if (this.isUnloaded) return
         this.updateAttachmentPolicy()
         if (this.importedConnection) {
@@ -1482,6 +1485,7 @@ export default class FastSync extends Plugin {
     // and before services reconnect.
     // 目标变更通过此钩子在落盘成功后、服务重连前清理旧远端状态。
     beforeReload?.()
+    await this.syncOutbox?.prepareMobile?.()
     this.reloadServices(true, setItem)
   }
 

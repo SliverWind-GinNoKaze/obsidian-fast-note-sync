@@ -1543,6 +1543,57 @@ function createNoticeContent(message: string | DocumentFragment, icon: string | 
   return { root, text }
 }
 
+// Only take ownership after a clearly horizontal drag. Leave taps on
+// links, native vertical scrolling and pinch gestures to the WebView.
+export function enableToastSwipe(toast: HTMLElement, remove: () => void) {
+  let drag: { id: number; x: number; y: number; horizontal: boolean } | undefined
+  let suppressClick = false
+  const reset = () => {
+    drag = undefined
+    toast.classList.remove("is-swiping")
+    toast.setCssProps({ "--fns-swipe-x": "0px" })
+  }
+  toast.addEventListener("pointerdown", event => {
+    if (event.pointerType === "mouse") return
+    if (!event.isPrimary) { suppressClick = true; reset(); return }
+    suppressClick = false
+    drag = { id: event.pointerId, x: event.clientX, y: event.clientY, horizontal: false }
+  })
+  toast.addEventListener("pointermove", event => {
+    if (!drag || drag.id !== event.pointerId) return
+    const dx = event.clientX - drag.x
+    const dy = event.clientY - drag.y
+    if (!drag.horizontal) {
+      if (Math.max(Math.abs(dx), Math.abs(dy)) < 8) return
+      suppressClick = true
+      if (Math.abs(dx) < Math.abs(dy) * 1.4) { reset(); return }
+      drag.horizontal = true
+      toast.classList.add("is-swiping")
+    }
+    event.stopPropagation()
+    toast.setCssProps({ "--fns-swipe-x": dx + "px" })
+  })
+  toast.addEventListener("pointercancel", reset)
+  toast.addEventListener("pointerup", event => {
+    if (!drag || drag.id !== event.pointerId) return
+    const dx = event.clientX - drag.x
+    const threshold = Math.max(32, Math.min(72, toast.offsetWidth * 0.25))
+    if (!drag.horizontal || Math.abs(dx) < threshold) { reset(); return }
+    event.stopPropagation()
+    drag = undefined
+    toast.classList.remove("is-swiping")
+    toast.classList.add("is-swiped")
+    toast.setCssProps({ "--fns-swipe-x": dx < 0 ? "-100vw" : "100vw" })
+    window.setTimeout(remove, 160)
+  })
+  toast.addEventListener("click", event => {
+    if (suppressClick && event.detail) {
+      event.preventDefault()
+      event.stopImmediatePropagation()
+    }
+  }, true)
+}
+
 /**
  * 显示同步状态通知（桌面端用标准 Notice，移动端用右上角小型 toast）
  * Show sync status notification (desktop: standard Notice, mobile: compact floating toast)
@@ -1612,6 +1663,10 @@ export function showSyncNotice(
     if (hideTimeout !== null) window.clearTimeout(hideTimeout)
     toast.remove()
   }
+  enableToastSwipe(toast, () => {
+    if (hideTimeout !== null) window.clearTimeout(hideTimeout)
+    toast.remove()
+  })
   toast.setAttribute("role", "button")
   toast.tabIndex = 0
   toast.addEventListener("click", dismiss)

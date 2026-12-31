@@ -641,7 +641,8 @@ export class MenuManager {
     if (!this.conflictStatusBarItem) return;
     const noteCount = this.plugin.syncState.conflictedPaths?.size || 0;
     const configCount = this.plugin.configConflictManager?.getCount() || 0;
-    const count = noteCount + configCount;
+    const files = this.plugin.syncOutbox?.attachmentConflicts?.().length ?? 0;
+    const count = noteCount + configCount + files;
     const enabled = isStatusBarIconEnabled(this.plugin.settings, "conflict");
     const badge = this.conflictStatusBarBadge;
 
@@ -650,13 +651,13 @@ export class MenuManager {
     if (badge) {
       badge.toggleClass("fns-hidden", count <= 0);
       badge.setText(count > 0 ? (count > 99 ? "99+" : String(count)) : "");
-      if (count > 0) badge.setAttribute("title", $("ui.conflict.tooltip", { count, notes: String(noteCount), configs: String(configCount) }));
+      if (count > 0) badge.setAttribute("title", $("ui.conflict.tooltip", { count, notes: String(noteCount), configs: String(configCount), files: String(files) }));
       else badge.removeAttribute("title");
     }
     const label = count > 0
       ? `${$("ui.menu.conflicts")} (${count})`
       : $("ui.conflict.menu_resolve");
-    this.conflictStatusBarItem.setAttribute("title", count > 0 ? $("ui.conflict.tooltip", { count, notes: String(noteCount), configs: String(configCount) }) : label);
+    this.conflictStatusBarItem.setAttribute("title", count > 0 ? $("ui.conflict.tooltip", { count, notes: String(noteCount), configs: String(configCount), files: String(files) }) : label);
     this.conflictStatusBarItem.setAttribute("aria-label", label);
   }
 
@@ -935,7 +936,7 @@ export class MenuManager {
     });
 
     // 冲突处理选项（区分笔记冲突与配置冲突计数）
-    const conflictedCount = this.plugin.syncState.conflictedPaths.size + (this.plugin.configConflictManager?.getCount() || 0);
+    const conflictedCount = this.plugin.syncState.conflictedPaths.size + (this.plugin.syncOutbox?.attachmentConflicts?.().length ?? 0) + (this.plugin.configConflictManager?.getCount() || 0);
     if (this.plugin.websocket.isAuth && conflictedCount > 0) {
       menu.addSeparator();
       menu.addItem((item: MenuItem) => {

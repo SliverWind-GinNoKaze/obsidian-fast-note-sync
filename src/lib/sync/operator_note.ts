@@ -21,6 +21,7 @@ import {
   applyOrInvalidateRevision,
   deleteCachedRevision,
   recordTombstoneOrInvalidate,
+  tombstoneRevision,
   moveCachedRevision,
   resolveCommitBaseHash,
   resolveRenameTargetBaseHash,
@@ -362,6 +363,26 @@ async function persistNoteConflictSnapshot(
   dump(remoteContent === null
     ? `[FastSync] Persisted conflict metadata with unavailable remote content: ${normalizedPath}`
     : `[FastSync] Updated remote backup file for conflict: ${remoteBackupPath}`);
+}
+
+// The destination is absent. Offer the existing explicit keep-local or
+// accept-remote-delete choice, scoped only to this destination. A different
+// path chosen by a peer must never be cleaned up by resolving this conflict.
+export async function recordMissingRenameSource(plugin: FastSync, path: string, body: string,
+    revision: string, current: () => boolean) {
+  const emptyHash = await hashContentAsync("");
+  if (!current()) return;
+  await persistNoteConflictSnapshot(plugin, path, body, "", emptyHash,
+    { reason: "rename", remoteDeleted: true, serverRevision: revision }, current);
+  if (!current()) return;
+  plugin.syncState.conflictedPaths.add(path);
+  plugin.syncState.newConflictedPathsThisRound.add(path);
+  plugin.localStorageManager.setConflictedPaths(plugin.syncState.conflictedPaths);
+  plugin.syncOutbox?.conflict(path);
+  plugin.statusBarManager.updateConflictBadge();
+  SyncLogManager.getInstance().addLog("receive", "NoteRenameConflict",
+    "原路径已在其他设备上移动或删除，已保留本地笔记：" + path, "warning", path);
+  showSyncNotice($("ui.status.conflict", { path }), 8000, { tone: "warning" });
 }
 
 // Pending rename-conflict sources remain suppressed until the new path is resolved.
@@ -1825,6 +1846,7 @@ export const receiveNoteSyncDelete = async function (data: ReceiveMessage, plugi
       const file = plugin.app.vault.getFileByPath(normalizedPath);
       if (file instanceof TFile) {
         if (blockAliasedRemoteMutation(plugin, file, data.path, "NoteDelete")) return;
+        if (plugin.syncOutbox?.deferRecreatedDelete?.(normalizedPath, data.lastTime)) return;
         if (wasEmptyNoteProbing && !plugin.settings.readonlySyncEnabled) {
           keptLocal = file;
           return;
@@ -2408,7 +2430,8 @@ export const receiveNoteRenameAck = function (data: { lastTime?: number; path?: 
     }
   }
   if (pending) {
-    plugin.syncOutbox?.ackMove(pending.oldPath, pending.newPath, plugin.fileHashManager.getPathHash(pending.oldPath));
+    plugin.syncOutbox?.ackMove(pending.oldPath, pending.newPath, plugin.fileHashManager.getPathHash(pending.oldPath),
+      data.revision, data.lastTime ? tombstoneRevision(data.lastTime) : undefined);
     // The server retires the source and creates the target at the same timestamp.
     // A deliberate recreation must use this tombstone, never an unseen deletion.
     moveCachedRevision(plugin, "note", pending.oldPath, pending.newPath, data.revision, useNoteCommit(plugin) ? data.lastTime : undefined);

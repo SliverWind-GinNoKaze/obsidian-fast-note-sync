@@ -1,9 +1,9 @@
 import { TFile, TFolder, normalizePath } from "obsidian";
 import type FastSync from "../../main";
-import { dumpError, hashContent, hashContentAsync, isPathExcluded, isFolderSyncPathExcluded, isLargeBinarySyncRisk, COMPLETE_SAMPLE_LIMIT, showSyncNotice } from "../utils/helpers";
-import { getCachedRevision, hydrateResourceHeads, isLiveRevision, setCachedRevision, deleteCachedRevision,
+import { dumpError, hashContent, hashContentAsync, isPathExcluded, isFolderSyncPathExcluded, isLargeBinarySyncRisk, COMPLETE_SAMPLE_LIMIT, trashVaultItem, showSyncNotice } from "../utils/helpers";
+import { getCachedRevision, hydrateResourceHeads, isLiveRevision, isTombstoneRevision, formatAttachmentManifestAsync, tombstoneRevision, setCachedRevision, deleteCachedRevision,
   STALE_BASE_REVISION, useNoteCommit, useResourceCommit, supportsResourceHeads, computeRevisionAsync, type ResourceHeadItem } from "./vnext_protocol";
-import { noteDeleteByPath, noteModify, noteRename } from "./operator_note";
+import { noteDeleteByPath, noteModify, noteRename, recordMissingRenameSource } from "./operator_note";
 
 import { fileModify, fileDeleteByPath, fileRename, hasPendingDownloadCommit, movePartialDownload, replacedPartialDownload, partialDownloadNeedsReview, recoverInterruptedDownloads, shouldSkipForCloudPreview } from "./operator_file";
 import { folderModify, folderDeleteByPath, folderRename, clearPendingFolderRenamePath, clearPendingFolderDeletePath } from "./operator_folder";
@@ -15,7 +15,7 @@ const fileKind = (path: string): Kind => /\.md$/i.test(path) ? "note" : "file";
 // already on the wire. The actual bytes always come from the vault.
 type Intent = {
   kind: Kind; from: string; to: string; base?: string; sent?: string; revision?: string;
-  via?: string; retireTo?: string; remove?: boolean; changed?: boolean; recreated?: boolean; blocked?: boolean;
+  via?: string; retireTo?: string; remove?: boolean; changed?: boolean; recreated?: boolean; blocked?: boolean; deletedRevision?: string; manifest?: string;
 };
 
 function validPath(path: unknown): path is string {
@@ -23,7 +23,43 @@ function validPath(path: unknown): path is string {
     !path.split("/").some(part => !part || part === ".." || part === ".") && !/[\\:\0]/.test(path);
 }
 
+// Chromium can lose several seconds of acknowledged localStorage writes on
+// SIGKILL, including the final leg of a rename chain. Desktop snapshots live
+// outside the vault. An atomic rename exposes either the old or the new plan.
+function desktopSnapshot(p: FastSync) {
+  const appId = (p.app as { appId?: string }).appId;
+  const host = window as Window & { require?: (id: string) => unknown };
+  if (!appId || !host.require) return;
+  const electron = host.require("electron") as { remote?: { app?: { getPath(name: string): string } } };
+  const profile = electron.remote?.app?.getPath("userData");
+  if (!profile) return;
+  const fs = host.require("fs") as typeof import("fs");
+  const path = host.require("path") as typeof import("path");
+  const crypto = host.require("crypto") as typeof import("crypto");
+  const { api, apiToken, vault } = p.settings;
+  const scope = crypto.createHash("sha256").update(JSON.stringify([appId, api, apiToken, vault])).digest("hex");
+  const dir = path.join(profile, "fast-note-sync-outbox");
+  const target = path.join(dir, scope + ".json");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return {
+    read: () => fs.existsSync(target) ? fs.readFileSync(target, "utf8") : undefined,
+    append(data: string) { fs.appendFileSync(target, data, { mode: 0o600 }); },
+    write(data: string) {
+      const temp = target + ".tmp";
+      fs.writeFileSync(temp, data, { mode: 0o600 });
+      fs.renameSync(temp, target);
+    },
+  };
+}
+
 export class SyncOutbox {
+  private snapshot?: ReturnType<typeof desktopSnapshot>;
+  private journalSize = 0;
+  private checkpoint = false;
+  private segment = 0;
+  private tail = "";
+  private epoch = "";
+  private readonly resolving = new Set<string>();
   private key = "";
   private folderWait = new Map<string, number>();
   private jobs = new Map<string, Intent>();
@@ -36,6 +72,92 @@ export class SyncOutbox {
 
   constructor(private p: FastSync) {}
 
+  // Android may kill the WebView before its localStorage batch reaches disk.
+  // Commit each mutation to IndexedDB as a single transaction, including both
+  // ends of a rename. Keep a debounced v1 snapshot for older plugin versions.
+  private mobile?: { db: IDBDatabase; key: string };
+  private legacyTimer?: number;
+  private restoring = 0;
+  private writes = 0;
+
+  async prepareMobile() {
+    const host = window as Window & { Capacitor?: { isNativePlatform?(): boolean } };
+    const id = (this.p.app as { appId?: string }).appId;
+    if (!id || !host.Capacitor?.isNativePlatform?.() || !host.indexedDB) return;
+    const key = this.scope();
+    if (this.mobile?.key === key) return;
+    const turn = ++this.restoring;
+    this.closeMobile();
+    if (!this.p.settings.api || !this.p.settings.apiToken || !this.p.settings.vault) return;
+    const baseline = this.writes;
+    let db: IDBDatabase | undefined;
+    try {
+      const request = host.indexedDB.open("fns-queue-" + id + "-" + key, 1);
+      db = await new Promise<IDBDatabase>((resolve, reject) => {
+        request.onupgradeneeded = () => request.result.createObjectStore("operations");
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error ?? new Error("Cannot open mobile outbox"));
+      });
+      const read = db.transaction("operations").objectStore("operations").getAll();
+      const rows = await new Promise<(Intent | null)[]>((resolve, reject) => {
+        read.onsuccess = () => resolve(read.result as (Intent | null)[]);
+        read.onerror = () => reject(read.error ?? new Error("Cannot load mobile outbox"));
+      });
+      if (turn !== this.restoring || key !== this.scope() || this.p.unloaded) return;
+      if (rows.length && baseline === this.writes) {
+        this.key = "";
+        this.load(JSON.stringify(rows.filter(Boolean)));
+      } else this.load();
+      this.mobile = { key, db };
+      db = undefined;
+      if (!rows.length || baseline !== this.writes) this.writeMobile([]);
+    } catch (e) { this.warn(e); }
+    finally { db?.close(); }
+  }
+
+  private legacyCopy() {
+    if (this.legacyTimer !== undefined) window.clearTimeout(this.legacyTimer);
+    this.legacyTimer = undefined;
+    if (!this.mobile || this.key !== this.mobile.key) return;
+    try {
+      this.p.app.saveLocalStorage(this.key, this.jobs.size ? JSON.stringify([...this.jobs.values()]) : null);
+    } catch (error) { this.warn(error); }
+  }
+
+  closeMobile() {
+    if (this.legacyTimer !== undefined) this.legacyCopy();
+    this.mobile?.db.close();
+    this.mobile = undefined;
+  }
+
+  private writeMobile(paths: string[]) {
+    const active = this.mobile;
+    if (!active || active.key !== this.key) return;
+    const tx = active.db.transaction("operations", "readwrite", { durability: "strict" });
+    tx.onabort = () => {
+      if (this.mobile !== active) return;
+      this.warn(tx.error);
+      this.legacyCopy();
+    };
+    try {
+      const store = tx.objectStore("operations");
+      if (!paths.length || !this.jobs.size) {
+        store.clear();
+        // An empty committed queue supersedes stale browser data.
+        store.put(null, "");
+        for (const job of this.jobs.values()) store.put(job, job.from);
+      } else for (const path of paths) {
+        const job = this.jobs.get(path);
+        if (job) store.put(job, path);
+        else store.delete(path);
+      }
+    } catch (error) {
+      tx.abort();
+      throw error;
+    }
+    if (this.legacyTimer === undefined) this.legacyTimer = window.setTimeout(() => this.legacyCopy(), 500);
+  }
+
   private scope() {
     const { api, apiToken, vault } = this.p.settings;
     const cached = this.cachedScope;
@@ -46,28 +168,66 @@ export class SyncOutbox {
     return key;
   }
 
-  private load() {
+  private load(restored?: string) {
     const key = this.scope();
     if (this.key === key) return;
+    if (this.mobile && this.mobile.key !== key) this.closeMobile();
     this.key = key;
     this.jobs.clear();
     this.folderWait.clear();
     this.recent.clear();
     try {
-      const saved: unknown = this.p.app.loadLocalStorage(key);
+      this.snapshot = undefined;
+      this.journalSize = this.segment = 0;
+      this.checkpoint = false;
+      this.epoch = this.tail = "";
+      let disk: string | undefined;
+      try {
+        this.snapshot = desktopSnapshot(this.p);
+        disk = this.snapshot?.read();
+      } catch (error) { this.warn(error); }
+      const saved: unknown = restored ?? disk ?? this.p.app.loadLocalStorage(key);
       if (!saved) return;
       if (typeof saved !== "string") throw Error("Invalid outbox");
-      const rows = JSON.parse(saved) as Intent[];
+      // Old snapshots contain one JSON array. New ones add newline-terminated
+      // transactions. A crash before the final newline cannot publish half a move.
+      const lines = saved.split("\n");
+      const first = JSON.parse(lines.shift()!) as Intent[] | { epoch: string; rows: Intent[] };
+      const rows = Array.isArray(first) ? first : first.rows;
       if (!Array.isArray(rows)) throw Error("Invalid outbox");
-      for (const row of rows) {
-        if (!row || !validPath(row.from) || !validPath(row.to) || (row.via !== undefined && !validPath(row.via)) ||
-            [row.remove, row.changed, row.recreated].some(x => x !== undefined && typeof x !== "boolean") ||
-            [row.base, row.sent, row.revision].some(x => x !== undefined && typeof x !== "string")) continue;
-        row.kind ??= "note";
-        if (!["note", "file", "folder"].includes(row.kind) ||
-            (row.retireTo !== undefined && (row.kind !== "folder" || !row.remove || !validPath(row.retireTo) || row.retireTo === row.from)) ||
-            (row.kind !== "folder" && [row.from, row.to, row.via ?? row.to].some(path => fileKind(path) !== row.kind))) continue;
-        this.jobs.set(row.from, row);
+      if (!Array.isArray(first)) {
+        if (typeof first.epoch !== "string" || !/^[a-z0-9-]+$/.test(first.epoch)) throw Error("Invalid outbox epoch");
+        this.epoch = first.epoch;
+        for (let i = 0; ; i++) {
+          const chunk: unknown = this.p.app.loadLocalStorage(this.segmentKey(i));
+          if (typeof chunk !== "string") break;
+          this.segment = i;
+          this.tail = chunk;
+          this.journalSize += chunk.length;
+          lines.push(...chunk.trimEnd().split("\n"));
+        }
+      } else if (disk !== undefined && lines.length) {
+        this.journalSize = saved.length - saved.indexOf("\n");
+        this.checkpoint = !lines.pop();
+      }
+      const apply = (batch: (Intent | string)[]) => {
+        for (const row of batch) {
+          if (typeof row === "string") { this.jobs.delete(row); continue; }
+          if (!row || !validPath(row.from) || !validPath(row.to) || (row.via !== undefined && !validPath(row.via)) ||
+              [row.remove, row.changed, row.recreated].some(x => x !== undefined && typeof x !== "boolean") ||
+              [row.base, row.sent, row.revision, row.deletedRevision, row.manifest].some(x => x !== undefined && typeof x !== "string")) continue;
+          row.kind ??= "note";
+          if (!["note", "file", "folder"].includes(row.kind) ||
+              (row.retireTo !== undefined && (row.kind !== "folder" || !row.remove || !validPath(row.retireTo) || row.retireTo === row.from)) ||
+              (row.kind !== "folder" && [row.from, row.to, row.via ?? row.to].some(path => fileKind(path) !== row.kind))) continue;
+          this.jobs.set(row.from, row);
+        }
+      };
+      apply(rows);
+      for (const line of lines) {
+        const changes = JSON.parse(line) as (Intent | string)[];
+        if (!Array.isArray(changes)) throw Error("Invalid outbox delta");
+        apply(changes);
       }
     } catch (e) { this.warn(e); }
   }
@@ -78,10 +238,64 @@ export class SyncOutbox {
     this.warned = true;
   }
 
-  private save() {
+  private segmentKey(index: number) {
+    return this.key + "-" + this.epoch + "-" + index;
+  }
+
+  // Small mobile queues keep the original representation. Larger queues
+  // append bounded chunks and switch generations only after a full checkpoint.
+  private store(changes: string[]) {
+    const app = this.p.app;
+    if (changes.length && this.jobs.size && this.journalSize < 512 * 1024 &&
+        (this.snapshot ? this.checkpoint : !!this.epoch)) {
+      const delta = JSON.stringify(changes.map(path => this.jobs.get(path) ?? path)) + "\n";
+      if (this.snapshot) {
+        try { this.snapshot.append(delta); }
+        catch (error) {
+          this.checkpoint = false;
+          this.warn(error);
+          this.store([]);
+          return;
+        }
+      } else {
+        const rotate = this.tail.length + delta.length > 4096;
+        const index = this.segment + Number(rotate);
+        const next = (rotate ? "" : this.tail) + delta;
+        app.saveLocalStorage(this.segmentKey(index), next);
+        this.segment = index;
+        this.tail = next;
+      }
+      this.journalSize += delta.length;
+      return;
+    }
+    const rows = [...this.jobs.values()];
+    const oldEpoch = this.epoch;
+    if (this.snapshot) {
+      this.snapshot.write(JSON.stringify(rows) + "\n");
+      this.checkpoint = true;
+      if (oldEpoch || app.loadLocalStorage(this.key)) app.saveLocalStorage(this.key, null);
+    } else {
+      const epoch = rows.length > 32 ? Date.now().toString(36) + "-" + Math.random().toString(36).slice(2) : "";
+      app.saveLocalStorage(this.key, rows.length ? JSON.stringify(epoch ? { epoch, rows } : rows) : null);
+      this.epoch = epoch;
+    }
+    const last = this.segment;
+    this.segment = this.journalSize = 0;
+    this.tail = "";
+    if (oldEpoch) {
+      if (this.snapshot) this.epoch = "";
+      for (let i = 0; i <= last; i++) app.saveLocalStorage(this.key + "-" + oldEpoch + "-" + i, null);
+    }
+  }
+
+  private save(...changes: string[]) {
     if (this.batching || this.key !== this.scope() || this.p.unloaded) return;
     try {
-      this.p.app.saveLocalStorage(this.key, this.jobs.size ? JSON.stringify([...this.jobs.values()]) : null);
+      this.writes++;
+      if (this.mobile?.key === this.key) {
+        try { this.writeMobile(changes); }
+        catch (error) { this.warn(error); this.legacyCopy(); }
+      } else this.store(changes);
     } catch (e) { this.warn(e); }
     if (this.jobs.size) this.wake(Math.max(2000, (this.p.settings.syncUpdateDelay || 0) + 1000));
   }
@@ -125,24 +339,31 @@ export class SyncOutbox {
     if (job.to !== path) {
       if (!sent && this.p.app.vault.getFileByPath(path)?.stat) {
         job.recreated = true;
-        this.save();
+        this.save(job.from);
       }
       return;
     }
-    if (sent && job.remove) { job.sent = sent; this.save(); return; }
+    if (sent && job.remove) { job.sent = sent; this.save(job.from); return; }
     if (sent) { job.sent = sent; job.changed = false; }
     else job.changed = true;
     job.blocked = false;
     job.remove = false;
     job.retireTo = undefined;
     this.jobs.set(job.from, job);
-    this.save();
+    this.save(job.from);
   }
 
   move(from: string, to: string, kind: Kind = fileKind(to)) {
     if (!this.writable(kind) || !this.allowed(from, kind) || !this.allowed(to, kind) || from === to) return;
     this.load();
-    const job = this.target(from) ?? this.jobs.get(from) ?? this.create(from, kind);
+    const pending = this.target(from) ?? this.jobs.get(from);
+    // A parent move already retargeted the child. Obsidian subsequently
+    // reports the same move from its intermediate (never uploaded) name.
+    const owner = !pending && this.target(to);
+    if (owner && owner.kind === kind && owner.from !== to && !owner.remove &&
+        !getCachedRevision(this.p, kind, from) &&
+        (kind === "folder" ? this.p.folderSnapshotManager.getMtime(from) == null : !this.p.fileHashManager.getPathHash(from))) return;
+    const job = pending ?? this.create(from, kind);
     if (job.kind !== kind) return;
     if (job.to !== from && job.to !== to) return;
     if (kind === "file") {
@@ -157,13 +378,13 @@ export class SyncOutbox {
     job.remove = false;
     job.retireTo = undefined;
     this.jobs.set(job.from, job);
-    this.save();
+    this.save(job.from);
   }
 
   sending(from: string, to: string) {
     this.load();
     const job = this.jobs.get(from);
-    if (job) { job.via = to; this.save(); }
+    if (job) { job.via = to; this.save(from); }
   }
 
   remove(path: string, kind: Kind = fileKind(path), retireTo?: string) {
@@ -178,14 +399,14 @@ export class SyncOutbox {
     if (kind !== "folder" && job.from === path && !job.via && !job.base && !job.sent && !job.revision) {
       // A never-sent draft cannot authorize deleting an unseen remote note.
       this.jobs.delete(path);
-      this.save();
+      this.save(job.from);
       return;
     }
     job.blocked = false;
     job.remove = true;
     job.retireTo = retireTo ?? job.retireTo;
     this.jobs.set(job.from, job);
-    this.save();
+    this.save(job.from);
   }
 
   movingFile(from: string, to: string) {
@@ -220,25 +441,43 @@ export class SyncOutbox {
     return !!known && known.until > Date.now() && known.revision === revision;
   }
 
-  ackEdit(path: string, hash: string) {
+  // A page can report the source tombstone before our rename ACK arrives.
+  // The replacement belongs to a separate operation. Let replay verify both
+  // heads first; only the matching tombstone authorizes the new create.
+  deferRecreatedDelete(path: string, lastTime?: number) {
+    if (!this.writable("note") || !this.enabled("note")) return false;
+    this.load();
+    const job = this.jobs.get(path);
+    if (!job || job.kind !== "note" || job.remove) return false;
+    if (job.recreated && job.via && job.to !== path) { this.wake(); return true; }
+    return !!lastTime && job.to === path && !!job.revision && job.revision === tombstoneRevision(lastTime);
+  }
+
+  ackEdit(path: string, hash: string, confirmedManifest?: string) {
     this.load();
     const job = this.jobs.get(path);
     if (!job || (job.sent && job.sent !== hash)) return;
+    if (job.deletedRevision) {
+      if (job.blocked && confirmedManifest && confirmedManifest === job.manifest) job.changed = false;
+      job.deletedRevision = job.manifest = undefined;
+      job.blocked = false;
+      this.p.statusBarManager?.updateConflictBadge?.();
+    }
     job.base = hash;
     job.revision = getCachedRevision(this.p, job.kind, path) ?? undefined;
     job.sent = undefined;
     if (job.from === job.to && !job.via && !job.remove && !job.changed) this.jobs.delete(path);
-    this.save();
+    this.save(path);
   }
 
   ackDelete(path: string) {
     this.load();
     const job = this.jobs.get(path);
     this.folderWait.delete(path);
-    if (job?.remove) { this.retireSent(job); this.jobs.delete(path); this.save(); }
+    if (job?.remove) { this.retireSent(job); this.jobs.delete(path); this.save(path); }
   }
 
-  ackMove(from: string, to: string, hash?: string | null, revisionAfterMove?: string) {
+  ackMove(from: string, to: string, hash?: string | null, revisionAfterMove?: string, retiredRevision?: string) {
     this.load();
     const job = this.jobs.get(from);
     if (!job || (job.via ?? job.to) !== to) return;
@@ -254,7 +493,7 @@ export class SyncOutbox {
     this.jobs.delete(from);
     this.retireSent(job);
     if (job.recreated && this.p.app.vault.getFileByPath(from)?.stat && job.to !== from) {
-      this.jobs.set(from, { kind: job.kind, from, to: from, changed: true });
+      this.jobs.set(from, { kind: job.kind, from, to: from, changed: true, revision: retiredRevision });
       this.wake();
     }
     job.recreated = undefined;
@@ -265,7 +504,7 @@ export class SyncOutbox {
     job.base = hash ?? job.base;
     job.via = job.sent = undefined;
     if (job.kind !== "folder" || job.remove || job.to !== to) this.jobs.set(to, job);
-    this.save();
+    this.save(from, to);
     if (job.kind !== "note" || job.remove || job.to !== to) this.wake();
   }
 
@@ -285,7 +524,7 @@ export class SyncOutbox {
     const job = this.jobs.get(path);
     if (job && job.to === path && !job.remove && !job.via && !job.sent && job.base === hash) {
       this.jobs.delete(path);
-      this.save();
+      this.save(path);
     }
   }
 
@@ -293,7 +532,7 @@ export class SyncOutbox {
   conflict(path: string) {
     this.load();
     const job = this.target(path) ?? this.jobs.get(path);
-    if (job) { this.retireSent(job); this.jobs.delete(job.from); this.save(); }
+    if (job) { this.retireSent(job); this.jobs.delete(job.from); this.save(job.from); }
   }
 
   stop() {
@@ -346,7 +585,7 @@ export class SyncOutbox {
     const paths = [from, to, ...(via ? [via] : []), ...(retireTo ? [retireTo] : [])];
     const destinationReady = () => !retireTo || (!this.jobs.has(retireTo) &&
       p.app.vault.getAbstractFileByPath(retireTo) instanceof TFolder);
-    const ready = () => active() && this.jobs.get(from) === job && job.to === to && job.via === via &&
+    const ready = () => active() && !this.resolving.has(from) && this.jobs.get(from) === job && job.to === to && job.via === via &&
       job.sent === sent && job.remove === remove && job.retireTo === retireTo && destinationReady() && paths.every(path => this.allowed(path, kind) &&
       !p.syncState.conflictedPaths.has(path) && !p.syncState.pendingNoteSendSnapshots.has(path) &&
       !p.pendingNoteRenames.has(path) && !p.pendingNoteDeleteAcks.has(path) &&
@@ -358,14 +597,45 @@ export class SyncOutbox {
     const source = heads.get(from), target = heads.get(via ?? to);
     if (!ready() || !source || !target || (retireTo && !heads.get(retireTo)?.exists)) return;
     if (kind === "folder") return this.replayFolder(job, source, target, ready);
+    // Older clients sometimes enqueued the same child once per intermediate
+    // directory. Only discard a leg with no local or remote origin and no
+    // evidence it was ever submitted. A real move/delete or a tombstone wins.
+    const draftMove = from !== to && !via && !sent && !remove && !job.recreated && !job.base && !job.revision &&
+        !source.exists && !source.deleted && source.revision === "absent";
+    if (draftMove && !p.app.vault.getAbstractFileByPath(from) && !await p.app.vault.adapter.exists(from) && ready()) {
+      const owner = this.jobs.get(to);
+      const duplicate = owner && owner.kind === kind && owner.to === to && owner.changed &&
+        !owner.remove && !owner.via && owner.revision === target.revision && target.exists &&
+        p.app.vault.getFileByPath(to)?.stat;
+      const file = p.app.vault.getFileByPath(to);
+      const mtime = file?.stat.mtime, size = file?.stat.size;
+      const settled = !duplicate && !owner && job.blocked && target.exists && target.lastTime !== undefined &&
+        target.mtime !== undefined && file instanceof TFile && !isLargeBinarySyncRisk(file.stat.size, p) &&
+        target.revision === await computeRevisionAsync(target.lastTime, target.mtime, await p.app.vault.readBinary(file)) &&
+        file === p.app.vault.getFileByPath(to) && mtime === file.stat.mtime && size === file.stat.size;
+      const vanished = !job.changed && !target.exists && !target.deleted && target.revision === "absent" &&
+        !p.app.vault.getAbstractFileByPath(to) && !await p.app.vault.adapter.exists(to);
+      if ((duplicate || settled || vanished) && ready() && !p.app.vault.getAbstractFileByPath(from) &&
+          !job.recreated && !job.base && !job.revision &&
+          (duplicate || settled || (!job.changed && !p.app.vault.getAbstractFileByPath(to)))) {
+        this.jobs.delete(from);
+        this.save(from);
+        this.wake();
+        return;
+      }
+    }
+    if (!ready()) return;
     if (kind === "file") return this.replayFile(job, source, target, ready);
     const file = p.app.vault.getFileByPath(to);
     const matches = (hash?: string) => !!hash && (hash === job.base || hash === sent);
     if (via && !source.exists && target.exists && matches(target.contentHash)) {
       // The rename committed but its ACK was lost.
-      this.ackMove(from, via, target.contentHash, target.revision);
+      const retired = job.recreated && target.lastTime && source.deleted &&
+        source.revision === tombstoneRevision(target.lastTime) ? source.revision : undefined;
+      this.ackMove(from, via, target.contentHash, target.revision, retired);
       if (!p.app.vault.getFileByPath(from)?.stat) p.fileHashManager.removeFileHash(from);
-      deleteCachedRevision(p, "note", from);
+      if (retired) setCachedRevision(p, "note", from, retired);
+      else deleteCachedRevision(p, "note", from);
       setCachedRevision(p, "note", via, target.revision);
       p.fileHashManager.setFileHash(via, target.contentHash!, -1, 0);
       this.wake();
@@ -380,10 +650,26 @@ export class SyncOutbox {
     }
     if (!(file instanceof TFile) || !file.stat || file.stat.size > (p.settings.noteSyncLimit ?? 20) * 1048576) return;
     const { mtime, size } = file.stat;
-    const local = await hashContentAsync(await p.app.vault.read(file));
+    const body = await p.app.vault.read(file);
+    const local = await hashContentAsync(body);
     if (!ready() || file !== p.app.vault.getFileByPath(to) || mtime !== file.stat?.mtime || size !== file.stat.size) return;
     if (from !== to) {
       const entry = p.app.vault.getFileByPath(from);
+      // A previous client may have resolved the replacement manually after
+      // losing the rename ACK. Retire only if both current files are confirmed.
+      if (job.recreated && via === to && entry?.stat && source.exists && target.exists &&
+          target.contentHash === local && source.contentHash) {
+        const { mtime: modified, size: length } = entry.stat;
+        const original = await hashContentAsync(await p.app.vault.read(entry));
+        if (!ready() || entry !== p.app.vault.getFileByPath(from) || entry.stat?.mtime !== modified ||
+            entry.stat.size !== length || file !== p.app.vault.getFileByPath(to) ||
+            file.stat?.mtime !== mtime || file.stat.size !== size) return;
+        if (source.contentHash === original) {
+          this.jobs.delete(from);
+          this.save(from);
+          return;
+        }
+      }
       const replacement = job.recreated && entry?.stat && entry !== file && source.exists &&
         matches(source.contentHash) ? entry : undefined;
       if (!replacement && (entry?.stat || await p.app.vault.adapter.exists(from))) return;
@@ -391,6 +677,15 @@ export class SyncOutbox {
       if (!source.exists && !source.deleted && !job.base && !target.exists) {
         this.ackMove(from, via ?? to);
         this.wake();
+        return;
+      }
+      // A peer already removed/moved the source. Never submit a tombstone
+      // as the base of a rename, or silently recreate it as a second note.
+      if (!source.exists) {
+        if (target.exists || (via && via !== to)) return this.block(job);
+        const current = () => ready() && !job.remove && file === p.app.vault.getFileByPath(to) &&
+          file.stat?.mtime === mtime && file.stat.size === size;
+        if (current()) await recordMissingRenameSource(p, to, body, target.revision, current);
         return;
       }
       const known = matches(source.contentHash) || local === source.contentHash;
@@ -405,9 +700,10 @@ export class SyncOutbox {
         p.localStorageManager.savePending("pendingNoteModifies", p.pendingNoteModifies);
       }
       this.jobs.delete(from);
-      this.save();
+      this.save(from);
     } else {
       if (source.exists) setCachedRevision(p, "note", from, matches(source.contentHash) ? source.revision : STALE_BASE_REVISION);
+      else if (source.deleted && job.revision === source.revision) setCachedRevision(p, "note", from, source.revision);
       else if (!source.deleted || getCachedRevision(p, "note", from) !== source.revision) deleteCachedRevision(p, "note", from);
       await noteModify(file, p);
     }
@@ -421,6 +717,11 @@ export class SyncOutbox {
     const to = folder.path;
     if (!this.writable("folder") || !this.allowed(from, "folder") || !this.allowed(to, "folder") || from === to) return false;
     this.load();
+    // Obsidian emits a separate rename for every descendant. The parent
+    // already owns both legs, including empty leaves. Do not convert its
+    // deferred cleanup into a rename against a newly created target.
+    const planned = this.jobs.get(from);
+    if (planned?.kind === "folder" && planned.remove && planned.retireTo === to) return true;
     if (!folder.children.length) {
       this.move(from, to, "folder");
       return false;
@@ -462,13 +763,15 @@ export class SyncOutbox {
 
   keepPopulatedFolder(path: string) {
     this.load();
+    let removed = false;
     for (const job of this.jobs.values()) {
       if (job.kind !== "folder" || !job.remove || (path !== job.from && !path.startsWith(job.from + "/"))) continue;
       this.folderWait.delete(job.from);
       this.jobs.delete(job.from);
+      removed = true;
       this.p.smartSync?.retryTransfer?.(job.from);
     }
-    this.save();
+    if (removed) this.save();
   }
 
   folderSent(path: string) {
@@ -483,7 +786,7 @@ export class SyncOutbox {
     if (job?.kind !== "folder") return;
     if (job.to === path && !job.remove && !job.via) this.jobs.delete(path);
     else job.revision = getCachedRevision(this.p, "folder", path) ?? undefined;
-    this.save();
+    this.save(path);
     this.wake();
   }
 
@@ -533,7 +836,7 @@ export class SyncOutbox {
       job.via = undefined;
       job.revision = undefined;
       this.jobs.set(to, job);
-      this.save();
+      this.save(from, to);
     } else if (source.exists) {
       setCachedRevision(p, "folder", from, source.revision);
       p.folderSnapshotManager.setFolderMtime(from, source.mtime || 1);
@@ -546,10 +849,67 @@ export class SyncOutbox {
     await folderModify(folder, p);
   }
 
+  attachmentConflicts() {
+    this.load();
+    return [...this.jobs.values()].filter(job => job.kind === "file" && job.from === job.to &&
+      !job.remove && !job.via && job.blocked && isTombstoneRevision(job.deletedRevision) && !!job.manifest)
+      .map(job => ({ path: job.from, revision: job.deletedRevision!, manifest: job.manifest! }));
+  }
+
+  // A choice is valid for this exact conflict only. Do not authorize a
+  // later upload or apply an old delete to a replacement at the same path.
+  async resolveAttachment(item: { path: string; revision: string; manifest: string }, choice: "local" | "delete") {
+    this.load();
+    const { path, revision, manifest } = item;
+    const job = this.jobs.get(path), p = this.p, key = this.key;
+    const file = p.app.vault.getFileByPath(path);
+    if (!job || !(file instanceof TFile) || this.resolving.has(path) || !isTombstoneRevision(revision) ||
+        !manifest || isLargeBinarySyncRisk(file.stat.size, p)) return false;
+    const { size, mtime } = file.stat, socket = p.websocket.ws;
+    const current = () => key === this.scope() && this.jobs.get(path) === job && job.kind === "file" &&
+      job.to === path && !job.via && !job.remove && job.blocked === true && job.deletedRevision === revision &&
+      job.manifest === manifest && this.writable("file") && this.allowed(path, "file") && !p.isSyncing &&
+      p.websocket.isAuth && socket === p.websocket.ws && !hasPendingDownloadCommit(p, path) &&
+      p.app.vault.getFileByPath(path) === file && file.path === path && file.stat.mtime === mtime && file.stat.size === size;
+    if (!current() || p.syncState.pendingFileSendSnapshots.has(path)) return false;
+    this.resolving.add(path);
+    try {
+      const head = (await hydrateResourceHeads(p, "file", [path])).get(path);
+      if (!current() || !head?.deleted || head.exists || head.revision !== revision) return false;
+      if (choice === "local") {
+        return !!await fileModify(file, p, false, { baseHash: revision, manifest, current });
+      }
+      if (choice !== "delete") return false;
+      return await p.lockManager.withLock(path, async () => {
+        if (!current() || await formatAttachmentManifestAsync(await p.app.vault.readBinary(file)) !== manifest ||
+            !current() || p.syncState.pendingFileSendSnapshots.has(path)) return false;
+        p.addIgnoredFile(path);
+        try {
+          await trashVaultItem(p.app, file);
+          if (key !== this.scope() || this.jobs.get(path) !== job || p.app.vault.getAbstractFileByPath(path) ||
+              await p.app.vault.adapter.exists(path) || key !== this.scope() || this.jobs.get(path) !== job ||
+              p.app.vault.getAbstractFileByPath(path)) return false;
+          this.jobs.delete(path);
+          this.save(path);
+          p.fileHashManager.removeFileHash(path);
+          p.lastSyncMtime.delete(path);
+          setCachedRevision(p, "file", path, revision);
+          if (p.pendingUploadHashes.delete(path)) p.localStorageManager.savePending("pendingUploadHashes", p.pendingUploadHashes);
+          p.smartSync?.ackStructural?.(path);
+          return true;
+        } finally { p.removeIgnoredFile(path); }
+      });
+    } finally {
+      this.resolving.delete(path);
+      this.wake();
+      p.statusBarManager?.updateConflictBadge?.();
+    }
+  }
+
   private block(job: Intent) {
     if (job.blocked) return;
     job.blocked = true;
-    this.save();
+    this.save(job.from);
     showSyncNotice("云端路径已变化，已保留本地操作，请核对同步冲突：" + job.to, 8000, { tone: "warning" });
   }
 
@@ -607,6 +967,24 @@ export class SyncOutbox {
     const identical = source.exists && source.lastTime !== undefined && source.mtime !== undefined &&
       source.revision === await computeRevisionAsync(source.lastTime, source.mtime, bytes);
     if (!stable()) return;
+    if (from === to && !via && source.deleted && !source.exists && isTombstoneRevision(source.revision) &&
+        source.revision !== job.revision) {
+      const manifest = await formatAttachmentManifestAsync(bytes);
+      if (!stable()) return;
+      if (job.blocked && job.deletedRevision === source.revision && job.manifest === manifest) return;
+      job.deletedRevision = source.revision;
+      job.manifest = manifest;
+      job.blocked = false;
+      this.block(job);
+      p.statusBarManager?.updateConflictBadge?.();
+      return;
+    }
+    if (job.deletedRevision) {
+      job.deletedRevision = job.manifest = undefined;
+      job.blocked = false;
+      this.save(from);
+      p.statusBarManager?.updateConflictBadge?.();
+    }
     if (from !== to) {
       if (vault.getAbstractFileByPath(from) || await vault.adapter.exists(from) || !stable()) return;
       if (!source.exists && !source.deleted && !job.base && !target.exists) {
@@ -625,7 +1003,7 @@ export class SyncOutbox {
         p.localStorageManager.savePending("pendingUploadHashes", p.pendingUploadHashes);
       }
       this.jobs.delete(from);
-      this.save();
+      this.save(from);
       p.smartSync?.ackStructural?.(from);
     } else {
       if ((source.exists && !known(source)) || (source.deleted && source.revision !== job.revision)) return this.block(job);

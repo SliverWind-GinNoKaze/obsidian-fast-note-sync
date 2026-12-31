@@ -18,7 +18,7 @@ import {
 import { createRoot, Root } from "react-dom/client";
 import { unzipSync } from "fflate";
 
-import { DEFAULT_CONFLICT_WINDOW_SECONDS, parseRules, SyncRule, getPluginDir, debounce, showSyncNotice, dump, dumpError } from "./lib/utils/helpers";
+import { DEFAULT_CONFLICT_WINDOW_SECONDS, parseRules, SyncRule, getPluginDir, debounce, enableToastSwipe, showSyncNotice, dump, dumpError } from "./lib/utils/helpers";
 import { resetSettingSyncTime, rebuildAllHashes, clearAllHashes } from "./lib/sync/operator";
 import { SettingsView, SupportView } from "./views/settings-view";
 import { RuleEditorModal } from "./views/rule-editor-modal";
@@ -279,6 +279,10 @@ function showTestToast(top: number) {
       toast.addEventListener("animationend", () => toast.remove(), { once: true })
     }
   }, 2500)
+  enableToastSwipe(toast, () => {
+    window.clearTimeout(timeout)
+    toast.remove()
+  })
   toast.addEventListener("click", event => {
     event.stopPropagation()
     window.clearTimeout(timeout)
