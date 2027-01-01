@@ -5699,3 +5699,97 @@ test("mobile diagnostics distinguish copy failures from aborts without probing o
   assert.deepEqual(probes, []);
   assert.equal(notices.length, 1);
 });
+
+async function editBacklog(count) {
+  const cloud = {}, h = await outboxHarness(undefined, cloud);
+  const queries = [];
+  const send = h.wsManager.SendMessage;
+  h.wsManager.SendMessage = async (action, data, ...args) => {
+    if (action === "ResourceHeads") queries.push({kind: data.kind, paths: [...data.paths]});
+    return send(action, data, ...args);
+  };
+  for (let i = 0; i < count; i++) {
+    const path = `queued/${i}.md`;
+    cloud[path] = "same-" + i;
+    h.diskFiles.set(path, new FakeTFile(path, cloud[path], 3000));
+    h.queue.edit(path);
+  }
+  return {h, queries};
+}
+
+test("outbox: 100 confirmed edits take four bounded head queries, without resending bodies", async () => {
+  const {h, queries} = await editBacklog(100);
+  await h.queue.recover();
+  assert.deepEqual(queries.map(q => q.paths.length), [32, 32, 32, 4]);
+  assert.equal(new Set(queries.flatMap(q => q.paths)).size, 100);
+  assert.equal(h.queue.jobs.size, 0);
+  assert.equal(h.sent.filter(item => item.action === "NoteCommit").length, 0);
+});
+
+test("outbox: in-flight edits, changed revisions, conflicts and moves invalidate only their own prefetched heads", async () => {
+  const {h} = await editBacklog(5);
+  const send = h.wsManager.SendMessage;
+  h.wsManager.SendMessage = async (...args) => {
+    if (args[0] === "ResourceHeads") {
+      h.queue.edit("queued/0.md");
+      vnextProtocol.setCachedRevision(h.plugin, "note", "queued/1.md", vnextProtocol.computeRevision(9, 8, "newer"));
+      h.plugin.syncState.conflictedPaths.add("queued/2.md");
+      h.queue.move("queued/3.md", "new.md");
+    }
+    return send(...args);
+  };
+  await h.queue.recover();
+  assert.deepEqual([...h.queue.jobs.keys()], [0,1,2,3].map(i => `queued/${i}.md`));
+  assert.equal(h.queue.protected("new.md"), true);
+  assert.equal(h.sent.filter(item => item.action === "NoteCommit").length, 0);
+});
+
+test("outbox: a lost socket invalidates the whole prefetch window", async () => {
+  const {h, queries} = await editBacklog(40);
+  const send = h.wsManager.SendMessage;
+  h.wsManager.SendMessage = async (...args) => {
+    if (args[0] === "ResourceHeads") h.wsManager.client.ws = {};
+    return send(...args);
+  };
+  await h.queue.recover();
+  assert.equal(queries.length, 1);
+  assert.equal(h.queue.jobs.size, 40);
+});
+
+test("outbox: structural protection is indexed once per scan and follows via, retarget, ACK and scope", async () => {
+  const {h} = await editBacklog(100);
+  const q = h.queue;
+  q.move("queued/0.md", "mid.md");
+  q.sending("queued/0.md", "mid.md");
+  q.move("mid.md", "end.md");
+  let scans = 0;
+  const original = q.jobs.values.bind(q.jobs);
+  q.jobs.values = () => { scans++; return original(); };
+  for (let i = 0; i < 4000; i++) assert.equal(q.protected("other/" + i), false);
+  for (const p of ["queued/0.md", "mid.md", "end.md"]) assert.equal(q.protected(p), true);
+  assert.equal(scans, 1);
+  q.ackMove("queued/0.md", "mid.md");
+  assert.equal(q.protected("queued/0.md"), false);
+  assert.equal(q.protected("mid.md"), true);
+  const revived = await outboxHarness(h);
+  assert.equal(revived.queue.protected("end.md"), true);
+  q.conflict("end.md");
+  assert.equal(q.protected("mid.md"), false);
+  assert.equal(q.protected("end.md"), false);
+  revived.plugin.settings.vault = "other";
+  assert.equal(revived.queue.protected("end.md"), false);
+});
+
+test("outbox: a rejected batch isolates invalid paths on retry", async () => {
+  const {h, queries} = await editBacklog(3);
+  const send = h.wsManager.SendMessage;
+  h.wsManager.SendMessage = async (action, data, ...args) => {
+    if (action === "ResourceHeads" && data.paths.includes("queued/1.md")) return false;
+    return send(action, data, ...args);
+  };
+  await h.queue.recover();
+  assert.equal(h.queue.jobs.size, 3);
+  await h.queue.recover();
+  assert.deepEqual([...h.queue.jobs.keys()], ["queued/1.md"]);
+  assert.deepEqual(queries.map(q => q.paths.length), [1, 1]);
+});
