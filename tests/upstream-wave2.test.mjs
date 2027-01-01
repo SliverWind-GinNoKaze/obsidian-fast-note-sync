@@ -810,6 +810,7 @@ test("Wave2 #335: redact_log strips credentials, note content, binaries, vault p
 
 test("Wave2 #335: sync_diagnostics emits strictly whitelisted counts/enums and leaks zero paths, URLs, tokens, or raw errors", async () => {
   const diag = loadTs("lib/sync/sync_diagnostics.ts", (id) => {
+    if (id === "../../i18n/lang") return { $: key => key };
     if (id === "obsidian") return { Platform: { isMobile: false, isLinux: true } };
     if (id === "../helpers_obsidian_bypass") return { dump: noop };
     return {};
@@ -1022,4 +1023,65 @@ test("streaming >15 MiB retains the complete plaintext digest for later safe del
   }
   assert.equal(fx.appendCalls.length, 3);
   assert.equal(fx.hashMap.get(path)?.digest, expected.digest("hex"));
+});
+
+test("feedback distinguishes observed facts, user experience and unknowns without copying private log fields", async () => {
+  const dict = loadTs("i18n/locales/zh-CN.ts", () => ({}));
+  for (const locale of ["en", "zh-TW", "ja", "ko"]) {
+    const other = loadTs(`i18n/locales/${locale}.ts`, () => ({})).default;
+    const fields = text => (text.match(/\$\{\w+\}/g) ?? []).sort();
+    for (const key of Object.keys(dict.default).filter(key => key.startsWith("diag."))) {
+      assert.ok(other[key], `${locale} missing ${key}`);
+      assert.deepEqual(fields(other[key]), fields(dict.default[key]), `${locale} placeholders for ${key}`);
+    }
+  }
+  const lang = loadTs("i18n/lang.ts", id => id === "obsidian" ? {moment: {locale: () => "zh-cn"}} : dict);
+  const diag = loadTs("lib/sync/sync_diagnostics.ts", id => {
+    if (id === "obsidian") return {Platform: {isMobile: true}};
+    if (id === "../../i18n/lang") return lang;
+    return {dump: noop};
+  }, {navigator: {clipboard: {writeText: async () => { throw Error("blocked"); }}}});
+  const queue = {backend: "indexedDB", copies: 1, failures: 0, pending: 0, jobs: 2, events: []};
+  const p = {
+    syncOutbox: {diagnostics: () => queue},
+    websocket: {isConnected: () => false},
+    settings: {apiToken: "private", readonlySyncEnabled: true},
+    syncState: {pendingNoteModifies: new Map([["private.md", "secret"]])},
+    conflictChoices: {diagnostics: () => ({waiting: 2, sessionOnly: 1, review: 1, path: "private"})},
+  };
+  diag.mirrorSyncLog({action: "NoteCommitRenameAck", status: "error", type: "receive", code: 409, cause: "target_exists", message: "private"});
+  diag.mirrorSyncLog({action: "NoteDeletePrivate", status: "warning", type: "private", cause: "secret", code: 123456});
+  diag.mirrorSyncLog({action: "ScanRetry", status: "error", message: "private"});
+  diag.mirrorSyncLog({action: "SyncSummary", status: "warning", message: JSON.stringify({warned: 3, deferred: 4, direction: "push", path: "secret"})});
+  const {text, summary} = diag.buildSyncReport(p, true);
+  assert.match(text, /预期的行为或体验/);
+  assert.match(text, /哪里不方便/);
+  assert.doesNotMatch(text, /private|secret|123456|\$\{|NoteDeletePrivate/i);
+  assert.match(text, /"operation":"Rename","source":"receive","code":409,"cause":"target_exists"/);
+  assert.match(text, /"direction":"push"/);
+  assert.match(text, /"pending":\{"note":1/);
+  assert.match(summary, /IndexedDB 写入已确认/);
+  assert.match(summary, /尽快重连服务器/);
+  p.conflictChoices.diagnostics = () => ({review: 1, interrupted: 1, reasons: {verification: 1, extra: "private"}});
+  const interrupted = diag.buildSyncReport(p);
+  assert.match(interrupted.summary, /无法说明服务器是否已处理/);
+  assert.match(interrupted.summary, /未能确认原选择/);
+  assert.doesNotMatch(interrupted.text, /private/);
+  assert.match(summary, /仅在本次会话中保留/);
+  assert.match(summary, /文件检索待重试/);
+  assert.match(summary, /警告 3 项，暂缓 4 项/);
+  assert.doesNotMatch(diag.buildSyncDiagnosticsText(p), /预期的行为/);
+  queue.pending = 1;
+  queue.copyUnconfirmed = true;
+  assert.match(diag.buildSyncReport(p).summary, /尚未确认/);
+  queue.failures++;
+  queue.events.push({error: "QuotaExceededError"});
+  const failure = diag.buildSyncReport(p).summary;
+  assert.match(failure, /配额不足/);
+  assert.match(failure, /完整恢复尚不确定/);
+  assert.doesNotMatch(failure, /写入已确认/);
+  assert.equal(await diag.copySyncDiagnostics(p), false);
+  diag.resetSyncDiagnostics();
+  assert.match(diag.buildSyncReport({syncOutbox: {diagnostics: () => {throw Error("private");}}}).summary, /不能据此判断队列为空/);
+  assert.match(diag.buildSyncReport({syncOutbox: {diagnostics: () => ({backend: "desktop", events: []})}}).summary, /不足以判断原因/);
 });

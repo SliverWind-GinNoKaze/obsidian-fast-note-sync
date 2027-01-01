@@ -113,6 +113,8 @@ for (const reason of ["local", "remote", "old server", "readonly", "withdraw", "
     await q.replay();
     assert.equal(sent.length, 0);
     assert.equal(file.content, reason === "local" ? "newer" : "local");
+    const trigger = {local:"verification", remote:"verification", "old server":"protocol", readonly:"eligibility"}[reason];
+    if (trigger) assert.equal(q.diagnostics().reasons[trigger], 1);
     assert.equal(q.get(path)?.status, ["withdraw","vault"].includes(reason) ? undefined : reason === "socket" ? "waiting" : "review");
   });
 }
@@ -194,4 +196,37 @@ test("withdrawal is durable and leaves the original conflict intact", async t =>
   assert.equal(restored.has(path), false);
   assert.ok(p.syncState.conflictedPaths.has(path));
   assert.equal(sent.length, 0);
+});
+
+test("choice diagnostics expose counts only and isolate session-only decisions by account", async t => {
+  const { p, q, data, sent } = await setup(t, {noDB: true});
+  await q.note(data, "private merge", {intent: "merged"});
+  p.localStorageManager.getMetadata = () => { throw Error("diagnostics must not touch storage"); };
+  const { reasons, ...counts } = q.diagnostics();
+  assert.deepEqual(counts, {waiting: 1, sending: 0, review: 0, sessionOnly: 1, interrupted: 0});
+  assert.ok(Object.values(reasons).every(n => n === 0));
+  p.settings.apiToken = "different";
+  assert.equal(q.diagnostics(), null);
+  assert.equal(sent.length, 0);
+});
+
+test("lost confirmation followed by a changed server revision keeps the choice for review without resending", async t => {
+  const { q, path, data, sent, head, connect, disconnect, boot } = await setup(t);
+  await q.note(data, "merged", {intent: "merged"});
+  connect();
+  await q.replay();
+  assert.equal(q.diagnostics().sending, 1);
+  disconnect();
+  assert.equal(q.diagnostics().waiting, 1);
+  assert.equal(q.diagnostics().interrupted, 1);
+  head.revision = protocol.computeRevision(44, 41, "merged");
+  connect();
+  await q.replay();
+  assert.equal(sent.length, 1);
+  assert.equal(q.get(path).choice.content, "merged");
+  assert.equal(q.diagnostics().reasons.verification, 1);
+  const restored = await boot();
+  assert.equal(restored.diagnostics().interrupted, 0);
+  assert.equal(restored.diagnostics().reasons.unknown, 1);
+  assert.equal(restored.get(path).choice.content, "merged");
 });

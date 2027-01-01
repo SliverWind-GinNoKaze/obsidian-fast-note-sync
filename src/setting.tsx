@@ -31,7 +31,7 @@ import { ShareManageModal } from "./views/share-manage-modal";
 import { AppWithInternal } from "./lib/utils/types";
 import { RuleEditor } from "./views/rule-editor";
 import { $ } from "./i18n/lang";
-import { copySyncDiagnostics } from "./lib/sync/sync_diagnostics";
+import { buildSyncReport, copySyncDiagnostics } from "./lib/sync/sync_diagnostics";
 import FastSync from "./main";
 import { updateVaultName, RemoteConnectionSaveScheduler } from "./lib/settings/vault_name";
 import { FLOATING_ACTIONS, isFloatingActionId } from "./lib/ui/floating_actions";
@@ -1357,17 +1357,19 @@ export class SettingTab extends PluginSettingTab {
       issueButton.setText($("setting.support.issue"))
       issueButton.onclick = () => {
         void (async () => {
+          let message = $("setting.support.copy_diagnostics_failed")
           try {
-            await navigator.clipboard.writeText(this.getDebugInfo())
-            showSyncNotice($("setting.support.debug_desc"), 2500, { tone: "info" })
-          } catch (e) {
-            console.error("[fast-note-sync] copy debug info failed:", e)
-            showSyncNotice($("ui.setting.copy_debug_failed"), 2500, { tone: "error" })
+            const report = buildSyncReport(this.plugin, true)
+            message = report.summary + "\n\n" + message
+            await navigator.clipboard.writeText(report.text)
+            message = report.summary + "\n\n" + $("setting.support.issue_notice")
+          } catch {
+            // Keep the issue tracker accessible even when the clipboard is unavailable.
           }
           new ConfirmModal(
             this.app,
-            $("ui.title.notice"),
-            $("setting.support.issue_notice"),
+            $("setting.support.issue"),
+            message,
             () => {
               window.open("https://github.com/haierkeys/obsidian-fast-note-sync/issues", "_blank")
             },

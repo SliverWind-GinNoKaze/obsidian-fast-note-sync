@@ -54,6 +54,30 @@ function desktopSnapshot(p: FastSync) {
   };
 }
 
+type StorageStage = "indexeddb-init" | "indexeddb-write" | "legacy-copy" | "legacy-copy-pending" |
+  "desktop-read" | "desktop-append" | "snapshot-write" | "restore";
+type StorageEvent = {
+  stage: StorageStage;
+  error: string;
+  time: number;
+  jobs: number | null;
+  pending: number | null;
+};
+
+// Never retain an exception, message, path or database name in a shareable report.
+function storageErrorName(error: unknown): string {
+  try {
+    const name = (error as { name?: unknown } | null)?.name;
+    switch (name) {
+      case "QuotaExceededError": case "AbortError": case "InvalidStateError":
+      case "SecurityError": case "NotAllowedError": case "UnknownError":
+      case "DataCloneError": case "DataError": case "VersionError":
+      case "TransactionInactiveError": case "NotFoundError": case "SyntaxError": return name;
+    }
+  } catch { /* A host exception may have an inaccessible name. */ }
+  return "other";
+}
+
 export class SyncOutbox {
   private snapshot?: ReturnType<typeof desktopSnapshot>;
   private journalSize = 0;
@@ -81,6 +105,41 @@ export class SyncOutbox {
   private legacyTimer?: number;
   private restoring = 0;
   private writes = 0;
+  private observations?: { key: string; events: StorageEvent[]; failures: number; copies: number };
+
+  private observe(stage: StorageStage, error: unknown) {
+    // Diagnostics must never interrupt fallback writes or queue recovery.
+    try {
+      const key = this.scope();
+      if (stage !== "indexeddb-init" && this.key !== key) return;
+      if (this.observations?.key !== key) this.observations = { key, events: [], failures: 0, copies: 0 };
+      const history = this.observations;
+      if (stage === "legacy-copy") history.copies++;
+      else history.failures++;
+      const active = this.mobile?.key === key ? this.mobile : undefined;
+      history.events.push({ stage, error: storageErrorName(error), time: Date.now(),
+        jobs: this.key === key ? this.jobs.size : null, pending: active?.pending ?? null });
+      if (history.events.length > 12) history.events.shift();
+    } catch { /* Best effort only. */ }
+  }
+
+  // A read-only snapshot. Do not call load(), probe storage or start a replay here.
+  diagnostics() {
+    const key = this.scope();
+    const history = this.observations?.key === key ? this.observations : undefined;
+    const active = this.mobile?.key === key ? this.mobile : undefined;
+    const loaded = this.key === key;
+    return {
+      backend: active ? "indexedDB" : !loaded ? "unknown" : this.snapshot ? "desktop" : "localStorage",
+      jobs: loaded ? this.jobs.size : null,
+      pending: active?.pending ?? null,
+      writeFailed: active?.failed ?? null,
+      copyUnconfirmed: !!active?.copyFailure,
+      failures: history?.failures ?? 0,
+      copies: history?.copies ?? 0,
+      events: history?.events.map(event => ({ ...event })) ?? [],
+    };
+  }
 
   async prepareMobile() {
     const host = window as Window & { Capacitor?: { isNativePlatform?(): boolean } };
@@ -127,6 +186,7 @@ export class SyncOutbox {
       this.p.app.saveLocalStorage(this.key, this.jobs.size ? JSON.stringify([...this.jobs.values()]) : null);
       this.mobile.copyFailure = undefined;
     } catch (error) {
+      this.observe("legacy-copy", error);
       // A later successful delta cannot prove that a previously failed write is safe.
       if (!this.mobile.failed && this.mobile.pending === 0) {
         dumpError("Sync outbox legacy copy failed (IndexedDB committed)", error);
@@ -267,7 +327,8 @@ export class SyncOutbox {
     } catch (e) { this.warn("restore", e); }
   }
 
-  private warn(stage: string, error: unknown) {
+  private warn(stage: Exclude<StorageStage, "legacy-copy">, error: unknown) {
+    this.observe(stage, error);
     dumpError(`Sync outbox storage failure (${stage})`, error);
     if (this.warned.has(stage)) return;
     this.warned.add(stage);

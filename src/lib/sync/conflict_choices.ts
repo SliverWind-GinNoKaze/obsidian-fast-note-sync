@@ -22,7 +22,11 @@ type Choice = {
   review?: boolean;
   missing?: boolean;
 };
+type ReviewReason = "eligibility" | "protocol" | "verification" | "confirmation" | "exception";
 type Entry = {
+  // Session diagnostics only. Never store these on Choice or use them to decide replay.
+  reviewReason?: ReviewReason;
+  interrupted?: boolean;
   choice: Choice;
   status: "waiting" | "sending" | "review";
   accepted?: () => void;
@@ -37,15 +41,16 @@ export class ConflictChoices {
   private entries = new Map<string, Entry>();
   private db?: IDBDatabase;
   private owner = "";
+  private ownerScope = 0;
   private timer?: number;
   private active = new Set<string>();
   version = 0;
 
   constructor(private p: FastSync) {}
 
-  private identity() {
+  private identity(scope = conflictScope(this.p)) {
     const { api, apiToken, vault } = this.p.settings;
-    return sha256Hex(JSON.stringify([this.p.manifest.id, api, apiToken, vault, conflictScope(this.p)]));
+    return sha256Hex(JSON.stringify([this.p.manifest.id, api, apiToken, vault, scope]));
   }
 
   private online() {
@@ -63,8 +68,23 @@ export class ConflictChoices {
 
   has(path: string) { return !!this.get(path); }
 
+  diagnostics() {
+    // Reading metadata can migrate legacy keys. Use only the scope already loaded at initialization.
+    if (this.p.unloaded || !this.owner || this.owner !== this.identity(this.ownerScope)) return null;
+    const counts = { waiting: 0, sending: 0, review: 0, sessionOnly: 0, interrupted: 0,
+      reasons: { eligibility: 0, protocol: 0, verification: 0, confirmation: 0, exception: 0, unknown: 0 } };
+    for (const entry of this.entries.values()) {
+      counts[entry.status]++;
+      if (!entry.durable) counts.sessionOnly++;
+      if (entry.interrupted) counts.interrupted++;
+      if (entry.status === "review") counts.reasons[entry.reviewReason ?? "unknown"]++;
+    }
+    return counts;
+  }
+
   async initialize() {
-    const owner = this.owner = this.identity();
+    this.ownerScope = conflictScope(this.p);
+    const owner = this.owner = this.identity(this.ownerScope);
     const id = (this.p.app as { appId?: string }).appId;
     try {
       if (!id || !window.indexedDB) return;
@@ -151,9 +171,10 @@ export class ConflictChoices {
     if (entry?.choice.kind === "file" && !entry.choice.remove && entry.choice.local === manifest) this.finish(entry, true);
   }
 
-  private review(entry: Entry) {
+  private review(entry: Entry, reason: ReviewReason) {
     if (!this.current(entry) || entry.status === "review") return;
     window.clearTimeout(entry.check);
+    entry.reviewReason = reason;
     entry.status = "review";
     entry.choice.review = true;
     void this.store(entry.choice.path, entry.choice);
@@ -164,7 +185,10 @@ export class ConflictChoices {
   disconnected() {
     for (const entry of this.entries.values()) {
       window.clearTimeout(entry.check);
-      if (entry.status === "sending") entry.status = "waiting";
+      if (entry.status === "sending") {
+        entry.interrupted = true;
+        entry.status = "waiting";
+      }
     }
     this.version++;
   }
@@ -179,7 +203,7 @@ export class ConflictChoices {
         kind === "setting" ? this.p.configConflictManager.isResolving(path) :
         this.p.syncState.pendingFileSendSnapshots.has(path);
       if (pending) this.watch(entry);
-      else this.review(entry);
+      else this.review(entry, "confirmation");
     }, 5000);
   }
 
@@ -242,7 +266,7 @@ export class ConflictChoices {
         const result = await this.apply(entry, socket, displayed);
         if (result === "sent" && (!this.current(entry) || entry.status === "sending")) return result;
         if (result === "locked" && this.online() && socket === this.p.websocket.ws) {
-          this.review(entry);
+          this.review(entry, "verification");
           return "locked";
         }
       }
@@ -254,7 +278,7 @@ export class ConflictChoices {
         if (this.online()) this.wake();
         return entry.durable ? "queued" : "session";
       }
-      this.review(entry);
+      this.review(entry, "exception");
       throw error;
     } finally { this.active.delete(path); }
   }
@@ -277,18 +301,18 @@ export class ConflictChoices {
         this.wake();
         return;
       }
-      if (!this.permitted(entry.choice)) { this.review(entry); continue; }
+      if (!this.permitted(entry.choice)) { this.review(entry, "eligibility"); continue; }
       this.active.add(path);
       try {
         if (!supportsResourceHeads(p) || (kind === "note" ? !useNoteCommit(p) : !useResourceCommit(p))) {
-          this.review(entry);
+          this.review(entry, "protocol");
           continue;
         }
         const result = await this.apply(entry, socket);
-        if (this.current(entry) && this.online() && socket === p.websocket.ws && result !== "sent") this.review(entry);
+        if (this.current(entry) && this.online() && socket === p.websocket.ws && result !== "sent") this.review(entry, "verification");
       } catch (error) {
         dumpError("Conflict choice recheck", error);
-        if (this.online() && socket === p.websocket.ws) this.review(entry);
+        if (this.online() && socket === p.websocket.ws) this.review(entry, "exception");
       } finally { this.active.delete(path); }
     }
   }

@@ -99,7 +99,7 @@ function resolveLocalFile(specifier, fromFile) {
   return candidates.find((c) => fs.existsSync(c) && fs.statSync(c).isFile()) ?? null;
 }
 
-function loadSettingsUnderLocale(localeCode, { isMobile = false, isTablet = false } = {}) {
+function loadSettingsUnderLocale(localeCode, { isMobile = false, isTablet = false, feedback } = {}) {
   class MockComponent {
     loaded = false;
     load() {
@@ -248,7 +248,7 @@ function loadSettingsUnderLocale(localeCode, { isMobile = false, isTablet = fals
     "src/views/share-manage-modal": { ShareManageModal: class { open() {} } },
     "src/lib/sync/sync_log_manager": { SyncLogManager: { getInstance: () => ({}) } },
     "src/views/debug-log-modal": { DebugLogModal: class { open() {} } },
-    "src/views/confirm-modal": { ConfirmModal: class { open() {} } },
+    "src/views/confirm-modal": { ConfirmModal: feedback?.Modal ?? class { open() {} } },
     "src/views/rule-editor-modal": { RuleEditorModal: class { open() {} } },
     "src/views/rule-editor": { RuleEditor: class { load() {} render() {} unload() {} } },
     "src/views/path-suggest": {},
@@ -278,6 +278,7 @@ function loadSettingsUnderLocale(localeCode, { isMobile = false, isTablet = fals
     },
     "src/lib/sync/sync_diagnostics": {
       copySyncDiagnostics: async () => true,
+      buildSyncReport: feedback?.build,
     },
     "src/lib/ui/floating_actions": {
       FLOATING_ACTIONS: [{ id: "sync", labelKey: "ui.menu.default_sync" }],
@@ -325,6 +326,7 @@ function loadSettingsUnderLocale(localeCode, { isMobile = false, isTablet = fals
   };
 
   const sandbox = {
+    navigator: { clipboard: feedback?.clipboard },
     console,
     Map,
     Set,
@@ -347,6 +349,7 @@ function loadSettingsUnderLocale(localeCode, { isMobile = false, isTablet = fals
     setTimeout,
     clearTimeout,
     window: {
+      open: feedback?.open,
       setTimeout,
       clearTimeout,
       matchMedia: () => ({ matches: false }),
@@ -751,4 +754,46 @@ test("idle pause days control validates whole days and applies changes to local 
     assert.equal(refreshed, 2);
     cleanup?.();
   }
+});
+
+test("mobile feedback only copies the diagnostic report and opens the issue page on confirmation", async () => {
+  let modal, denied = false;
+  const copied = [], opened = [];
+  const plugin = createMockPlugin();
+  const feedback = {
+    Modal: class {
+      constructor(_app, _title, message, confirm) { Object.assign(this, {message, confirm}); }
+      open() { modal = this; }
+    },
+    build: (p, prompts) => {
+      assert.equal(p, plugin);
+      assert.equal(prompts, true);
+      return {summary: "diagnostic summary", text: "safe report"};
+    },
+    clipboard: {writeText: async text => {
+      if (denied) throw Error("blocked");
+      copied.push(text);
+    }},
+    open: url => opened.push(url),
+  };
+  const {SettingTab} = loadSettingsUnderLocale("zh-cn", {isMobile: true, feedback});
+  const tab = new SettingTab({vault: {configDir: ".obsidian"}}, plugin);
+  tab.getDebugInfo = () => { throw Error("must not collect full settings"); };
+  const root = createMockEl();
+  tab.renderDebugTools(root, true);
+  const findButton = el => el.textContent === "反馈问题" ? el : el.children.map(findButton).find(Boolean);
+  const button = findButton(root);
+  button.onclick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(copied, ["safe report"]);
+  assert.match(modal.message, /diagnostic summary.*已复制/s);
+  assert.equal(opened.length, 0);
+  modal.confirm();
+  assert.deepEqual(opened, ["https://github.com/haierkeys/obsidian-fast-note-sync/issues"]);
+  denied = true;
+  button.onclick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(modal.message, /diagnostic summary.*复制同步诊断失败/s);
+  assert.doesNotMatch(modal.message, /已复制/);
+  assert.equal(opened.length, 1);
 });

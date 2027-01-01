@@ -5663,3 +5663,39 @@ test("outbox: switching account, server or vault during a heads request cancels 
     assert.equal(h.sent.filter(m => m.action === "NoteCommit").length, 1);
   }
 });
+
+test("mobile diagnostics distinguish copy failures from aborts without probing or retrying storage", async () => {
+  const { q, writes, notices, probes } = await mobileOutboxFixture();
+  q.edit("private.md");
+  q.legacyCopy();
+  const snapshot = q.diagnostics();
+  assert.equal(snapshot.backend, "indexedDB");
+  assert.equal(snapshot.pending, 1);
+  assert.equal(snapshot.copyUnconfirmed, true);
+  assert.equal(snapshot.copies, 1);
+  assert.equal(snapshot.failures, 0);
+  snapshot.events[0].error = "private";
+  writes[0].oncomplete();
+  assert.equal(q.diagnostics().copyUnconfirmed, false);
+  assert.equal(q.diagnostics().events[0].error, "other");
+  assert.equal(notices.length, 0);
+  q.edit("private2.md");
+  writes[1].error = {name: "QuotaExceededError", message: "private token"};
+  writes[1].onabort();
+  const failed = q.diagnostics();
+  assert.equal(failed.writeFailed, true);
+  assert.equal(failed.failures, 1);
+  assert.equal(failed.events[1].stage, "indexeddb-write");
+  assert.equal(failed.events[1].error, "QuotaExceededError");
+  assert.doesNotMatch(JSON.stringify(failed), /private|token|\.md|fns-note/);
+  q.p.app.saveLocalStorage = () => { throw {get name() { throw Error("private"); }}; };
+  for (let i = 0; i < 20; i++) q.legacyCopy();
+  assert.equal(q.diagnostics().events.length, 12);
+  assert.equal(q.diagnostics().copies, failed.copies + 20);
+  q.p.settings.apiToken = "new";
+  assert.equal(q.diagnostics().jobs, null);
+  assert.equal(q.diagnostics().events.length, 0);
+  assert.equal(writes.length, 2);
+  assert.deepEqual(probes, []);
+  assert.equal(notices.length, 1);
+});

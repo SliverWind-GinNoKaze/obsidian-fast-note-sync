@@ -1,4 +1,5 @@
 import { Platform } from "obsidian";
+import { $ } from "../../i18n/lang";
 
 import type FastSync from "../../main";
 import { dump } from "../helpers_obsidian_bypass";
@@ -39,6 +40,9 @@ export interface RoundSummary {
   hasChanges: boolean;
   stalled: boolean;
   failed: number;
+  warned: number;
+  deferred: number;
+  direction: "push" | "pull" | null;
   note: RoundCounts;
   file: RoundCounts;
   config: RoundCounts;
@@ -78,6 +82,10 @@ export interface StartupSnapshot {
 export interface SyncLogEventDetail {
   category: LogCategoryLabel;
   conflict: boolean;
+  operation?: string;
+  source?: "send" | "receive" | "info" | "error";
+  code?: number;
+  cause?: string;
 }
 
 export type DiagDetail = StartupSnapshot | RoundSummary | SyncLogEventDetail;
@@ -154,6 +162,9 @@ function parseRoundSummary(message: unknown, status: "success" | "warning" | "ca
     hasChanges: toFlag(parsed.hasChanges),
     stalled: toFlag(parsed.stalled),
     failed: toCount(parsed.failed),
+    warned: toCount(parsed.warned),
+    deferred: toCount(parsed.deferred),
+    direction: parsed.direction === "push" || parsed.direction === "pull" ? parsed.direction : null,
     note: toRoundCounts(parsed.note),
     file: toRoundCounts(parsed.file),
     config: toRoundCounts(parsed.config),
@@ -168,6 +179,17 @@ function classifyCategory(action: unknown): LogCategoryLabel {
   if (action.startsWith("Setting") || action.startsWith("Config")) return "config";
   if (action.startsWith("Folder")) return "folder";
   return "other";
+}
+
+const conflictCauses = new Set(["modified", "deleted", "already_exists", "target_exists", "parent_missing",
+  "folder_not_empty", "attachment_changed", "remote_deleted"]);
+const operations = ["SyncTimeout", "ScanRetry", "ScanExcluded", "IndexRecovery", "TransferRetry", "Authorization"] as const;
+const fixedOperations = new Set<string>(operations);
+
+function classifyOperation(action: string) {
+  if (fixedOperations.has(action)) return action;
+  // Return only the matched verb. Never copy an arbitrary action or suffix.
+  return /^(?:Note|File|Setting|Config|Folder)(?:Commit)?(Rename|Delete|Modify|Upload|Download|Commit|Sync)(?:Ack|Conflict)?$/.exec(action)?.[1];
 }
 
 function append(level: DiagLevel, kind: DiagKind, detail?: DiagDetail): void {
@@ -185,7 +207,9 @@ function append(level: DiagLevel, kind: DiagKind, detail?: DiagDetail): void {
  * SyncLog 中 error / cancelled 条目只转存固定类别（不含 action 原文、message、path）；
  * SyncSummary 只转存白名单数字/开关摘要。诊断缓冲自身不回写 SyncLog。
  */
-export function mirrorSyncLog(log: { action?: unknown; status?: unknown; message?: unknown } | null | undefined): void {
+export function mirrorSyncLog(log: {
+  action?: unknown; status?: unknown; message?: unknown; code?: unknown; cause?: unknown; type?: unknown;
+} | null | undefined): void {
   if (!log) return;
   if (log.action === "SyncSummary") {
     if (log.status !== "success" && log.status !== "warning" && log.status !== "cancelled" && log.status !== "error") return;
@@ -208,6 +232,10 @@ export function mirrorSyncLog(log: { action?: unknown; status?: unknown; message
   const detail: SyncLogEventDetail = {
     category: classifyCategory(action),
     conflict: /Conflict$/.test(action),
+    operation: classifyOperation(action),
+    source: log.type === "send" || log.type === "receive" || log.type === "info" || log.type === "error" ? log.type : undefined,
+    code: typeof log.code === "number" && Number.isInteger(log.code) && log.code >= 100 && log.code <= 599 ? log.code : undefined,
+    cause: typeof log.cause === "string" && conflictCauses.has(log.cause) ? log.cause : undefined,
   };
   append(level, log.status === "error" ? "SyncError" : log.status === "warning" ? "SyncWarning" : "SyncCancelled", detail);
 }
@@ -257,11 +285,91 @@ export function recordStartupState(p: FastSync): void {
   }
 }
 
-/**
- * 复制用纯文本：版本、平台、启动状态快照、最近 5 轮摘要、诊断条目。
- * 全部字段来自白名单数字/开关/固定枚举，不含路径、自由文本、URL 参数或异常原文。
- */
-export function buildSyncDiagnosticsText(p: FastSync): string {
+function read<T>(getter: () => T): T | null {
+  try { return getter() ?? null; } catch { return null; }
+}
+
+function currentState(p: FastSync) {
+  const s = p.syncState;
+  const ws = p.websocket;
+  const flag = (value: unknown) => typeof value === "boolean" ? value : null;
+  const count = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? toCount(value) : null;
+  const choices = read(() => p.conflictChoices?.diagnostics());
+  const reasons = choices?.reasons;
+  return {
+    connected: flag(read(() => ws?.isConnected())),
+    authenticated: flag(ws?.isAuth),
+    idlePaused: flag(ws?.idlePaused),
+    registered: flag(ws?.isRegister),
+    syncing: flag(p.isSyncing),
+    direction: s?.direction === "pull" || s?.direction === "push" ? s.direction : null,
+    syncEnabled: flag(p.settings?.syncEnabled),
+    manual: flag(p.settings?.manualSyncEnabled),
+    readOnly: flag(p.settings?.readonlySyncEnabled),
+    configEnabled: flag(p.settings?.configSyncEnabled),
+    protocol: count(s?.serverProtocolVersion),
+    noteConflicts: count(s?.conflictedPaths?.size),
+    configConflicts: count(read(() => p.configConflictManager?.getCount())),
+    choices: choices && { waiting: count(choices.waiting), sending: count(choices.sending),
+      review: count(choices.review), sessionOnly: count(choices.sessionOnly), interrupted: count(choices.interrupted),
+      reasons: reasons && { eligibility: count(reasons.eligibility), protocol: count(reasons.protocol),
+        verification: count(reasons.verification), confirmation: count(reasons.confirmation),
+        exception: count(reasons.exception), unknown: count(reasons.unknown) } },
+    pending: {
+      note: count(s?.pendingNoteModifies?.size), attachment: count(s?.pendingUploadHashes?.size),
+      config: count(s?.pendingConfigModifies?.size), noteRename: count(s?.pendingNoteRenames?.size),
+      fileRename: count(s?.pendingFileRenames?.length), noteDelete: count(s?.pendingNoteDeleteAcks?.size),
+      fileDelete: count(s?.pendingFileDeleteAcks?.size), configDelete: count(s?.pendingConfigDeleteAcks?.size),
+    },
+  };
+}
+
+/** Compose the report only on request. No storage probes, network calls or sync actions. */
+export function buildSyncReport(p: FastSync, feedback = false) {
+  const current = read(() => currentState(p));
+  const queue = read(() => p.syncOutbox?.diagnostics());
+  const latest = roundSummaries[roundSummaries.length - 1];
+  const explanation: string[] = [];
+  if (!queue || queue.backend === "unknown") explanation.push($("diag.unavailable"));
+  if (queue?.failures || queue?.writeFailed) explanation.push($("diag.storage"));
+  else if (queue?.copyUnconfirmed) explanation.push($("diag.unconfirmed"));
+  else if (queue?.copies && queue.backend === "indexedDB" && queue.pending === 0) explanation.push($("diag.legacy"));
+  if (queue?.events?.some(event => event.error === "QuotaExceededError")) explanation.push($("diag.quota"));
+  if (queue?.pending) explanation.push($("diag.pending", { count: queue.pending }));
+  if (current?.idlePaused) explanation.push($("diag.idle"));
+  else if (current?.connected === false) explanation.push($("diag.offline"));
+  else if (current?.connected && current.authenticated === false) explanation.push($("diag.auth"));
+  if (current?.syncEnabled === false) explanation.push($("diag.disabled"));
+  if (current?.manual) explanation.push($("diag.manual"));
+  if (current?.readOnly) explanation.push($("diag.readonly"));
+  if (current?.choices?.waiting) explanation.push($("diag.waiting", { count: current.choices.waiting }));
+  if (current?.choices?.review) explanation.push($("diag.review", { count: current.choices.review }));
+  if (current?.choices?.sending) explanation.push($("diag.sending", { count: current.choices.sending }));
+  if (current?.choices?.sessionOnly) explanation.push($("ui.conflict.session_hint", { count: current.choices.sessionOnly }));
+  if (current?.choices?.interrupted) explanation.push($("diag.interrupted", { count: current.choices.interrupted }));
+  const reasons = current?.choices?.reasons;
+  if (reasons?.protocol) explanation.push($("diag.protocol"));
+  if (reasons?.confirmation) explanation.push($("diag.confirmation"));
+  if (reasons?.verification) explanation.push($("diag.verification"));
+  if ((current?.noteConflicts || current?.configConflicts) && !current.choices?.waiting && !current.choices?.sending && !current.choices?.review) {
+    explanation.push($("diag.conflicts"));
+  }
+  // An earlier warning may have cleared. Always identify it as a historical event.
+  const lastEvent = entries.slice().reverse().find(e => e.detail && "operation" in e.detail && e.detail.operation);
+  const detail = lastEvent?.detail;
+  const action = detail && "operation" in detail && operations.find(name => name === detail.operation);
+  if (lastEvent && action) {
+    explanation.push($("diag.history", { time: new Date(lastEvent.time).toISOString(), action: $(`ui.log.action.${action}`) }));
+  }
+  if (latest?.stalled) explanation.push($("diag.stalled"));
+  else if (latest && (latest.failed || latest.warned || latest.deferred || latest.status !== "success")) {
+    const labels = { success: "ui.status.completed", warning: "ui.status.warning", error: "ui.status.failed", cancelled: "ui.status.cancelled" } as const;
+    explanation.push($("diag.round", { status: $(labels[latest.status]), failed: latest.failed, warned: latest.warned, deferred: latest.deferred }));
+  }
+  if (!explanation.length) explanation.push($("diag.uncertain"));
+  if (queue?.jobs) explanation.push($("diag.jobs", { count: queue.jobs }));
+  const summary = explanation.join("\n");
+  const prompts = feedback ? [$("diag.prompt"), ...[$("diag.expect"), $("diag.actual"), $("diag.steps")].map(line => "- " + line), ""] : [];
   const appVersion = toVersion((p.app as unknown as { version?: unknown })?.version);
   const platform = Platform.isMobile
     ? (Platform.isIosApp ? "iOS" : "Android")
@@ -273,8 +381,14 @@ export function buildSyncDiagnosticsText(p: FastSync): string {
           ? "Linux"
           : "desktop";
   const lines = [
+    ...prompts,
+    feedback ? explanation.map(line => "- " + line).join("\n") : summary,
+    ...(feedback ? ["", "```text"] : []),
+    `Captured: ${new Date().toISOString()}`,
     `Plugin: ${toVersion(p.manifest?.version)}`,
     `Obsidian: ${appVersion} (${platform})`,
+    `Current: ${JSON.stringify(current)}`,
+    `Local queue: ${JSON.stringify(queue)}`,
     `Startup: ${startupState ? JSON.stringify(startupState) : "none"}`,
     `Rounds (last ${roundSummaries.length}):`,
     ...roundSummaries.map(summary => `- ${JSON.stringify(summary)}`),
@@ -284,8 +398,13 @@ export function buildSyncDiagnosticsText(p: FastSync): string {
       const detail = entry.detail === undefined ? " n/a" : ` ${JSON.stringify(entry.detail)}`;
       return `${time} ${entry.level} ${entry.kind}${detail}`;
     }),
+    ...(feedback ? ["```"] : []),
   ];
-  return lines.join("\n");
+  return { summary, text: lines.join("\n") };
+}
+
+export function buildSyncDiagnosticsText(p: FastSync): string {
+  return buildSyncReport(p).text;
 }
 
 /** 复制诊断文本；失败返回 false（不弹提示，交给调用方） */
