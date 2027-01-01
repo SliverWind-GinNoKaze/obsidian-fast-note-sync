@@ -477,7 +477,7 @@ function createFullHarness(options = {}) {
   const helpersStub = {
     ...realHelpers,
     dump: noop,
-    dumpError: noop,
+    dumpError: options.dumpError ?? noop,
     addRandomParam: (url) => url,
     showSyncNotice: (msg, duration, opts) => notices.push({ msg, duration, opts }),
     safeStringify: (v) => JSON.stringify(v),
@@ -551,7 +551,7 @@ function createFullHarness(options = {}) {
     TAbstractFile: FakeTFile,
     normalizePath,
     setIcon: noop,
-    Platform: { isMobile: false, isDesktop: true },
+    Platform: { isMobile: !!options.mobileDB, isDesktop: !options.mobileDB, isDesktopApp: !options.mobileDB },
     moment: Object.assign(() => ({ format: () => "2026-12-25 00:00:00" }), { locale: () => "en" }),
   };
 
@@ -834,6 +834,7 @@ function createFullHarness(options = {}) {
     plugin.app.appId = "mobile-test";
     windowObj.Capacitor = { isNativePlatform: () => true };
     windowObj.indexedDB = options.mobileDB;
+    windowObj.require = options.mobileRequire;
   }
   if (options.profile) {
     const require = createRequire(import.meta.url);
@@ -5468,6 +5469,101 @@ test("outbox: mobile segmented snapshots restore and retire all entries after a 
   assert.equal(r.queue.jobs.size, 500);
   for (let i = 0; i < 500; i++) r.queue.conflict("p" + i + ".md");
   assert.equal([...r.storage.keys()].some(k => k.startsWith("fns-note-outbox-v1-")), false);
+});
+
+async function mobileOutboxFixture({ failOpen = false } = {}) {
+  const writes = [], probes = [];
+  const request = result => {
+    const req = { result };
+    queueMicrotask(() => req.onsuccess());
+    return req;
+  };
+  const mobileDB = { open() {
+    if (failOpen) throw new Error("open failed");
+    return request({ close: noop, transaction(_store, mode) {
+      const tx = { objectStore: () => ({ getAll: () => request([null]), put: noop, clear: noop }) };
+      if (mode === "readwrite") writes.push(tx);
+      return tx;
+    } });
+  } };
+  const mobileRequire = id => { probes.push(id); throw new Error("unavailable"); };
+  const errors = [];
+  const h = createFullHarness({ mobileDB, mobileRequire, outbox: true, dumpError: (...args) => errors.push(args) });
+  Object.assign(h.plugin.settings, { api: "lab", apiToken: "test", vault: "v" });
+  const q = h.plugin.syncOutbox;
+  await q.prepareMobile();
+  h.plugin.app.saveLocalStorage = () => { throw new Error("quota"); };
+  return { q, writes, probes, errors, notices: h.notices };
+}
+
+test("mobile outbox skips Electron and logs a failed legacy copy after commit without hiding later aborts", async () => {
+  const { q, writes, probes, errors, notices } = await mobileOutboxFixture();
+  assert.deepEqual(probes, []);
+  q.edit("a.md");
+  writes[0].oncomplete();
+  q.legacyCopy();
+  assert.match(errors.at(-1)[0], /IndexedDB committed/);
+  assert.equal(notices.length, 0);
+  for (const path of ["b.md", "c.md"]) {
+    q.edit(path);
+    writes.at(-1).onabort();
+  }
+  assert.equal(notices.length, 1);
+  assert.ok(errors.some(([msg]) => msg.includes("indexeddb-write")));
+  q.edit("d.md");
+  writes.at(-1).oncomplete();
+  q.legacyCopy();
+  assert.match(errors.at(-1)[0], /after IndexedDB failure/);
+});
+
+test("mobile outbox waits for all commits before treating a backup failure as harmless", async () => {
+  const { q, writes, errors, notices } = await mobileOutboxFixture();
+  q.edit("a.md");
+  q.edit("b.md");
+  writes[0].oncomplete();
+  q.legacyCopy();
+  assert.equal(notices.length, 0);
+  assert.equal(errors.length, 0);
+  writes[1].oncomplete();
+  assert.match(errors.at(-1)[0], /IndexedDB committed/);
+  assert.equal(notices.length, 0);
+  q.edit("c.md");
+  q.legacyCopy();
+  writes[2].onabort();
+  assert.equal(notices.length, 1);
+  assert.ok(errors.some(([msg]) => msg.includes("indexeddb-write")));
+});
+
+test("mobile outbox warns when closing with an unconfirmed write and a failed copy", async () => {
+  const { q, writes, errors, notices } = await mobileOutboxFixture();
+  q.edit("a.md");
+  q.legacyCopy();
+  q.closeMobile();
+  assert.match(errors.at(-1)[0], /legacy-copy-pending/);
+  writes[0].onabort();
+  assert.equal(notices.length, 1);
+});
+
+test("mobile outbox still warns on open failure and on localStorage as primary storage", async () => {
+  const { q, errors, notices } = await mobileOutboxFixture({ failOpen: true });
+  assert.match(errors.at(-1)[0], /indexeddb-init/);
+  assert.equal(notices.length, 1);
+  q.edit("a.md");
+  assert.match(errors.at(-1)[0], /snapshot-write/);
+  assert.equal(notices.length, 2);
+});
+
+test("mobile outbox reports synchronous write failures and ignores aborts after close", async () => {
+  const { q, writes, errors, notices } = await mobileOutboxFixture();
+  q.edit("a.md");
+  q.mobile.db.transaction = () => { throw new Error("closed"); };
+  q.edit("b.md");
+  assert.ok(errors.some(([msg]) => msg.includes("indexeddb-write")));
+  assert.equal(notices.length, 1);
+  q.closeMobile();
+  const count = errors.length;
+  writes[0].onabort();
+  assert.equal(errors.length, count);
 });
 
 test("mobile outbox commits deltas before browser storage flush and ignores stale copies on restart", async () => {
