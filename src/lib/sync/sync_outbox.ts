@@ -11,8 +11,9 @@ import { folderModify, folderDeleteByPath, folderRename, clearPendingFolderRenam
 type Kind = "note" | "file" | "folder";
 // Bound the lifetime of prefetched heads. Structural operations are barriers.
 const REPLAY_WINDOW = 32;
-const simpleEdit = (job: Intent) => job.kind !== "folder" && job.from === job.to &&
-  !job.via && !job.remove && !job.retireTo && !job.recreated && !job.blocked && !job.deletedRevision;
+const structural = (job: Intent) => job.from !== job.to || !!job.via || !!job.remove;
+const simpleEdit = (job: Intent) => job.kind !== "folder" && !structural(job) &&
+  !job.retireTo && !job.recreated && !job.blocked && !job.deletedRevision;
 
 const fileKind = (path: string): Kind => /\.md$/i.test(path) ? "note" : "file";
 
@@ -398,7 +399,12 @@ export class SyncOutbox {
   private save(...changes: string[]) {
     // Invalidate even during a folder batch or if persistence fails. An edit may
     // keep the same Intent, file size and mtime while its head is in flight.
-    this.protection = undefined;
+    // Check the old index too, since a completed move may already be gone.
+    const index = this.protection;
+    if (index && (!changes.length || changes.some(from => {
+      const job = this.jobs.get(from);
+      return index.notes.has(from) || index.resources.has(from) || (job && structural(job));
+    }))) this.protection = undefined;
     if (this.readingHeads) {
       if (!changes.length) this.readingHeads.clear();
       else for (const path of changes) this.readingHeads.delete(path);
@@ -545,7 +551,7 @@ export class SyncOutbox {
     if (!this.protection) {
       const notes = new Set<string>(), resources = new Set<string>();
       for (const job of this.jobs.values()) {
-        if (job.from === job.to && !job.via && !job.remove) continue;
+        if (!structural(job)) continue;
         const paths = job.kind === "note" ? notes : resources;
         paths.add(job.from);
         paths.add(job.to);
@@ -615,6 +621,7 @@ export class SyncOutbox {
       this.recent.set(from, { revision, until: Date.now() + 60000 });
     }
     this.jobs.delete(from);
+    this.protection = undefined;
     this.retireSent(job);
     if (job.recreated && this.p.app.vault.getFileByPath(from)?.stat && job.to !== from) {
       this.jobs.set(from, { kind: job.kind, from, to: from, changed: true, revision: retiredRevision });
@@ -681,8 +688,9 @@ export class SyncOutbox {
     if (!this.jobs.size) return;
     if (p.isSyncing) { this.wake(2000); return; }
     this.running = true;
-    const socket = p.websocket.ws, key = this.key;
-    const active = () => !p.isSyncing && this.writable() && p.websocket.isAuth && socket === p.websocket.ws && key === this.scope();
+    const transport = p.websocket, socket = transport.ws, key = this.key;
+    const active = () => !p.isSyncing && this.writable() && p.websocket === transport && transport.isAuth &&
+      socket === transport.ws && key === this.key && key === this.scope();
     const count = this.jobs.size;
     try {
       const rank = (job: Intent) => job.kind !== "folder" ? 0 :
@@ -695,24 +703,22 @@ export class SyncOutbox {
           while (i < jobs.length && i - start < REPLAY_WINDOW &&
               jobs[i].kind === first.kind && simpleEdit(jobs[i])) i++;
         }
-        const batch = i - start > 1;
         const plans = [];
         for (let k = start; k < i; k++) {
           try {
-            const plan = this.prepareReplay(jobs[k], active, batch);
+            const plan = this.prepareReplay(jobs[k], active);
             if (plan) plans.push(plan);
           } catch (error) { dumpError("Failed to prepare a pending sync operation", error); }
         }
         if (!plans.length) continue;
         const paths = new Set(plans.flatMap(plan => plan.paths));
-        if (batch) this.readingHeads = paths;
+        this.readingHeads = paths;
         try {
           const heads = await hydrateResourceHeads(p, first.kind, [...paths]);
           for (const plan of plans) {
             if (!active()) break;
             try {
-              const ready = batch ? () => paths.has(plan.from) && plan.current() && plan.ready() : plan.ready;
-              await this.replay(plan.job, ready, heads);
+              await this.replay(plan.job, plan.ready, heads);
             } catch (error) { dumpError("Failed to reconcile a pending sync operation", error); }
           }
         } catch (error) { dumpError("Failed to query pending sync operations", error); }
@@ -725,7 +731,7 @@ export class SyncOutbox {
     }
   }
 
-  private prepareReplay(job: Intent, active: () => boolean, batch: boolean) {
+  private prepareReplay(job: Intent, active: () => boolean) {
     const p = this.p;
     const { from, to, via, sent, remove, kind, retireTo } = job;
     if (!this.enabled(kind)) return;
@@ -740,9 +746,14 @@ export class SyncOutbox {
       !p.pendingFileRenames.some(item => item.oldPath === path || item.newPath === path));
     if (!ready()) return;
     if (kind === "folder" && (this.folderWait.get(via ?? to) ?? 0) > Date.now()) return;
-    const revision = batch ? getCachedRevision(p, kind, from) : undefined;
-    const current = () => getCachedRevision(p, kind, from) === revision;
-    return { job, paths, from, ready, current };
+    if (!simpleEdit(job)) return { job, paths, ready };
+    // A retry with one path can race an edit just like a full window.
+    const file = p.app.vault.getFileByPath(from), mtime = file?.stat?.mtime, size = file?.stat?.size;
+    const revision = getCachedRevision(p, kind, from), base = p.fileHashManager.getPathHash(from);
+    const current = () => ready() && this.readingHeads?.has(from) === true &&
+      file === p.app.vault.getFileByPath(from) && mtime === file?.stat?.mtime && size === file?.stat?.size &&
+      revision === getCachedRevision(p, kind, from) && base === p.fileHashManager.getPathHash(from);
+    return { job, paths, ready: current };
   }
 
   private async replay(job: Intent, ready: () => boolean, heads: Map<string, ResourceHeadItem>) {
@@ -900,6 +911,7 @@ export class SyncOutbox {
             this.p.folderSnapshotManager.getMtime(old) == null) {
           // An unsent intermediate path cannot authorize a remote delete.
           this.jobs.delete(old);
+          this.protection = undefined;
         } else this.remove(old, "folder", dest);
         for (const child of dir.children) {
           if (child instanceof TFolder) visit(child, old + "/" + child.name, dest + "/" + child.name);
@@ -922,6 +934,7 @@ export class SyncOutbox {
       if (job.kind !== "folder" || !job.remove || (path !== job.from && !path.startsWith(job.from + "/"))) continue;
       this.folderWait.delete(job.from);
       this.jobs.delete(job.from);
+      this.protection = undefined;
       removed = true;
       this.p.smartSync?.retryTransfer?.(job.from);
     }

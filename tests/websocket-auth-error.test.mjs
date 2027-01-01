@@ -405,3 +405,44 @@ console.log("WebSocket authorization and one-way sync assertions passed");
   assert.equal(later.isRegister, true, "success starts a fresh period");
   later.clearIdleTimer();
 }
+
+// Each error ACK owns at most one page, even if both legacy and normalized
+// spellings exist. A context-less replay must not complete a second task.
+for (const [kind, prefix, action] of [
+  ["note", "Note", "NoteModifyAck"],
+  ["file", "File", "FileUploadCheck"],
+  ["setting", "Config", "SettingModifyAck"],
+]) {
+  const syncState = new stateModule.exports.SyncState();
+  syncState.activeSyncContext = "active";
+  const settled = [];
+  const plugin = Object.assign(syncState, {
+    syncState, settings: { vault: "v" },
+    concurrencyLimiter: { releaseSlot() {} },
+    recordSyncCompleted: (type, page) => settled.push([type, page]),
+  });
+  const ws = new module.exports.WebSocketManager(plugin);
+  const paths = syncState["pending" + prefix + "PushPaths"];
+  const pages = syncState["pending" + prefix + "PushPageIndex"];
+  const tasks = syncState[kind === "setting" ? "configSyncTasks" : kind + "SyncTasks"];
+  paths.add("a");
+  paths.add("./a");
+  pages.set("a", 0);
+  pages.set("./a", 3);
+  ws.cleanupCommitErrorState(action, "a", "./a", "active", 9, "warning");
+  assert.equal(paths.size, 0);
+  assert.equal(pages.size, 0);
+  ws.handleStructuredMessage(action, { code: 500, data: {path: "a"} });
+  assert.deepEqual(settled, [[kind, 0]]);
+  assert.equal(tasks.failed, 1);
+  assert.equal(tasks.warned, 1);
+
+  paths.add("b");
+  ws.handleStructuredMessage(action, {code: 500, context:"old", data:{path:"b"}});
+  assert.equal(paths.has("b"), true);
+  ws.handleStructuredMessage(action, {code: 500, context:"active", data:{path:"b"}});
+  ws.handleStructuredMessage(action, {code: 500, context:"active", pageIndex:3, data:{path:"c"}});
+  assert.deepEqual(settled, [[kind, 0], [kind, undefined], [kind, 2]]);
+  assert.equal(tasks.failed, 3);
+  assert.equal(tasks.warned, 1);
+}

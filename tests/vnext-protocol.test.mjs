@@ -10,7 +10,7 @@ import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { proto } from "../src/pb/v1/sync.js";
-import { vnextProtocol } from "./vnext-protocol-loader.mjs";
+import { loadVNextProtocol, vnextProtocol } from "./vnext-protocol-loader.mjs";
 
 const noop = () => {};
 
@@ -555,6 +555,9 @@ function createFullHarness(options = {}) {
     moment: Object.assign(() => ({ format: () => "2026-12-25 00:00:00" }), { locale: () => "en" }),
   };
 
+  // Keep shared revision / request state, but drive ACK deadlines with this harness's clock.
+  const { noteAcks, noteOpAcks, fileAcks, fileOpAcks, configAcks } = loadVNextProtocol(windowObj);
+  const protocol = { ...vnextProtocol, noteAcks, noteOpAcks, fileAcks, fileOpAcks, configAcks };
   const commonReq = (extra = {}) => (id) => {
     if (id in extra) return extra[id];
     switch (id) {
@@ -569,7 +572,7 @@ function createFullHarness(options = {}) {
           open() { openedVersionModals.push(this.blocked); }
         },
       };
-      case "./vnext_protocol": return vnextProtocol;
+      case "./vnext_protocol": return protocol;
       case "../../i18n/lang": return { $: (k, p) => p ? `${k}:${JSON.stringify(p)}` : k, logMessageLabel: (k) => k };
       case "../utils/types": return { CLIENT_TYPE: "ObsidianPlugin" };
       case "../../pb/protobuf_mapper": return pbMapper;
@@ -5025,9 +5028,12 @@ test("outbox: delayed old-path pushes do not retire the outstanding edit or recr
 
 test("outbox: edit timeout, late ACK and restart reconcile conditional moves from server heads", async () => {
   const h = await outboxHarness(null, { "a.md": "new" });
+  h.plugin.liveAckTimeoutMs = 12345;
   const edit = await queueMove(h);
-  const timer = [...h.timers.values()].find(t => t.ms === 30000 && String(t.fn).includes("pendingNoteSendSnapshots"));
-  timer.fn();
+  const deadlines = [...h.timers.values()].filter(t => t.ms === h.plugin.liveAckTimeoutMs);
+  assert.equal(deadlines.length, 1);
+  deadlines[0].fn();
+  assert.equal(h.state.pendingNoteSendSnapshots.has("a.md"), false);
   h.opNote.receiveNoteModifyAck({ path: "a.md", clientOpId: edit.data.clientOpId, revision: vnextProtocol.computeRevision(3010, 3000, "new") }, h.plugin);
   assert.equal(h.outbox()[0].to, "b.md");
   await h.queue.recover();
@@ -5814,9 +5820,6 @@ test("NeedPush: consume raw and normalized aliases together including page zero,
     assert.equal(legacy.pushPageIndex, undefined);
     registerSyncPush(state, kind, "c", 9);
   }
-  clearSyncPushes(state, true);
-  assert.equal(state.pendingConfigPushPaths.has("c"), true);
-  assert.equal(state.pendingConfigPushPageIndex.size, 0);
   clearSyncPushes(state);
   for (const kind of ["note","file","setting"]) assert.equal(takeSyncPush(state, kind, "c").wasSyncPush, false);
 });
@@ -5847,8 +5850,8 @@ test("outbox: attachment and note batches stay on their own side of a rename", a
   assert.equal(h.queue.jobs.has("b.dat"), false);
 });
 
-test("outbox: a same-size same-mtime edit during a local read keeps its queued intent", async () => {
-  const {h} = await editBacklog(2);
+for (const count of [1, 2]) test(`outbox: same-size same-mtime edit during a local read survives recovery of ${count} paths`, async () => {
+  const {h} = await editBacklog(count);
   const vault = h.plugin.app.vault;
   const read = vault.read;
   vault.read = async file => {
@@ -5862,4 +5865,156 @@ test("outbox: a same-size same-mtime edit during a local read keeps its queued i
   await h.queue.recover();
   assert.deepEqual([...h.queue.jobs.keys()], ["queued/0.md"]);
   assert.equal(h.sent.some(m => m.action === "NoteCommit"), false);
+});
+
+test("outbox: protection follows chained moves, overlapping kinds, ACKs, scope and live capabilities", async () => {
+  const h = await outboxHarness();
+  const q = h.queue;
+  q.edit("draft.md");
+  assert.equal(q.protected("draft.md"), false);
+  q.move("a.md", "mid.md");
+  assert.equal(q.protected("a.md"), true);
+  q.sending("a.md", "mid.md");
+  q.move("mid.md", "end.md");
+  for (const path of ["a.md", "mid.md", "end.md"]) assert.equal(q.protected(path), true);
+
+  q.move("folder", "end.md", "folder");
+  const caps = h.state.serverCommitProtocol;
+  caps.note = false;
+  assert.equal(q.protected("mid.md"), false);
+  assert.equal(q.protected("end.md"), true);
+  caps.resource = false;
+  assert.equal(q.protected("end.md"), false);
+  caps.note = true;
+  assert.equal(q.protected("mid.md"), true);
+  h.plugin.settings.readonlySyncEnabled = true;
+  assert.equal(q.protected("mid.md"), false);
+  h.plugin.settings.readonlySyncEnabled = false;
+  const token = h.plugin.settings.apiToken;
+  h.plugin.settings.apiToken = "another";
+  q.edit("draft.md");
+  assert.equal(q.protected("mid.md"), false);
+  h.plugin.settings.apiToken = token;
+  assert.equal(q.protected("mid.md"), true);
+
+  q.ackMove("a.md", "mid.md");
+  assert.equal(q.protected("a.md"), false);
+  assert.equal(q.protected("mid.md"), true);
+  q.ackMove("mid.md", "end.md");
+  assert.equal(q.protected("mid.md"), false);
+  assert.equal(q.protected("end.md"), false);
+  caps.resource = true;
+  assert.equal(q.protected("end.md"), true);
+  q.conflict("folder");
+  assert.equal(q.protected("end.md"), false);
+
+  q.remove("archive", "folder");
+  assert.equal(q.protected("archive"), true);
+  q.edit("archive", undefined, "folder");
+  assert.equal(q.protected("archive"), false);
+  q.remove("archive", "folder");
+  assert.equal(q.protected("archive"), true);
+  h.plugin.smartSync.retryTransfer = path => assert.equal(q.protected(path), false);
+  q.keepPopulatedFolder("archive/new.md");
+  assert.equal(q.protected("archive"), false);
+});
+
+test("outbox: a scan and ordinary edit ACKs reuse one structural lookup", async () => {
+  const { queue: q } = await outboxHarness();
+  q.move("before.md", "after.md");
+  for (let i = 0; i < 100; i++) q.edit(i + ".md", "sent");
+  const values = q.jobs.values.bind(q.jobs);
+  let traversals = 0;
+  q.jobs.values = () => { traversals++; return values(); };
+  for (let i = 0; i < 4000; i++) assert.equal(q.protected(i + ".md"), false);
+  for (let i = 0; i < 100; i++) {
+    q.ackEdit(i + ".md", "sent");
+    assert.equal(q.protected("before.md"), true);
+  }
+  assert.equal(traversals, 1);
+  q.conflict("after.md");
+  assert.equal(q.protected("before.md"), false);
+});
+
+test("outbox batch: ambiguous heads remain pending after falling back to individual lookups", async () => {
+  const { h } = await editBacklog(2);
+  const sizes = [];
+  h.wsManager.SendMessage = async (action, data) => {
+    assert.equal(action, "ResourceHeads");
+    sizes.push(data.paths.length);
+    const items = data.paths.map(path => ({
+      path, exists: false, deleted: false, ...(path === "queued/0.md" ? { revision: "" } : {}),
+    }));
+    vnextProtocol.handleResourceHeadsAck(h.plugin, {
+      status: true, context: data.context, data: { kind: data.kind, items },
+    });
+    return true;
+  };
+  await h.queue.recover();
+  await h.queue.recover();
+  assert.deepEqual(sizes, [2, 1, 1]);
+  assert.equal(h.queue.diagnostics().jobs, 2);
+  assert.equal(h.state.pendingNoteSendSnapshots.size, 0);
+});
+
+test("outbox: replacing a file during a head lookup leaves only that edit pending", async () => {
+  const {h} = await editBacklog(2);
+  const send = h.wsManager.SendMessage;
+  h.wsManager.SendMessage = async (...args) => {
+    if (args[0] === "ResourceHeads") {
+      const path = "queued/0.md";
+      h.diskFiles.set(path, new FakeTFile(path, "edit-0", 3000));
+    }
+    return send(...args);
+  };
+  await h.queue.recover();
+  assert.deepEqual([...h.queue.jobs.keys()], ["queued/0.md"]);
+  assert.equal(h.sent.some(m => m.action === "NoteCommit"), false);
+});
+
+test("an ambiguous head cannot acknowledge a remote delete", async () => {
+  const {h} = await editBacklog(1);
+  const path = "queued/0.md";
+  h.wsManager.SendMessage = async (action, data) => {
+    assert.equal(action, "ResourceHeads");
+    vnextProtocol.handleResourceHeadsAck(h.plugin, {
+      status: true, context: data.context,
+      data: { kind: data.kind, items: [{ path, exists: false, deleted: false, revision: "" }] },
+    });
+    return true;
+  };
+  const base = await vnextProtocol.resolveCommitBaseHash(h.plugin, "note", path, "delete");
+  assert.equal(base.alreadyDeleted, undefined);
+  assert.notEqual(base.baseHash, "absent");
+});
+
+test("ACK deadlines reject queued stale callbacks even if the host reuses timer IDs", () => {
+  const pending = [], expired = [];
+  const protocol = loadVNextProtocol({
+    setTimeout(fn, delay) { pending.push({fn, delay}); return 0; },
+    clearTimeout(id) { assert.equal(id, 0); },
+  });
+  const a = {}, b = {liveAckTimeoutMs: 1234};
+  for (const name of ["noteAcks", "fileAcks", "noteOpAcks", "fileOpAcks", "configAcks"]) {
+    const timer = protocol[name];
+    timer.schedule(a, "x", () => assert.fail("stale timer"));
+    timer.schedule(a, "x", () => expired.push(name));
+    timer.schedule(b, "x", () => assert.fail("cleared timer"));
+    timer.clear(b);
+    assert.deepEqual(pending.map(t => t.delay), [30000, 30000, 1234]);
+    for (const {fn} of pending.splice(0)) { fn(); fn(); }
+    timer.schedule(a, "x", () => assert.fail("cancelled timer"));
+    timer.cancel(a, "x");
+    pending.pop().fn();
+  }
+  assert.deepEqual(expired, ["noteAcks", "fileAcks", "noteOpAcks", "fileOpAcks", "configAcks"]);
+  const {noteAcks, fileAcks} = protocol;
+  noteAcks.recordTimeout(a, "x");
+  assert.equal(noteAcks.decay(a, "x"), 1);
+  assert.equal(fileAcks.decay(a, "x"), 0);
+  noteAcks.cancel(a, "x", true);
+  assert.equal(noteAcks.decay(a, "x"), 0);
+  noteAcks.schedule(a, "x", () => assert.fail("unloaded plugin"));
+  a.unloaded = true;
+  pending.pop().fn();
 });

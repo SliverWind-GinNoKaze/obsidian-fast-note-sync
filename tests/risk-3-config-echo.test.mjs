@@ -5,7 +5,7 @@ import { test } from "node:test";
 import fs from "node:fs";
 import vm from "node:vm";
 import ts from "typescript";
-import { vnextProtocol } from "./vnext-protocol-loader.mjs";
+import { loadVNextProtocol } from "./vnext-protocol-loader.mjs";
 
 const noop = () => {};
 
@@ -67,7 +67,7 @@ function loadOperatorConfig(clock) {
         }),
       },
     },
-    "./vnext_protocol": vnextProtocol,
+    "./vnext_protocol": loadVNextProtocol(clock),
   };
 
   function loadTs(relPath) {

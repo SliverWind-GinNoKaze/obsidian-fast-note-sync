@@ -8,7 +8,7 @@ import { FileCloudPreview } from "../storage/file_cloud_preview";
 import { SyncLogManager } from "./sync_log_manager";
 import { HttpApiService } from "../api/http_api_service";
 import {
-  registerSyncPush, takeSyncPush,
+  registerSyncPush, takeSyncPush, fileAcks, fileOpAcks,
   supportsClientOpId,
   supportsResourceHeads,
   hydrateResourceHeads,
@@ -263,10 +263,6 @@ let liveDownloadStallTimer: number | null = null;
 let liveDownloadStallPlugin: FastSync | null = null;
 
 // 实时附件上传 ACK 看门狗与渐进降级优先级：单文件丢 ACK 超时后主动释放槽位并逐次降低优先级，防止阻塞其他文件同步
-const LIVE_FILE_ACK_TIMEOUT_MS = 30000;
-const fileAckTimers = new WeakMap<FastSync, Map<string, number>>();
-const fileAckDecay = new WeakMap<FastSync, Map<string, number>>();
-const fileOpAckTimers = new WeakMap<FastSync, Map<string, number>>();
 
 // Ownership tokens for FileDelete reservations. A late ACK or watchdog from a
 // retired/deleted attempt must never clear a newer reservation or release a slot
@@ -398,7 +394,7 @@ function retireFileUploadSnapshot(plugin: FastSync, path: string): boolean {
   if (!snapshots?.has?.(path)) return false;
   const clientOpId = snapshots.get(path)?.clientOpId;
   snapshots.delete(path);
-  clearFileAckWatchdog(plugin, path, false);
+  fileAcks.cancel(plugin, path, false);
   markFileUploadAckRetired(plugin, path, clientOpId);
   return true;
 }
@@ -433,7 +429,7 @@ function dropPendingFileDeleteReservation(
   }
   pendingSet?.delete?.(normalized);
   if (hadPending || hadOwner) {
-    clearFileOpAckWatchdog(plugin, `delete:${normalized}`);
+    fileOpAcks.cancel(plugin, `delete:${normalized}`);
     if (options.markRetired !== false) markFileDeleteAckRetired(plugin, normalized, clientOpId);
     if (options.releaseSlot && canReleaseFileDeleteSlot(plugin, normalized)) {
       plugin.concurrencyLimiter?.releaseSlot?.(normalized);
@@ -442,76 +438,22 @@ function dropPendingFileDeleteReservation(
   return hadPending;
 }
 
-function clearFileOpAckWatchdog(plugin: FastSync, key: string): void {
-  const timers = fileOpAckTimers.get(plugin);
-  const timer = timers?.get(key);
-  if (timer !== undefined) {
-    window.clearTimeout(timer);
-    timers?.delete(key);
-  }
-}
-
-function scheduleFileOpAckWatchdog(plugin: FastSync, key: string, onTimeout: () => void): void {
-  clearFileOpAckWatchdog(plugin, key);
-  let timers = fileOpAckTimers.get(plugin);
-  if (!timers) {
-    timers = new Map<string, number>();
-    fileOpAckTimers.set(plugin, timers);
-  }
-  const timer = window.setTimeout(() => {
-    fileOpAckTimers.get(plugin)?.delete(key);
-    if (isPluginUnloading || plugin.unloaded) return;
-    onTimeout();
-  }, getFileAckTimeoutMs(plugin));
-  timers.set(key, timer);
-}
-
-function getFileAckTimeoutMs(plugin: FastSync): number {
-  const custom = (plugin as FastSync & { liveAckTimeoutMs?: number }).liveAckTimeoutMs;
-  return typeof custom === "number" && custom > 0 ? custom : LIVE_FILE_ACK_TIMEOUT_MS;
-}
-
-function getFileDecayCount(plugin: FastSync, path: string): number {
-  return fileAckDecay.get(plugin)?.get(path) ?? 0;
-}
-
-function clearFileAckWatchdog(plugin: FastSync, path: string, resetDecay = false): void {
-  const timers = fileAckTimers.get(plugin);
-  const timer = timers?.get(path);
-  if (timer !== undefined) {
-    window.clearTimeout(timer);
-    timers?.delete(path);
-  }
-  if (resetDecay) {
-    fileAckDecay.get(plugin)?.delete(path);
-  }
-}
-
 export function clearAllFileAckWatchdogs(plugin: FastSync): void {
-  const timers = fileAckTimers.get(plugin);
-  if (timers) {
-    for (const timer of timers.values()) window.clearTimeout(timer);
-    timers.clear();
-  }
-  const opTimers = fileOpAckTimers.get(plugin);
-  if (opTimers) {
-    for (const timer of opTimers.values()) window.clearTimeout(timer);
-    opTimers.clear();
-  }
-  fileAckDecay.get(plugin)?.clear();
+  fileAcks.clear(plugin);
+  fileOpAcks.clear(plugin);
   notifyPendingDeleteSettled?.(plugin);
 }
 
 export function releasePendingFileOpSlots(plugin: FastSync): void {
   for (const pending of plugin.pendingFileRenames) {
     const key = normalizePath(pending.newPath);
-    clearFileOpAckWatchdog(plugin, `rename:${key}`);
+    fileOpAcks.cancel(plugin, `rename:${key}`);
     plugin.concurrencyLimiter?.releaseSlot?.(pending.newPath, "file");
   }
   plugin.pendingFileRenames = [];
   for (const path of plugin.pendingFileDeleteAcks) {
     const key = normalizePath(path);
-    clearFileOpAckWatchdog(plugin, `delete:${key}`);
+    fileOpAcks.cancel(plugin, `delete:${key}`);
     if (canReleaseFileDeleteSlot(plugin, key)) {
       plugin.concurrencyLimiter?.releaseSlot?.(key);
     }
@@ -525,26 +467,13 @@ function scheduleFileAckWatchdog(
   normalizedPath: string,
   snapshot: { hash: string; mtime: number; size: number; dirty?: boolean; sessionId?: string }
 ): void {
-  clearFileAckWatchdog(plugin, normalizedPath, false);
-  let timers = fileAckTimers.get(plugin);
-  if (!timers) {
-    timers = new Map<string, number>();
-    fileAckTimers.set(plugin, timers);
-  }
-  const timer = window.setTimeout(() => {
-    fileAckTimers.get(plugin)?.delete(normalizedPath);
-    if (isPluginUnloading || plugin.unloaded) return;
+  fileAcks.schedule(plugin, normalizedPath, () => {
+    if (isPluginUnloading) return;
     if (plugin.syncState.pendingFileSendSnapshots.get(normalizedPath) !== snapshot) return;
     if (activeUploadsMap.has(normalizedPath)) return;
     plugin.syncState.pendingFileSendSnapshots.delete(normalizedPath);
     plugin.concurrencyLimiter.releaseSlot(normalizedPath);
-    let decays = fileAckDecay.get(plugin);
-    if (!decays) {
-      decays = new Map<string, number>();
-      fileAckDecay.set(plugin, decays);
-    }
-    const nextDecay = (decays.get(normalizedPath) ?? 0) + 1;
-    decays.set(normalizedPath, nextDecay);
+    const nextDecay = fileAcks.recordTimeout(plugin, normalizedPath);
     dump(`[LiveAckWatchdog] FileUploadAck timeout (${nextDecay}x) for ${normalizedPath}; releasing slot & decaying priority`);
     plugin.smartSync?.retryTransfer(normalizedPath);
     if (snapshot.dirty && plugin.websocket?.isAuth) {
@@ -557,8 +486,7 @@ function scheduleFileAckWatchdog(
         }, Math.min(5000, 500 * nextDecay));
       }
     }
-  }, getFileAckTimeoutMs(plugin));
-  timers.set(normalizedPath, timer);
+  });
 }
 
 function stopLiveDownloadStallWatchdog(): void {
@@ -1179,7 +1107,7 @@ export const fileModify = async function (file: TAbstractFile, plugin: FastSync,
     }
 
     const basePriority = size >= LARGE_TRANSFER ? -20 : 0;
-    const priority = Math.max(-60, basePriority - getFileDecayCount(plugin, normalizedPath) * 10);
+    const priority = Math.max(-60, basePriority - fileAcks.decay(plugin, normalizedPath) * 10);
     const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedPath, false, priority, "default", true);
     if (!acquired) {
       // Live edits have no round context: cancellation must re-queue them, not drop them.
@@ -1255,7 +1183,7 @@ export const fileDelete = async function (file: TAbstractFile, plugin: FastSync,
       !!plugin.app.vault.getFileByPath?.(normalizedPath) || !plugin.settings.syncEnabled || !!plugin.settings.readonlySyncEnabled;
     if (stale()) return;
     retireFileUploadSnapshot(plugin, normalizedPath);
-    clearFileAckWatchdog(plugin, normalizedPath, false);
+    fileAcks.cancel(plugin, normalizedPath, false);
     const existsOnServer = plugin.fileHashManager.getPathHash(normalizedPath) !== null;
 
     if (activeUploadsMap.has(normalizedPath)) {
@@ -1331,7 +1259,8 @@ export const fileDelete = async function (file: TAbstractFile, plugin: FastSync,
       plugin.smartSync?.retryTransfer(normalizedPath);
       return;
     }
-    scheduleFileOpAckWatchdog(plugin, `delete:${normalizedPath}`, () => {
+    fileOpAcks.schedule(plugin, `delete:${normalizedPath}`, () => {
+      if (isPluginUnloading) return;
       const state = fileDeleteAckStates.get(plugin);
       if (state?.owners.get(normalizedPath) !== deleteToken ||
           !plugin.pendingFileDeleteAcks.has(normalizedPath)) return;
@@ -1339,7 +1268,7 @@ export const fileDelete = async function (file: TAbstractFile, plugin: FastSync,
       state.owners.delete(normalizedPath);
       state.opIds.delete(normalizedPath);
       plugin.pendingFileDeleteAcks.delete(normalizedPath);
-      clearFileOpAckWatchdog(plugin, `delete:${normalizedPath}`);
+      fileOpAcks.cancel(plugin, `delete:${normalizedPath}`);
       notifyPendingDeleteSettled?.(plugin, normalizedPath);
       plugin.fileHashManager?.removeFileHash?.(normalizedPath);
       if (!plugin.app.vault.getFileByPath?.(normalizedPath)) {
@@ -1377,7 +1306,7 @@ export const fileDeleteByPath = async function (filePath: string, plugin: FastSy
       !!plugin.app.vault.getFileByPath?.(normalizedPath) || !plugin.settings.syncEnabled || !!plugin.settings.readonlySyncEnabled;
     if (stale()) return;
     retireFileUploadSnapshot(plugin, normalizedPath);
-    clearFileAckWatchdog(plugin, normalizedPath, false);
+    fileAcks.cancel(plugin, normalizedPath, false);
     const existsOnServer = plugin.fileHashManager.getPathHash(normalizedPath) !== null;
 
     if (activeUploadsMap.has(normalizedPath)) {
@@ -1453,7 +1382,8 @@ export const fileDeleteByPath = async function (filePath: string, plugin: FastSy
       plugin.smartSync?.retryTransfer(normalizedPath);
       return;
     }
-    scheduleFileOpAckWatchdog(plugin, `delete:${normalizedPath}`, () => {
+    fileOpAcks.schedule(plugin, `delete:${normalizedPath}`, () => {
+      if (isPluginUnloading) return;
       const state = fileDeleteAckStates.get(plugin);
       if (state?.owners.get(normalizedPath) !== deleteToken ||
           !plugin.pendingFileDeleteAcks.has(normalizedPath)) return;
@@ -1461,7 +1391,7 @@ export const fileDeleteByPath = async function (filePath: string, plugin: FastSy
       state.owners.delete(normalizedPath);
       state.opIds.delete(normalizedPath);
       plugin.pendingFileDeleteAcks.delete(normalizedPath);
-      clearFileOpAckWatchdog(plugin, `delete:${normalizedPath}`);
+      fileOpAcks.cancel(plugin, `delete:${normalizedPath}`);
       notifyPendingDeleteSettled?.(plugin, normalizedPath);
       plugin.fileHashManager?.removeFileHash?.(normalizedPath);
       if (!plugin.app.vault.getFileByPath?.(normalizedPath)) {
@@ -1601,7 +1531,8 @@ export const fileRename = async function (file: TAbstractFile, oldfile: string, 
       if (idx !== -1) plugin.pendingFileRenames.splice(idx, 1);
       plugin.concurrencyLimiter.releaseSlot(normalizedNewPath, "file");
     } else {
-      scheduleFileOpAckWatchdog(plugin, `rename:${normalizedNewPath}`, () => {
+      fileOpAcks.schedule(plugin, `rename:${normalizedNewPath}`, () => {
+        if (isPluginUnloading) return;
         const idx = plugin.pendingFileRenames.indexOf(pendingEntry);
         if (idx === -1) return;
         dump(`[LiveAckWatchdog] FileRenameAck timeout for ${normalizedNewPath}; releasing slot`);
@@ -1638,7 +1569,7 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
     plugin.recordSyncCompleted('file', data.pageIndex, data.context ?? "");
     return;
   }
-  clearFileAckWatchdog(plugin, normalizedPath, false);
+  fileAcks.cancel(plugin, normalizedPath, false);
   const uploadHandle: UploadHandle = {
     cancelled: false, session: data.sessionId, chunk: data.chunkSize || 1024 * 1024, confirmed: 0,
     liveContextless: !isSyncRoundUpload && !incomingContext,
@@ -1714,7 +1645,7 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
     const checkpointKey = `fns-${vaultName}-uploadSession-${data.pathHash}`;
 
     try {
-      const fileDecay = getFileDecayCount(plugin, normalizedPath);
+      const fileDecay = fileAcks.decay(plugin, normalizedPath);
       const basePriority = file.stat.size >= LARGE_TRANSFER ? -20 : 10;
       const uploadPriority = Math.max(-60, basePriority - fileDecay * 10);
       const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedPath, false, uploadPriority, "default", true);
@@ -2108,7 +2039,7 @@ function retirePendingFileDeleteAck(plugin: FastSync, normalizedPath: string): v
     state.opIds.delete(normalizedPath);
   }
   plugin.pendingFileDeleteAcks.delete(normalizedPath);
-  clearFileOpAckWatchdog(plugin, `delete:${normalizedPath}`);
+  fileOpAcks.cancel(plugin, `delete:${normalizedPath}`);
   // A later FileDeleteAck for this retired attempt must be ignored, not applied
   // to any newer reservation/slot for the same path.
   markFileDeleteAckRetired(plugin, normalizedPath, clientOpId);
@@ -2313,7 +2244,7 @@ export const receiveFileSyncUpdate = async function (data: ReceiveFileSyncUpdate
             // its own concurrency slot and ACK watchdog too, never only download_*.
             const activeUpload = activeUploadsMap.get(normalizedPath);
             if (activeUpload) cancelUpload(activeUpload);
-            clearFileAckWatchdog(plugin, normalizedPath, true);
+            fileAcks.cancel(plugin, normalizedPath, true);
             plugin.concurrencyLimiter.releaseSlot(normalizedPath);
           }
           plugin.websocket?.confirmApplied?.(data.receipt);
@@ -2729,7 +2660,7 @@ export const receiveFileSyncMtime = async function (data: ReceiveMtimeMessage, p
       const owner = owns && state.pendingFileSendSnapshots.get(path) === snapshot;
       if (owner) {
         state.pendingFileSendSnapshots.delete(path);
-        clearFileAckWatchdog(plugin, path, true);
+        fileAcks.cancel(plugin, path, true);
         plugin.concurrencyLimiter.releaseSlot(path);
       }
       const index = state.pendingFilePushPageIndex.get(path);
@@ -3943,7 +3874,7 @@ export const receiveFileRenameAck = function (data: { lastTime?: number; path?: 
     const pendingCommitAtNew = hasPendingDownloadCommit(plugin, pending.newPath);
     plugin.syncOutbox?.ackMove(pending.oldPath, pending.newPath, plugin.fileHashManager.getPathHash(pending.oldPath), pendingCommitAtNew ? undefined : data.revision);
     moveCachedRevision(plugin, "file", pending.oldPath, pending.newPath, pendingCommitAtNew ? undefined : data.revision, useResourceCommit(plugin) ? data.lastTime : undefined);
-    clearFileOpAckWatchdog(plugin, `rename:${normalizePath(pending.newPath)}`);
+    fileOpAcks.cancel(plugin, `rename:${normalizePath(pending.newPath)}`);
     if (pendingCommitAtNew) {
       plugin.fileHashManager.removeFileHash(pending.oldPath);
     } else {
@@ -4052,7 +3983,7 @@ export const receiveFileUploadAck = function (data: { lastTime?: number; path?: 
   }
   if (normalizedPath) {
     applyOrInvalidateRevision(plugin, "file", normalizedPath, data.revision);
-    clearFileAckWatchdog(plugin, normalizedPath, true);
+    fileAcks.cancel(plugin, normalizedPath, true);
   }
   if (normalizedPath) {
     const snapshot = plugin.syncState.pendingFileSendSnapshots.get(normalizedPath);
@@ -4163,7 +4094,7 @@ export const receiveFileDeleteAck = function (data: { lastTime?: number; path?: 
     if (!clientOpId && consumeRetiredFileDeleteAck(plugin, normalizedPath)) return;
     if (!hasPending) return;
     // Legacy/manual reservation without a token: preserve existing cleanup behavior.
-    clearFileOpAckWatchdog(plugin, `delete:${normalizedPath}`);
+    fileOpAcks.cancel(plugin, `delete:${normalizedPath}`);
     state?.opIds.delete(normalizedPath);
     plugin.fileHashManager.removeFileHash(normalizedPath);
     plugin.pendingFileDeleteAcks.delete(normalizedPath);
@@ -4178,7 +4109,7 @@ export const receiveFileDeleteAck = function (data: { lastTime?: number; path?: 
   }
   state.owners.delete(normalizedPath);
   state.opIds.delete(normalizedPath);
-  clearFileOpAckWatchdog(plugin, `delete:${normalizedPath}`);
+  fileOpAcks.cancel(plugin, `delete:${normalizedPath}`);
   if (!hasPending) return;
   plugin.fileHashManager.removeFileHash(normalizedPath);
   plugin.pendingFileDeleteAcks.delete(normalizedPath);
@@ -4208,7 +4139,7 @@ export function acceptFileClientOpError(plugin: FastSync, action: string, path: 
     if (idx === -1) idx = plugin.pendingFileRenames.findIndex(item => (item as PendingFileRename).clientOpId === clientOpId);
     if (idx === -1) return false;
     const pending = plugin.pendingFileRenames.splice(idx, 1)[0];
-    clearFileOpAckWatchdog(plugin, `rename:${normalizePath(pending.newPath)}`);
+    fileOpAcks.cancel(plugin, `rename:${normalizePath(pending.newPath)}`);
     if (normalizedPath && normalizePath(pending.newPath) !== normalizedPath) {
       plugin.concurrencyLimiter?.releaseSlot?.(pending.newPath, "file");
     }
@@ -4230,7 +4161,7 @@ export function acceptFileClientOpError(plugin: FastSync, action: string, path: 
     if (!matchedPath) return false;
     state.owners.delete(matchedPath);
     state.opIds.delete(matchedPath);
-    clearFileOpAckWatchdog(plugin, `delete:${matchedPath}`);
+    fileOpAcks.cancel(plugin, `delete:${matchedPath}`);
     if (matchedPath !== normalizedPath) {
       plugin.pendingFileDeleteAcks?.delete?.(matchedPath);
       plugin.concurrencyLimiter?.releaseSlot?.(matchedPath);
@@ -4250,7 +4181,7 @@ export function acceptFileClientOpError(plugin: FastSync, action: string, path: 
     }
   }
   if (!matchedPath) return false;
-  clearFileAckWatchdog(plugin, matchedPath, true);
+  fileAcks.cancel(plugin, matchedPath, true);
   if (matchedPath !== normalizedPath) {
     snapshots.delete(matchedPath);
     plugin.pendingUploadHashes?.delete?.(matchedPath);

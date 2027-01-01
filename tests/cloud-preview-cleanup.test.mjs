@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
+import { vnextProtocol } from "./vnext-protocol-loader.mjs";
 
 const code = ts.transpileModule(readFileSync(new URL("../src/lib/sync/operator_file.ts", import.meta.url), "utf8"), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -22,6 +23,7 @@ for (const change of ["none", "edited", "disk", "replaced", "exclude", "restrict
     const removals = [];
     let hashed = false;
     const modules = {
+      "./vnext_protocol": vnextProtocol,
       obsidian: { TFile, normalizePath: p => p, Platform: {} },
       "../storage/file_cloud_preview": { FileCloudPreview: { isRestrictedType: () => false } },
       "../api/http_api_service": { HttpApiService: class {

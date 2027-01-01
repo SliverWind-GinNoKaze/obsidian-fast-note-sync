@@ -29,13 +29,69 @@ export function takeSyncPush(state: FastSync["syncState"], kind: PushKind, path:
   return { wasSyncPush: direct || alias || pushPageIndex !== undefined, pushPageIndex };
 }
 
-export function clearSyncPushes(state: FastSync["syncState"], pagesOnly = false) {
+export function clearSyncPushes(state: FastSync["syncState"]) {
   for (const kind of ["note", "file", "setting"] as const) {
     const { paths, pages } = pushState(state, kind);
     pages?.clear();
-    if (!pagesOnly) paths?.clear();
+    paths?.clear();
   }
 }
+
+// Each resource owns separate write and structural deadlines. Replacing or
+// cancelling a deadline also revokes callbacks already queued by the host.
+class AckWatchdogs {
+  private timers = new WeakMap<FastSync, Map<string, { id: number }>>();
+  private decays = new WeakMap<FastSync, Map<string, number>>();
+
+  schedule(plugin: FastSync, key: string, expire: () => void) {
+    this.cancel(plugin, key);
+    let timers = this.timers.get(plugin);
+    if (!timers) this.timers.set(plugin, timers = new Map<string, { id: number }>());
+    const custom = (plugin as FastSync & { liveAckTimeoutMs?: number }).liveAckTimeoutMs;
+    const deadline = { id: window.setTimeout(() => {
+      if (timers.get(key) !== deadline) return;
+      timers.delete(key);
+      if (!plugin.unloaded) expire();
+    }, typeof custom === "number" && custom > 0 ? custom : 30000) };
+    timers.set(key, deadline);
+    return deadline.id;
+  }
+
+  cancel(plugin: FastSync, key: string, resetDecay = false) {
+    const timers = this.timers.get(plugin);
+    const deadline = timers?.get(key);
+    if (deadline) {
+      timers?.delete(key);
+      window.clearTimeout(deadline.id);
+    }
+    if (resetDecay) this.decays.get(plugin)?.delete(key);
+  }
+
+  clear(plugin: FastSync) {
+    const timers = this.timers.get(plugin);
+    if (timers) {
+      for (const { id } of timers.values()) window.clearTimeout(id);
+      timers.clear();
+    }
+    this.decays.delete(plugin);
+  }
+
+  decay(plugin: FastSync, path: string) {
+    return this.decays.get(plugin)?.get(path) ?? 0;
+  }
+
+  recordTimeout(plugin: FastSync, path: string) {
+    let counts = this.decays.get(plugin);
+    if (!counts) this.decays.set(plugin, counts = new Map<string, number>());
+    const next = (counts.get(path) ?? 0) + 1;
+    counts.set(path, next);
+    return next;
+  }
+}
+
+export const noteAcks = new AckWatchdogs(), noteOpAcks = new AckWatchdogs();
+export const fileAcks = new AckWatchdogs(), fileOpAcks = new AckWatchdogs();
+export const configAcks = new AckWatchdogs();
 
 export interface ServerCommitProtocol {
   enabled: boolean;
@@ -1053,13 +1109,15 @@ export function handleResourceHeadsAck(
         if (!raw || typeof raw !== "object") continue;
         const item = raw as Record<string, unknown>;
         const path = typeof item.path === "string" ? normalizeRevisionPath(item.path, plugin) : "";
-        if (!path) continue;
+        // Only an explicit "absent" proves absence. Ambiguous matches have
+        // an empty revision and must not acknowledge a queued delete.
+        if (!path || typeof item.revision !== "string" || !item.revision) continue;
         result.set(path, {
           path,
           ...(typeof item.pathHash === "string" ? { pathHash: item.pathHash } : {}),
           exists: item.exists === true,
           deleted: item.deleted === true,
-          revision: typeof item.revision === "string" ? item.revision : REVISION_ABSENT,
+          revision: item.revision,
           ...(typeof item.lastTime === "number" ? { lastTime: item.lastTime } : {}),
           ...(typeof item.mtime === "number" ? { mtime: item.mtime } : {}),
           ...(typeof item.ctime === "number" ? { ctime: item.ctime } : {}),

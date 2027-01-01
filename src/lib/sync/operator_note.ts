@@ -16,7 +16,7 @@ const safeReadNoteText = (app: FastSync["app"], file: TFile): Promise<string> =>
   typeof readVaultNoteText === "function" ? readVaultNoteText(app, file) : app.vault.read(file);
 import { SyncLogManager } from "./sync_log_manager";
 import {
-  registerSyncPush, takeSyncPush,
+  registerSyncPush, takeSyncPush, noteAcks, noteOpAcks,
   supportsClientOpId,
   useNoteCommit,
   applyOrInvalidateRevision,
@@ -42,10 +42,6 @@ export function invalidateNoteRevision(plugin: FastSync, path: string): void {
 // A short gap restores interactive admission even if earlier sends still await ACKs.
 const bursts = new WeakMap<FastSync, {last: number; count: number}>();
 const autoMergeRequested = new WeakMap<FastSync, Map<string, number>>();
-const LIVE_NOTE_ACK_TIMEOUT_MS = 30000;
-const noteAckTimers = new WeakMap<FastSync, Map<string, number>>();
-const noteAckDecay = new WeakMap<FastSync, Map<string, number>>();
-const noteOpAckTimers = new WeakMap<FastSync, Map<string, number>>();
 
 // 本地兜底（测试替身可能未提供 generateClientOpId）。 / Local fallback when a test stub omits generateClientOpId.
 let localNoteClientOpSeq = 0;
@@ -183,7 +179,7 @@ function retireNoteUploadSnapshot(plugin: FastSync, path: string): boolean {
   if (!snapshots?.has?.(path)) return false;
   const clientOpId = snapshots.get(path)?.clientOpId;
   snapshots.delete(path);
-  clearNoteAckWatchdog(plugin, path, false);
+  noteAcks.cancel(plugin, path, false);
   markNoteModifyAckRetired(plugin, path, clientOpId);
   return true;
 }
@@ -232,7 +228,7 @@ function dropPendingNoteDeleteReservation(
   }
   pendingSet?.delete?.(normalized);
   if (hadPending || hadOwner) {
-    clearNoteOpAckWatchdog(plugin, `delete:${normalized}`);
+    noteOpAcks.cancel(plugin, `delete:${normalized}`);
     if (options.markRetired !== false) markNoteDeleteAckRetired(plugin, normalized, clientOpId);
     if (options.releaseSlot && canReleaseNoteDeleteSlot(plugin, normalized)) {
       plugin.concurrencyLimiter?.releaseSlot?.(normalized);
@@ -245,76 +241,22 @@ export function clearPendingNoteDeleteAck(plugin: FastSync, path: string): void 
   dropPendingNoteDeleteReservation(plugin, path, { markRetired: true, releaseSlot: true });
 }
 
-function clearNoteOpAckWatchdog(plugin: FastSync, key: string): void {
-  const timers = noteOpAckTimers.get(plugin);
-  const timer = timers?.get(key);
-  if (timer !== undefined) {
-    window.clearTimeout(timer);
-    timers?.delete(key);
-  }
-}
-
-function scheduleNoteOpAckWatchdog(plugin: FastSync, key: string, onTimeout: () => void): void {
-  clearNoteOpAckWatchdog(plugin, key);
-  let timers = noteOpAckTimers.get(plugin);
-  if (!timers) {
-    timers = new Map<string, number>();
-    noteOpAckTimers.set(plugin, timers);
-  }
-  const timer = window.setTimeout(() => {
-    noteOpAckTimers.get(plugin)?.delete(key);
-    if (plugin.unloaded) return;
-    onTimeout();
-  }, getNoteAckTimeoutMs(plugin));
-  timers.set(key, timer);
-}
-
-function getNoteAckTimeoutMs(plugin: FastSync): number {
-  const custom = (plugin as FastSync & { liveAckTimeoutMs?: number }).liveAckTimeoutMs;
-  return typeof custom === "number" && custom > 0 ? custom : LIVE_NOTE_ACK_TIMEOUT_MS;
-}
-
-function getNoteDecayCount(plugin: FastSync, path: string): number {
-  return noteAckDecay.get(plugin)?.get(path) ?? 0;
-}
-
-function clearNoteAckWatchdog(plugin: FastSync, path: string, resetDecay = false): void {
-  const timers = noteAckTimers.get(plugin);
-  const timer = timers?.get(path);
-  if (timer !== undefined) {
-    window.clearTimeout(timer);
-    timers?.delete(path);
-  }
-  if (resetDecay) {
-    noteAckDecay.get(plugin)?.delete(path);
-  }
-}
-
 export function clearAllNoteAckWatchdogs(plugin: FastSync): void {
-  const timers = noteAckTimers.get(plugin);
-  if (timers) {
-    for (const timer of timers.values()) window.clearTimeout(timer);
-    timers.clear();
-  }
-  const opTimers = noteOpAckTimers.get(plugin);
-  if (opTimers) {
-    for (const timer of opTimers.values()) window.clearTimeout(timer);
-    opTimers.clear();
-  }
-  noteAckDecay.get(plugin)?.clear();
+  noteAcks.clear(plugin);
+  noteOpAcks.clear(plugin);
   notifyPendingDeleteSettled?.(plugin);
 }
 
 export function releasePendingNoteOpSlots(plugin: FastSync): void {
   for (const pending of plugin.pendingNoteRenames.values()) {
     const key = normalizePath(pending.newPath);
-    clearNoteOpAckWatchdog(plugin, `rename:${key}`);
+    noteOpAcks.cancel(plugin, `rename:${key}`);
     plugin.concurrencyLimiter?.releaseSlot?.(pending.newPath, "note");
   }
   plugin.pendingNoteRenames = new Map();
   for (const path of plugin.pendingNoteDeleteAcks) {
     const key = normalizePath(path);
-    clearNoteOpAckWatchdog(plugin, `delete:${key}`);
+    noteOpAcks.cancel(plugin, `delete:${key}`);
     if (canReleaseNoteDeleteSlot(plugin, key)) {
       plugin.concurrencyLimiter?.releaseSlot?.(key);
     }
@@ -638,25 +580,11 @@ export function scheduleNoteAckWatchdog(
   normalizedPath: string,
   snapshot: { hash: string; mtime: number; size: number; dirty?: boolean }
 ): void {
-  clearNoteAckWatchdog(plugin, normalizedPath, false);
-  let timers = noteAckTimers.get(plugin);
-  if (!timers) {
-    timers = new Map<string, number>();
-    noteAckTimers.set(plugin, timers);
-  }
-  const timer = window.setTimeout(() => {
-    noteAckTimers.get(plugin)?.delete(normalizedPath);
-    if (plugin.unloaded) return;
+  const timer = noteAcks.schedule(plugin, normalizedPath, () => {
     if (plugin.syncState.pendingNoteSendSnapshots.get(normalizedPath) !== snapshot) return;
     plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
     plugin.concurrencyLimiter.releaseSlot(normalizedPath);
-    let decays = noteAckDecay.get(plugin);
-    if (!decays) {
-      decays = new Map<string, number>();
-      noteAckDecay.set(plugin, decays);
-    }
-    const nextDecay = (decays.get(normalizedPath) ?? 0) + 1;
-    decays.set(normalizedPath, nextDecay);
+    const nextDecay = noteAcks.recordTimeout(plugin, normalizedPath);
     dump(`[LiveAckWatchdog] NoteModifyAck timeout (${nextDecay}x) for ${normalizedPath}; releasing slot & decaying priority`);
     plugin.syncOutbox?.wake();
     plugin.smartSync?.retryTransfer(normalizedPath);
@@ -670,13 +598,12 @@ export function scheduleNoteAckWatchdog(
         }, Math.min(5000, 500 * nextDecay));
       }
     }
-  }, getNoteAckTimeoutMs(plugin));
+  });
   (timer as unknown as { unref?: () => void })?.unref?.();
-  timers.set(normalizedPath, timer);
 }
 
 function notePriority(plugin: FastSync, path: string): { priority: number; bulk: boolean } {
-  const decay = getNoteDecayCount(plugin, path);
+  const decay = noteAcks.decay(plugin, path);
   let base: number;
   if (plugin.app.workspace?.getActiveFile?.()?.path === path) {
     base = 30;
@@ -894,7 +821,7 @@ export const noteDelete = async function (file: TAbstractFile, plugin: FastSync,
     clearEmptyNoteConfirmedAbsent(plugin, normalizedPath);
     plugin.pendingNoteModifies.delete(normalizedPath);
     retireNoteUploadSnapshot(plugin, normalizedPath);
-    clearNoteAckWatchdog(plugin, normalizedPath, false);
+    noteAcks.cancel(plugin, normalizedPath, false);
     plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
 
     const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedPath, false, 20);
@@ -955,7 +882,7 @@ export const noteDelete = async function (file: TAbstractFile, plugin: FastSync,
       plugin.smartSync?.retryTransfer(normalizedPath);
       return;
     }
-    scheduleNoteOpAckWatchdog(plugin, `delete:${normalizedPath}`, () => {
+    noteOpAcks.schedule(plugin, `delete:${normalizedPath}`, () => {
       const state = noteDeleteAckStates.get(plugin);
       if (state?.owners.get(normalizedPath) !== deleteToken ||
           !plugin.pendingNoteDeleteAcks.has(normalizedPath)) return;
@@ -963,7 +890,7 @@ export const noteDelete = async function (file: TAbstractFile, plugin: FastSync,
       state.owners.delete(normalizedPath);
       state.opIds.delete(normalizedPath);
       plugin.pendingNoteDeleteAcks.delete(normalizedPath);
-      clearNoteOpAckWatchdog(plugin, `delete:${normalizedPath}`);
+      noteOpAcks.cancel(plugin, `delete:${normalizedPath}`);
       notifyPendingDeleteSettled?.(plugin, normalizedPath);
       plugin.fileHashManager?.removeFileHash?.(normalizedPath);
       if (!plugin.app.vault.getFileByPath?.(normalizedPath)) {
@@ -1004,7 +931,7 @@ export const noteDeleteByPath = async function (filePath: string, plugin: FastSy
     clearEmptyNoteConfirmedAbsent(plugin, normalizedPath);
     plugin.pendingNoteModifies.delete(normalizedPath);
     retireNoteUploadSnapshot(plugin, normalizedPath);
-    clearNoteAckWatchdog(plugin, normalizedPath, false);
+    noteAcks.cancel(plugin, normalizedPath, false);
     plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
 
     const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedPath, false, 20);
@@ -1067,7 +994,7 @@ export const noteDeleteByPath = async function (filePath: string, plugin: FastSy
       plugin.smartSync?.retryTransfer(normalizedPath);
       return;
     }
-    scheduleNoteOpAckWatchdog(plugin, `delete:${normalizedPath}`, () => {
+    noteOpAcks.schedule(plugin, `delete:${normalizedPath}`, () => {
       const state = noteDeleteAckStates.get(plugin);
       if (state?.owners.get(normalizedPath) !== deleteToken ||
           !plugin.pendingNoteDeleteAcks.has(normalizedPath)) return;
@@ -1075,7 +1002,7 @@ export const noteDeleteByPath = async function (filePath: string, plugin: FastSy
       state.owners.delete(normalizedPath);
       state.opIds.delete(normalizedPath);
       plugin.pendingNoteDeleteAcks.delete(normalizedPath);
-      clearNoteOpAckWatchdog(plugin, `delete:${normalizedPath}`);
+      noteOpAcks.cancel(plugin, `delete:${normalizedPath}`);
       notifyPendingDeleteSettled?.(plugin, normalizedPath);
       plugin.fileHashManager?.removeFileHash?.(normalizedPath);
       if (!plugin.app.vault.getFileByPath?.(normalizedPath)) {
@@ -1252,7 +1179,7 @@ export const noteRename = async function (file: TAbstractFile, oldfile: string, 
       return;
     }
     sentMove = true;
-    scheduleNoteOpAckWatchdog(plugin, `rename:${normalizedNewPath}`, () => {
+    noteOpAcks.schedule(plugin, `rename:${normalizedNewPath}`, () => {
       if (plugin.pendingNoteRenames.get(normalizedNewPath) !== pendingRename) return;
       dump(`[LiveAckWatchdog] NoteRenameAck timeout for ${normalizedNewPath}; releasing slot`);
       plugin.pendingNoteRenames.delete(normalizedNewPath);
@@ -1805,7 +1732,7 @@ export const receiveNoteSyncMtime = async function (data: ReceiveMtimeMessage & 
   } finally {
     // Only the owner may release its slot. An unrelated page only completes itself.
     if (owns && stable()) {
-      clearNoteAckWatchdog(plugin, normalizedPath, false);
+      noteAcks.cancel(plugin, normalizedPath, false);
       state.pendingNoteSendSnapshots.delete(normalizedPath);
       takeSyncPush(state, "note", normalizedPath);
       plugin.concurrencyLimiter.releaseSlot(normalizedPath);
@@ -2292,7 +2219,7 @@ export const receiveNoteModifyAck = function (data: { lastTime?: number; path?: 
   }
   if (normalizedPath) {
     applyOrInvalidateRevision(plugin, "note", normalizedPath, data.revision);
-    clearNoteAckWatchdog(plugin, normalizedPath, true);
+    noteAcks.cancel(plugin, normalizedPath, true);
   }
 
   // P2-3: 仅当本次 ACK 对应同步轮次 NeedPush 上传时才推进同步进度，避免实时编辑 ACK 污染同步计数
@@ -2425,7 +2352,7 @@ export const receiveNoteRenameAck = function (data: { lastTime?: number; path?: 
     // The server retires the source and creates the target at the same timestamp.
     // A deliberate recreation must use this tombstone, never an unseen deletion.
     moveCachedRevision(plugin, "note", pending.oldPath, pending.newPath, data.revision, useNoteCommit(plugin) ? data.lastTime : undefined);
-    clearNoteOpAckWatchdog(plugin, `rename:${normalizePath(pending.newPath)}`);
+    noteOpAcks.cancel(plugin, `rename:${normalizePath(pending.newPath)}`);
     const sourceHash = plugin.fileHashManager.getPathHash(pending.oldPath);
     pending.acknowledge();
     plugin.concurrencyLimiter.releaseSlot(pending.newPath, "note");
@@ -2517,7 +2444,7 @@ export const receiveNoteDeleteAck = function (data: { lastTime?: number; path?: 
     if (!clientOpId && consumeRetiredNoteDeleteAck(plugin, normalizedPath)) return;
     if (!hasPending) return;
     // Legacy/manual reservation without a token: preserve existing cleanup behavior.
-    clearNoteOpAckWatchdog(plugin, `delete:${normalizedPath}`);
+    noteOpAcks.cancel(plugin, `delete:${normalizedPath}`);
     state?.opIds.delete(normalizedPath);
     plugin.fileHashManager.removeFileHash(normalizedPath);
     plugin.pendingNoteDeleteAcks.delete(normalizedPath);
@@ -2532,7 +2459,7 @@ export const receiveNoteDeleteAck = function (data: { lastTime?: number; path?: 
   }
   state.owners.delete(normalizedPath);
   state.opIds.delete(normalizedPath);
-  clearNoteOpAckWatchdog(plugin, `delete:${normalizedPath}`);
+  noteOpAcks.cancel(plugin, `delete:${normalizedPath}`);
   if (!hasPending) return;
   plugin.fileHashManager.removeFileHash(normalizedPath);
   plugin.pendingNoteDeleteAcks.delete(normalizedPath);
@@ -2575,7 +2502,7 @@ export function acceptNoteClientOpError(plugin: FastSync, action: string, path: 
       }
     }
     if (!matched) return false;
-    clearNoteOpAckWatchdog(plugin, `rename:${normalizePath(matched.newPath)}`);
+    noteOpAcks.cancel(plugin, `rename:${normalizePath(matched.newPath)}`);
     plugin.pendingNoteRenames.delete(matchedKey);
     if (normalizedPath && normalizePath(matched.newPath) !== normalizedPath) {
       plugin.concurrencyLimiter?.releaseSlot?.(matched.newPath, "note");
@@ -2598,7 +2525,7 @@ export function acceptNoteClientOpError(plugin: FastSync, action: string, path: 
     if (!matchedPath) return false;
     state.owners.delete(matchedPath);
     state.opIds.delete(matchedPath);
-    clearNoteOpAckWatchdog(plugin, `delete:${matchedPath}`);
+    noteOpAcks.cancel(plugin, `delete:${matchedPath}`);
     if (matchedPath !== normalizedPath) {
       plugin.pendingNoteDeleteAcks?.delete?.(matchedPath);
       plugin.concurrencyLimiter?.releaseSlot?.(matchedPath);
@@ -2618,7 +2545,7 @@ export function acceptNoteClientOpError(plugin: FastSync, action: string, path: 
     }
   }
   if (!matchedPath) return false;
-  clearNoteAckWatchdog(plugin, matchedPath, true);
+  noteAcks.cancel(plugin, matchedPath, true);
   if (matchedPath !== normalizedPath) {
     snapshots.delete(matchedPath);
     plugin.pendingNoteModifies?.delete?.(matchedPath);

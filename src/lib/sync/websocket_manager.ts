@@ -1226,7 +1226,7 @@ export class WebSocketManager {
         normalizedPath ?? undefined,
         this.plugin.settings.vault, {cause: "op_id_reused"}
       );
-      this.cleanupCommitErrorState(msgAction, normalizedPath, rawPathStr, data.context, pageIndex, true);
+      this.cleanupCommitErrorState(msgAction, normalizedPath, rawPathStr, data.context, pageIndex, "reused");
       return;
     }
 
@@ -1274,7 +1274,7 @@ export class WebSocketManager {
 
       // Delete against an already-absent or already-deleted server item converges cleanly without error.
       if ((classified.kind === "not_found" || classified.kind === "deleted") && msgAction.includes("Delete")) {
-        const pushMeta = this.cleanupCommitErrorState(msgAction, normalizedPath, rawPathStr, data.context, pageIndex, false);
+        const pushMeta = this.cleanupCommitErrorState(msgAction, normalizedPath, rawPathStr, data.context, pageIndex, "defer");
         if (normalizedPath) {
           if (kind === "note" || kind === "file") {
             this.plugin.fileHashManager?.removeFileHash?.(normalizedPath);
@@ -1298,7 +1298,7 @@ export class WebSocketManager {
 
       // FolderCommit create against an already-existing folder converges cleanly.
       if (kind === "folder" && classified.kind === "already_exists" && !msgAction.includes("Delete") && !msgAction.includes("Rename")) {
-        const pushMeta = this.cleanupCommitErrorState(msgAction, normalizedPath, rawPathStr, data.context, pageIndex, false);
+        const pushMeta = this.cleanupCommitErrorState(msgAction, normalizedPath, rawPathStr, data.context, pageIndex, "defer");
         if (normalizedPath) {
           this.plugin.syncOutbox?.folderCreated(normalizedPath);
           this.folderParentHealAttempts?.delete(normalizedPath);
@@ -1319,7 +1319,7 @@ export class WebSocketManager {
 
       // File identical-content fast auto-converge (synchronous check via captured snapshot)
       if (kind === "file" && classified.kind === "identical" && normalizedPath && fileSnapshot) {
-        const pushMeta = this.cleanupCommitErrorState(msgAction, normalizedPath, rawPathStr, data.context, pageIndex, false);
+        const pushMeta = this.cleanupCommitErrorState(msgAction, normalizedPath, rawPathStr, data.context, pageIndex, "defer");
         if (isLiveRevision(conflict.revision)) setCachedRevision(this.plugin, "file", normalizedPath, conflict.revision);
         fileSnapshot.onAccepted?.();
         const confirmedMtime = conflict.mtime || fileSnapshot.mtime;
@@ -1341,7 +1341,7 @@ export class WebSocketManager {
         return;
       }
 
-      const pushMeta = this.cleanupCommitErrorState(msgAction, normalizedPath, rawPathStr, data.context, pageIndex, false);
+      const pushMeta = this.cleanupCommitErrorState(msgAction, normalizedPath, rawPathStr, data.context, pageIndex, "defer");
       void this.handleStructuredRevisionConflict(msgAction, data, kind, conflict, {
         normalizedPath: normalizedPath ?? conflictPath,
         pushMeta,
@@ -1370,10 +1370,6 @@ export class WebSocketManager {
     // Conflicts and rate limits are warnings, not hard failures.
     // 冲突与限流属于告警，不计为硬失败。
     const warningFailure = isRateLimited || data.code === ERROR_SYNC_CONFLICT || data.code === NOTE_CONFLICT_CODE;
-    const failTask = (tasks: { failed: number; warned?: number }) => {
-      tasks.failed++;
-      if (warningFailure) tasks.warned = (tasks.warned ?? 0) + 1;
-    };
     const retriableConfigAction = /^(Setting|Config)(Modify|Delete|Commit|CommitDelete)(Ack)?$/.test(msgAction);
     if (normalizedPath && data.code !== ERROR_SYNC_CONFLICT && !nonRetryable &&
         (retriableConfigAction || /^(Note|File|Setting)(Modify|Commit|Upload|ChunkDownload|SyncChunkDownload|UploadCheck|SyncUpdate)(Ack)?$/.test(msgAction))) {
@@ -1395,11 +1391,6 @@ export class WebSocketManager {
         this.plugin.pendingConfigModifies?.delete(normalizedPath);
         if (rawPathStr) this.plugin.pendingConfigModifies?.delete(rawPathStr);
         this.plugin.localStorageManager?.savePending?.("pendingConfigModifies", this.plugin.pendingConfigModifies);
-      } else if (configDelete) {
-        clearConfigDeleteAck?.(this.plugin, normalizedPath);
-        if (rawPathStr) clearConfigDeleteAck?.(this.plugin, rawPathStr);
-        this.plugin.pendingConfigDeleteAcks?.delete(normalizedPath);
-        if (rawPathStr) this.plugin.pendingConfigDeleteAcks?.delete(rawPathStr);
       }
       this.plugin.smartSync?.retryTransfer(normalizedPath, true);
     }
@@ -1460,99 +1451,16 @@ export class WebSocketManager {
         this.plugin.concurrencyLimiter.releaseSlot(`download_${rawPathStr}`);
       }
       if ((tempSession?.context || data.context) && this.plugin.syncState.activeSyncContext) {
-        failTask(this.plugin.fileSyncTasks);
+        const tasks = this.plugin.fileSyncTasks;
+        tasks.failed++;
+        if (warningFailure) tasks.warned = (tasks.warned ?? 0) + 1;
         this.plugin.recordSyncCompleted('file', tempSession?.pageIndex ?? pageIndex);
       }
       return;
     }
 
-    if (msgAction.startsWith("Note")) {
-      this.plugin.concurrencyLimiter.releaseSlot(normalizedPath, msgAction.includes("Rename") ? "note" : "default");
-      if (rawPathStr && rawPathStr !== normalizedPath) {
-        this.plugin.concurrencyLimiter.releaseSlot(rawPathStr, msgAction.includes("Rename") ? "note" : "default");
-      }
-      this.plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
-      this.plugin.pendingNoteDeleteAcks.delete(normalizedPath);
-      if (msgAction.includes("Delete")) {
-        notifyPendingDeleteSettled?.(this.plugin, normalizedPath);
-      }
-      if (msgAction.includes("Rename")) {
-        this.plugin.pendingNoteRenames.delete(normalizedPath);
-      }
-      const { wasSyncPush, pushPageIndex } = takeSyncPush(this.plugin.syncState, "note", normalizedPath, rawPathStr);
-      if (wasSyncPush) {
-        failTask(this.plugin.noteSyncTasks);
-        this.plugin.recordSyncCompleted('note', pushPageIndex);
-      } else if (data.context && data.context === this.plugin.syncState.activeSyncContext && pageIndex !== undefined) {
-        // A failed page detail still consumes its page slot; without pageIndex indexed pages never ACK.
-        // 分页明细失败也要计入所属页，否则 indexedDetails 模式下页面计数永远不推进。
-        failTask(this.plugin.noteSyncTasks);
-        this.plugin.recordSyncCompleted('note', pageIndex);
-      }
-      return;
-    }
-
-    if (msgAction.startsWith("Setting") || msgAction.startsWith("Config")) {
-      this.plugin.concurrencyLimiter.releaseSlot(normalizedPath);
-      if (rawPathStr && rawPathStr !== normalizedPath) {
-        this.plugin.concurrencyLimiter.releaseSlot(rawPathStr);
-      }
-      const { wasSyncPush, pushPageIndex } = takeSyncPush(this.plugin.syncState, "setting", normalizedPath, rawPathStr);
-      if (wasSyncPush) {
-        failTask(this.plugin.configSyncTasks);
-        this.plugin.recordSyncCompleted('setting', pushPageIndex);
-      } else if (data.context && data.context === this.plugin.syncState.activeSyncContext && pageIndex !== undefined) {
-        failTask(this.plugin.configSyncTasks);
-        this.plugin.recordSyncCompleted('setting', pageIndex);
-      }
-      return;
-    }
-
-    if (msgAction.startsWith("Folder")) {
-      clearPendingFolderRenamePath(this.plugin, normalizedPath);
-      clearPendingFolderDeletePath?.(this.plugin, normalizedPath || undefined);
-      if (normalizedPath && !msgAction.includes("Delete") && !msgAction.includes("Rename")) {
-        notifyFolderCommitSettled?.(this.plugin, normalizedPath, false);
-      }
-      this.plugin.concurrencyLimiter.releaseSlot(normalizedPath);
-      if (data.context && data.context === this.plugin.syncState.activeSyncContext) {
-        failTask(this.plugin.folderSyncTasks);
-        // Preserve page attribution for paged folder detail errors; non-page errors stay undefined.
-        // 分页文件夹明细错误保留页归属；非分页错误仍为 undefined。
-        this.plugin.recordSyncCompleted('folder', pageIndex);
-      }
-      return;
-    }
-
-    if (msgAction.startsWith("File")) {
-      this.plugin.syncState.pendingFileSendSnapshots.delete(normalizedPath);
-      this.plugin.pendingFileDeleteAcks.delete(normalizedPath);
-      if (msgAction.includes("Delete")) {
-        notifyPendingDeleteSettled?.(this.plugin, normalizedPath);
-      }
-      if (msgAction.includes("Rename")) {
-        const idx = this.plugin.pendingFileRenames.findIndex(item => normalizePath(item.newPath) === normalizedPath);
-        if (idx !== -1) this.plugin.pendingFileRenames.splice(idx, 1);
-      }
-      this.plugin.concurrencyLimiter.releaseSlot(normalizedPath, msgAction.includes("Rename") ? "file" : "default");
-      this.plugin.concurrencyLimiter.releaseSlot(`download_${normalizedPath}`);
-      if (rawPathStr && rawPathStr !== normalizedPath) {
-        this.plugin.concurrencyLimiter.releaseSlot(rawPathStr);
-        this.plugin.concurrencyLimiter.releaseSlot(`download_${rawPathStr}`);
-      }
-      const { wasSyncPush, pushPageIndex } = takeSyncPush(this.plugin.syncState, "file", normalizedPath, rawPathStr);
-      if (wasSyncPush) {
-        failTask(this.plugin.fileSyncTasks);
-        this.plugin.recordSyncCompleted('file', pushPageIndex);
-      } else if (data.context && data.context === this.plugin.syncState.activeSyncContext && pageIndex !== undefined) {
-        failTask(this.plugin.fileSyncTasks);
-        this.plugin.recordSyncCompleted('file', pageIndex);
-      }
-      return;
-    }
-
-    // 未知动作兜底仅释放可能占用的并发槽位，不污染特定类型任务计数
-    this.plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+    this.cleanupCommitErrorState(msgAction, normalizedPath, rawPathStr, data.context, pageIndex,
+      warningFailure ? "warning" : "failure");
   }
 
   public requestChunk(session: string, index: number, digest?: string) {
@@ -1739,14 +1647,14 @@ export class WebSocketManager {
     rawPathStr: string | null,
     context: string | undefined,
     pageIndex: number | undefined,
-    recordFailedNow: boolean
+    outcome: "defer" | "reused" | "warning" | "failure"
   ): { wasSyncPush: boolean; pushPageIndex: number | undefined } {
     if (!normalizedPath) {
       return { wasSyncPush: false, pushPageIndex: undefined };
     }
     let wasSyncPush = false;
     let pushPageIndex: number | undefined = undefined;
-    let kind: ResourceKind | undefined;
+    let kind: ResourceKind;
 
     if (msgAction.startsWith("Note")) {
       kind = "note";
@@ -1764,11 +1672,17 @@ export class WebSocketManager {
       }
     } else if (msgAction.startsWith("Setting") || msgAction.startsWith("Config")) {
       kind = "setting";
-      cancelConfigWrite(this.plugin, normalizedPath);
-      clearConfigDeleteAck?.(this.plugin, normalizedPath);
-      if (rawPathStr) clearConfigDeleteAck?.(this.plugin, rawPathStr);
-      this.plugin.pendingConfigDeleteAcks?.delete(normalizedPath);
-      if (rawPathStr) this.plugin.pendingConfigDeleteAcks?.delete(rawPathStr);
+      // Ordinary errors already cleared the matching write or delete before
+      // dispatch. Only structured commit errors bypass that earlier cleanup.
+      if (outcome === "defer" || outcome === "reused") {
+        cancelConfigWrite(this.plugin, normalizedPath);
+        clearConfigDeleteAck?.(this.plugin, normalizedPath);
+        this.plugin.pendingConfigDeleteAcks?.delete(normalizedPath);
+        if (rawPathStr && rawPathStr !== normalizedPath) {
+          clearConfigDeleteAck?.(this.plugin, rawPathStr);
+          this.plugin.pendingConfigDeleteAcks?.delete(rawPathStr);
+        }
+      }
       this.plugin.concurrencyLimiter?.releaseSlot?.(normalizedPath);
       if (rawPathStr && rawPathStr !== normalizedPath) {
         this.plugin.concurrencyLimiter?.releaseSlot?.(rawPathStr);
@@ -1794,28 +1708,30 @@ export class WebSocketManager {
       kind = "folder";
       clearPendingFolderRenamePath(this.plugin, normalizedPath);
       clearPendingFolderDeletePath?.(this.plugin, normalizedPath || undefined);
-      if (recordFailedNow && !msgAction.includes("Delete") && !msgAction.includes("Rename")) {
+      if (outcome !== "defer" && !msgAction.includes("Delete") && !msgAction.includes("Rename")) {
         notifyFolderCommitSettled?.(this.plugin, normalizedPath, false);
       }
       this.plugin.concurrencyLimiter?.releaseSlot?.(normalizedPath);
-      if (context && context === this.plugin.syncState.activeSyncContext) {
-        wasSyncPush = true;
-        pushPageIndex = pageIndex;
-      }
+    } else {
+      if (outcome === "warning" || outcome === "failure") this.plugin.concurrencyLimiter.releaseSlot(normalizedPath);
+      return { wasSyncPush: false, pushPageIndex: undefined };
     }
 
-    if (kind && kind !== "folder") {
+    if (kind !== "folder") {
       ({ wasSyncPush, pushPageIndex } = takeSyncPush(this.plugin.syncState, kind, normalizedPath, rawPathStr));
-      if (!wasSyncPush && context && context === this.plugin.syncState.activeSyncContext && pageIndex !== undefined) {
-        wasSyncPush = true;
-        pushPageIndex = pageIndex;
-      }
     }
-    if (kind && recordFailedNow && wasSyncPush) {
-      if (kind === "note") this.plugin.noteSyncTasks.failed++;
-      else if (kind === "file") this.plugin.fileSyncTasks.failed++;
-      else if (kind === "setting") this.plugin.configSyncTasks.failed++;
-      else if (kind === "folder") this.plugin.folderSyncTasks.failed++;
+    // A failed page detail must advance its page even without a NeedPush.
+    // Only folder operations also count unpaged details in the active round.
+    if (!wasSyncPush && context && context === this.plugin.syncState.activeSyncContext &&
+        (kind === "folder" || pageIndex !== undefined)) {
+      wasSyncPush = true;
+      pushPageIndex = pageIndex;
+    }
+    if (outcome !== "defer" && wasSyncPush) {
+      const tasks = kind === "note" ? this.plugin.noteSyncTasks : kind === "file" ? this.plugin.fileSyncTasks :
+        kind === "setting" ? this.plugin.configSyncTasks : this.plugin.folderSyncTasks;
+      tasks.failed++;
+      if (outcome === "warning") tasks.warned = (tasks.warned ?? 0) + 1;
       this.plugin.recordSyncCompleted(kind, pushPageIndex);
     }
     return { wasSyncPush, pushPageIndex };

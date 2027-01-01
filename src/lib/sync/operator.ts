@@ -6,7 +6,7 @@ import { isExternalDocumentPath, attachmentVersionHash, COMPLETE_SAMPLE_LIMIT, h
 import { configModify, hasActiveConfigWrite, invalidateConfigRevision, receiveConfigSyncModify, receiveConfigUpload, receiveConfigSyncMtime, receiveConfigSyncDelete, receiveConfigSyncEnd, configRead, readStableConfigSnapshot, configAllPaths, configShouldSyncFile, receiveConfigSyncClear, receiveConfigModifyAck, receiveConfigDeleteAck, releasePendingConfigDeleteAckSlots, hasPendingConfigUploadWait, isConfigUploadRefused, hasRefusedConfigUpload, clearConfigUploadRefusals, liveConfigWriteSlotPaths, releaseRoundConfigWrites } from "./operator_config";
 import { noteModify, invalidateNoteRevision, receiveNoteSyncModify, receiveNoteUpload, receiveNoteSyncMtime, receiveNoteSyncDelete, receiveNoteSyncEnd, receiveNoteSyncRename, receiveNoteModifyAck, receiveNoteRenameAck, receiveNoteDeleteAck, releasePendingNoteOpSlots, isPendingRenameConflictSource } from "./operator_note";
 import { probeEmptyNoteInsteadOfUpload } from "./empty_note_probe";
-import { clearSyncPushes, type ResourceHeadItem, computeRevisionAsync, hydrateResourceHeads, supportsResourceHeads, useNoteCommit, useResourceCommit } from "./vnext_protocol";
+import { type ResourceHeadItem, computeRevisionAsync, hydrateResourceHeads, supportsResourceHeads, useNoteCommit, useResourceCommit } from "./vnext_protocol";
 import { SyncMode, SnapFile, SnapFolder, SyncEndData, PathHashFile, NoteSyncData, FileSyncData, ConfigSyncData, FolderSyncData } from "../utils/types";
 import { receiveFolderSyncModify, receiveFolderSyncDelete, receiveFolderSyncRename, receiveFolderSyncEnd, receiveFolderModifyAck, receiveFolderRenameAck, receiveFolderDeleteAck, pendingFolderRenameAffects, pendingFolderDeleteAffects } from "./operator_folder";
 import { FileCloudPreview } from "../storage/file_cloud_preview";
@@ -467,19 +467,6 @@ function commitScannedHashes(scanned: ScannedHashMap, commit: (m: ScannedHashMap
   }
 }
 
-
-
-// Only round-owned snapshots carry a sync context. Context-less snapshots belong
-// to live in-flight uploads and must survive round cleanup, mirroring resetSession().
-function clearRoundSendSnapshots(plugin: FastSync): void {
-  for (const snapshots of [plugin.syncState.pendingNoteSendSnapshots, plugin.syncState.pendingFileSendSnapshots]) {
-    if (!snapshots) continue;
-    for (const [path, snapshot] of snapshots) {
-      if (snapshot?.context) snapshots.delete(path);
-    }
-  }
-}
-
 type LimiterTaskHandle = { key?: string; resolve?: (acquired: boolean) => void };
 type LimiterIntrospection = {
   activeKeys?: Set<string>;
@@ -783,9 +770,6 @@ export function restartStalledSync(plugin: FastSync, intervalId?: number): boole
   plugin.smartSync?.abortRound?.(stalledContext ?? undefined);
   plugin.resetSyncTasks();
   plugin.syncPageStateMap.clear();
-  clearSyncPushes(plugin.syncState);
-  clearRoundSendSnapshots(plugin);
-  plugin.syncState.pendingSyncEndTimestamps = {};
   plugin.totalFilesToDownload = 0;
   plugin.downloadedFilesCount = 0;
   plugin.totalChunksToDownload = 0;
@@ -1869,10 +1853,6 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     plugin.pendingDeleteFilePaths.clear();
     plugin.pendingDeleteFolderPaths.clear();
     plugin.pendingDeleteConfigPaths.clear();
-    // 清空上一轮 NeedPush→Ack 页归属查找表（C3，见 sync_state.ts 注释），避免残留条目误归账到新一轮的页
-    // Clear the previous round's NeedPush->Ack page-attribution lookup maps (C3, see sync_state.ts
-    // comment), preventing stale entries from misattributing completions in the new round
-    clearSyncPushes(plugin.syncState, true);
     // 注意：不清空 pendingConfigModifies，与 pendingNoteModifies 对齐——
     // 该集合记录扫描期间用户本地新改动的配置路径，需保留到扫描阶段用于跳过判断，
     // 由 receiveSyncEndWrapper (config SyncEnd) 或 cancelSync 负责清空
@@ -2901,9 +2881,6 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
       plugin.pendingDeleteFilePaths?.clear?.();
       plugin.pendingDeleteFolderPaths?.clear?.();
       plugin.pendingDeleteConfigPaths?.clear?.();
-      clearSyncPushes(plugin.syncState);
-      clearRoundSendSnapshots(plugin);
-      plugin.syncState.pendingSyncEndTimestamps = {};
       plugin.smartSync?.abortRound?.(context);
       queuePullChangeHints(plugin, pullChanges);
       SyncLogManager.getInstance().addLog("info", "SyncFailed",
@@ -2998,9 +2975,6 @@ export function cancelSync(plugin: FastSync, silent = false, preservePending = f
     plugin.pendingNoteDeleteAcks.clear();
     plugin.pendingFileDeleteAcks.clear();
     plugin.pendingConfigDeleteAcks.clear();
-    clearSyncPushes(plugin.syncState);
-    clearRoundSendSnapshots(plugin);
-    plugin.syncState.pendingSyncEndTimestamps = {};
   }
   if (!direction && !preservePending) {
     clearRoundPendingMarkers(plugin);

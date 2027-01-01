@@ -4,7 +4,7 @@ import { COMPLETE_SAMPLE_LIMIT, fullContentDigest, getPluginDir, latestTimeIsDec
 import { SyncLogManager } from "./sync_log_manager";
 import { ReceiveMessage, ReceiveMtimeMessage, ReceivePathMessage, SyncEndData } from "../utils/types";
 import {
-    registerSyncPush, takeSyncPush,
+    registerSyncPush, takeSyncPush, configAcks,
     supportsClientOpId,
     supportsResourceHeads,
     hydrateResourceHeads,
@@ -149,8 +149,6 @@ const MAX_SILENT_CONFIG_RETRIES = 3;
 const SILENT_CONFIG_RETRY_DELAYS = [1500, 4000, 8000];
 
 // 实时配置写操作 ACK 看门狗：防止 SettingModify/SettingDelete 丢 ACK 时长期占用并发槽位
-const LIVE_CONFIG_ACK_TIMEOUT_MS = 30000;
-const configAckTimers = new WeakMap<FastSync, Map<string, number>>();
 // Ownership token for each SettingDelete attempt so a stale watchdog can never
 // release a slot or pending marker that now belongs to a newer write/delete.
 const configDeleteAckOwners = new WeakMap<FastSync, Map<string, number>>();
@@ -306,7 +304,7 @@ export function cancelConfigWrite(plugin: FastSync, path: string) {
     const write = writes?.get(path);
     if (!write) return;
     writes?.delete(path);
-    clearConfigAckWatchdog(plugin, `modify:${path}`);
+    configAcks.cancel(plugin, `modify:${path}`);
     write.release();
 }
 
@@ -352,7 +350,7 @@ export function releaseRoundConfigWrites(plugin: FastSync): void {
         const ownedSlot = write.slotHeld;
         write.slotHeld = false;
         writes.delete(path);
-        clearConfigAckWatchdog(plugin, `modify:${path}`);
+        configAcks.cancel(plugin, `modify:${path}`);
         plugin.configConflictManager?.cancelResolution?.(path);
         write.release();
         if (ownedSlot) plugin.concurrencyLimiter?.releaseSlot?.(path);
@@ -364,7 +362,7 @@ export function releaseRoundConfigWrites(plugin: FastSync): void {
 
 function watchConfigWrite(plugin: FastSync, path: string, write: ConfigWrite) {
     if (!write.current()) return; // ACK may have arrived inside SendMessage.
-    scheduleConfigAckWatchdog(plugin, `modify:${path}`, () => {
+    configAcks.schedule(plugin, `modify:${path}`, () => {
         if (!write.current()) return;
         dump(`[LiveAckWatchdog] SettingModifyAck timeout for ${path}; releasing slot`);
         const socket = plugin.websocket.ws;
@@ -397,22 +395,8 @@ function completeConfigPush(plugin: FastSync, path: string, write: ConfigWrite, 
     plugin.recordSyncCompleted('setting', push.pageIndex, push.context ?? "");
 }
 
-function getConfigAckTimeoutMs(plugin: FastSync): number {
-    const custom = (plugin as FastSync & { liveAckTimeoutMs?: number }).liveAckTimeoutMs;
-    return typeof custom === "number" && custom > 0 ? custom : LIVE_CONFIG_ACK_TIMEOUT_MS;
-}
-
-function clearConfigAckWatchdog(plugin: FastSync, key: string): void {
-    const timers = configAckTimers.get(plugin);
-    const timer = timers?.get(key);
-    if (timer !== undefined) {
-        window.clearTimeout(timer);
-        timers?.delete(key);
-    }
-}
-
 export function clearConfigDeleteAck(plugin: FastSync, path: string): void {
-    clearConfigAckWatchdog(plugin, `delete:${path}`);
+    configAcks.cancel(plugin, `delete:${path}`);
     configDeleteAckOwners.get(plugin)?.delete(path);
     configDeleteOpIds.get(plugin)?.delete(path);
 }
@@ -430,11 +414,7 @@ export function clearAllConfigAckWatchdogs(plugin: FastSync): void {
     writes?.clear();
     configDeleteAckOwners.delete(plugin);
     configDeleteOpIds.delete(plugin);
-    const timers = configAckTimers.get(plugin);
-    if (timers) {
-        for (const timer of timers.values()) window.clearTimeout(timer);
-        timers.clear();
-    }
+    configAcks.clear(plugin);
 }
 
 export function releasePendingConfigDeleteAckSlots(plugin: FastSync): void {
@@ -449,21 +429,6 @@ export function releasePendingConfigDeleteAckSlots(plugin: FastSync): void {
     configDeleteAckOwners.delete(plugin);
     configDeleteOpIds.delete(plugin);
     plugin.pendingConfigDeleteAcks.clear();
-}
-
-function scheduleConfigAckWatchdog(plugin: FastSync, key: string, onTimeout: () => void): void {
-    clearConfigAckWatchdog(plugin, key);
-    let timers = configAckTimers.get(plugin);
-    if (!timers) {
-        timers = new Map<string, number>();
-        configAckTimers.set(plugin, timers);
-    }
-    const timer = window.setTimeout(() => {
-        configAckTimers.get(plugin)?.delete(key);
-        if (plugin.unloaded) return;
-        onTimeout();
-    }, getConfigAckTimeoutMs(plugin));
-    timers.set(key, timer);
 }
 
 // .obsidian 目录内允许通过 SettingSync 同步的 UTF-8 文本配置/字典/样式扩展名（Issue #278）
@@ -956,7 +921,7 @@ export const configDelete = async function (path: string, plugin: FastSync, even
             plugin.smartSync?.retryTransfer(normalizedPath, true);
         } else {
             ownsSlot = false; // The ACK or its watchdog is now responsible for release.
-            scheduleConfigAckWatchdog(plugin, `delete:${normalizedPath}`, () => {
+            configAcks.schedule(plugin, `delete:${normalizedPath}`, () => {
                 const owners = configDeleteAckOwners.get(plugin);
                 const currentOwner = owners?.get(normalizedPath);
                 if (currentOwner !== token) return;
@@ -2076,7 +2041,7 @@ export const receiveConfigDeleteAck = function (data: { lastTime?: number; path?
         } else {
             recordTombstoneOrInvalidate(plugin, "setting", normalizedPath, data.lastTime);
         }
-        clearConfigAckWatchdog(plugin, `delete:${normalizedPath}`);
+        configAcks.cancel(plugin, `delete:${normalizedPath}`);
         configDeleteAckOwners.get(plugin)?.delete(normalizedPath);
     }
     if (normalizedPath && plugin.pendingConfigDeleteAcks.has(normalizedPath)) {
