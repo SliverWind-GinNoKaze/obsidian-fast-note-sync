@@ -40,6 +40,7 @@ export type ConflictResolveIntent = "local" | "remote" | "merged";
 
 export interface ConflictResolveOptions {
   onResolved?: () => void;
+  current?: () => boolean;
   /** Explicit side/user intent; deletion of a remoteDeleted conflict requires "remote". */
   intent?: ConflictResolveIntent;
   /** Explicit "accept remote delete" action from the conflict modal. */
@@ -334,7 +335,7 @@ export async function resolveConflictWithContent(
 ): Promise<ConflictResolveOutcome> {
   const contentHash = await hashContentAsync(finalContent);
   const filePath = data.file.path;
-  const canResolve = () => plugin.settings.syncEnabled && !plugin.settings.readonlySyncEnabled &&
+  const canResolve = () => (options.current?.() ?? true) && plugin.settings.syncEnabled && !plugin.settings.readonlySyncEnabled &&
     !plugin.syncState.direction && conflictScope(plugin) === data.scope &&
     plugin.syncState.conflictedPaths.has(filePath) && data.path === filePath && data.file.path === filePath &&
     !plugin.syncState.pendingNoteSendSnapshots.has(filePath);
@@ -401,7 +402,7 @@ export async function resolveConflictWithContent(
         const commitTarget = typeof resolveConflictCommitAction === "function"
           ? await resolveConflictCommitAction(plugin, filePath, data.serverRevision, data.serverHash)
           : { action: "NoteModify" as const };
-        if (!canResolve()) return "locked";
+        if (!canResolve() || await plugin.app.vault.read(data.file) !== finalContent || !canResolve()) return "locked";
         const useCommit = commitTarget.action === "NoteCommit" && !!commitTarget.baseHash;
         const payload = useCommit
           ? {

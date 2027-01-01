@@ -53,6 +53,7 @@ import { normalizeStatusBarIcons } from "./lib/ui/status_bar_icons"
 import { normalizeFloatingButtons } from "./lib/ui/floating_buttons";
 import { SyncProgressTracker } from "./lib/sync/sync_progress_tracker";
 import { HealthManager } from "./lib/sync/health_manager";
+import { ConflictChoices } from "./lib/sync/conflict_choices";
 import { ConfigConflictManager } from "./lib/sync/config_conflict_manager";
 
 
@@ -115,6 +116,7 @@ export default class FastSync extends Plugin {
       "IndexRecovery", "未能确认同步基准，请先备份并核对两端版本。\n", paths)
   }
 
+  readonly conflictChoices = new ConflictChoices(this)
   readonly syncOutbox = new SyncOutbox(this)
   readonly smartSync = new SmartSync(this, full => {
     void handleSync(this, !full && this.localStorageManager.getMetadata("isInitSync") === true, "auto", undefined, false, false)
@@ -854,6 +856,7 @@ export default class FastSync extends Plugin {
       if (this.isUnloaded) return;
       // Restore config conflicts only after the hash manager is ready, so an
       // auto-resolved conflict can record its confirmed remote baseline first.
+      await this.conflictChoices.initialize()
       await this.configConflictManager.initialize()
       if (this.isUnloaded) return;
 
@@ -959,6 +962,7 @@ export default class FastSync extends Plugin {
     this.isUnloaded = true
     this.versionManager?.upgradeDialogs.forEach(dialog => dialog.dispose())
     this.settingTab?.cancelRemoteSave()
+    this.conflictChoices.dispose()
     this.syncOutbox.stop()
     this.syncOutbox.closeMobile()
     this.smartSync.stop()

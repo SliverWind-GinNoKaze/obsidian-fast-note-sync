@@ -100,6 +100,7 @@ function sameDisplayedSnapshot(a: ConfigConflictRecord, b: ConfigConflictRecord)
     a.path === b.path &&
     a.localContent === b.localContent &&
     a.remoteContent === b.remoteContent &&
+    a.remoteRevision === b.remoteRevision &&
     a.remoteDeleted === b.remoteDeleted
   );
 }
@@ -250,7 +251,7 @@ export class ConfigConflictManager {
       const local = await this.readLocal(path);
       if (!current()) return;
       if (this.conflicts.has(path)) continue;
-      if (!record.remoteDeleted && local === record.remoteContent) {
+      if (!this.plugin.conflictChoices?.has(path) && !record.remoteDeleted && local === record.remoteContent) {
         // Never drop the only snapshot while the hash baseline cannot be
         // confirmed yet; keep the conflict visible and retry after readiness.
         if (!this.plugin.configHashManager?.isReady?.()) {
@@ -297,6 +298,8 @@ export class ConfigConflictManager {
     const normalized = normalizeConfigConflictPath(this.plugin, path);
     return this.resolving.has(normalized) || this.pendingResolutions.has(normalized);
   }
+
+  wasMissing(record: ConfigConflictRecord) { return this.missing.has(record); }
 
   getLoaded(path: string): ConfigConflictRecord | null {
     const normalized = normalizeConfigConflictPath(this.plugin, path);
@@ -391,7 +394,7 @@ export class ConfigConflictManager {
   /** Clear only exact matches. A sampled hash cannot establish equality on its own. */
   async reconcileLocalCopy(path: string): Promise<boolean> {
     const record = this.getLoaded(path);
-    const canReconcile = () => !this.isResolving(path) && !this.plugin.pendingConfigModifies.has(path) &&
+    const canReconcile = () => !this.plugin.conflictChoices?.has(path) && !this.isResolving(path) && !this.plugin.pendingConfigModifies.has(path) &&
       !this.plugin.pendingConfigDeleteAcks.has(path) && !this.plugin.syncState.pendingConfigPushPaths?.has(path);
     if (!record || record.remoteDeleted || !canReconcile()) return false;
     const local = await this.readLocal(record.path);
@@ -443,7 +446,8 @@ export class ConfigConflictManager {
     finalContent: string,
     action: ConfigConflictResolveAction = "content",
     displayed?: ConfigConflictRecord,
-    onResolved?: () => void
+    onResolved?: () => void,
+    verifiedRevision?: string
   ): Promise<ConfigConflictResolveOutcome> {
     const plugin = this.plugin;
     const normalized = normalizeConfigConflictPath(plugin, path);
@@ -557,7 +561,7 @@ export class ConfigConflictManager {
             virtual ? finalContent : undefined,
             valid,
             {
-              remoteRevision: latestRecord.remoteRevision,
+              remoteRevision: verifiedRevision ?? latestRecord.remoteRevision,
               remoteHash: latestRecord.remoteHash,
               remoteContent: latestRecord.remoteContent,
               remoteDeleted: latestRecord.remoteDeleted,

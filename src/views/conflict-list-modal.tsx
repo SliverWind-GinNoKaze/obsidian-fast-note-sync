@@ -11,7 +11,6 @@ import { clearRenameConflictSourceByNewPath } from "../lib/sync/operator_note";
 import {
     loadConflictData,
     pickConflictChoice,
-    resolveConflictWithContent,
     type ConflictBatchMode,
 } from "../lib/ui/conflict_resolution";
 
@@ -70,18 +69,31 @@ const BATCH_SCHEMES: Array<{ id: ConflictBatchMode; icon: string; labelKey: Para
 type ConflictTab = "notes" | "configs" | "attachments";
 type Attachment = ReturnType<FastSync["syncOutbox"]["attachmentConflicts"]>[number];
 
+function ChoiceStatus({plugin, path}: {plugin: FastSync; path: string}) {
+    const entry = plugin.conflictChoices.get(path);
+    if (!entry) return null;
+    return <div className="fns-conflict-row-desc">
+        {$(entry.status === "review" ? "ui.conflict.review" : entry.status === "sending" ? "ui.conflict.sending" : "ui.conflict.waiting")}
+        {entry.choice.remove && " · " + $("ui.conflict.accept_remote_delete")}
+        {entry.status !== "sending" && <button type="button" className="clickable-icon" onClick={event => {
+            event.stopPropagation();
+            void plugin.conflictChoices.cancel(path);
+        }}>{$("ui.conflict.withdraw")}</button>}
+    </div>;
+}
+
 function AttachmentRow({ plugin, item }: { plugin: FastSync; item: Attachment }) {
     const [confirm, setConfirm] = React.useState(false);
     const [busy, setBusy] = React.useState(false);
     const resolve = async (choice: "local" | "delete") => {
         if (busy) return;
-        if (!plugin.websocket?.isAuth) {
-            showSyncNotice($("ui.conflict.offline_error"), 4000, { tone: "error" });
-            return;
-        }
         setBusy(true);
         try {
-            if (!await plugin.syncOutbox.resolveAttachment(item, choice)) {
+            const result = await plugin.conflictChoices.attachment(item, choice);
+            if (result === "queued" || result === "session") {
+                showSyncNotice($(result === "queued" ? "ui.conflict.queued" : "ui.conflict.session"), 6500,
+                    { tone: result === "queued" ? "info" : "warning" });
+            } else if (result !== "sent") {
                 showSyncNotice($("ui.conflict.attachment_retry"), 5000, { tone: "warning" });
             }
         } catch {
@@ -93,6 +105,7 @@ function AttachmentRow({ plugin, item }: { plugin: FastSync; item: Attachment })
     };
     return <div className="fns-ws-clients-item">
         <strong style={{ overflowWrap: "anywhere" }}>{item.path}</strong>
+        <ChoiceStatus plugin={plugin} path={item.path} />
         <div className="fns-conflict-row-desc">{confirm ? $("ui.conflict.attachment_confirm") : $("ui.conflict.attachment_deleted")}</div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 8 }}>
             {confirm ? <>
@@ -114,6 +127,7 @@ const ConflictListView = ({ plugin, titleEl }: { plugin: FastSync; titleEl: HTML
     const [activeTab, setActiveTab] = React.useState<ConflictTab>(() =>
         conflicts.length ? "notes" : attachments.length ? "attachments" : configConflicts.length ? "configs" : "notes");
     const [batchMode, setBatchMode] = React.useState<ConflictBatchMode>("local");
+    const [, setChoiceVersion] = React.useState(plugin.conflictChoices.version);
     const [processing, setProcessing] = React.useState(false);
     const [progress, setProgress] = React.useState<{ done: number; total: number } | null>(null);
     const selectedScheme = BATCH_SCHEMES.find(scheme => scheme.id === batchMode) ?? BATCH_SCHEMES[0];
@@ -134,15 +148,11 @@ const ConflictListView = ({ plugin, titleEl }: { plugin: FastSync; titleEl: HTML
 
     const handleBatchResolve = async () => {
         if (processing || conflicts.length === 0) return;
-        if (!plugin.websocket?.isAuth || !plugin.websocket?.isConnected()) {
-            showSyncNotice($("ui.conflict.offline_error"), 4000, { tone: "error" });
-            return;
-        }
-        const targets = Array.from(plugin.syncState.conflictedPaths);
+        const targets = Array.from(plugin.syncState.conflictedPaths).filter(path => !plugin.conflictChoices.has(path));
         if (targets.length === 0) return;
         setProcessing(true);
         let success = 0;
-        let failed = 0;
+        let failed = 0, queued = 0, session = 0;
         try {
             let done = 0;
             for (const rawPath of targets) {
@@ -152,6 +162,7 @@ const ConflictListView = ({ plugin, titleEl }: { plugin: FastSync; titleEl: HTML
                 if (!plugin.syncState.conflictedPaths.has(path)) continue;
                 try {
                     const data = await loadConflictData(plugin, path);
+                    if (plugin.conflictChoices.has(path)) continue;
                     if (!data) {
                         plugin.syncState.dropConflict(
                             path,
@@ -163,17 +174,13 @@ const ConflictListView = ({ plugin, titleEl }: { plugin: FastSync; titleEl: HTML
                         continue;
                     }
                     const choice = pickConflictChoice(batchMode, data);
-                    const result = await resolveConflictWithContent(plugin, data, choice.content, { intent: choice.intent });
+                    const result = await plugin.conflictChoices.note(data, choice.content, { intent: choice.intent });
                     if (result === "sent") {
                         success++;
                         setConflicts(Array.from(plugin.syncState.conflictedPaths));
-                    } else {
-                        failed++;
-                        if (result === "offline") {
-                            showSyncNotice($("ui.conflict.offline_error"), 4000, { tone: "error" });
-                            break;
-                        }
-                    }
+                    } else if (result === "queued") queued++;
+                    else if (result === "session") session++;
+                    else failed++;
                 } catch (error) {
                     console.error("Batch conflict resolve failed:", rawPath, error);
                     failed++;
@@ -183,7 +190,11 @@ const ConflictListView = ({ plugin, titleEl }: { plugin: FastSync; titleEl: HTML
             setProcessing(false);
             setProgress(null);
         }
-        if (success > 0 || failed > 0) {
+        if (queued || session) {
+            const summary = $("ui.conflict.batch_queued", { count: String(queued + session), sent: String(success), failed: String(failed) });
+            showSyncNotice(summary + (session ? " " + $("ui.conflict.session_hint", {count: String(session)}) : ""), 7500,
+                {tone: session || failed ? "warning" : "info"});
+        } else if (success > 0 || failed > 0) {
             showSyncNotice(failed > 0
                 ? $("ui.conflict.batch_result_partial", { success: String(success), failed: String(failed) })
                 : $("ui.conflict.batch_result_success", { success: String(success) }), 4000, { tone: failed > 0 ? "warning" : "success" });
@@ -192,6 +203,7 @@ const ConflictListView = ({ plugin, titleEl }: { plugin: FastSync; titleEl: HTML
 
     React.useEffect(() => {
         const timer = window.setInterval(() => {
+            setChoiceVersion(plugin.conflictChoices.version);
             const current = Array.from(plugin.syncState.conflictedPaths);
             setConflicts((prev) => {
                 if (current.length !== prev.length || current.some((val, idx) => val !== prev[idx])) {
@@ -295,7 +307,7 @@ const ConflictListView = ({ plugin, titleEl }: { plugin: FastSync; titleEl: HTML
                             type="button"
                             className="fns-conflict-batch-apply mod-cta"
                             onClick={() => { void handleBatchResolve(); }}
-                            disabled={processing}
+                            disabled={processing || !conflicts.some(path => !plugin.conflictChoices.has(path))}
                             title={$("ui.conflict.batch_process_title")}
                         >
                             <LucideIcon icon={processing ? "loader-2" : "check-check"} size={15} className={processing ? "fns-conflict-spin" : ""} />
@@ -347,12 +359,14 @@ const ConflictListView = ({ plugin, titleEl }: { plugin: FastSync; titleEl: HTML
                                                 <div className="fns-ws-clients-item-address-line">
                                                     {path}
                                                 </div>
+                                                <ChoiceStatus plugin={plugin} path={path} />
                                             </div>
                                         </div>
                                         <div className="fns-conflict-item-actions">
                                             <button
                                                 type="button"
                                                 className="fns-conflict-remove-btn"
+                                                disabled={plugin.conflictChoices.has(path)}
                                                 aria-label={$("ui.conflict.remove_from_list")}
                                                 title={$("ui.conflict.remove_from_list")}
                                                 onClick={(e) => {
@@ -416,6 +430,7 @@ const ConflictListView = ({ plugin, titleEl }: { plugin: FastSync; titleEl: HTML
                                                 <div className="fns-ws-clients-item-address-line">
                                                     {path}
                                                 </div>
+                                                <ChoiceStatus plugin={plugin} path={path} />
                                                 <div className="fns-conflict-row-desc">
                                                     {record?.remoteDeleted
                                                         ? $("ui.conflict.config_row_deleted_desc")

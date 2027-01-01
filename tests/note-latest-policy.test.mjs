@@ -88,3 +88,16 @@ test("replayed base is not a competing edit even inside the review window",async
   note.receiveNoteModifyAck({path:f.path},p);
   p.progressTracker.dispose();
 });
+
+test("a queued manual decision prevents latest from choosing either side", async () => {
+  for (const time of [10,30]) {
+    const {p,f,receive} = setup(time);
+    p.syncState.conflictedPaths.add(f.path);
+    p.conflictChoices = {has: path => path === f.path};
+    await receive();
+    assert.equal(f.content,"local");
+    assert.equal(p.sent.length,0);
+    assert.ok(p.syncState.conflictedPaths.has(f.path));
+    assert.equal(p.noteSyncTasks.failed,0);
+  }
+});

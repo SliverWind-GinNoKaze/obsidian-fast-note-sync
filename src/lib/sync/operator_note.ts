@@ -1438,7 +1438,7 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
 
           if (twoWay && !allowSilentEmptyFill && (hasPendingLocalEdit || plugin.syncState.conflictedPaths.has(normalizedPath) ||
               localHash !== plugin.fileHashManager.getPathHash(normalizedPath))) {
-            if (localHash !== undefined && (!data.contentHash || localHash === data.contentHash) && localContent === data.content) {
+            if (!plugin.conflictChoices?.has(normalizedPath) && localHash !== undefined && (!data.contentHash || localHash === data.contentHash) && localContent === data.content) {
               dump(`[FastSync] Local note already matches server hash, converging cleanly: ${normalizedPath}`);
               plugin.fileHashManager.setFileHash(normalizedPath, localHash, file.stat.mtime, file.stat.size);
               plugin.lastSyncMtime.set(normalizedPath, data.mtime || file.stat.mtime);
@@ -1455,7 +1455,7 @@ export const receiveNoteSyncModify = async function (data: ReceiveMessage, plugi
             const localTime = file.stat.mtime;
             const replayedBase = !!data.contentHash && data.contentHash === plugin.fileHashManager.getPathHash(normalizedPath) &&
               !plugin.fileHashManager.requiresVerification?.(normalizedPath) && !plugin.syncState.conflictedPaths.has(normalizedPath);
-            const latest = () => plugin.settings.offlineSyncStrategy === "" && !plugin.syncState.direction &&
+            const latest = () => !plugin.conflictChoices?.has(normalizedPath) && plugin.settings.offlineSyncStrategy === "" && !plugin.syncState.direction &&
               !plugin.settings.readonlySyncEnabled && !plugin.websocket?.oneWayPending && current();
             let applyRemote = false;
             if (latest() && localContent !== undefined && localHash !== undefined &&

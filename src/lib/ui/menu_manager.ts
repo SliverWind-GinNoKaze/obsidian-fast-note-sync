@@ -951,7 +951,7 @@ export class MenuManager {
 
     // 冲突处理选项（区分笔记冲突与配置冲突计数）
     const conflictedCount = this.plugin.syncState.conflictedPaths.size + (this.plugin.syncOutbox?.attachmentConflicts?.().length ?? 0) + (this.plugin.configConflictManager?.getCount() || 0);
-    if (this.plugin.websocket.isAuth && conflictedCount > 0) {
+    if (conflictedCount > 0) {
       menu.addSeparator();
       menu.addItem((item: MenuItem) => {
         item
@@ -1085,6 +1085,7 @@ export class MenuManager {
 
   removeConflictedPath(path: string): void {
     const normalizedPath = normalizePath(path);
+    if (this.plugin.conflictChoices?.has(normalizedPath)) return;
     this.plugin.syncState.dropConflict(
       normalizedPath,
       () => this.plugin.localStorageManager.setConflictedPaths(this.plugin.syncState.conflictedPaths),
@@ -1172,6 +1173,8 @@ export class MenuManager {
           data.remoteClientName,
           undefined,
           {
+            serverRevision: data.serverRevision,
+            remoteUnavailable: data.remoteUnavailable,
             localUnreadable: data.localUnreadable,
             localSize: data.localSize,
             remoteUnreadable: data.remoteUnreadable,

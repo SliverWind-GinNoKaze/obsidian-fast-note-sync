@@ -1082,7 +1082,7 @@ function canChooseLatest(plugin: FastSync, localTime: number, remoteTime: number
 // Only a persisted pending marker for the exact on-disk version may be
 // superseded. Never compete with a live upload, deletion or user resolution.
 function canSettleConfig(plugin: FastSync, path: string, localHash: string, pending: string | undefined, altLocalHash?: string) {
-    return plugin.pendingConfigModifies.get(path) === pending &&
+    return !plugin.conflictChoices?.has(path) && plugin.pendingConfigModifies.get(path) === pending &&
         (pending === undefined || pending === localHash || (altLocalHash !== undefined && pending === altLocalHash)) &&
         !plugin.syncState?.pendingConfigPushPaths?.has(path) && !hasActiveConfigWrite(plugin, path) &&
         !plugin.pendingConfigDeleteAcks.has(path) && !plugin.configConflictManager?.isResolving?.(path);
@@ -1150,7 +1150,7 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
             const remoteHash = data.contentHash || hashContent(remote);
             const changed = value !== null && (hasActiveConfigWrite(plugin, normalizedPath) ||
                 pending !== undefined || !isConfigBaselineConfirmed(plugin, normalizedPath, localHash));
-            if ((prior || changed) && value !== data.content) {
+            if ((prior || changed) && (value !== data.content || plugin.conflictChoices?.has(normalizedPath))) {
                 const localTime = key !== null && value !== null ? plugin.localStorageManager.getKnownMtime?.(key, value) ?? 0 : 0;
                 const base = confirmedConfigHash(plugin, normalizedPath);
                 const eligible = () => !prior?.remoteDeleted && canChooseLatest(plugin, localTime, data.mtime) &&
@@ -1273,7 +1273,7 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
             (hashContent(remote) !== remoteHash && await hashArrayBuffer(new TextEncoder().encode(remote).buffer) !== remoteHash))) {
             throw Error($("ui.single.invalid"));
         }
-        if (snapshot && local === remote && typeof data.content === "string") {
+        if (!plugin.conflictChoices?.has(path) && snapshot && local === remote && typeof data.content === "string") {
             if (replace) {
                 await replace();
                 if (!current()) return;
@@ -1312,7 +1312,7 @@ export const receiveConfigSyncModify = orderedConfigChange(async function (data:
             !!conflicts?.isResolving?.(path) || plugin.pendingConfigDeleteAcks.has(path);
         const verified = !sampled || (!!snapshot?.digest && snapshot.digest === plugin.configHashManager?.getConfirmedDigest?.(path));
         const changed = !replace && snapshot && (!verified || base === null || !localMatchesBase);
-        const remoteOnly = prior && !prior.remoteDeleted && snapshot && verified &&
+        const remoteOnly = !plugin.conflictChoices?.has(path) && prior && !prior.remoteDeleted && snapshot && verified &&
             localMatchesBase && !outstanding && !plugin.syncState.direction;
         let conflict = !replace && !!((conflicts?.has(path) && !remoteOnly) || outstanding || changed);
         // Replayed base, local-only edit. Do not manufacture a second author.

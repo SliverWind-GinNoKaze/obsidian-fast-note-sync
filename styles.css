@@ -10283,6 +10283,18 @@ body.is-mobile .modal-container.fns-list-modal .fns-conflict-resolve-btn {
   min-width: 0;
 }
 
+/* Keep the icon centered on the first line, including wrapped messages. */
+.fns-mobile-toast .fns-notice-icon {
+  margin-top: 0;
+  block-size: 1.45em;
+  block-size: 1lh;
+}
+
+.fns-mobile-toast .fns-notice-icon svg {
+  display: block;
+  margin: 0;
+}
+
 /* ===== 完整性验证风险提示 / Integrity risk banner & modal ===== */
 .fns-tool-row [data-tone=warning]:last-child {
   color: var(--text-warning, var(--color-orange));

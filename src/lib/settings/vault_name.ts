@@ -37,6 +37,7 @@ interface VaultNameSettingsOwner {
   clearDownloadCommits?(): void
   statusBarManager?: { updateConflictBadge(): void }
   configConflictManager?: { clearAll(): void }
+  conflictChoices?: { dispose(): void }
   localStorageManager: {
     clearSyncTime(options?: { overrideDirectionGuard?: boolean }): void
     getMetadata?(field: TrackedMetadataField): unknown
@@ -393,6 +394,7 @@ export function resetRemoteSyncState(plugin: VaultNameSettingsOwner): void {
   plugin.localStorageManager.setMetadata?.("lastSyncSuccessTime", 0, overrideGuard)
   plugin.localStorageManager.setMetadata?.("lastNoteSyncSuccessTime", 0, overrideGuard)
   plugin.localStorageManager.setMetadata?.("lastFileSyncSuccessTime", 0, overrideGuard)
+  plugin.conflictChoices?.dispose()
   plugin.syncState?.conflictedPaths.clear()
   plugin.syncState?.newConflictedPathsThisRound.clear()
   if (plugin.syncState && "versionBlocked" in plugin.syncState) {

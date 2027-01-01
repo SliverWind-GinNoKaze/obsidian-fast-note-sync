@@ -425,6 +425,7 @@ export class WebSocketManager {
    * 防止残留的同步上下文、下载会话、并发槽位、批发送会话或旧 pv2 协商参数污染下次连接。
    */
   private resetConnectionRuntimeState(): void {
+    this.plugin.conflictChoices?.disconnected();
     if (this.plugin.smartSync) {
       for (const path of this.plugin.syncState.pendingFileSendSnapshots.keys()) this.plugin.smartSync.retryTransfer(path);
       for (const path of this.plugin.syncState.pendingNoteSendSnapshots.keys()) this.plugin.smartSync.retryTransfer(path);
@@ -967,6 +968,7 @@ export class WebSocketManager {
           };
           const probe = data.data?.syncSequence === true ? () => watch(true) : undefined;
           if ((data.data?.syncReceipts === true || data.data?.syncWindow === true) && !(probe && this.plugin.settings.changeSequence)) watch(false);
+          this.plugin.conflictChoices?.wake();
           this.plugin.syncOutbox?.wake();
           this.plugin.smartSync?.connect(probe);
         }
@@ -1945,6 +1947,7 @@ export class WebSocketManager {
             const localContent = await vault.read(latestFile);
             if (this.plugin.unloaded || scope !== conflictScope(this.plugin)) return "skipped";
             if (
+              this.plugin.conflictChoices?.has(path) ||
               localContent !== "" ||
               vault.getFileByPath?.(path) !== latestFile ||
               latestFile.stat.mtime !== snapMtime ||
@@ -2029,6 +2032,7 @@ export class WebSocketManager {
             const localContent = await vault.read(file);
             if (this.plugin.unloaded || scope !== conflictScope(this.plugin)) return;
             if (
+              !this.plugin.conflictChoices?.has(path) &&
               localContent === conflict.content &&
               file === vault.getFileByPath(path) &&
               mtime === file.stat.mtime &&
@@ -2137,7 +2141,7 @@ export class WebSocketManager {
         } catch (error) {
           dump("[vNext] Unable to read local config during REVISION_CHANGED check:", error);
         }
-        if (!conflict.contentOmitted && typeof conflict.content === "string" && localContent === conflict.content) {
+        if (!this.plugin.conflictChoices?.has(path) && !conflict.contentOmitted && typeof conflict.content === "string" && localContent === conflict.content) {
           const confirmedHash = conflict.contentHash || await hashContentAsync(localContent);
           const stat = await this.plugin.app.vault.adapter?.stat?.(path).catch(() => null);
           const mtime = stat?.mtime || conflict.mtime || Date.now();
@@ -2599,7 +2603,7 @@ export class WebSocketManager {
         try {
           const same = await vault.read(file) === serverContent && await hashContentAsync(serverContent) === serverHash;
           if (this.plugin.unloaded || scope !== conflictScope(this.plugin)) return;
-          if (same && file === vault.getFileByPath(path) && mtime === file.stat.mtime && size === file.stat.size &&
+          if (same && !this.plugin.conflictChoices?.has(path) && file === vault.getFileByPath(path) && mtime === file.stat.mtime && size === file.stat.size &&
               !this.plugin.syncState.pendingNoteSendSnapshots.has(path)) {
             this.plugin.fileHashManager.setFileHash(path, serverHash, mtime, size);
             this.plugin.pendingNoteModifies.delete(path);
@@ -2619,7 +2623,7 @@ export class WebSocketManager {
       }
     }
 
-    if ((forceManualConflict || this.plugin.settings.offlineSyncStrategy === "manualMerge") &&
+    if ((forceManualConflict || this.plugin.conflictChoices?.has(path) || this.plugin.settings.offlineSyncStrategy === "manualMerge") &&
         path !== "" && hasServerContent && serverHash !== "") {
 
       const conflictData = {

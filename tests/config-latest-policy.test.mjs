@@ -96,3 +96,17 @@ test("manual round queues a newer local winner for the guarded end-of-round uplo
   assert.equal(disk.get(path),local);
   assert.equal(p.syncState.pendingSampledConfigChanges.get(path),100000);
 });
+
+test("queued manual decisions block latest on config files and virtual keys",async t=>{
+  for(const key of [path,virtual]) {
+    const {p,disk,conflicts,receive} = setup(t);
+    p.store.set("pdfjs.history",local);
+    conflicts.set(key,{localContent:local});
+    p.conflictChoices = {has:x=>x===key};
+    await receive(key,remote,Date.now()+40000);
+    assert.equal(disk.get(path),local);
+    assert.equal(p.store.get("pdfjs.history"),local);
+    assert.ok(conflicts.has(key));
+    assert.equal(p.sent.length,0);
+  }
+});

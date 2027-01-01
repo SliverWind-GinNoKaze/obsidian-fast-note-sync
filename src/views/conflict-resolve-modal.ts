@@ -11,8 +11,8 @@ import { createComparisonFind, findDecoration } from "./comparison-find";
 import type FastSync from "../main";
 import { $ } from "../i18n/lang";
 import { formatFileSize, showSyncNotice } from "../lib/utils/helpers";
-import { resolveConflictWithContent, type ConflictResolveIntent } from "../lib/ui/conflict_resolution";
-import { resolveConfigConflict, type ConfigConflictRecord } from "../lib/sync/config_conflict_manager";
+import { type ConflictResolveIntent } from "../lib/ui/conflict_resolution";
+import { type ConfigConflictRecord } from "../lib/sync/config_conflict_manager";
 
 // Typed wrapper so moment() calls are not flagged as unsafe `any` access
 // 带类型的包装，避免 moment() 调用被标记为不安全的 any 访问
@@ -53,6 +53,8 @@ export interface HistoryVersionOption {
 }
 
 export interface ConflictSideStatus {
+  serverRevision?: string;
+  remoteUnavailable?: boolean;
   localUnreadable?: boolean;
   localSize?: number;
   remoteUnreadable?: boolean;
@@ -581,6 +583,16 @@ export class ConflictResolveModal extends Modal {
     // Bottom Actions Bar
     const actionEl = container.createDiv({ cls: "conflict-resolve-actions" });
 
+    const remembered = this.plugin.conflictChoices.get(this.path);
+    if (remembered && !remembered.choice.remove) {
+      const restore = createIconButton(actionEl, {
+        text: $("ui.conflict.restore_choice"), icon: "history", attr: { type: "button" },
+      }).btn;
+      restore.addEventListener("click", () => {
+        this.replaceDraft(remembered.choice.content, "merged");
+        setActiveTab(2);
+      });
+    }
     const cancelBtn = createIconButton(actionEl, {
       text: $("ui.button.cancel") || tr("取消", "Cancel"),
       icon: "x",
@@ -627,10 +639,6 @@ export class ConflictResolveModal extends Modal {
         );
         return;
       }
-      if (!this.plugin.websocket?.isAuth || !this.plugin.websocket?.isConnected()) {
-        showSyncNotice($("ui.conflict.offline_error"), 4000, { tone: "error" });
-        return;
-      }
 
       this.resolved = true;
       resolveBtn.disabled = true;
@@ -654,10 +662,10 @@ export class ConflictResolveModal extends Modal {
         }
         let outcome: string;
         if (this.configConflict) {
-          outcome = await resolveConfigConflict(this.plugin, this.path, finalContent, "content", this.configConflict, exclusion?.());
+          outcome = await this.plugin.conflictChoices.config(this.configConflict, finalContent, "content", exclusion?.());
         } else {
           if (!this.file) throw new Error("Conflict file is unavailable");
-          outcome = await resolveConflictWithContent(this.plugin, {
+          outcome = await this.plugin.conflictChoices.note({
             path: this.path,
             scope: this.conflictScope,
             file: this.file,
@@ -665,13 +673,18 @@ export class ConflictResolveModal extends Modal {
             serverContent: this.serverContent,
             baseContent: this.baseContent,
             serverHash: this.serverHash,
+            serverRevision: this.sideStatus?.serverRevision,
+            remoteUnavailable: this.sideStatus?.remoteUnavailable,
             remoteDeleted: this.remoteDeleted,
             oldPath: this.oldPath,
           }, finalContent, { intent: this.resolveIntent, onResolved: exclusion?.() });
         }
 
-        if (outcome !== "sent") {
-          showSyncNotice(outcome === "offline" ? $("ui.conflict.offline_error") : $("ui.conflict.action_failed"), 4000, { tone: "error" });
+        if (outcome === "queued" || outcome === "session") {
+          showSyncNotice($(outcome === "queued" ? "ui.conflict.queued" : "ui.conflict.session"), 6500,
+            { tone: outcome === "queued" ? "info" : "warning" });
+        } else if (outcome !== "sent") {
+          showSyncNotice($("ui.conflict.action_failed"), 4000, { tone: "error" });
           resetBusy(loaderSpan);
           return;
         }
@@ -688,10 +701,6 @@ export class ConflictResolveModal extends Modal {
 
     const handleAcceptRemoteDelete = async () => {
       if (this.resolved || !(this.configConflict?.remoteDeleted || this.remoteDeleted)) return;
-      if (!this.plugin.websocket?.isAuth || !this.plugin.websocket?.isConnected()) {
-        showSyncNotice($("ui.conflict.offline_error"), 4000, { tone: "error" });
-        return;
-      }
       this.resolved = true;
       resolveBtn.disabled = true;
       cancelBtn.disabled = true;
@@ -702,10 +711,10 @@ export class ConflictResolveModal extends Modal {
       try {
         let outcome: string;
         if (this.configConflict) {
-          outcome = await resolveConfigConflict(this.plugin, this.path, "", "acceptRemoteDelete", this.configConflict, exclusion?.());
+          outcome = await this.plugin.conflictChoices.config(this.configConflict, "", "acceptRemoteDelete", exclusion?.());
         } else {
           if (!this.file) throw new Error("Conflict file is unavailable");
-          outcome = await resolveConflictWithContent(this.plugin, {
+          outcome = await this.plugin.conflictChoices.note({
             path: this.path,
             scope: this.conflictScope,
             file: this.file,
@@ -713,12 +722,17 @@ export class ConflictResolveModal extends Modal {
             serverContent: this.serverContent,
             baseContent: this.baseContent,
             serverHash: this.serverHash,
+            serverRevision: this.sideStatus?.serverRevision,
+            remoteUnavailable: this.sideStatus?.remoteUnavailable,
             remoteDeleted: true,
             oldPath: this.oldPath,
           }, this.serverContent, { intent: "remote", acceptRemoteDelete: true, onResolved: exclusion?.() });
         }
-        if (outcome !== "sent") {
-          showSyncNotice(outcome === "offline" ? $("ui.conflict.offline_error") : $("ui.conflict.action_failed"), 4000, { tone: "error" });
+        if (outcome === "queued" || outcome === "session") {
+          showSyncNotice($(outcome === "queued" ? "ui.conflict.queued" : "ui.conflict.session"), 6500,
+            { tone: outcome === "queued" ? "info" : "warning" });
+        } else if (outcome !== "sent") {
+          showSyncNotice($("ui.conflict.action_failed"), 4000, { tone: "error" });
           resetBusy(loaderSpan);
           return;
         }

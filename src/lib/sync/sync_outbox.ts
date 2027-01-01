@@ -494,6 +494,7 @@ export class SyncOutbox {
     const job = this.jobs.get(path);
     if (!job || (job.sent && job.sent !== hash)) return;
     if (job.deletedRevision) {
+      this.p.conflictChoices?.attachmentAccepted(path, confirmedManifest);
       if (job.blocked && confirmedManifest && confirmedManifest === job.manifest) job.changed = false;
       job.deletedRevision = job.manifest = undefined;
       job.blocked = false;
