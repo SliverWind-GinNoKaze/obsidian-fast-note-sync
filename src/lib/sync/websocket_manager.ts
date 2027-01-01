@@ -483,7 +483,7 @@ export class WebSocketManager {
     // before services start, so resetting the connection must tolerate a not-yet-created limiter.
     // 并发管理器在 startLocalServices() 创建；导入设备在服务启动前读取连接，重置时须容忍未初始化。
     this.plugin.concurrencyLimiter?.clear?.();
-    settleAllBatchSendSessionsOnClose();
+    settleAllBatchSendSessionsOnClose(this.plugin);
     this.plugin.progressTracker.forceComplete();
   }
 

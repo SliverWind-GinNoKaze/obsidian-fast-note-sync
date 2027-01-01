@@ -765,7 +765,7 @@ export function restartStalledSync(plugin: FastSync, intervalId?: number): boole
   plugin.syncState.activeSyncContext = null;
   plugin.syncTypeCompleteCount = 0;
   resetFileDownloadSessions(plugin);
-  settleAllBatchSendSessionsOnClose();
+  settleAllBatchSendSessionsOnClose(plugin);
   releaseRoundConcurrency(plugin);
   plugin.smartSync?.abortRound?.(stalledContext ?? undefined);
   plugin.resetSyncTasks();
@@ -912,7 +912,7 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
     plugin.isSyncRequesting = false;
     plugin.syncTypeCompleteCount = 0;
     resetFileDownloadSessions(plugin);
-    settleAllBatchSendSessionsOnClose();
+    settleAllBatchSendSessionsOnClose(plugin);
     releaseRoundConcurrency(plugin);
     plugin.smartSync?.abortRound?.(timedOutContext ?? undefined);
     plugin.resetSyncTasks();
@@ -1463,7 +1463,7 @@ async function receiveSyncEndWrapper(data: unknown, plugin: FastSync, type: "not
     config: "SettingSyncBatchAck",
     folder: "FolderSyncBatchAck",
   };
-  settleBatchSendSessionOnSyncEnd(batchAckEventByType[type], syncData.context);
+  activeBatchSendSessions.get(plugin)?.get(batchAckEventByType[type])?.settleFromSyncEnd(syncData.context);
 
   // 1. 基础任务计数解析
   const tasks = type === "note" ? plugin.noteSyncTasks : type === "file" ? plugin.fileSyncTasks : type === "config" ? plugin.configSyncTasks : plugin.folderSyncTasks;
@@ -2873,7 +2873,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
       plugin.isSyncRequesting = false;
       clearRoundUploadQueue();
       resetFileDownloadSessions(plugin, true);
-      settleAllBatchSendSessionsOnClose();
+      settleAllBatchSendSessionsOnClose(plugin);
       releaseRoundConcurrency(plugin);
       plugin.resetSyncTasks();
       plugin.syncPageStateMap?.clear?.();
@@ -2951,7 +2951,7 @@ export function cancelSync(plugin: FastSync, silent = false, preservePending = f
   // 清理下载会话、批发送窗口会话与并发槽位（P0-6 / P1-5）
   clearRoundUploadQueue();
   resetFileDownloadSessions(plugin, preservePending);
-  settleAllBatchSendSessionsOnClose();
+  settleAllBatchSendSessionsOnClose(plugin);
   releaseRoundConcurrency(plugin);
   plugin.smartSync?.abortRound?.();
 
@@ -3023,7 +3023,7 @@ type AbsenceLists = Partial<Record<`${"del" | "missing"}${"Notes" | "Files" | "F
 
 // 清单生成后可能还要等待扫描、批次 ACK 和重传。只复查当前批次中的缺失项。
 // Recheck absences at dispatch. Mirror pulls deliberately request existing paths.
-function checkBatchPresence(plugin: FastSync, action: string, context: string | undefined, payload: AbsenceLists) {
+function checkBatchPresence(plugin: FastSync, action: string, payload: AbsenceLists, current: () => boolean) {
   if (plugin.syncState.direction) return;
   const [del, missing, pending] = action === "SettingSync" ? ["delSettings", "missingSettings", plugin.pendingDeleteConfigPaths] as const
     : action === "FolderSync" ? ["delFolders", "missingFolders", plugin.pendingDeleteFolderPaths] as const
@@ -3036,7 +3036,7 @@ function checkBatchPresence(plugin: FastSync, action: string, context: string | 
   const candidates = [...(payload[del] ?? []), ...(payload[missing] ?? [])];
   const present = new Set<string>();
   const assertCurrent = () => {
-    if (plugin.unloaded || isPluginUnloading || (context && plugin.syncState.activeSyncContext !== context)) {
+    if (isPluginUnloading || !current()) {
       throw new Error("Sync session superseded");
     }
   };
@@ -3081,93 +3081,21 @@ function checkBatchPresence(plugin: FastSync, action: string, context: string | 
   });
 }
 
-// 旧服务端按批等待 ACK。 / Stop-and-wait transport for legacy servers.
-async function sendSyncInBatchesLegacy<T1, T2, T3>(
-  plugin: FastSync,
-  action: string,
-  batchAckEvent: string,
-  context: string | undefined,
-  mainItems: T1[],
-  delItems: T2[],
-  missingItems: T3[],
-  buildPayload: (
-    mainChunk: T1[],
-    delChunk: T2[],
-    missingChunk: T3[],
-    batchIndex: number,
-    totalBatches: number
-  ) => Record<string, unknown>,
-  onLastBatchAcked?: () => void,
-  syncUpChunkNum = plugin.syncState.syncUpChunkNum
-): Promise<void> {
-  const maxLen = Math.max(mainItems.length, delItems.length, missingItems.length);
-  const totalBatches = Math.max(1, Math.ceil(maxLen / syncUpChunkNum));
+// One owner per plugin and resource. Old connections must not cancel a
+// replacement plugin's work, even when both share the same event names.
+const activeBatchSendSessions = new WeakMap<FastSync, Map<string, BatchSendSession>>();
 
-  for (let batchIndex = 0; batchIndex < totalBatches; batchIndex++) {
-    if (context && plugin.syncState.activeSyncContext !== context) throw new Error("Sync session superseded");
-    const start = batchIndex * syncUpChunkNum;
-    const end = start + syncUpChunkNum;
-
-    const mainChunk = mainItems.slice(start, end);
-    const delChunk = delItems.slice(start, end);
-    const missingChunk = missingItems.slice(start, end);
-
-    const isLast = batchIndex === totalBatches - 1;
-    const payload = buildPayload(mainChunk, delChunk, missingChunk, batchIndex, totalBatches);
-    const checking = checkBatchPresence(plugin, action, context, payload);
-    if (checking) await checking;
-    if (context && plugin.syncState.activeSyncContext !== context) throw new Error("Sync session superseded");
-
-    if (!isLast) {
-      // 非最后批：发送并阻塞等待服务端 BatchAck，超时则抛出异常
-      // Non-final batch: send and await server BatchAck; throw on timeout
-      await new Promise<void>((resolve, reject) => {
-        let timer: number;
-        const ackHandler = (data: unknown) => {
-          const d = data as { context?: string; batchIndex?: number };
-          if (d.context === context && d.batchIndex === batchIndex) {
-            window.clearTimeout(timer);
-            plugin.websocket.off(batchAckEvent, ackHandler);
-            resolve();
-          }
-        };
-        plugin.websocket.on(batchAckEvent, ackHandler);
-        timer = window.setTimeout(() => {
-          plugin.websocket.off(batchAckEvent, ackHandler);
-          reject(new Error(`[BatchSync] ${action} batch ${batchIndex}/${totalBatches} ack timeout (15s)`));
-        }, 15000);
-        void plugin.websocket.SendMessage(action, payload).then((sent) => {
-          if (!sent) {
-            window.clearTimeout(timer);
-            plugin.websocket.off(batchAckEvent, ackHandler);
-            reject(new Error(`[BatchSync] ${action} batch ${batchIndex}/${totalBatches} failed to send`));
-          }
-        }).catch(error => {
-          window.clearTimeout(timer);
-          plugin.websocket.off(batchAckEvent, ackHandler);
-          reject(error instanceof Error ? error : new Error("Sync batch send failed"));
-        });
-      });
-    } else {
-      // 最后批：发送后调用回调，交由原有 SyncEnd 流程完成
-      const sent = await plugin.websocket.SendMessage(action, payload, undefined, () => {
-        if (plugin.syncState.activeSyncContext === context) onLastBatchAcked?.();
-      });
-      if (!sent) {
-        throw new Error(`[BatchSync] ${action} final batch ${batchIndex}/${totalBatches} failed to send`);
-      }
-    }
-  }
+export function settleAllBatchSendSessionsOnClose(plugin: FastSync): void {
+  const sessions = activeBatchSendSessions.get(plugin);
+  if (sessions) for (const session of sessions.values()) session.settleFromClose();
 }
 
-/**
- * 单个上行批发送会话的滑动窗口状态机（设计稿 §3.2）。
- * P1-5 修复：发送前先占坑 inFlight、pump 重入保护、覆盖旧会话前先结算、SyncEnd 校验 context
- */
+// A zero window keeps the legacy protocol: one outstanding batch, 15s
+// timeout without retransmission, and no ACK for the final batch.
 class BatchSendSession {
   private nextToSend = 0;
-  private readonly inFlight = new Map<number, { payload: Record<string, unknown>; retries: number; timer: number | null }>();
-  private readonly acked = new Set<number>();
+  private readonly inFlight = new Map<number, { payload: Record<string, unknown>; retries: number; timer: number | null; dispatched: boolean }>();
+  private readonly websocket: FastSync["websocket"];
   private settled = false;
   private pumping = false;
   private pendingPump = false;
@@ -3183,6 +3111,7 @@ class BatchSendSession {
     public readonly context: string | undefined,
     private readonly totalBatches: number,
     private readonly window: number,
+    private readonly inScope: () => boolean,
     private readonly buildPayloadForIndex: (batchIndex: number) => Record<string, unknown>,
     private readonly onLastBatchSent?: () => void,
   ) {
@@ -3190,29 +3119,25 @@ class BatchSendSession {
       this.resolveFn = resolve;
       this.rejectFn = reject;
     });
+    this.websocket = plugin.websocket;
     this.ackHandler = (data: unknown) => this.onAck(data);
-    this.plugin.websocket.on(this.batchAckEvent, this.ackHandler);
-
-    // 覆盖前先结算同类型遗留会话，避免旧定时器/监听器泄漏
-    const existing = activeBatchSendSessions.get(this.batchAckEvent);
-    if (existing && existing !== this) {
-      existing.settleFromClose();
-    }
-    activeBatchSendSessions.set(this.batchAckEvent, this);
+    let sessions = activeBatchSendSessions.get(plugin);
+    if (!sessions) activeBatchSendSessions.set(plugin, sessions = new Map<string, BatchSendSession>());
+    sessions.set(batchAckEvent, this);
+    this.websocket.on(batchAckEvent, this.ackHandler);
     void this.pump().catch(error => this.fail(error));
   }
 
   private cleanup(): void {
     if (this.settled) return;
     this.settled = true;
-    this.plugin.websocket.off(this.batchAckEvent, this.ackHandler);
+    this.websocket.off(this.batchAckEvent, this.ackHandler);
     for (const entry of this.inFlight.values()) {
       if (entry.timer !== null) window.clearTimeout(entry.timer);
     }
     this.inFlight.clear();
-    if (activeBatchSendSessions.get(this.batchAckEvent) === this) {
-      activeBatchSendSessions.delete(this.batchAckEvent);
-    }
+    const sessions = activeBatchSendSessions.get(this.plugin);
+    if (sessions?.get(this.batchAckEvent) === this) sessions.delete(this.batchAckEvent);
   }
 
   private fail(error: unknown): void {
@@ -3223,8 +3148,12 @@ class BatchSendSession {
 
   private finalSent = false;
 
+  private current() {
+    return !this.settled && this.inScope();
+  }
+
   private markFinalSent() {
-    if (this.finalSent || this.nextToSend !== this.totalBatches) return;
+    if (this.finalSent || this.nextToSend !== this.totalBatches || !this.current()) return;
     this.finalSent = true;
     this.onLastBatchSent?.();
   }
@@ -3238,7 +3167,7 @@ class BatchSendSession {
     try {
       do {
         this.pendingPump = false;
-        while (!this.settled && this.nextToSend < this.totalBatches && this.inFlight.size < this.window) {
+        while (!this.settled && this.nextToSend < this.totalBatches && this.inFlight.size < (this.window || 1)) {
           const idx = this.nextToSend++;
           await this.sendBatch(idx);
           if (this.settled) return;
@@ -3261,49 +3190,55 @@ class BatchSendSession {
     } else {
       payload = this.buildPayloadForIndex(idx);
       // 在 await SendMessage 之前先登记 inFlight（timer: null），防止窗口并发超发与 ACK 先于注册到达
-      entry = { payload, retries: 0, timer: null };
+      entry = { payload, retries: 0, timer: null, dispatched: false };
       this.inFlight.set(idx, entry);
     }
 
-    const checking = checkBatchPresence(this.plugin, this.action, this.context, payload);
-    if (checking) await checking;
-    if (this.settled || !this.inFlight.has(idx)) return;
-    if (this.context && this.plugin.syncState.activeSyncContext !== this.context) throw new Error("Sync session superseded");
-    const sent = await this.plugin.websocket.SendMessage(this.action, payload);
-    if (this.settled) return;
-    const currentEntry = this.inFlight.get(idx);
-    if (!currentEntry) return; // 发送期间已收到该批次 ACK
-    if (!sent) {
-      this.fail(new Error(`[BatchSync] ${this.action} batch ${idx}/${this.totalBatches} failed to send`));
-      return;
+    const checking = checkBatchPresence(this.plugin, this.action, payload, () => this.current() && this.inFlight.has(idx));
+    if (checking) {
+      try { await checking; }
+      catch (error) {
+        if (!this.inFlight.has(idx)) return; // Original ACK overtook a retry's disk check.
+        throw error;
+      }
     }
-    // 重传 timer 从 SendMessage 实际写入 socket 后起算
-    currentEntry.timer = window.setTimeout(() => this.onTimeout(idx), 10000);
+    if (this.settled || !this.inFlight.has(idx)) return;
+    if (!this.current()) throw new Error("Sync session superseded");
+
+    const legacyFinal = !this.window && idx === this.totalBatches - 1;
+    if (!this.window && !legacyFinal) {
+      entry.timer = window.setTimeout(() => this.fail(new Error(
+        `[BatchSync] ${this.action} batch ${idx}/${this.totalBatches} ack timeout (15s)`)), 15000);
+    }
+    entry.dispatched = true;
+    // The socket rechecks this after draining its buffer. A late ACK can
+    // cancel a queued retry before it reaches the wire.
+    const sent = await this.websocket.SendMessage(this.action, payload,
+      () => !this.current() || !this.inFlight.has(idx),
+      legacyFinal ? () => this.markFinalSent() : undefined);
+    if (this.settled || !this.inFlight.has(idx)) return;
+    if (!sent || !this.current()) throw new Error(`[BatchSync] ${this.action} batch ${idx}/${this.totalBatches} failed to send`);
+    if (legacyFinal) this.complete();
+    else if (this.window) entry.timer = window.setTimeout(() => this.onTimeout(idx), 10000);
   }
 
   private onAck(data: unknown): void {
-    if (this.settled) return;
+    if (!this.current() || !data || typeof data !== "object") return;
     const d = data as { context?: string; batchIndex?: number };
     if (d.context !== this.context || typeof d.batchIndex !== "number") return;
     const entry = this.inFlight.get(d.batchIndex);
-    if (!entry) return;
+    if (!entry?.dispatched) return;
     if (entry.timer !== null) window.clearTimeout(entry.timer);
     this.inFlight.delete(d.batchIndex);
-    this.acked.add(d.batchIndex);
-
-    if (this.acked.size >= this.totalBatches) {
-      this.markFinalSent();
-      this.cleanup();
-      this.resolveFn();
-      return;
-    }
-    void this.pump().catch(error => this.fail(error));
+    if (this.nextToSend === this.totalBatches && this.inFlight.size === 0) this.complete();
+    else void this.pump().catch(error => this.fail(error));
   }
 
   private onTimeout(idx: number): void {
     if (this.settled) return;
     const entry = this.inFlight.get(idx);
     if (!entry) return;
+    if (!this.current()) return this.settleFromClose();
     if (entry.retries >= 3) {
       this.cleanup();
       this.rejectFn(new Error(`[BatchSync] ${this.action} batch ${idx}/${this.totalBatches} ack timeout after 3 retries (10s each)`));
@@ -3315,54 +3250,21 @@ class BatchSendSession {
     void this.sendBatch(idx, true).catch(error => this.fail(error));
   }
 
-  /** SyncEnd 到达：视为本类型全部批隐式 ack，清空 timer 并成功结束会话 */
-  public settleFromSyncEnd(): void {
-    if (this.settled) return;
+  private complete(): void {
     this.markFinalSent();
     this.cleanup();
     this.resolveFn();
   }
 
-  /** 连接断开或取消：清空全部 timer，会话直接终止 */
+  public settleFromSyncEnd(context: string): void {
+    if (this.current() && context === this.context) this.complete();
+  }
+
   public settleFromClose(): void {
-    if (this.settled) return;
-    this.cleanup();
-    this.rejectFn(new Error(`[BatchSync] ${this.action} session aborted: connection closed`));
+    this.fail(new Error(`[BatchSync] ${this.action} session aborted: connection closed`));
   }
 }
 
-/** 当前存活的窗口发送会话，按 batchAckEvent（如 "NoteSyncBatchAck"）索引，供 SyncEnd/onClose 钩子定位 */
-const activeBatchSendSessions = new Map<string, BatchSendSession>();
-
-/**
- * SyncEnd 到达时核对 context 后隐式结束对应类型的在途批发送会话
- */
-function settleBatchSendSessionOnSyncEnd(batchAckEvent: string, context?: string): void {
-  const session = activeBatchSendSessions.get(batchAckEvent);
-  if (!session) return;
-  if (context && session.context && session.context !== context) return;
-  session.settleFromSyncEnd();
-}
-
-/**
- * 连接断开时清空所有在途批发送会话的 timer（设计稿 §3.2 异常路径表，挂在 websocket_manager onClose 现有清理处）。
- */
-export function settleAllBatchSendSessionsOnClose(): void {
-  for (const session of Array.from(activeBatchSendSessions.values())) {
-    session.settleFromClose();
-  }
-}
-
-/**
- * 串行分批发送 WebSocket 同步消息的通用辅助函数，支持同时对主项目、删除项目和缺失项目进行分片对齐发送。
- * W = min(syncState.pipelineWindowUp, 32)：W>0 走滑动窗口状态机（不等 ack 连发最多 W 批在途）；
- * W==0（旧服务端未协商 / 回滚开关）或 totalBatches<=1 快速路径，分发到保留的原 stop-and-wait 实现。
- *
- * Generic helper for serial batch-sending WebSocket sync messages, aligned-slicing main, delete, and missing arrays.
- * W = min(syncState.pipelineWindowUp, 32): W>0 uses the sliding-window state machine (up to W
- * batches in flight without waiting for acks); W==0 (pre-negotiation server / rollback switch) or
- * the totalBatches<=1 fast path dispatches to the preserved original stop-and-wait implementation.
- */
 async function sendSyncInBatches<T1, T2, T3>(
   plugin: FastSync,
   action: string,
@@ -3382,15 +3284,11 @@ async function sendSyncInBatches<T1, T2, T3>(
   syncUpChunkNum = plugin.syncState.syncUpChunkNum
 ): Promise<void> {
   const maxLen = Math.max(mainItems.length, delItems.length, missingItems.length);
+  if (!Number.isSafeInteger(syncUpChunkNum) || syncUpChunkNum <= 0) syncUpChunkNum = 100;
   const totalBatches = Math.max(1, Math.ceil(maxLen / syncUpChunkNum));
-  const W = Math.min(plugin.syncState.pipelineWindowUp, 32);
-
-  // 新旧路径选路点：W<=0（含旧服务端/协商窗口关闭）或单批快速路径 → 保留的原 stop-and-wait 分支
-  // Route selection point: W<=0 (incl. pre-negotiation server / window disabled) or the
-  // single-batch fast path -> preserved original stop-and-wait branch
-  if (W <= 0 || totalBatches <= 1) {
-    return sendSyncInBatchesLegacy(plugin, action, batchAckEvent, context, mainItems, delItems, missingItems, buildPayload, onLastBatchAcked, syncUpChunkNum);
-  }
+  const negotiated = plugin.syncState.pipelineWindowUp;
+  const W = Number.isSafeInteger(negotiated) && negotiated > 0 ? Math.min(negotiated, 32) : 0;
+  if (context && plugin.syncState.activeSyncContext !== context) throw new Error("Sync session superseded");
 
   const buildPayloadForIndex = (batchIndex: number): Record<string, unknown> => {
     const start = batchIndex * syncUpChunkNum;
@@ -3398,7 +3296,26 @@ async function sendSyncInBatches<T1, T2, T3>(
     return buildPayload(mainItems.slice(start, end), delItems.slice(start, end), missingItems.slice(start, end), batchIndex, totalBatches);
   };
 
-  const session = new BatchSendSession(plugin, action, batchAckEvent, context, totalBatches, W, buildPayloadForIndex, onLastBatchAcked);
+  const ws = plugin.websocket, socket = ws.ws, vault = plugin.settings.vault;
+  const current = () => !plugin.unloaded && plugin.websocket === ws && ws.ws === socket &&
+    plugin.settings.vault === vault && (!context || plugin.syncState.activeSyncContext === context);
+  // A replacement round can shrink to one message. Retire any previous
+  // window here, before the single-message fast path skips registration.
+  activeBatchSendSessions.get(plugin)?.get(batchAckEvent)?.settleFromClose();
+  if (totalBatches === 1) {
+    // No listener or timer for the common single-message case.
+    const payload = buildPayloadForIndex(0);
+    const checking = checkBatchPresence(plugin, action, payload, current);
+    if (checking) await checking;
+    if (!current()) throw new Error("Sync session superseded");
+    const sent = await ws.SendMessage(action, payload, () => !current(), () => {
+      if (current()) onLastBatchAcked?.();
+    });
+    if (!sent) throw new Error(`[BatchSync] ${action} final batch failed to send`);
+    return;
+  }
+
+  const session = new BatchSendSession(plugin, action, batchAckEvent, context, totalBatches, W, current, buildPayloadForIndex, onLastBatchAcked);
   return session.promise;
 }
 

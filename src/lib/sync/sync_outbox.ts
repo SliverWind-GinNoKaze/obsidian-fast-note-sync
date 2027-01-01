@@ -94,7 +94,8 @@ export class SyncOutbox {
   private readonly resolving = new Set<string>();
   private key = "";
   private folderWait = new Map<string, number>();
-  private jobs = new Map<string, Intent>();
+  private readonly jobs = new Map<string, Intent>();
+  private readonly moves = new Map<string, Set<Intent>>();
   // Derived lazily for scans. Never persist or cache the negotiated capabilities.
   private protection?: { notes: Set<string>; resources: Set<string> };
   private readingHeads?: Set<string>;
@@ -280,6 +281,7 @@ export class SyncOutbox {
     this.protection = undefined;
     this.readingHeads?.clear();
     this.jobs.clear();
+    this.moves.clear();
     this.folderWait.clear();
     this.recent.clear();
     try {
@@ -318,7 +320,7 @@ export class SyncOutbox {
       }
       const apply = (batch: (Intent | string)[]) => {
         for (const row of batch) {
-          if (typeof row === "string") { this.jobs.delete(row); continue; }
+          if (typeof row === "string") { this.drop(row); continue; }
           if (!row || !validPath(row.from) || !validPath(row.to) || (row.via !== undefined && !validPath(row.via)) ||
               [row.remove, row.changed, row.recreated].some(x => x !== undefined && typeof x !== "boolean") ||
               [row.base, row.sent, row.revision, row.deletedRevision, row.manifest].some(x => x !== undefined && typeof x !== "string")) continue;
@@ -326,7 +328,7 @@ export class SyncOutbox {
           if (!["note", "file", "folder"].includes(row.kind) ||
               (row.retireTo !== undefined && (row.kind !== "folder" || !row.remove || !validPath(row.retireTo) || row.retireTo === row.from)) ||
               (row.kind !== "folder" && [row.from, row.to, row.via ?? row.to].some(path => fileKind(path) !== row.kind))) continue;
-          this.jobs.set(row.from, row);
+          this.put(row);
         }
       };
       apply(rows);
@@ -436,7 +438,40 @@ export class SyncOutbox {
     return fileKind(path) === kind && !isPathExcluded(path, this.p);
   }
 
-  private target(path: string) {
+  // Only moves need a second lookup. Keep both indexes in sync when an ACK
+  // rekeys a job or a restored journal replaces an earlier destination.
+  private unindex(job?: Intent) {
+    if (!job || job.from === job.to) return;
+    const owners = this.moves.get(job.to);
+    if (owners?.delete(job) && !owners.size) this.moves.delete(job.to);
+  }
+
+  private drop(from: string) {
+    this.unindex(this.jobs.get(from));
+    this.jobs.delete(from);
+  }
+
+  private put(job: Intent, to = job.to) {
+    const previous = this.jobs.get(job.from);
+    if (previous === job && job.to === to) return;
+    this.unindex(previous);
+    job.to = to;
+    this.jobs.set(job.from, job);
+    if (job.from !== to) {
+      let owners = this.moves.get(to);
+      if (!owners) this.moves.set(to, owners = new Set());
+      owners.add(job);
+    }
+  }
+
+  private target(path: string): Intent | undefined {
+    const direct = this.jobs.get(path);
+    const owners = this.moves.get(path);
+    if (!owners) return direct?.to === path ? direct : undefined;
+    if (owners.size === 1 && direct?.to !== path) {
+      for (const owner of owners) return owner;
+    }
+    // A destination collision must preserve the original source insertion order.
     for (const job of this.jobs.values()) if (job.to === path) return job;
     return undefined;
   }
@@ -469,7 +504,7 @@ export class SyncOutbox {
     job.blocked = false;
     job.remove = false;
     job.retireTo = undefined;
-    this.jobs.set(job.from, job);
+    this.put(job);
     this.save(job.from);
   }
 
@@ -493,11 +528,10 @@ export class SyncOutbox {
         job.revision = partial.revision;
       }
     }
-    job.to = to;
     job.blocked = false;
     job.remove = false;
     job.retireTo = undefined;
-    this.jobs.set(job.from, job);
+    this.put(job, to);
     this.save(job.from);
   }
 
@@ -518,14 +552,14 @@ export class SyncOutbox {
     if (job.to !== path) return;
     if (kind !== "folder" && job.from === path && !job.via && !job.base && !job.sent && !job.revision) {
       // A never-sent draft cannot authorize deleting an unseen remote note.
-      this.jobs.delete(path);
+      this.drop(path);
       this.save(job.from);
       return;
     }
     job.blocked = false;
     job.remove = true;
     job.retireTo = retireTo ?? job.retireTo;
-    this.jobs.set(job.from, job);
+    this.put(job);
     this.save(job.from);
   }
 
@@ -596,7 +630,7 @@ export class SyncOutbox {
     job.base = hash;
     job.revision = getCachedRevision(this.p, job.kind, path) ?? undefined;
     job.sent = undefined;
-    if (job.from === job.to && !job.via && !job.remove && !job.changed) this.jobs.delete(path);
+    if (job.from === job.to && !job.via && !job.remove && !job.changed) this.drop(path);
     this.save(path);
   }
 
@@ -604,7 +638,7 @@ export class SyncOutbox {
     this.load();
     const job = this.jobs.get(path);
     this.folderWait.delete(path);
-    if (job?.remove) { this.retireSent(job); this.jobs.delete(path); this.save(path); }
+    if (job?.remove) { this.retireSent(job); this.drop(path); this.save(path); }
   }
 
   ackMove(from: string, to: string, hash?: string | null, revisionAfterMove?: string, retiredRevision?: string) {
@@ -620,11 +654,11 @@ export class SyncOutbox {
       }
       this.recent.set(from, { revision, until: Date.now() + 60000 });
     }
-    this.jobs.delete(from);
+    this.drop(from);
     this.protection = undefined;
     this.retireSent(job);
     if (job.recreated && this.p.app.vault.getFileByPath(from)?.stat && job.to !== from) {
-      this.jobs.set(from, { kind: job.kind, from, to: from, changed: true, revision: retiredRevision });
+      this.put({ kind: job.kind, from, to: from, changed: true, revision: retiredRevision });
       this.wake();
     }
     job.recreated = undefined;
@@ -634,7 +668,7 @@ export class SyncOutbox {
     job.revision = isLiveRevision(revisionAfterMove) ? revisionAfterMove : undefined;
     job.base = hash ?? job.base;
     job.via = job.sent = undefined;
-    if (job.kind !== "folder" || job.remove || job.to !== to) this.jobs.set(to, job);
+    if (job.kind !== "folder" || job.remove || job.to !== to) this.put(job);
     this.save(from, to);
     if (job.kind !== "note" || job.remove || job.to !== to) this.wake();
   }
@@ -654,7 +688,7 @@ export class SyncOutbox {
     this.load();
     const job = this.jobs.get(path);
     if (job && job.to === path && !job.remove && !job.via && !job.sent && job.base === hash) {
-      this.jobs.delete(path);
+      this.drop(path);
       this.save(path);
     }
   }
@@ -663,7 +697,7 @@ export class SyncOutbox {
   conflict(path: string) {
     this.load();
     const job = this.target(path) ?? this.jobs.get(path);
-    if (job) { this.retireSent(job); this.jobs.delete(job.from); this.save(job.from); }
+    if (job) { this.retireSent(job); this.drop(job.from); this.save(job.from); }
   }
 
   stop() {
@@ -783,7 +817,7 @@ export class SyncOutbox {
       if ((duplicate || settled || vanished) && ready() && !p.app.vault.getAbstractFileByPath(from) &&
           !job.recreated && !job.base && !job.revision &&
           (duplicate || settled || (!job.changed && !p.app.vault.getAbstractFileByPath(to)))) {
-        this.jobs.delete(from);
+        this.drop(from);
         this.save(from);
         this.wake();
         return;
@@ -830,7 +864,7 @@ export class SyncOutbox {
             entry.stat.size !== length || file !== p.app.vault.getFileByPath(to) ||
             file.stat?.mtime !== mtime || file.stat.size !== size) return;
         if (source.contentHash === original) {
-          this.jobs.delete(from);
+          this.drop(from);
           this.save(from);
           return;
         }
@@ -864,7 +898,7 @@ export class SyncOutbox {
         p.pendingNoteModifies.delete(from);
         p.localStorageManager.savePending("pendingNoteModifies", p.pendingNoteModifies);
       }
-      this.jobs.delete(from);
+      this.drop(from);
       this.save(from);
     } else {
       if (source.exists) setCachedRevision(p, "note", from, matches(source.contentHash) ? source.revision : STALE_BASE_REVISION);
@@ -910,7 +944,7 @@ export class SyncOutbox {
         if (origin?.kind === "folder" && origin.changed && !origin.revision && !this.folderWait.has(old) &&
             this.p.folderSnapshotManager.getMtime(old) == null) {
           // An unsent intermediate path cannot authorize a remote delete.
-          this.jobs.delete(old);
+          this.drop(old);
           this.protection = undefined;
         } else this.remove(old, "folder", dest);
         for (const child of dir.children) {
@@ -933,7 +967,7 @@ export class SyncOutbox {
     for (const job of this.jobs.values()) {
       if (job.kind !== "folder" || !job.remove || (path !== job.from && !path.startsWith(job.from + "/"))) continue;
       this.folderWait.delete(job.from);
-      this.jobs.delete(job.from);
+      this.drop(job.from);
       this.protection = undefined;
       removed = true;
       this.p.smartSync?.retryTransfer?.(job.from);
@@ -951,7 +985,7 @@ export class SyncOutbox {
     this.folderWait.delete(path);
     const job = this.jobs.get(path);
     if (job?.kind !== "folder") return;
-    if (job.to === path && !job.remove && !job.via) this.jobs.delete(path);
+    if (job.to === path && !job.remove && !job.via) this.drop(path);
     else job.revision = getCachedRevision(this.p, "folder", path) ?? undefined;
     this.save(path);
     this.wake();
@@ -998,11 +1032,11 @@ export class SyncOutbox {
         return;
       }
       if (source.deleted || target.exists) return this.block(job);
-      this.jobs.delete(from);
+      this.drop(from);
       job.from = to;
       job.via = undefined;
       job.revision = undefined;
-      this.jobs.set(to, job);
+      this.put(job);
       this.save(from, to);
     } else if (source.exists) {
       setCachedRevision(p, "folder", from, source.revision);
@@ -1056,7 +1090,7 @@ export class SyncOutbox {
           if (key !== this.scope() || this.jobs.get(path) !== job || p.app.vault.getAbstractFileByPath(path) ||
               await p.app.vault.adapter.exists(path) || key !== this.scope() || this.jobs.get(path) !== job ||
               p.app.vault.getAbstractFileByPath(path)) return false;
-          this.jobs.delete(path);
+          this.drop(path);
           this.save(path);
           p.fileHashManager.removeFileHash(path);
           p.lastSyncMtime.delete(path);
@@ -1169,7 +1203,7 @@ export class SyncOutbox {
         p.pendingUploadHashes.delete(from);
         p.localStorageManager.savePending("pendingUploadHashes", p.pendingUploadHashes);
       }
-      this.jobs.delete(from);
+      this.drop(from);
       this.save(from);
       p.smartSync?.ackStructural?.(from);
     } else {

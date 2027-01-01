@@ -28,9 +28,13 @@ function nodeSha256Hex(input) {
   return createHash("sha256").update(input).digest("hex");
 }
 
+// Reuse immutable JavaScript only. Each device still gets its own VM,
+// module exports, timers and protocol state.
+const compiled = new Map();
 function transpile(relPath) {
+  if (compiled.has(relPath)) return compiled.get(relPath);
   const src = readFileSync(new URL("../src/" + relPath, import.meta.url), "utf8");
-  return ts.transpileModule(src, {
+  const js = ts.transpileModule(src, {
     compilerOptions: {
       module: ts.ModuleKind.CommonJS,
       target: ts.ScriptTarget.ES2022,
@@ -38,6 +42,8 @@ function transpile(relPath) {
     },
     fileName: relPath,
   }).outputText;
+  compiled.set(relPath, js);
+  return js;
 }
 
 function normalizePath(p) {
@@ -6017,4 +6023,48 @@ test("ACK deadlines reject queued stale callbacks even if the host reuses timer 
   noteAcks.schedule(a, "x", () => assert.fail("unloaded plugin"));
   a.unloaded = true;
   pending.pop().fn();
+});
+
+test("outbox: bulk edits and chained moves do not rescan the queue, even after restart", async () => {
+  const h = await outboxHarness();
+  const q = h.queue;
+  for (let i = 0; i < 40; i++) q.edit(i + ".md");
+  let scans = 0;
+  const original = q.jobs.values.bind(q.jobs);
+  q.jobs.values = () => { scans++; return original(); };
+  for (let i = 40; i < 1040; i++) {
+    q.edit(i + ".md");
+    q.move(i + ".md", "mid/" + i + ".md");
+    q.move("mid/" + i + ".md", "end/" + i + ".md");
+    q.edit("end/" + i + ".md");
+  }
+  assert.equal(scans, 0);
+  const {queue: restored} = await outboxHarness(h);
+  restored.protected("end/40.md");
+  for (let i = 40; i < 1040; i++) {
+    assert.equal(restored.target("mid/" + i + ".md"), undefined);
+    assert.equal(restored.target("end/" + i + ".md")?.from, i + ".md");
+  }
+  restored.ackMove("40.md", "end/40.md");
+  assert.equal(restored.target("end/40.md")?.from, "end/40.md");
+  restored.conflict("end/41.md");
+  assert.equal(restored.target("end/41.md"), undefined);
+});
+
+test("outbox: competing move destinations keep the original job order across ACKs and scope changes", async () => {
+  const {queue: q, plugin} = await outboxHarness();
+  q.edit("a.md");
+  q.edit("b.md");
+  q.edit("shared.md");
+  q.move("b.md", "shared.md");
+  q.move("a.md", "shared.md");
+  assert.equal(q.target("shared.md")?.from, "a.md");
+  q.conflict("shared.md");
+  assert.equal(q.target("shared.md")?.from, "b.md");
+  q.ackMove("b.md", "shared.md");
+  assert.equal(q.target("shared.md")?.from, "shared.md");
+  q.move("shared.md", "new.md");
+  plugin.settings.vault = "other";
+  q.protected("new.md");
+  assert.equal(q.target("new.md"), undefined);
 });

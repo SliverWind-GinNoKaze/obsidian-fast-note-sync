@@ -308,6 +308,70 @@ app:
       const page = await e.get(kind + "SyncPage");
       assert.equal(page.data.totalCount, 1, kind);
     }
+    assert.equal((await e.get("SettingSyncModify")).context, context);
+    // Two authenticated devices can reuse a context, including across a
+    // reconnect. Neither the collection nor the page cursor may cross sockets.
+    const other = await open("MacF", e.head.epoch, e.head.seq);
+    const same = crypto.randomUUID();
+    async function part(peer, batchIndex, settings = []) {
+      peer.send("SettingSync", { context: same, lastTime: 0, totalBatches: 2, batchIndex, settings });
+      const ack = await peer.get("SettingSyncBatchAck");
+      assert.equal(ack.data.batchIndex, batchIndex);
+      assert.equal(ack.data.context, same);
+    }
+    await part(e, 0);
+    await part(other, 1, [setting]);
+    await part(e, 1);
+    await part(other, 0);
+    assert.equal((await e.get("SettingSyncEnd")).data.needModifyCount, 1);
+    assert.equal((await other.get("SettingSyncEnd")).data.needModifyCount, 0);
+    other.send("SettingSyncPageAck", { context: same, pageIndex: -1 });
+    const reset = await other.get("SettingSyncEnd");
+    assert.equal(reset.context, same);
+    assert.equal(reset.data.lastTime ?? 0, 0);
+    e.send("SettingSyncPageAck", { context: same, pageIndex: -1 });
+    assert.equal((await e.get("SettingSyncPage")).data.totalCount, 1);
+    const restored = await e.get("SettingSyncModify");
+    assert.equal(restored.context, same);
+    assert.equal(restored.data.content, setting.content);
+
+    // Both sockets now have a real page for the same round. Close a third
+    // socket mid-upload, then reconnect with the same name and round ID.
+    const concurrent = crypto.randomUUID();
+    const old = await open("MacG", e.head.epoch, e.head.seq);
+    const chunk = (batchIndex, settings = []) => ({
+      context: concurrent, lastTime: 0, totalBatches: 3, batchIndex, settings,
+    });
+    old.send("SettingSync", chunk(0, [setting]));
+    assert.equal((await old.get("SettingSyncBatchAck")).data.batchIndex, 0);
+    const closed = once(old.ws, "close");
+    old.ws.close();
+    await closed;
+    const fresh = await open("MacG", e.head.epoch, e.head.seq);
+    const peers = [e, other, fresh];
+    await Promise.all(peers.map(async (peer, device) => {
+      const indexes = [2, 0, 2, 1].map(i => (i + device) % 3);
+      for (const i of indexes) peer.send("SettingSync", chunk(i));
+      const acks = [];
+      for (const _ of indexes) {
+        const ack = await peer.get("SettingSyncBatchAck");
+        assert.equal(ack.data.context, concurrent);
+        acks.push(ack.data.batchIndex);
+      }
+      assert.deepEqual(acks.sort(), indexes.sort());
+      const end = await peer.get("SettingSyncEnd");
+      assert.equal(end.context, concurrent);
+      assert.equal(end.data.needModifyCount, 1);
+    }));
+    await Promise.all(peers.map(async peer => {
+      peer.send("SettingSyncPageAck", { context: concurrent, pageIndex: -1 });
+      const page = await peer.get("SettingSyncPage");
+      assert.equal(page.context, concurrent);
+      assert.equal(page.data.totalCount, 1);
+      const row = await peer.get("SettingSyncModify");
+      assert.equal(row.context, concurrent);
+      assert.equal(row.data.content, setting.content);
+    }));
   } finally {
     await stop();
     await rm(dir, { recursive: true, force: true });
