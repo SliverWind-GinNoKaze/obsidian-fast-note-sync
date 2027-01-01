@@ -4,6 +4,7 @@ import { $ } from "../i18n/lang";
 
 
 export class ConfirmModal extends Modal {
+    focusCancel = false;
     renderOptions?: (parent: HTMLElement) => void;
     private titleText: string;
     private message: string;
@@ -76,6 +77,8 @@ export class ConfirmModal extends Modal {
                     this.onCancel?.();
                 });
             });
+
+        if (this.focusCancel) this.cancelBtnEl?.focus();
 
         // 仅在非警告弹窗下绑定回车键确认，且当焦点在取消按钮上时不拦截
         // Bind Enter key to confirm only for non-warning modals, and ignore when Cancel button is focused

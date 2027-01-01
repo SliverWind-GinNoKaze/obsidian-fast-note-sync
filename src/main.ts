@@ -48,6 +48,7 @@ import {
 } from "./lib/settings/sync_rules_file";
 import { SsoImportModal } from "./views/sso-import-modal";
 import { StatusBarManager, type StatusIssueCounts } from "./lib/ui/status_bar_manager";
+import { keepDisplayCompatibility, reviewDisplayUpgrade } from "./lib/settings/display_upgrade";
 import { UiProfile } from "./lib/settings/ui_profile";
 import { normalizeStatusBarIcons } from "./lib/ui/status_bar_icons"
 import { normalizeFloatingButtons } from "./lib/ui/floating_buttons";
@@ -529,6 +530,10 @@ export default class FastSync extends Plugin {
       return;
     }
     this.startLocalServices();
+    this.app.workspace.onLayoutReady(() => {
+      if (!this.unloaded) void reviewDisplayUpgrade(this, task => this.writeLocalSettings(task), data => this.persistLocalSettings(data))
+        .catch(error => dumpError("Display settings review skipped", error));
+    });
   }
 
   private registerDeviceVerification() {
@@ -1043,6 +1048,7 @@ export default class FastSync extends Plugin {
 
   async loadSettings() {
     const data = await this.loadData() as LegacySettings | null
+    this.rememberDisplay(data)
     this.settings = Object.assign({}, DEFAULT_SETTINGS, data, {
       sharedPaths: Array.isArray(data?.sharedPaths) ? [...data.sharedPaths] : [...DEFAULT_SETTINGS.sharedPaths],
       largeFileNoticeShown: Array.isArray(data?.largeFileNoticeShown) ? [...data.largeFileNoticeShown] : [...DEFAULT_SETTINGS.largeFileNoticeShown],
@@ -1419,6 +1425,24 @@ export default class FastSync extends Plugin {
     await this.saveSettings()
   }
 
+  private storedDisplay?: Record<string, unknown>
+  private rememberDisplay(data: { statusBarIcons?: unknown; floatingButtons?: unknown; showConcurrencyIndicator?: unknown } | null) {
+    this.storedDisplay = data ? { statusBarIcons: data.statusBarIcons, floatingButtons: data.floatingButtons,
+      showConcurrencyIndicator: data.showConcurrencyIndicator } : undefined
+  }
+
+  private async persistLocalSettings(data: Record<string, unknown>) {
+    await this.saveData(data)
+    this.rememberDisplay(data)
+  }
+
+  private localWrites = Promise.resolve()
+  private writeLocalSettings(task: () => Promise<void>) {
+    const result = this.localWrites.then(task)
+    this.localWrites = result.catch(() => {})
+    return result
+  }
+
   async saveSettings(options?: { clearEmptyToken?: boolean; clearEmptyApi?: boolean; clearEmptyVault?: boolean }) {
     this.updateAttachmentPolicy()
     this.smartSync.invalidateIfPolicyChanged()
@@ -1514,7 +1538,10 @@ export default class FastSync extends Plugin {
       for (const key of SYNC_CONTROL_KEYS) delete settingsToSave[key];
     }
 
-    await this.saveData(settingsToSave)
+    await this.writeLocalSettings(async () => {
+      if (this.storedDisplay) keepDisplayCompatibility(this.storedDisplay, settingsToSave)
+      await this.persistLocalSettings(settingsToSave)
+    })
     if (this.uiProfile.enabled) {
       try {
         await this.saveUiProfile()
