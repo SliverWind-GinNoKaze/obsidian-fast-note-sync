@@ -2,6 +2,41 @@ import type FastSync from "../../main";
 
 export type ResourceKind = "note" | "file" | "setting" | "folder";
 
+// NeedPush owns a page completion, live edits do not. Legacy transfers have
+// no page number and page zero is valid. Consume both path aliases together.
+type PushKind = Exclude<ResourceKind, "folder">;
+const pushNames = { note: "Note", file: "File", setting: "Config" } as const;
+
+function pushState(state: FastSync["syncState"], kind: PushKind) {
+  const name = pushNames[kind];
+  return { paths: state[`pending${name}PushPaths`], pages: state[`pending${name}PushPageIndex`] };
+}
+
+export function registerSyncPush(state: FastSync["syncState"], kind: PushKind, path: string, page?: number) {
+  const { paths, pages } = pushState(state, kind);
+  paths.add(path);
+  if (page === undefined) pages.delete(path);
+  else pages.set(path, page);
+}
+
+export function takeSyncPush(state: FastSync["syncState"], kind: PushKind, path: string, raw?: string | null) {
+  const { paths, pages } = pushState(state, kind);
+  const pushPageIndex = pages.get(path) ?? (raw ? pages.get(raw) : undefined);
+  const direct = paths.delete(path);
+  pages.delete(path);
+  const alias = !!raw && raw !== path && paths.delete(raw);
+  if (raw && raw !== path) pages.delete(raw);
+  return { wasSyncPush: direct || alias || pushPageIndex !== undefined, pushPageIndex };
+}
+
+export function clearSyncPushes(state: FastSync["syncState"], pagesOnly = false) {
+  for (const kind of ["note", "file", "setting"] as const) {
+    const { paths, pages } = pushState(state, kind);
+    pages?.clear();
+    if (!pagesOnly) paths?.clear();
+  }
+}
+
 export interface ServerCommitProtocol {
   enabled: boolean;
   version: number;

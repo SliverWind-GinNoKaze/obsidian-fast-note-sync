@@ -392,6 +392,10 @@ test("saveSettings persistent clears api/token/vault while omitted empty fields 
   };
   plugin.updateAttachmentPolicy = main.prototype.updateAttachmentPolicy;
   plugin.writeSyncRulesFile = main.prototype.writeSyncRulesFile;
+  plugin.writeLocalSettings = main.prototype.writeLocalSettings;
+  plugin.persistLocalSettings = main.prototype.persistLocalSettings;
+  plugin.rememberDisplay = main.prototype.rememberDisplay;
+  plugin.localWrites = Promise.resolve();
 
   await main.prototype.saveSettings.call(plugin, {
     clearEmptyToken: true, clearEmptyApi: true, clearEmptyVault: true,
@@ -1056,6 +1060,10 @@ test("saveSettings preserves sync control fields in data.json and notifies when 
   };
   plugin.updateAttachmentPolicy = main.prototype.updateAttachmentPolicy;
   plugin.writeSyncRulesFile = main.prototype.writeSyncRulesFile;
+  plugin.writeLocalSettings = main.prototype.writeLocalSettings;
+  plugin.persistLocalSettings = main.prototype.persistLocalSettings;
+  plugin.rememberDisplay = main.prototype.rememberDisplay;
+  plugin.localWrites = Promise.resolve();
 
   await main.prototype.saveSettings.call(plugin);
   assert.equal(writeAttempts, 1);

@@ -104,6 +104,12 @@ In the plugin's **Debug** settings, turn on **Save sync logs to a file** to reco
 
 ---
 
+## Optional display settings update
+
+**Choose Keep current settings if you may return to an older version.** Closing the prompt also keeps your settings. Sync continues either way. The choice applies only to this device, vault and version.
+
+The prompt appears only for missing or extra status bar or floating button options. With your approval, the plugin backs up affected display options on the device before adding defaults and removing unused switches. Older versions may not restore these preferences automatically. Notes, attachments, credentials and server data stay unchanged.
+
 ## Upgrading from `2.4.0`, `3.0.255`, or `3.2.x`
 
 - **Your settings carry over automatically**: Server URL, token, vault name, and exclusion rules migrate into `fns-sync-rules.json` on startup without wiping your config or re-opening the wizard.

@@ -5793,3 +5793,73 @@ test("outbox: a rejected batch isolates invalid paths on retry", async () => {
   assert.deepEqual([...h.queue.jobs.keys()], ["queued/1.md"]);
   assert.deepEqual(queries.map(q => q.paths.length), [1, 1]);
 });
+
+test("NeedPush: consume raw and normalized aliases together including page zero, without stealing another resource", () => {
+  const state = new SyncState();
+  const { registerSyncPush, takeSyncPush, clearSyncPushes } = vnextProtocol;
+  for (const kind of ["note","file","setting"]) {
+    registerSyncPush(state, kind, "a", 0);
+    registerSyncPush(state, kind, "/a", 1);
+  }
+  for (const kind of ["note","file","setting"]) {
+    const hit = takeSyncPush(state, kind, "a", "/a");
+    assert.equal(hit.wasSyncPush, true);
+    assert.equal(hit.pushPageIndex, 0);
+    assert.equal(takeSyncPush(state, kind, "/a").wasSyncPush, false);
+    assert.equal(takeSyncPush(state, kind, "a").wasSyncPush, false);
+    registerSyncPush(state, kind, "b", 1);
+    registerSyncPush(state, kind, "b");
+    const legacy = takeSyncPush(state, kind, "b");
+    assert.equal(legacy.wasSyncPush, true);
+    assert.equal(legacy.pushPageIndex, undefined);
+    registerSyncPush(state, kind, "c", 9);
+  }
+  clearSyncPushes(state, true);
+  assert.equal(state.pendingConfigPushPaths.has("c"), true);
+  assert.equal(state.pendingConfigPushPageIndex.size, 0);
+  clearSyncPushes(state);
+  for (const kind of ["note","file","setting"]) assert.equal(takeSyncPush(state, kind, "c").wasSyncPush, false);
+});
+
+test("outbox: attachment and note batches stay on their own side of a rename", async () => {
+  const bytes = new Uint8Array([9, 0, 1]);
+  const head = await binaryHead(bytes);
+  const h = await outboxHarness(undefined, { "a.dat": head, "b.dat": head, "a.md": "one", "b.md": "two" });
+  const requests = [];
+  const send = h.wsManager.SendMessage;
+  h.wsManager.SendMessage = async (action, data, ...args) => {
+    if (action === "ResourceHeads") requests.push([data.kind, ...data.paths]);
+    return send(action, data, ...args);
+  };
+  for (const path of ["a.dat","b.dat"]) {
+    h.diskFiles.set(path, new FakeTFile(path, bytes));
+    h.queue.edit(path);
+  }
+  h.queue.move("old.md", "new.md");
+  for (const [path, body] of [["a.md","one"],["b.md","two"]]) {
+    h.diskFiles.set(path, new FakeTFile(path, body));
+    h.queue.edit(path);
+  }
+  await h.queue.recover();
+  assert.deepEqual(requests, [["file","a.dat","b.dat"],["note","old.md","new.md"],["note","a.md","b.md"]]);
+  assert.equal(h.sent.some(m => /^(Note|File)Commit/.test(m.action)), false);
+  assert.equal(h.queue.jobs.has("a.dat"), false);
+  assert.equal(h.queue.jobs.has("b.dat"), false);
+});
+
+test("outbox: a same-size same-mtime edit during a local read keeps its queued intent", async () => {
+  const {h} = await editBacklog(2);
+  const vault = h.plugin.app.vault;
+  const read = vault.read;
+  vault.read = async file => {
+    const old = await read(file);
+    if (file.path === "queued/0.md") {
+      file.content = "edit-0";
+      h.queue.edit(file.path);
+    }
+    return old;
+  };
+  await h.queue.recover();
+  assert.deepEqual([...h.queue.jobs.keys()], ["queued/0.md"]);
+  assert.equal(h.sent.some(m => m.action === "NoteCommit"), false);
+});

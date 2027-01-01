@@ -4,6 +4,7 @@ import { COMPLETE_SAMPLE_LIMIT, fullContentDigest, getPluginDir, latestTimeIsDec
 import { SyncLogManager } from "./sync_log_manager";
 import { ReceiveMessage, ReceiveMtimeMessage, ReceivePathMessage, SyncEndData } from "../utils/types";
 import {
+    registerSyncPush, takeSyncPush,
     supportsClientOpId,
     supportsResourceHeads,
     hydrateResourceHeads,
@@ -389,8 +390,8 @@ function watchConfigWrite(plugin: FastSync, path: string, write: ConfigWrite) {
 function completeConfigPush(plugin: FastSync, path: string, write: ConfigWrite, success: boolean) {
     const push = write.push;
     if (!push || (push.context && push.context !== plugin.syncState.activeSyncContext) ||
-        !plugin.syncState.pendingConfigPushPaths.delete(path)) return;
-    plugin.syncState.pendingConfigPushPageIndex.delete(path);
+        !plugin.syncState.pendingConfigPushPaths.has(path)) return;
+    takeSyncPush(plugin.syncState, "setting", path);
     if (!success) plugin.configSyncTasks.failed++;
     else if (plugin.syncState.appliedConfig) plugin.syncState.appliedConfig.upload++;
     plugin.recordSyncCompleted('setting', push.pageIndex, push.context ?? "");
@@ -1636,10 +1637,7 @@ async function uploadConfigSnapshot(data: ReceivePathMessage, plugin: FastSync, 
     write.clientOpId = clientOpId;
     write.snapshot = { hash: wireHash, mtime, size, digest };
     write.push = { pageIndex: data.pageIndex, context: data.context || plugin.syncState.activeSyncContext || undefined };
-    plugin.syncState.pendingConfigPushPaths.add(normalizedPath);
-    if (data.pageIndex !== undefined) {
-        plugin.syncState.pendingConfigPushPageIndex.set(normalizedPath, data.pageIndex);
-    }
+    registerSyncPush(plugin.syncState, "setting", normalizedPath, data.pageIndex);
     plugin.pendingConfigModifies.set(normalizedPath, wireHash);
     plugin.localStorageManager.savePending('pendingConfigModifies', plugin.pendingConfigModifies);
 

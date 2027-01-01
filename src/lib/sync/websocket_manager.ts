@@ -12,6 +12,7 @@ import { SyncLogManager } from "./sync_log_manager";
 import * as WSAction from "./websocket_action";
 import { WebSocketClient } from "./websocket_client";
 import {
+  takeSyncPush, clearSyncPushes,
   CLIENT_VERSION_TOO_OLD_CODE,
   CLIENT_VERSION_TOO_OLD_CLOSE_CODE,
   CLIENT_VERSION_TOO_OLD_CLOSE_REASON,
@@ -437,12 +438,7 @@ export class WebSocketManager {
     this.plugin.isSyncRequesting = false;
     this.plugin.syncState.activeSyncContext = null;
     this.plugin.syncState.pendingSyncEndTimestamps = {};
-    this.plugin.syncState.pendingNotePushPaths.clear();
-    this.plugin.syncState.pendingFilePushPaths.clear();
-    this.plugin.syncState.pendingConfigPushPaths.clear();
-    this.plugin.syncState.pendingNotePushPageIndex.clear();
-    this.plugin.syncState.pendingFilePushPageIndex.clear();
-    this.plugin.syncState.pendingConfigPushPageIndex.clear();
+    clearSyncPushes(this.plugin.syncState);
     this.plugin.syncState.pendingNoteSendSnapshots.clear();
     this.plugin.syncState.pendingFileSendSnapshots.clear();
     this.plugin.syncPageStateMap.clear();
@@ -1055,16 +1051,12 @@ export class WebSocketManager {
         const state = this.plugin.syncState;
         const own = normalizePath(path);
         const isNote = msgAction === "NoteSyncMtime";
-        const paths = isNote ? state.pendingNotePushPaths : state.pendingFilePushPaths;
-        const pages = isNote ? state.pendingNotePushPageIndex : state.pendingFilePushPageIndex;
-        if (paths.has(own) || pages.has(own)) {
-          const pushPage = pages.get(own);
+        const { wasSyncPush, pushPageIndex: pushPage } = takeSyncPush(state, isNote ? "note" : "file", own);
+        if (wasSyncPush) {
           const snapshots = isNote ? state.pendingNoteSendSnapshots : state.pendingFileSendSnapshots;
           // Capture the confirmed upload snapshot before deleting it for baseline confirmation.
           // 删除前先捕获已确认的上传快照，用于写入基线。
           const snapshot = snapshots.get(own);
-          paths.delete(own);
-          pages.delete(own);
           snapshots.delete(own);
           const payload = data.data && typeof data.data === "object" ? data.data : {};
           const rawMtime = Number(payload.mtime);
@@ -1419,14 +1411,7 @@ export class WebSocketManager {
         if (rawPathStr && rawPathStr !== normalizedPath) {
           this.plugin.concurrencyLimiter.releaseSlot(rawPathStr);
         }
-        const wasSyncPush =
-          this.plugin.syncState.pendingNotePushPaths.delete(normalizedPath) ||
-          (rawPathStr !== null && this.plugin.syncState.pendingNotePushPaths.delete(rawPathStr)) ||
-          this.plugin.syncState.pendingNotePushPageIndex.has(normalizedPath);
-        const pushPageIndex = this.plugin.syncState.pendingNotePushPageIndex.get(normalizedPath)
-          ?? (rawPathStr ? this.plugin.syncState.pendingNotePushPageIndex.get(rawPathStr) : undefined);
-        this.plugin.syncState.pendingNotePushPageIndex.delete(normalizedPath);
-        if (rawPathStr) this.plugin.syncState.pendingNotePushPageIndex.delete(rawPathStr);
+        const { wasSyncPush, pushPageIndex } = takeSyncPush(this.plugin.syncState, "note", normalizedPath, rawPathStr);
         this.plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
         if (wasSyncPush) {
           this.plugin.recordSyncCompleted('note', pushPageIndex);
@@ -1494,14 +1479,7 @@ export class WebSocketManager {
       if (msgAction.includes("Rename")) {
         this.plugin.pendingNoteRenames.delete(normalizedPath);
       }
-      const wasSyncPush =
-        this.plugin.syncState.pendingNotePushPaths.delete(normalizedPath) ||
-        (rawPathStr !== null && this.plugin.syncState.pendingNotePushPaths.delete(rawPathStr)) ||
-        this.plugin.syncState.pendingNotePushPageIndex.has(normalizedPath);
-      const pushPageIndex = this.plugin.syncState.pendingNotePushPageIndex.get(normalizedPath)
-        ?? (rawPathStr ? this.plugin.syncState.pendingNotePushPageIndex.get(rawPathStr) : undefined);
-      this.plugin.syncState.pendingNotePushPageIndex.delete(normalizedPath);
-      if (rawPathStr) this.plugin.syncState.pendingNotePushPageIndex.delete(rawPathStr);
+      const { wasSyncPush, pushPageIndex } = takeSyncPush(this.plugin.syncState, "note", normalizedPath, rawPathStr);
       if (wasSyncPush) {
         failTask(this.plugin.noteSyncTasks);
         this.plugin.recordSyncCompleted('note', pushPageIndex);
@@ -1519,14 +1497,7 @@ export class WebSocketManager {
       if (rawPathStr && rawPathStr !== normalizedPath) {
         this.plugin.concurrencyLimiter.releaseSlot(rawPathStr);
       }
-      const wasSyncPush =
-        this.plugin.syncState.pendingConfigPushPaths.delete(normalizedPath) ||
-        (rawPathStr !== null && this.plugin.syncState.pendingConfigPushPaths.delete(rawPathStr)) ||
-        this.plugin.syncState.pendingConfigPushPageIndex.has(normalizedPath);
-      const pushPageIndex = this.plugin.syncState.pendingConfigPushPageIndex.get(normalizedPath)
-        ?? (rawPathStr ? this.plugin.syncState.pendingConfigPushPageIndex.get(rawPathStr) : undefined);
-      this.plugin.syncState.pendingConfigPushPageIndex.delete(normalizedPath);
-      if (rawPathStr) this.plugin.syncState.pendingConfigPushPageIndex.delete(rawPathStr);
+      const { wasSyncPush, pushPageIndex } = takeSyncPush(this.plugin.syncState, "setting", normalizedPath, rawPathStr);
       if (wasSyncPush) {
         failTask(this.plugin.configSyncTasks);
         this.plugin.recordSyncCompleted('setting', pushPageIndex);
@@ -1569,14 +1540,7 @@ export class WebSocketManager {
         this.plugin.concurrencyLimiter.releaseSlot(rawPathStr);
         this.plugin.concurrencyLimiter.releaseSlot(`download_${rawPathStr}`);
       }
-      const wasSyncPush =
-        this.plugin.syncState.pendingFilePushPaths.delete(normalizedPath) ||
-        (rawPathStr !== null && this.plugin.syncState.pendingFilePushPaths.delete(rawPathStr)) ||
-        this.plugin.syncState.pendingFilePushPageIndex.has(normalizedPath);
-      const pushPageIndex = this.plugin.syncState.pendingFilePushPageIndex.get(normalizedPath)
-        ?? (rawPathStr ? this.plugin.syncState.pendingFilePushPageIndex.get(rawPathStr) : undefined);
-      this.plugin.syncState.pendingFilePushPageIndex.delete(normalizedPath);
-      if (rawPathStr) this.plugin.syncState.pendingFilePushPageIndex.delete(rawPathStr);
+      const { wasSyncPush, pushPageIndex } = takeSyncPush(this.plugin.syncState, "file", normalizedPath, rawPathStr);
       if (wasSyncPush) {
         failTask(this.plugin.fileSyncTasks);
         this.plugin.recordSyncCompleted('file', pushPageIndex);
@@ -1782,7 +1746,7 @@ export class WebSocketManager {
     }
     let wasSyncPush = false;
     let pushPageIndex: number | undefined = undefined;
-    let kind: ResourceKind = "note";
+    let kind: ResourceKind | undefined;
 
     if (msgAction.startsWith("Note")) {
       kind = "note";
@@ -1798,18 +1762,6 @@ export class WebSocketManager {
       if (msgAction.includes("Rename")) {
         this.plugin.pendingNoteRenames.delete(normalizedPath);
       }
-      wasSyncPush =
-        this.plugin.syncState.pendingNotePushPaths.delete(normalizedPath) ||
-        (rawPathStr !== null && this.plugin.syncState.pendingNotePushPaths.delete(rawPathStr)) ||
-        this.plugin.syncState.pendingNotePushPageIndex.has(normalizedPath);
-      pushPageIndex = this.plugin.syncState.pendingNotePushPageIndex.get(normalizedPath)
-        ?? (rawPathStr ? this.plugin.syncState.pendingNotePushPageIndex.get(rawPathStr) : undefined);
-      this.plugin.syncState.pendingNotePushPageIndex.delete(normalizedPath);
-      if (rawPathStr) this.plugin.syncState.pendingNotePushPageIndex.delete(rawPathStr);
-      if (!wasSyncPush && context && context === this.plugin.syncState.activeSyncContext && pageIndex !== undefined) {
-        wasSyncPush = true;
-        pushPageIndex = pageIndex;
-      }
     } else if (msgAction.startsWith("Setting") || msgAction.startsWith("Config")) {
       kind = "setting";
       cancelConfigWrite(this.plugin, normalizedPath);
@@ -1820,18 +1772,6 @@ export class WebSocketManager {
       this.plugin.concurrencyLimiter?.releaseSlot?.(normalizedPath);
       if (rawPathStr && rawPathStr !== normalizedPath) {
         this.plugin.concurrencyLimiter?.releaseSlot?.(rawPathStr);
-      }
-      wasSyncPush =
-        this.plugin.syncState.pendingConfigPushPaths.delete(normalizedPath) ||
-        (rawPathStr !== null && this.plugin.syncState.pendingConfigPushPaths.delete(rawPathStr)) ||
-        this.plugin.syncState.pendingConfigPushPageIndex.has(normalizedPath);
-      pushPageIndex = this.plugin.syncState.pendingConfigPushPageIndex.get(normalizedPath)
-        ?? (rawPathStr ? this.plugin.syncState.pendingConfigPushPageIndex.get(rawPathStr) : undefined);
-      this.plugin.syncState.pendingConfigPushPageIndex.delete(normalizedPath);
-      if (rawPathStr) this.plugin.syncState.pendingConfigPushPageIndex.delete(rawPathStr);
-      if (!wasSyncPush && context && context === this.plugin.syncState.activeSyncContext && pageIndex !== undefined) {
-        wasSyncPush = true;
-        pushPageIndex = pageIndex;
       }
     } else if (msgAction.startsWith("File")) {
       kind = "file";
@@ -1850,18 +1790,6 @@ export class WebSocketManager {
         this.plugin.concurrencyLimiter?.releaseSlot?.(rawPathStr);
         this.plugin.concurrencyLimiter?.releaseSlot?.(`download_${rawPathStr}`);
       }
-      wasSyncPush =
-        this.plugin.syncState.pendingFilePushPaths.delete(normalizedPath) ||
-        (rawPathStr !== null && this.plugin.syncState.pendingFilePushPaths.delete(rawPathStr)) ||
-        this.plugin.syncState.pendingFilePushPageIndex.has(normalizedPath);
-      pushPageIndex = this.plugin.syncState.pendingFilePushPageIndex.get(normalizedPath)
-        ?? (rawPathStr ? this.plugin.syncState.pendingFilePushPageIndex.get(rawPathStr) : undefined);
-      this.plugin.syncState.pendingFilePushPageIndex.delete(normalizedPath);
-      if (rawPathStr) this.plugin.syncState.pendingFilePushPageIndex.delete(rawPathStr);
-      if (!wasSyncPush && context && context === this.plugin.syncState.activeSyncContext && pageIndex !== undefined) {
-        wasSyncPush = true;
-        pushPageIndex = pageIndex;
-      }
     } else if (msgAction.startsWith("Folder")) {
       kind = "folder";
       clearPendingFolderRenamePath(this.plugin, normalizedPath);
@@ -1876,7 +1804,14 @@ export class WebSocketManager {
       }
     }
 
-    if (recordFailedNow && wasSyncPush) {
+    if (kind && kind !== "folder") {
+      ({ wasSyncPush, pushPageIndex } = takeSyncPush(this.plugin.syncState, kind, normalizedPath, rawPathStr));
+      if (!wasSyncPush && context && context === this.plugin.syncState.activeSyncContext && pageIndex !== undefined) {
+        wasSyncPush = true;
+        pushPageIndex = pageIndex;
+      }
+    }
+    if (kind && recordFailedNow && wasSyncPush) {
       if (kind === "note") this.plugin.noteSyncTasks.failed++;
       else if (kind === "file") this.plugin.fileSyncTasks.failed++;
       else if (kind === "setting") this.plugin.configSyncTasks.failed++;

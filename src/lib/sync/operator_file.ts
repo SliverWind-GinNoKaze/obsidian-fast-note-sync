@@ -8,6 +8,7 @@ import { FileCloudPreview } from "../storage/file_cloud_preview";
 import { SyncLogManager } from "./sync_log_manager";
 import { HttpApiService } from "../api/http_api_service";
 import {
+  registerSyncPush, takeSyncPush,
   supportsClientOpId,
   supportsResourceHeads,
   hydrateResourceHeads,
@@ -1646,9 +1647,8 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
     if (uploadHandle.cancelled && activeUploadsMap.get(normalizedPath) !== uploadHandle) return;
     plugin.syncState.pendingFileSendSnapshots.delete(normalizedPath);
     plugin.concurrencyLimiter.releaseSlot(normalizedPath);
-    plugin.syncState.pendingFilePushPaths.delete(normalizedPath);
-    const pageIndex = data.pageIndex ?? plugin.syncState.pendingFilePushPageIndex.get(normalizedPath);
-    plugin.syncState.pendingFilePushPageIndex.delete(normalizedPath);
+    const { pushPageIndex } = takeSyncPush(plugin.syncState, "file", normalizedPath);
+    const pageIndex = data.pageIndex ?? pushPageIndex;
     if (failed) plugin.smartSync?.retryTransfer(normalizedPath);
     if (isSyncRoundUpload) {
       if (failed) plugin.fileSyncTasks.failed++;
@@ -1700,10 +1700,7 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
   sessionIdToPathMap.set(data.sessionId, normalizedPath);
 
   if (isSyncRoundUpload) {
-    plugin.syncState.pendingFilePushPaths.add(normalizedPath);
-    if (data.pageIndex !== undefined) {
-      plugin.syncState.pendingFilePushPageIndex.set(normalizedPath, data.pageIndex);
-    }
+    registerSyncPush(plugin.syncState, "file", normalizedPath, data.pageIndex);
   }
 
   const chunkSize = data.chunkSize || 1024 * 1024;
@@ -1723,8 +1720,7 @@ export const receiveFileUpload = async function (data: FileUploadMessage, plugin
       const acquired = await plugin.concurrencyLimiter.waitForSlot(normalizedPath, false, uploadPriority, "default", true);
       if (!acquired) {
         plugin.totalChunksToUpload = Math.max(0, plugin.totalChunksToUpload - actualTotalChunks);
-        plugin.syncState.pendingFilePushPaths.delete(normalizedPath);
-        plugin.syncState.pendingFilePushPageIndex.delete(normalizedPath);
+        takeSyncPush(plugin.syncState, "file", normalizedPath);
         dump(`File upload aborted (concurrency slot cancelled): ${normalizedPath}`);
         return;
       }
@@ -2738,8 +2734,7 @@ export const receiveFileSyncMtime = async function (data: ReceiveMtimeMessage, p
       }
       const index = state.pendingFilePushPageIndex.get(path);
       if (owner && pushing) {
-        state.pendingFilePushPaths.delete(path);
-        state.pendingFilePushPageIndex.delete(path);
+        takeSyncPush(state, "file", path);
       }
       if (paged || (owner && pushing)) plugin.recordSyncCompleted("file", data.pageIndex ?? index, data.context ?? "");
     }
@@ -4093,11 +4088,8 @@ export const receiveFileUploadAck = function (data: { lastTime?: number; path?: 
   if (normalizedPath) {
     plugin.concurrencyLimiter.releaseSlot(normalizedPath);
   }
-  const wasSyncPush = normalizedPath
-    ? (plugin.syncState.pendingFilePushPaths.delete(normalizedPath) || plugin.syncState.pendingFilePushPageIndex.has(normalizedPath))
-    : false;
-  const pushPageIndex = normalizedPath ? plugin.syncState.pendingFilePushPageIndex.get(normalizedPath) : undefined;
-  if (normalizedPath) plugin.syncState.pendingFilePushPageIndex.delete(normalizedPath);
+  const { wasSyncPush, pushPageIndex } = normalizedPath ? takeSyncPush(plugin.syncState, "file", normalizedPath)
+    : { wasSyncPush: false, pushPageIndex: undefined };
   if (wasSyncPush) {
     if (plugin.syncState.appliedFile) plugin.syncState.appliedFile.upload++;
     plugin.recordSyncCompleted('file', pushPageIndex);
@@ -4294,8 +4286,7 @@ export const receiveFileUploadSessionNotFound = function (sessionId: string, plu
   } else {
     plugin.concurrencyLimiter.releaseSlot(path);
     const pageIndex = plugin.syncState.pendingFilePushPageIndex.get(path);
-    plugin.syncState.pendingFilePushPaths.delete(path);
-    plugin.syncState.pendingFilePushPageIndex.delete(path);
+    takeSyncPush(plugin.syncState, "file", path);
     if (isSyncPush) {
       plugin.fileSyncTasks.failed++;
       plugin.recordSyncCompleted('file', pageIndex);

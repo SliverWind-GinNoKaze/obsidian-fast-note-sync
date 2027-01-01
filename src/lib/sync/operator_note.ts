@@ -16,6 +16,7 @@ const safeReadNoteText = (app: FastSync["app"], file: TFile): Promise<string> =>
   typeof readVaultNoteText === "function" ? readVaultNoteText(app, file) : app.vault.read(file);
 import { SyncLogManager } from "./sync_log_manager";
 import {
+  registerSyncPush, takeSyncPush,
   supportsClientOpId,
   useNoteCommit,
   applyOrInvalidateRevision,
@@ -1348,8 +1349,7 @@ async function sendLatestNote(plugin: FastSync, file: TFile, content: string, ha
     plugin.localStorageManager.savePending("pendingNoteModifies", plugin.pendingNoteModifies);
     snapshots.set(path, snapshot);
     if (context) {
-      plugin.syncState.pendingNotePushPaths.add(path);
-      if (data.pageIndex !== undefined) plugin.syncState.pendingNotePushPageIndex.set(path, data.pageIndex);
+      registerSyncPush(plugin.syncState, "note", path, data.pageIndex);
     }
     const useCommit = useNoteCommit(plugin);
     let commitBaseHash: string | undefined;
@@ -1377,8 +1377,7 @@ async function sendLatestNote(plugin: FastSync, file: TFile, content: string, ha
     if (!sent && (!snapshots.has(path) || snapshots.get(path) === snapshot)) {
       snapshots.delete(path);
       if (context) {
-        plugin.syncState.pendingNotePushPaths.delete(path);
-        plugin.syncState.pendingNotePushPageIndex.delete(path);
+        takeSyncPush(plugin.syncState, "note", path);
       }
       plugin.concurrencyLimiter.releaseSlot(path);
     }
@@ -1698,10 +1697,7 @@ async function uploadLockedNote(data: ReceivePathMessage, plugin: FastSync) {
     if (stale()) throw Error("Note changed while waiting to upload");
 
     // 登记 NeedPush 驱动的上传状态，便于 ACK 到达时区分同步轮次与用户 live-edit
-    plugin.syncState.pendingNotePushPaths.add(normalizedPath);
-    if (data.pageIndex !== undefined) {
-      plugin.syncState.pendingNotePushPageIndex.set(normalizedPath, data.pageIndex);
-    }
+    registerSyncPush(plugin.syncState, "note", normalizedPath, data.pageIndex);
     plugin.pendingNoteModifies.set(normalizedPath, contentHash);
     plugin.localStorageManager.savePending('pendingNoteModifies', plugin.pendingNoteModifies);
     plugin.syncState.pendingNoteSendSnapshots.set(normalizedPath, {
@@ -1718,8 +1714,7 @@ async function uploadLockedNote(data: ReceivePathMessage, plugin: FastSync) {
     if (!sent) {
       plugin.concurrencyLimiter.releaseSlot(normalizedPath);
       slotAcquired = false;
-      plugin.syncState.pendingNotePushPaths.delete(normalizedPath);
-      plugin.syncState.pendingNotePushPageIndex.delete(normalizedPath);
+      takeSyncPush(plugin.syncState, "note", normalizedPath);
       plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
       plugin.smartSync?.retryTransfer(normalizedPath);
       plugin.noteSyncTasks.failed++;
@@ -1732,8 +1727,7 @@ async function uploadLockedNote(data: ReceivePathMessage, plugin: FastSync) {
     dumpError(`[FastSync] Failed to receiveNoteUpload: ${normalizedPath}`, e);
     if (slotAcquired) {
       plugin.concurrencyLimiter.releaseSlot(normalizedPath);
-      plugin.syncState.pendingNotePushPaths.delete(normalizedPath);
-      plugin.syncState.pendingNotePushPageIndex.delete(normalizedPath);
+      takeSyncPush(plugin.syncState, "note", normalizedPath);
       plugin.syncState.pendingNoteSendSnapshots.delete(normalizedPath);
     }
     SyncLogManager.getInstance().addLog('send', 'NoteModify', e instanceof Error ? e.message : String(e), 'error', normalizedPath);
@@ -1813,8 +1807,7 @@ export const receiveNoteSyncMtime = async function (data: ReceiveMtimeMessage & 
     if (owns && stable()) {
       clearNoteAckWatchdog(plugin, normalizedPath, false);
       state.pendingNoteSendSnapshots.delete(normalizedPath);
-      state.pendingNotePushPaths.delete(normalizedPath);
-      state.pendingNotePushPageIndex.delete(normalizedPath);
+      takeSyncPush(state, "note", normalizedPath);
       plugin.concurrencyLimiter.releaseSlot(normalizedPath);
       if (push) plugin.recordSyncCompleted("note", data.pageIndex ?? pageIndex, data.context ?? "");
     } else if (!owns && page && current()) {
@@ -2303,14 +2296,8 @@ export const receiveNoteModifyAck = function (data: { lastTime?: number; path?: 
   }
 
   // P2-3: 仅当本次 ACK 对应同步轮次 NeedPush 上传时才推进同步进度，避免实时编辑 ACK 污染同步计数
-  const wasSyncPush = normalizedPath !== "" && (
-    plugin.syncState.pendingNotePushPaths.delete(normalizedPath) ||
-    plugin.syncState.pendingNotePushPageIndex.has(normalizedPath)
-  );
-  const pushPageIndex = normalizedPath ? plugin.syncState.pendingNotePushPageIndex.get(normalizedPath) : undefined;
-  if (normalizedPath) {
-    plugin.syncState.pendingNotePushPageIndex.delete(normalizedPath);
-  }
+  const { wasSyncPush, pushPageIndex } = normalizedPath ? takeSyncPush(plugin.syncState, "note", normalizedPath)
+    : { wasSyncPush: false, pushPageIndex: undefined };
 
   let needSameMsVerifyExpectedHash: string | null = null;
   if (normalizedPath) {

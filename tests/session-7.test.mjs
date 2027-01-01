@@ -3,10 +3,12 @@ import test from "node:test";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
+import { vnextProtocol } from "./vnext-protocol-loader.mjs";
 
 const noop = () => {};
 let id = 0;
 const modules = {
+  "./vnext_protocol": vnextProtocol,
   obsidian: {normalizePath: p => p},
   "./operator_file": {resetFileDownloadSessions: noop},
   "../utils/helpers": {
