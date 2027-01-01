@@ -283,6 +283,31 @@ app:
         assert.equal(restored.data.content, setting.content);
       }
     }
+    // The same round can interleave resources. Retransmit a middle batch
+    // and request page zero immediately after the last upload ACK.
+    const context = crypto.randomUUID();
+    const kinds = ["Note", "File", "Folder", "Setting"];
+    for (const batchIndex of [1, 1, 0, 2]) {
+      for (const kind of kinds) {
+        e.send(kind + "Sync", {
+          context, lastTime: 0, totalBatches: 3, batchIndex,
+          [kind.toLowerCase() + "s"]: [],
+        });
+      }
+      for (const kind of kinds) {
+        const ack = await e.get(kind + "SyncBatchAck");
+        assert.equal(ack.data.context, context);
+        assert.equal(ack.data.batchIndex, batchIndex);
+      }
+    }
+    for (const kind of kinds) {
+      const end = await e.get(kind + "SyncEnd");
+      assert.equal(end.context, context);
+      if (kind === "Folder") continue; // No remote folders in this fixture.
+      e.send(kind + "SyncPageAck", { context, pageIndex: -1 });
+      const page = await e.get(kind + "SyncPage");
+      assert.equal(page.data.totalCount, 1, kind);
+    }
   } finally {
     await stop();
     await rm(dir, { recursive: true, force: true });
