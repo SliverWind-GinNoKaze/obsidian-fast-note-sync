@@ -2590,7 +2590,7 @@ export const receiveFileSyncMtime = async function (data: ReceiveMtimeMessage, p
   const path = normalizedPath;
   const paged = !!data.context || data.pageIndex !== undefined;
   const snapshot = state.pendingFileSendSnapshots.get(path);
-  const pushing = state.pendingFilePushPaths.has(path) || state.pendingFilePushPageIndex.has(path);
+  const pushing = state.pendingFilePushPaths.has(path);
   // Inventory timestamps are not ACKs for a simultaneous live edit.
   const owns = !!snapshot && (snapshot.context
     ? snapshot.context === (data.context || state.activeSyncContext) && pushing
@@ -2663,7 +2663,7 @@ export const receiveFileSyncMtime = async function (data: ReceiveMtimeMessage, p
         fileAcks.cancel(plugin, path, true);
         plugin.concurrencyLimiter.releaseSlot(path);
       }
-      const index = state.pendingFilePushPageIndex.get(path);
+      const index = state.pendingFilePushPaths.get(path);
       if (owner && pushing) {
         takeSyncPush(state, "file", path);
       }
@@ -4205,7 +4205,7 @@ export const receiveFileUploadSessionNotFound = function (sessionId: string, plu
   plugin.smartSync?.retryTransfer(path);
   plugin.syncState.pendingFileSendSnapshots.delete(path);
 
-  const isSyncPush = plugin.syncState.pendingFilePushPaths.has(path) || plugin.syncState.pendingFilePushPageIndex.has(path);
+  const isSyncPush = plugin.syncState.pendingFilePushPaths.has(path);
   const active = activeUploadsMap.get(path);
   if (active) {
     // 仅标记取消：由 receiveFileUpload 的取消分支统一清理 checkpoint、释放槽位并按归属记录一次 completed
@@ -4216,7 +4216,7 @@ export const receiveFileUploadSessionNotFound = function (sessionId: string, plu
     dump(`FileUploadSessionNotFound: Marked active upload cancelled for path: ${path} (${sessionId})`);
   } else {
     plugin.concurrencyLimiter.releaseSlot(path);
-    const pageIndex = plugin.syncState.pendingFilePushPageIndex.get(path);
+    const pageIndex = plugin.syncState.pendingFilePushPaths.get(path);
     takeSyncPush(plugin.syncState, "file", path);
     if (isSyncPush) {
       plugin.fileSyncTasks.failed++;

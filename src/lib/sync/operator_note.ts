@@ -1563,7 +1563,6 @@ async function uploadLockedNote(data: ReceivePathMessage, plugin: FastSync) {
     const clientOpId = newNoteClientOpId();
     const useCommit = useNoteCommit(plugin);
     if (!useCommit && probeEmptyNoteInsteadOfUpload(plugin, normalizedPath, content, baseHash)) {
-      plugin.syncState.pendingNotePushPageIndex.delete(normalizedPath);
       plugin.recordSyncCompleted('note', data.pageIndex, data.context ?? "");
       return;
     }
@@ -1674,7 +1673,7 @@ export const receiveNoteSyncMtime = async function (data: ReceiveMtimeMessage & 
   const snapshot = state.pendingNoteSendSnapshots.get(normalizedPath);
   const page = data.pageIndex !== undefined || !!data.context;
   const push = state.pendingNotePushPaths.has(normalizedPath);
-  const pageIndex = state.pendingNotePushPageIndex.get(normalizedPath);
+  const pageIndex = state.pendingNotePushPaths.get(normalizedPath);
   const owns = !!snapshot && (page
     ? push && (!data.context || data.context === snapshot.context) &&
       (data.pageIndex === undefined || pageIndex === data.pageIndex)

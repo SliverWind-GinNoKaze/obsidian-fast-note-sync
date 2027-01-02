@@ -138,8 +138,7 @@ export async function requestSinglePull(plugin: FastSync, path: string, type: "n
   plugin.currentSyncType = "incremental";
   state.singlePull = { path, type, beforeWrite };
   try {
-    plugin.resetSyncTasks();
-    plugin.syncPageStateMap.clear();
+    resetRoundAccounting(plugin);
     plugin.progressTracker.reset([type]);
     plugin.progressTracker.finishSearch();
     const strictNoteCommit = plugin.syncState?.serverCommitProtocol?.requireNoteCommit === true;
@@ -168,10 +167,8 @@ function finishSinglePull(plugin: FastSync, success: boolean) {
   const pull = plugin.syncState.singlePull;
   plugin.syncState.activeSyncContext = null;
   plugin.isSyncing = plugin.isSyncRequesting = false;
-  plugin.resetSyncTasks();
-  plugin.syncPageStateMap.clear();
+  resetRoundAccounting(plugin);
   plugin.progressTracker.forceComplete(success);
-  plugin.syncTypeCompleteCount = 0;
   if (pull?.beforeWrite) {
     if (success) plugin.smartSync?.ackStructural?.(pull.path);
     showSyncNotice($(success ? "ui.single.done" : "ui.single.failed", {path: pull.path}), 5000,
@@ -487,9 +484,9 @@ function roundOwnedLimiterKeys(plugin: FastSync): Set<string> {
     if (!snapshots) continue;
     for (const [path, snapshot] of snapshots) if (snapshot?.context) keys.add(path);
   }
-  for (const path of state?.pendingNotePushPaths ?? []) keys.add(path);
-  for (const path of state?.pendingFilePushPaths ?? []) keys.add(path);
-  for (const path of state?.pendingConfigPushPaths ?? []) keys.add(path);
+  for (const path of state?.pendingNotePushPaths?.keys() ?? []) keys.add(path);
+  for (const path of state?.pendingFilePushPaths?.keys() ?? []) keys.add(path);
+  for (const path of state?.pendingConfigPushPaths?.keys() ?? []) keys.add(path);
   for (const pending of plugin.pendingFileRenames ?? []) if (pending?.newPath) keys.add(pending.newPath);
   for (const [path] of plugin.pendingNoteRenames ?? []) keys.add(path);
   for (const path of plugin.pendingNoteDeleteAcks ?? []) keys.add(path);
@@ -735,6 +732,30 @@ export function isSyncStalled(plugin: FastSync, ownerContext: string | undefined
   return idle && now - state.lastProgressAt > SYNC_STALL_RESTART_MS;
 }
 
+// Revoke round-owned work before resetting counters. Live uploads and their
+// checkpoints must survive timeout, restart, send failure and manual cancel.
+function releaseInterruptedRound(plugin: FastSync, context: string | null | undefined, recoverDownloads = true): void {
+  plugin.syncState.activeSyncContext = null;
+  plugin.isSyncRequesting = false;
+  clearRoundUploadQueue();
+  resetFileDownloadSessions(plugin, recoverDownloads);
+  settleAllBatchSendSessionsOnClose(plugin);
+  releaseRoundConcurrency(plugin);
+  plugin.smartSync?.abortRound?.(context ?? undefined);
+  resetRoundAccounting(plugin);
+}
+
+// Every round, including an empty inventory or a single pull, starts and
+// ends with the same task, page and transfer accounting.
+function resetRoundAccounting(plugin: FastSync): void {
+  plugin.syncTypeCompleteCount = 0;
+  plugin.resetSyncTasks();
+  plugin.syncPageStateMap?.clear?.();
+  plugin.totalFilesToDownload = plugin.downloadedFilesCount = 0;
+  plugin.totalChunksToDownload = plugin.downloadedChunksCount = 0;
+  plugin.totalChunksToUpload = plugin.uploadedChunksCount = 0;
+}
+
 export function restartStalledSync(plugin: FastSync, intervalId?: number): boolean {
   const state = getSyncStallState(plugin);
   if (state.restartCount >= MAX_STALLED_SYNC_RESTARTS) {
@@ -762,22 +783,8 @@ export function restartStalledSync(plugin: FastSync, intervalId?: number): boole
     message: JSON.stringify({ syncType: plugin.syncState.currentSyncType, hasChanges: false, stalled: true }),
     timestamp: Date.now()
   });
-  plugin.syncState.activeSyncContext = null;
-  plugin.syncTypeCompleteCount = 0;
-  resetFileDownloadSessions(plugin);
-  settleAllBatchSendSessionsOnClose(plugin);
-  releaseRoundConcurrency(plugin);
-  plugin.smartSync?.abortRound?.(stalledContext ?? undefined);
-  plugin.resetSyncTasks();
-  plugin.syncPageStateMap.clear();
-  plugin.totalFilesToDownload = 0;
-  plugin.downloadedFilesCount = 0;
-  plugin.totalChunksToDownload = 0;
-  plugin.downloadedChunksCount = 0;
-  plugin.totalChunksToUpload = 0;
-  plugin.uploadedChunksCount = 0;
+  releaseInterruptedRound(plugin, stalledContext);
   plugin.isSyncing = false;
-  plugin.isSyncRequesting = false;
   plugin.progressTracker.forceComplete(false);
   plugin.updateStatusBar($("ui.status.stalled_restarting"));
   state.context = undefined;
@@ -857,11 +864,7 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
   // Temporary one-way connections must return to paused state, not enter normal reconnect.
   if (plugin.websocket.oneWayPending && (stalledAwaitingSyncEnd || now - lastActivity > SYNC_STALL_TIMEOUT_MS)) {
     plugin.websocket.unRegister(true);
-    plugin.resetSyncTasks();
-    plugin.syncTypeCompleteCount = 0;
-    plugin.totalFilesToDownload = plugin.downloadedFilesCount = 0;
-    plugin.totalChunksToDownload = plugin.downloadedChunksCount = 0;
-    plugin.totalChunksToUpload = plugin.uploadedChunksCount = 0;
+    resetRoundAccounting(plugin);
     const message = "单向同步超时，已恢复暂停。请手动重试。";
     SyncLogManager.getInstance().addLog("info", "SyncTimeout", message, "error");
     plugin.updateStatusBar(message);
@@ -883,9 +886,8 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
       plugin.websocket.forceReconnectStalledSync();
     } else {
       const stalledDirection = plugin.syncState.direction;
-      plugin.syncState.activeSyncContext = null;
+      releaseInterruptedRound(plugin, plugin.syncState.activeSyncContext);
       plugin.isSyncing = false;
-      plugin.isSyncRequesting = false;
       plugin.progressTracker.forceComplete(false);
       if (!stalledDirection && plugin.websocket?.isAuth && (!plugin.websocket.isConnected || plugin.websocket.isConnected())) {
         plugin.eventManager?.flushDeferredVaultEvents?.();
@@ -907,22 +909,8 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
     const timedOutDirection = plugin.syncState.direction;
     const timedOutContext = plugin.syncState.activeSyncContext;
     if (ws?.readyState === WebSocket.OPEN) saveManualReplay(plugin);
-    plugin.syncState.activeSyncContext = null;
+    releaseInterruptedRound(plugin, timedOutContext);
     plugin.isSyncing = false;
-    plugin.isSyncRequesting = false;
-    plugin.syncTypeCompleteCount = 0;
-    resetFileDownloadSessions(plugin);
-    settleAllBatchSendSessionsOnClose(plugin);
-    releaseRoundConcurrency(plugin);
-    plugin.smartSync?.abortRound?.(timedOutContext ?? undefined);
-    plugin.resetSyncTasks();
-    plugin.syncPageStateMap.clear();
-    plugin.totalFilesToDownload = 0;
-    plugin.downloadedFilesCount = 0;
-    plugin.totalChunksToDownload = 0;
-    plugin.downloadedChunksCount = 0;
-    plugin.totalChunksToUpload = 0;
-    plugin.uploadedChunksCount = 0;
     plugin.progressTracker.forceComplete(false);
     SyncLogManager.getInstance().addLog("info", "SyncTimeout", $("ui.status.timeout_partial"), "warning");
     // 超时总是未完成，不能因没有附件下载就显示成功。 / Timeout is never success.
@@ -1169,17 +1157,9 @@ export async function checkSyncCompletion(plugin: FastSync, intervalId?: number,
     resetStalledSyncState(plugin, true);
     plugin.isSyncing = false;
     plugin.isSyncRequesting = false;
-    plugin.syncTypeCompleteCount = 0;
-    plugin.resetSyncTasks();
-    plugin.syncPageStateMap.clear(); // 同步完成，清空残留的页状态 / Sync completed, clear page state map
+    resetRoundAccounting(plugin);
     // Hand only path hints to the ordinary idle reconciler, after releasing mirror ownership.
     queuePullChangeHints(plugin, pullChanges);
-    plugin.totalFilesToDownload = 0;
-    plugin.downloadedFilesCount = 0;
-    plugin.totalChunksToDownload = 0;
-    plugin.downloadedChunksCount = 0;
-    plugin.totalChunksToUpload = 0;
-    plugin.uploadedChunksCount = 0;
 
     plugin.progressTracker.forceComplete(totalFailed === 0 && !offlineGuardSkippedThisRound);
 
@@ -1800,8 +1780,7 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
 
     plugin.syncState.currentManualSync = request;
     plugin.currentSyncType = isLoadLastTime || incrementalMirror ? 'incremental' : 'full';
-    plugin.syncTypeCompleteCount = 0;
-    plugin.resetSyncTasks();
+    resetRoundAccounting(plugin);
 
     const shouldSyncNotes = syncMode === "auto" || syncMode === "note";
     const shouldSyncConfigs = syncMode === "auto" || syncMode === "config";
@@ -1817,13 +1796,6 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
       activeTypes.push('setting');
     }
     plugin.progressTracker.reset(activeTypes);
-    plugin.syncPageStateMap.clear(); // 开始新一轮同步，清空上一轮的页状态残留，防 Context 错乱 / Start new sync, clear stale page states
-    plugin.totalFilesToDownload = 0;
-    plugin.downloadedFilesCount = 0;
-    plugin.totalChunksToDownload = 0;
-    plugin.downloadedChunksCount = 0;
-    plugin.totalChunksToUpload = 0;
-    plugin.uploadedChunksCount = 0;
     // 清空 pending rename / delete ACK 队列前，必须同步释放对应 ConcurrencyLimiter 槽位与看门狗，避免同连接下永久槽位泄漏
     // Release held ConcurrencyLimiter slots & op watchdogs before clearing pending rename/delete ACK queues
     if (typeof releasePendingFileOpSlots === "function") releasePendingFileOpSlots(plugin);
@@ -2869,19 +2841,12 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     if (plugin.syncState.activeSyncContext === context) {
       const pullChanges = direction === "pull" ? plugin.syncState.pullChanges : undefined;
       release();
+      releaseInterruptedRound(plugin, context);
       plugin.isSyncing = false;
-      plugin.isSyncRequesting = false;
-      clearRoundUploadQueue();
-      resetFileDownloadSessions(plugin, true);
-      settleAllBatchSendSessionsOnClose(plugin);
-      releaseRoundConcurrency(plugin);
-      plugin.resetSyncTasks();
-      plugin.syncPageStateMap?.clear?.();
       plugin.pendingDeleteNotePaths?.clear?.();
       plugin.pendingDeleteFilePaths?.clear?.();
       plugin.pendingDeleteFolderPaths?.clear?.();
       plugin.pendingDeleteConfigPaths?.clear?.();
-      plugin.smartSync?.abortRound?.(context);
       queuePullChangeHints(plugin, pullChanges);
       SyncLogManager.getInstance().addLog("info", "SyncFailed",
         "同步未完成 · " + (error instanceof Error ? error.message : String(error)), "error");
@@ -2944,25 +2909,7 @@ export function cancelSync(plugin: FastSync, silent = false, preservePending = f
   const singlePull = plugin.syncState.singlePull;
   if (singlePull) preservePending = true;
   if (plugin.websocket?.oneWayPending && !plugin.syncState.activeSyncContext) plugin.websocket.unRegister(true);
-  plugin.syncState.activeSyncContext = null;
-  plugin.isSyncRequesting = false;
-  plugin.syncTypeCompleteCount = 0;
-
-  // 清理下载会话、批发送窗口会话与并发槽位（P0-6 / P1-5）
-  clearRoundUploadQueue();
-  resetFileDownloadSessions(plugin, preservePending);
-  settleAllBatchSendSessionsOnClose(plugin);
-  releaseRoundConcurrency(plugin);
-  plugin.smartSync?.abortRound?.();
-
-  plugin.resetSyncTasks();
-  plugin.syncPageStateMap.clear();
-  plugin.totalFilesToDownload = 0;
-  plugin.downloadedFilesCount = 0;
-  plugin.totalChunksToDownload = 0;
-  plugin.downloadedChunksCount = 0;
-  plugin.totalChunksToUpload = 0;
-  plugin.uploadedChunksCount = 0;
+  releaseInterruptedRound(plugin, plugin.syncState.activeSyncContext, preservePending);
 
   if (!singlePull) {
     // 清理待确认与重命名队列 / Clear pending queues and renames

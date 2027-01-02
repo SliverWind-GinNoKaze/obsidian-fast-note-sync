@@ -363,8 +363,7 @@ test("operator_config avoids false non-ASCII conflict when baseline is UTF-16 an
     syncState: {
       direction: null,
       activeSyncContext: null,
-      pendingConfigPushPaths: new Set(),
-      pendingConfigPushPageIndex: new Map(),
+      pendingConfigPushPaths: new Map(),
       pendingConfigComparisons: new Set(),
       pendingSampledConfigChanges: new Map(),
       serverSupportsClientOpId: true,

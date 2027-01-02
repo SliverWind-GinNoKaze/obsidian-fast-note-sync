@@ -290,10 +290,8 @@ function harness(store = new Map(), verified = true, settingOverrides = {}, help
     syncState: {
       pendingFileSendSnapshots: new Map(),
       pendingNoteSendSnapshots: new Map(),
-      pendingNotePushPaths: new Set(),
-      pendingNotePushPageIndex: new Map(),
-      pendingFilePushPaths: new Set(),
-      pendingFilePushPageIndex: new Map(),
+      pendingNotePushPaths: new Map(),
+      pendingFilePushPaths: new Map(),
       conflictedPaths: new Set(),
       newConflictedPathsThisRound: new Set(),
     },

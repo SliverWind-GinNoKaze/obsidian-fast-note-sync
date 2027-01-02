@@ -265,8 +265,7 @@ function createConfigEnv(env, opts = {}) {
       activeSyncContext: "ctx-1",
       appliedConfig: { modify: 0, delete: 0, upload: 0 },
       pendingConfigComparisons: new Map(),
-      pendingConfigPushPaths: new Set(),
-      pendingConfigPushPageIndex: new Map(),
+      pendingConfigPushPaths: new Map(),
     },
     websocket: {
       ws: { readyState: 1 },
@@ -1212,7 +1211,7 @@ test("only a redundant pending hash of the unchanged confirmed config permits re
   const env = createLoader();
   for (const [pending, active, accept] of [[baseConfig, false, true], [baseConfig, true, false], [localConfig, false, false]]) {
     const ctx = await configDecision(env, { local: baseConfig, pending });
-    if (active) ctx.plugin.syncState.pendingConfigPushPaths.add(configPath);
+    if (active) ctx.plugin.syncState.pendingConfigPushPaths.set(configPath, undefined);
     await ctx.receive();
     assert.equal(ctx.disk.get(configPath).content, accept ? remoteConfig : baseConfig);
     assert.equal(ctx.records.has(configPath), !accept);

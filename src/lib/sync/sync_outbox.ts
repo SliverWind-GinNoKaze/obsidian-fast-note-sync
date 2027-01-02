@@ -735,7 +735,7 @@ export class SyncOutbox {
         // After a stalled pass isolate invalid paths on retry.
         if (this.delay === 1000 && simpleEdit(first)) {
           while (i < jobs.length && i - start < REPLAY_WINDOW &&
-              jobs[i].kind === first.kind && simpleEdit(jobs[i])) i++;
+              simpleEdit(jobs[i])) i++;
         }
         const plans = [];
         for (let k = start; k < i; k++) {
@@ -745,18 +745,30 @@ export class SyncOutbox {
           } catch (error) { dumpError("Failed to prepare a pending sync operation", error); }
         }
         if (!plans.length) continue;
-        const paths = new Set(plans.flatMap(plan => plan.paths));
-        this.readingHeads = paths;
+        // One shared window (32 operations total). Only reads may overlap.
+        // A move, delete or conflict is always reconciled on its own.
+        const groups = new Map<Kind, Set<string>>();
+        for (const { job, paths } of plans) {
+          let group = groups.get(job.kind);
+          if (!group) groups.set(job.kind, group = new Set<string>());
+          for (const path of paths) group.add(path);
+        }
+        this.readingHeads = new Set(plans.flatMap(plan => plan.paths));
         try {
-          const heads = await hydrateResourceHeads(p, first.kind, [...paths]);
+          const results = new Map<Kind, Map<string, ResourceHeadItem>>();
+          await Promise.all(Array.from(groups, async ([kind, paths]) => {
+            if (!active()) return;
+            try { results.set(kind, await hydrateResourceHeads(p, kind, [...paths])); }
+            catch (error) { dumpError("Failed to query pending sync operations", error); }
+          }));
           for (const plan of plans) {
             if (!active()) break;
-            try {
-              await this.replay(plan.job, plan.ready, heads);
-            } catch (error) { dumpError("Failed to reconcile a pending sync operation", error); }
+            const heads = results.get(plan.job.kind);
+            if (!heads) continue;
+            try { await this.replay(plan.job, plan.ready, heads); }
+            catch (error) { dumpError("Failed to reconcile a pending sync operation", error); }
           }
-        } catch (error) { dumpError("Failed to query pending sync operations", error); }
-        finally { this.readingHeads = undefined; }
+        } finally { this.readingHeads = undefined; }
       }
     } finally {
       this.running = false;

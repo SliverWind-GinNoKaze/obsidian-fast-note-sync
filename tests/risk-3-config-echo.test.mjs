@@ -305,8 +305,7 @@ function createPluginHarness(helpers, opts = {}) {
       activeSyncContext: "ctx-1",
       appliedConfig: { modify: 0, delete: 0, upload: 0 },
       pendingConfigComparisons: new Map(),
-      pendingConfigPushPaths: new Set(),
-      pendingConfigPushPageIndex: new Map(),
+      pendingConfigPushPaths: new Map(),
     },
     websocket: {
       ws: { readyState: 1 },

@@ -79,8 +79,8 @@ test("P0-2: handleSync catch clears pending snapshots, push sets, delete sets, a
       p.syncState.pendingFileSendSnapshots.set("b.png", { hash: "h2", mtime: 10, size: 5, context: ctx });
       p.syncState.pendingNoteSendSnapshots.set("live.md", { hash: "hl", mtime: 10, size: 5 });
       p.syncState.pendingFileSendSnapshots.set("live.bin", { hash: "hf", mtime: 10, size: 5 });
-      p.syncState.pendingNotePushPaths.add("a.md");
-      p.syncState.pendingFilePushPaths.add("b.png");
+      p.syncState.pendingNotePushPaths.set("a.md", undefined);
+      p.syncState.pendingFilePushPaths.set("b.png", undefined);
       p.pendingDeleteNotePaths.add("old.md");
       throw new Error("Simulated batch send failure");
     }

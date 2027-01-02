@@ -108,28 +108,12 @@ export class SyncState {
   pendingCompletionPageIndex: number | undefined = undefined;
 
   /**
-   * NeedPush 驱动的上传-回执往返（NoteSyncNeedPush/FileUpload/SettingSyncNeedUpload → 对应 Ack）
-   * 中，Ack 消息本身不携带 pageIndex（它是响应客户端自己发起的上传请求，不是服务端下行页推送）。
-   * 在 NeedPush 明细到达时按 path 记下其所属 pageIndex，等对应 Ack 到达时查表消费，
-   * 从而把该条目的完成正确归账到发起它的下载页（供 ack 水位线正确推进）。
-   * 查不到（本地用户自发编辑触发的 Ack，非服务端 NeedPush 驱动）时退回不带 pageIndex 的旧路径，
-   * 语义正确（这类条目本就不属于任何页）。
-   *
-   * In the NeedPush-driven upload/ack round trip, the Ack message itself carries no pageIndex (it
-   * responds to the client's own upload request, not a server-side page push). Record the
-   * originating pageIndex by path when the NeedPush detail arrives; consume it when the matching
-   * Ack arrives, so the completion is attributed to the correct download page (needed for the ack
-   * watermark to advance correctly). A miss (Ack from a local user-initiated edit, not server
-   * NeedPush) correctly falls back to the pageIndex-less legacy path — such items never belonged to
-   * a page in the first place.
+   * NeedPush 上传和所属页只登记一次。无键表示实时编辑，有键而值为空表示旧协议，0 是有效页码。
+   * One entry per round upload. Missing = live edit, present with undefined = legacy, zero = first page.
    */
-  pendingNotePushPageIndex = new Map<string, number>();
-  pendingFilePushPageIndex = new Map<string, number>();
-  pendingConfigPushPageIndex = new Map<string, number>();
-  /** 本轮同步中由服务端 NeedPush 驱动发起的笔记/文件/配置上传路径集合，用于区分 live-edit ACK 与同步轮次 ACK */
-  public pendingNotePushPaths: Set<string> = new Set();
-  public pendingFilePushPaths: Set<string> = new Set();
-  public pendingConfigPushPaths: Set<string> = new Set();
+  pendingNotePushPaths = new Map<string, number | undefined>();
+  pendingFilePushPaths = new Map<string, number | undefined>();
+  pendingConfigPushPaths = new Map<string, number | undefined>();
   /**
    * 本轮 FolderSync 已发送的目录路径；仅在服务确认本轮结束后以服务端 watermark 写回快照。
    * Folders sent in this round; snapshot watermark is applied only after the server confirms the round.
@@ -401,9 +385,6 @@ export class SyncState {
     this.pendingFolderSnapshotPaths.clear();
     this.pendingConfigComparisons.clear();
     this.pendingSampledConfigChanges.clear();
-    this.pendingNotePushPageIndex.clear();
-    this.pendingFilePushPageIndex.clear();
-    this.pendingConfigPushPageIndex.clear();
     // 注意：不再清空 scannedXxxHashes。这些哈希是扫描期实打实算出来的，条目自带 mtime/size 校验，
     // 留到下一轮同步结束时提交依然有效；在这里清空会把上一轮（可能仍在收尾）算出的哈希白白丢掉，
     // 导致同一批文件每次同步都要重算。提交由 operator.ts 的 commitScannedHashes 按键移除。

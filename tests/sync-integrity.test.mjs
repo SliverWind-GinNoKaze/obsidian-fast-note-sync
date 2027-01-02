@@ -266,7 +266,7 @@ test("mixed config reconciliation settles only compared and unchanged disconnect
   p.localStorageManager.savePending = () => saves++;
   p.syncState.pendingConfigComparisons = new Map(p.pendingConfigModifies);
   p.syncState.pendingConfigComparisons.delete("not-advertised");
-  p.syncState.pendingConfigPushPaths.add("uploading");
+  p.syncState.pendingConfigPushPaths.set("uploading", undefined);
   p.pendingConfigModifies.set("newer","new");
   p.configSyncTasks.needUpload = 3;
   settleConfigComparisons(p);

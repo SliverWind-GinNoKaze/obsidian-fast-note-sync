@@ -219,8 +219,7 @@ assert.equal(receivedLogs.at(-1)[1].code,308);
   assert.deepEqual(released, []);
   ws.handleStructuredMessage("SettingDeleteAck", failure);
   assert.deepEqual(cancelledConfigWrites, []);
-  syncState.pendingConfigPushPaths.add(key);
-  syncState.pendingConfigPushPageIndex.set(key, 3);
+  syncState.pendingConfigPushPaths.set(key, 3);
   ws.handleStructuredMessage("SettingModifyAck", failure);
   ws.handleStructuredMessage("SettingModify", { ...failure, code: 530 });
   assert.deepEqual(cancelledConfigWrites, [key, key]);
@@ -302,13 +301,11 @@ for (const direction of ["pull", "push"]) {
     concurrencyLimiter: { releaseSlot: key => released.push(key) },
     recordSyncCompleted: (type, index) => settled.push([type, index]),
   });
-  syncState.pendingNotePushPaths.add("a.md");
-  syncState.pendingNotePushPageIndex.set("a.md", 2);
+  syncState.pendingNotePushPaths.set("a.md", 2);
   syncState.pendingNoteSendSnapshots.set("a.md", { hash: "h" });
   handlers.set("NoteSyncMtime", () => { throw new Error("push mtime ACK must not be applied as a download"); });
   ws.handleStructuredMessage("NoteSyncMtime", { code: 200, context: "round", pageIndex: 3, data: { path: "a.md" } });
   assert.equal(syncState.pendingNotePushPaths.has("a.md"), false);
-  assert.equal(syncState.pendingNotePushPageIndex.has("a.md"), false);
   assert.equal(syncState.pendingNoteSendSnapshots.has("a.md"), false);
   assert.deepEqual(released, ["a.md"]);
   assert.deepEqual(settled, [["note", 2]]);
@@ -423,21 +420,17 @@ for (const [kind, prefix, action] of [
   });
   const ws = new module.exports.WebSocketManager(plugin);
   const paths = syncState["pending" + prefix + "PushPaths"];
-  const pages = syncState["pending" + prefix + "PushPageIndex"];
   const tasks = syncState[kind === "setting" ? "configSyncTasks" : kind + "SyncTasks"];
-  paths.add("a");
-  paths.add("./a");
-  pages.set("a", 0);
-  pages.set("./a", 3);
+  paths.set("a", 0);
+  paths.set("./a", 3);
   ws.cleanupCommitErrorState(action, "a", "./a", "active", 9, "warning");
   assert.equal(paths.size, 0);
-  assert.equal(pages.size, 0);
   ws.handleStructuredMessage(action, { code: 500, data: {path: "a"} });
   assert.deepEqual(settled, [[kind, 0]]);
   assert.equal(tasks.failed, 1);
   assert.equal(tasks.warned, 1);
 
-  paths.add("b");
+  paths.set("b", undefined);
   ws.handleStructuredMessage(action, {code: 500, context:"old", data:{path:"b"}});
   assert.equal(paths.has("b"), true);
   ws.handleStructuredMessage(action, {code: 500, context:"active", data:{path:"b"}});

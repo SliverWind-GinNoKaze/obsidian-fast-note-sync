@@ -575,8 +575,7 @@ const helpers = loadModule("src/lib/utils/helpers.ts", helpersRequireStub, {
     syncState: {
       conflictedPaths: new Set(),
       pendingNoteSendSnapshots: new Map(),
-      pendingNotePushPaths: new Set(),
-      pendingNotePushPageIndex: new Map(),
+      pendingNotePushPaths: new Map(),
     },
     lockManager: { withLock: async (_k, fn) => await fn() },
     app: {

@@ -2057,7 +2057,7 @@ test("receiveFileUploadAck accepts server-initiated FileSync upload ACKs without
     context: "sync-ctx-1",
   });
   h.state.pendingUploadHashes.set("assets/sync-round.png", "h-sync-1");
-  h.state.pendingFilePushPaths.add("assets/sync-round.png");
+  h.state.pendingFilePushPaths.set("assets/sync-round.png", undefined);
 
   const syncRev = vnextProtocol.computeRevision(6000, 5000, new Uint8Array([1, 2, 3, 4]));
   h.opFile.receiveFileUploadAck({ path: "assets/sync-round.png", lastTime: 6000, revision: syncRev }, h.plugin);
@@ -5824,6 +5824,11 @@ test("NeedPush: consume raw and normalized aliases together including page zero,
     const legacy = takeSyncPush(state, kind, "b");
     assert.equal(legacy.wasSyncPush, true);
     assert.equal(legacy.pushPageIndex, undefined);
+    assert.equal(takeSyncPush(state, kind, "b").wasSyncPush, false);
+    registerSyncPush(state, kind, "d");
+    registerSyncPush(state, kind, "/d", 0);
+    assert.equal(takeSyncPush(state, kind, "d", "/d").pushPageIndex, 0);
+    assert.equal(takeSyncPush(state, kind, "/d").wasSyncPush, false);
     registerSyncPush(state, kind, "c", 9);
   }
   clearSyncPushes(state);
@@ -6067,4 +6072,183 @@ test("outbox: competing move destinations keep the original job order across ACK
   plugin.settings.vault = "other";
   q.protected("new.md");
   assert.equal(q.target("new.md"), undefined);
+});
+
+test("ResourceHeads: old socket finishing late cannot release a replacement query", async () => {
+  const h = await outboxHarness();
+  const contexts = [];
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  h.wsManager.SendMessage = async (action, data) => {
+    if (action !== "ResourceHeads") return true;
+    contexts.push(data.context);
+    if (contexts.length > 1) return true;
+    await gate;
+    return false;
+  };
+  const query = () => vnextProtocol.hydrateResourceHeads(h.plugin, "note", ["same.md"]);
+  const old = query();
+  h.wsManager.resetConnectionRuntimeState();
+  h.wsManager.client.ws = { readyState: 1 };
+  h.wsManager.client.isOpen = true;
+  h.wsManager.client.isAuth = true;
+  h.state.serverSupportsResourceHeads = true;
+  h.state.serverProtocolVersion = 3;
+  const fresh = query();
+  assert.equal((await old).size, 0, "disconnect releases the caller before the old send settles");
+  release();
+  await new Promise(resolve => setImmediate(resolve));
+  const shared = query();
+  const respond = context => vnextProtocol.handleResourceHeadsAck(h.plugin, {
+    status: true, context, data: { items: [{ path: "same.md", revision: "absent" }] },
+  });
+  assert.equal(respond(contexts[0]), false);
+  for (const ctx of contexts.slice(1)) assert.equal(respond(ctx), true);
+  for (const result of await Promise.all([fresh, shared])) assert.equal(result.get("same.md").revision, "absent");
+  assert.equal(contexts.length, 2);
+});
+
+test("outbox: alternating notes and files share a bounded window, preserving apply order", async () => {
+  const bytes = new Uint8Array([9, 0, 1]), head = await binaryHead(bytes);
+  const cloud = {}, h = await outboxHarness(undefined, cloud);
+  const paths = Array.from({length: 100}, (_, i) => "item-" + i + (i % 2 ? ".dat" : ".md"));
+  for (const path of paths) {
+    const note = path.endsWith(".md");
+    cloud[path] = note ? "content" : head;
+    h.diskFiles.set(path, new FakeTFile(path, note ? "content" : bytes));
+    h.queue.edit(path);
+  }
+  const queries = [], applied = [];
+  const send = h.wsManager.SendMessage;
+  h.wsManager.SendMessage = async (action, data, ...args) => {
+    if (action === "ResourceHeads") {
+      queries.push([data.kind, data.paths.length]);
+      if (data.kind === "note") await new Promise(resolve => setImmediate(resolve));
+    }
+    return send(action, data, ...args);
+  };
+  const drop = h.queue.drop.bind(h.queue);
+  h.queue.drop = path => { applied.push(path); drop(path); };
+  await h.queue.recover();
+  assert.deepEqual(applied, paths);
+  assert.equal(h.queue.jobs.size, 0);
+  assert.equal(h.sent.some(m => /^(Note|File)Commit/.test(m.action)), false);
+  assert.deepEqual(queries, [16, 16, 16, 2].flatMap(n => [["note", n], ["file", n]]));
+});
+
+test("outbox: a failed mixed-window lookup does not lose a concurrent edit or stall the other kind", async () => {
+  const bytes = new Uint8Array([2, 3]), head = await binaryHead(bytes);
+  const h = await outboxHarness(undefined, { "a.md": "A", "b.dat": head, "c.md": "C" });
+  for (const [path, body] of [["a.md", "A"], ["b.dat", bytes], ["c.md", "C"]]) {
+    h.diskFiles.set(path, new FakeTFile(path, body));
+    h.queue.edit(path);
+  }
+  const send = h.wsManager.SendMessage;
+  h.wsManager.SendMessage = async (action, data, ...args) => {
+    if (action === "ResourceHeads" && data.kind === "file") {
+      h.queue.edit("a.md");
+      return false;
+    }
+    return send(action, data, ...args);
+  };
+  await h.queue.recover();
+  assert.deepEqual([...h.queue.jobs.keys()], ["a.md", "b.dat"]);
+  assert.equal(h.sent.some(m => /^(Note|File)Commit/.test(m.action)), false);
+});
+
+test("ResourceHeads: timeout and synchronous send failure both release the key for retry", async () => {
+  const h = await outboxHarness();
+  const contexts = [], timers = [];
+  const protocol = loadVNextProtocol({
+    setTimeout(fn) { timers.push(fn); return timers.length; },
+    clearTimeout: noop,
+  });
+  h.wsManager.SendMessage = (_, data) => {
+    contexts.push(data.context);
+    if (contexts.length === 1) return new Promise(() => {});
+    if (contexts.length === 2) throw Error("socket closed");
+    return true;
+  };
+  const query = () => protocol.hydrateResourceHeads(h.plugin, "file", ["a.dat"], 5000);
+  const old = query();
+  timers[0]();
+  assert.equal((await old).size, 0);
+  assert.equal((await query()).size, 0);
+  const retry = query();
+  assert.equal(contexts.length, 3);
+  timers[0]();
+  timers[1]();
+  const ack = context => protocol.handleResourceHeadsAck(h.plugin, {
+    status: true, context, data: { items: [{ path: "a.dat", revision: "absent" }] },
+  });
+  assert.equal(ack(contexts[0]), false);
+  assert.equal(ack(contexts[1]), false);
+  assert.equal(ack(contexts[2]), true);
+  assert.equal((await retry).get("a.dat").revision, "absent");
+});
+
+// Opt-in microbenchmark. Excludes Obsidian I/O, network and server latency.
+// FNS_SYNC_BENCH=500 node --test --test-name-pattern="sync benchmark" tests/vnext-protocol.test.mjs
+if (process.env.FNS_SYNC_BENCH) test("sync benchmark: empty indexed round and live note ACK", async () => {
+  const iterations = Number(process.env.FNS_SYNC_BENCH);
+  assert.ok(Number.isSafeInteger(iterations) && iterations > 0);
+  const h = createFullHarness({ outbox: true });
+  const { plugin, wsManager, operatorMod, sent } = h;
+  await wsManager.register();
+  wsManager.client.isOpen = true;
+  wsManager.handleStructuredMessage("Authorization", { code: 200, vault: "main", data: makeVNextCapabilities() });
+  plugin.localStorageManager.getStorageConfigs = () => [];
+  const types = ["note", "file", "folder", "setting"];
+  Object.assign(plugin.progressTracker, {
+    getActiveTypes: () => types,
+    isTypeFullyDone: type => plugin[type === "setting" ? "configSyncEnd" : type + "SyncEnd"],
+    getTypeTaskTotal: () => 0,
+    getOverallPct: () => 100,
+  });
+  Object.assign(plugin.smartSync, { begin: () => [], configCandidates: () => [], finish: () => true });
+  for (const manager of [plugin.fileHashManager, plugin.configHashManager, plugin.folderSnapshotManager]) {
+    Object.assign(manager, { flush: noop, removeFileHashes: noop, removeFolders: noop, reconcileWithVault: noop });
+  }
+  async function measure(label, run, prepare = noop) {
+    const times = [];
+    for (let i = 0; i < iterations + 50; i++) {
+      sent.length = h.logs.length = 0;
+      const fixture = prepare(i);
+      const start = performance.now();
+      await run(i, fixture);
+      if (i >= 50) times.push((performance.now() - start) * 1000);
+    }
+    times.sort((a,b) => a-b);
+    const percentile = q => Math.round(times[Math.ceil(times.length * q) - 1] * 10) / 10;
+    console.log(JSON.stringify({label, iterations, medianUs: percentile(0.5), p95Us: percentile(0.95)}));
+  }
+  await measure("empty", async i => {
+    await operatorMod.handleSync(plugin, true);
+    const context = plugin.activeSyncContext;
+    assert.ok(context, JSON.stringify(h.logs).slice(-420));
+    assert.deepEqual(sent.map(m => m.action).sort(), ["FileSync","FolderSync","NoteSync","SettingSync"]);
+    for (const {action} of sent.slice()) {
+      await operatorMod.receiveOperators.get(action + "End")({context, lastTime: 500000+i}, plugin);
+    }
+    await operatorMod.checkSyncCompletion(plugin, undefined, Date.now(), context);
+    assert.equal(plugin.activeSyncContext, null);
+    assert.equal(h.metadata.get("lastNoteSyncTime"), 500000+i);
+  });
+  const path = "notes/edit.md";
+  await measure("live", async (_, {file, lastTime, revision}) => {
+    await h.opNote.noteModify(file, plugin, true);
+    assert.deepEqual(sent.map(m => m.action), ["NoteCommit"]);
+    wsManager.handleStructuredMessage(wsAction.NoteCommitAck, {
+      code: 200, status: true, vault: "main",
+      data: { path, lastTime, clientOpId: sent[0].data.clientOpId, revision },
+    });
+    assert.equal(vnextProtocol.getCachedRevision(plugin, "note", path), revision);
+    assert.equal(plugin.pendingNoteSendSnapshots.size, 0);
+  }, i => {
+    const body = "x".repeat(1024) + i, mtime = 600000 + i;
+    const file = new FakeTFile(path, body, mtime);
+    h.diskFiles.set(path, file);
+    return { file, lastTime: mtime + 1, revision: vnextProtocol.computeRevision(mtime + 1, mtime, body) };
+  });
+  assert.equal(h.retryCalls.length, 0);
 });

@@ -960,12 +960,10 @@ test("one-way push NoteSyncMtime/FileSyncMtime confirm hashes, mtime, pending ma
   const state = new SyncState();
   state.activeSyncContext = "round";
   state.direction = "push";
-  state.pendingNotePushPaths.add("note.md");
-  state.pendingNotePushPageIndex.set("note.md", 2);
+  state.pendingNotePushPaths.set("note.md", 2);
   state.pendingNoteSendSnapshots.set("note.md", { hash: "note-hash", mtime: 10, size: 5 });
   state.pendingNoteModifies.set("note.md", "note-hash");
-  state.pendingFilePushPaths.add("img.png");
-  state.pendingFilePushPageIndex.set("img.png", 1);
+  state.pendingFilePushPaths.set("img.png", 1);
   state.pendingFileSendSnapshots.set("img.png", { hash: "file-hash", mtime: 20, size: 9 });
   state.pendingUploadHashes.set("img.png", "file-hash");
 

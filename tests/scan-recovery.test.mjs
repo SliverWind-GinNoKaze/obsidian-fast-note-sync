@@ -256,8 +256,7 @@ async function run(paths, n, action, lag = 1, invalidate) {
     pendingConfigModifies: new Map(),
     pendingConfigDeleteAcks: new Set(),
     syncState: {
-      pendingConfigPushPaths: new Set(),
-      pendingConfigPushPageIndex: new Map(),
+      pendingConfigPushPaths: new Map(),
       activeSyncContext: null,
     },
     lastSyncMtime: new Map(),
@@ -368,7 +367,7 @@ test("settings upload slots cannot block incoming metadata acknowledgements",asy
     app:{vault:{configDir:".obsidian",adapter:{exists:async()=>false}}},
     ignoredConfigFiles:new Set(),addIgnoredConfigFile:noop,removeIgnoredConfigFile:noop,
     recordSyncCompleted:noop,concurrencyLimiter:{releaseSlot:noop},
-    syncState:{pendingConfigPushPaths:new Set(),pendingConfigPushPageIndex:new Map()}};
+    syncState:{pendingConfigPushPaths:new Map()}};
   const api={};
   runInNewContext(js,{exports:api,window:{setTimeout,clearTimeout},require:()=>stubs});
   // Once disk access resumes, later retries and the fifth queued upload must also proceed.

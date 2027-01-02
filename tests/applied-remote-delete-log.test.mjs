@@ -166,8 +166,7 @@ test("receiveNoteSyncDelete logs applied deletions with vault/clientName, tracks
       conflictedPaths: new Set(),
       newConflictedPathsThisRound: new Set(),
       pendingNoteSendSnapshots: new Map(),
-      pendingNotePushPaths: new Set(),
-      pendingNotePushPageIndex: new Map(),
+      pendingNotePushPaths: new Map(),
       appliedNote: { upload: 0, modify: 0, delete: 0 },
       alreadyAbsentDeletes: 0,
     };

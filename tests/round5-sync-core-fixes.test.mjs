@@ -285,7 +285,7 @@ test("failed handleSync cancels only round-owned limiter work and keeps live act
     if (action === "NoteSync") {
       const context = p.syncState.activeSyncContext;
       p.syncState.pendingNoteSendSnapshots.set("round.md", { hash: "round", mtime: 10, size: 5, context });
-      p.syncState.pendingNotePushPaths.add("round.md");
+      p.syncState.pendingNotePushPaths.set("round.md", undefined);
       assert.equal(await limiter.waitForSlot("round.md"), true);
       queuedRound = limiter.waitForSlot("round-queued.md");
       queuedLive = limiter.waitForSlot("live-wait.md");
@@ -325,7 +325,7 @@ test("cancelSync cancels only round-owned limiter work and preserves live upload
   p.syncState.pendingNoteSendSnapshots.set("live-wait.md", { hash: "queued", mtime: 10, size: 5 });
   assert.equal(await limiter.waitForSlot("round.md"), true);
   p.syncState.pendingNoteSendSnapshots.set("round.md", { hash: "round", mtime: 10, size: 5, context: "ctx-cancel" });
-  p.syncState.pendingNotePushPaths.add("round.md");
+  p.syncState.pendingNotePushPaths.set("round.md", undefined);
   const queuedRound = limiter.waitForSlot("round-queued.md");
   const queuedLive = limiter.waitForSlot("live-wait.md");
 

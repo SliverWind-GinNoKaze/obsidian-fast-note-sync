@@ -371,7 +371,7 @@ test("failed handleSync clears only round-owned upload snapshots and keeps live 
       p.syncState.pendingFileSendSnapshots.set("round.bin", { hash: "r", mtime: 10, size: 1, context: ctx });
       p.syncState.pendingNoteSendSnapshots.set("live.md", { hash: "l", mtime: 10, size: 1 });
       p.syncState.pendingFileSendSnapshots.set("live.bin", { hash: "l", mtime: 10, size: 1 });
-      p.syncState.pendingNotePushPaths.add("round.md");
+      p.syncState.pendingNotePushPaths.set("round.md", undefined);
       throw new Error("Simulated batch send failure");
     }
     return true;

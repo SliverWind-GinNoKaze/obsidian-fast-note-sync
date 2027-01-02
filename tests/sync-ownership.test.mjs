@@ -143,8 +143,7 @@ for (const [path, change, ack] of [
   const p = setup();
   p.activeSyncContext = "round";
   p.pendingFileSendSnapshots.set("a.bin", { sessionId: "latest", hash: "h", context: "round" });
-  p.pendingFilePushPaths.add("a.bin");
-  p.pendingFilePushPageIndex.set("a.bin", 0);
+  p.pendingFilePushPaths.set("a.bin", 0);
   await p.concurrencyLimiter.waitForSlot("a.bin");
   file.receiveFileUploadSessionNotFound("older", p);
   assert.equal(p.pendingFileSendSnapshots.size, 1);

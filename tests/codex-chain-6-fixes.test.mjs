@@ -309,7 +309,7 @@ test("#2 receiveNoteSyncMtime aborts rewrite if note changed during read", async
 
   const plugin = {
     settings: { syncEnabled: true },
-    syncState: { activeSyncContext: "ctx", conflictedPaths: new Set(), pendingNoteSendSnapshots: new Map(), pendingNotePushPaths: new Set(), pendingNotePushPageIndex: new Map() },
+    syncState: { activeSyncContext: "ctx", conflictedPaths: new Set(), pendingNoteSendSnapshots: new Map(), pendingNotePushPaths: new Map() },
     pendingNoteModifies: new Map(),
     lastSyncMtime: new Map(),
     noteSyncTasks: { failed: 0 },

@@ -97,10 +97,8 @@ function makeEnv(t, entries = [], opts = {}) {
     newConflictedPathsThisRound: new Set(),
     pendingNoteSendSnapshots,
     pendingFileSendSnapshots,
-    pendingNotePushPaths: new Set(),
-    pendingNotePushPageIndex: new Map(),
-    pendingFilePushPaths: new Set(),
-    pendingFilePushPageIndex: new Map(),
+    pendingNotePushPaths: new Map(),
+    pendingFilePushPaths: new Map(),
     declaredFileSnapshots: new Map(),
     dropConflict(path, persist, refresh) {
       const had = conflictedPaths.delete(path);

@@ -430,7 +430,7 @@ export class WebSocketManager {
     if (this.plugin.smartSync) {
       for (const path of this.plugin.syncState.pendingFileSendSnapshots.keys()) this.plugin.smartSync.retryTransfer(path);
       for (const path of this.plugin.syncState.pendingNoteSendSnapshots.keys()) this.plugin.smartSync.retryTransfer(path);
-      for (const path of this.plugin.syncState.pendingConfigPushPaths) this.plugin.smartSync.retryTransfer(path, true);
+      for (const path of this.plugin.syncState.pendingConfigPushPaths.keys()) this.plugin.smartSync.retryTransfer(path, true);
       this.plugin.smartSync.disconnect();
     }
     this.currentStartHandleId++;

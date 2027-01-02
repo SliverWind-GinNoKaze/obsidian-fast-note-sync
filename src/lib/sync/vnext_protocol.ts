@@ -8,33 +8,23 @@ type PushKind = Exclude<ResourceKind, "folder">;
 const pushNames = { note: "Note", file: "File", setting: "Config" } as const;
 
 function pushState(state: FastSync["syncState"], kind: PushKind) {
-  const name = pushNames[kind];
-  return { paths: state[`pending${name}PushPaths`], pages: state[`pending${name}PushPageIndex`] };
+  return state[`pending${pushNames[kind]}PushPaths`];
 }
 
 export function registerSyncPush(state: FastSync["syncState"], kind: PushKind, path: string, page?: number) {
-  const { paths, pages } = pushState(state, kind);
-  paths.add(path);
-  if (page === undefined) pages.delete(path);
-  else pages.set(path, page);
+  pushState(state, kind).set(path, page);
 }
 
 export function takeSyncPush(state: FastSync["syncState"], kind: PushKind, path: string, raw?: string | null) {
-  const { paths, pages } = pushState(state, kind);
-  const pushPageIndex = pages.get(path) ?? (raw ? pages.get(raw) : undefined);
+  const paths = pushState(state, kind);
+  const pushPageIndex = paths.get(path) ?? (raw ? paths.get(raw) : undefined);
   const direct = paths.delete(path);
-  pages.delete(path);
   const alias = !!raw && raw !== path && paths.delete(raw);
-  if (raw && raw !== path) pages.delete(raw);
-  return { wasSyncPush: direct || alias || pushPageIndex !== undefined, pushPageIndex };
+  return { wasSyncPush: direct || alias, pushPageIndex };
 }
 
 export function clearSyncPushes(state: FastSync["syncState"]) {
-  for (const kind of ["note", "file", "setting"] as const) {
-    const { paths, pages } = pushState(state, kind);
-    pages?.clear();
-    paths?.clear();
-  }
+  for (const kind of ["note", "file", "setting"] as const) pushState(state, kind)?.clear();
 }
 
 // Each resource owns separate write and structural deadlines. Replacing or
@@ -1080,6 +1070,9 @@ export function clearPendingResourceHeads(plugin: FastSync | undefined | null): 
   if (!plugin) return;
   const state = pluginHeads.get(plugin);
   if (!state) return;
+  // Late sends close over this state. Detach it before another socket
+  // registers the same path so old cleanup cannot remove its request.
+  pluginHeads.delete(plugin);
   for (const [ctx, pending] of Array.from(state.byContext)) {
     window.clearTimeout(pending.timer);
     state.byContext.delete(ctx);
@@ -1171,7 +1164,6 @@ export async function hydrateResourceHeads(
     }
   }
 
-  const batchPromises: Promise<void>[] = [];
   for (let i = 0; i < toFetch.length; i += RESOURCE_HEADS_MAX_BATCH) {
     const chunk = toFetch.slice(i, i + RESOURCE_HEADS_MAX_BATCH);
     const context = `rh-${Date.now().toString(36)}-${++headsRequestSeq}`;
@@ -1180,11 +1172,12 @@ export async function hydrateResourceHeads(
       resolveBatch = resolve;
     });
 
-    const timer = window.setTimeout(() => {
-      if (state.byContext.delete(context)) {
-        resolveBatch(new Map());
-      }
-    }, timeoutMs);
+    const fail = () => {
+      if (!state.byContext.delete(context)) return;
+      window.clearTimeout(timer);
+      resolveBatch(new Map());
+    };
+    const timer = window.setTimeout(fail, timeoutMs);
 
     state.byContext.set(context, {
       kind,
@@ -1200,56 +1193,29 @@ export async function hydrateResourceHeads(
       waitPromises.push({ path, promise: itemPromise });
     }
 
-    const cleanupKeys = () => {
-      for (const path of chunk) {
-        state.inFlightByPath.delete(inFlightKey(kind, path));
-      }
-    };
+    // The ACK, timeout or disconnect settles the read even if the transport
+    // never finishes sending. A late send failure cannot settle it twice.
+    void batchResultPromise.then(() => {
+      for (const path of chunk) state.inFlightByPath.delete(inFlightKey(kind, path));
+    });
 
-    const sendPromise = Promise.resolve(
-      plugin.websocket.SendMessage(
+    try {
+      const send = plugin.websocket.SendMessage(
         "ResourceHeads",
-        {
-          vault: plugin.settings.vault,
-          kind,
-          paths: chunk,
-          context,
-        },
+        { vault: plugin.settings.vault, kind, paths: chunk, context },
         undefined,
         undefined,
         context
-      )
-    )
-      .then((sent) => {
-        if (!sent) {
-          const pending = state.byContext.get(context);
-          if (pending) {
-            window.clearTimeout(pending.timer);
-            state.byContext.delete(context);
-            pending.resolve(new Map());
-          }
-        }
-      })
-      .catch(() => {
-        const pending = state.byContext.get(context);
-        if (pending) {
-          window.clearTimeout(pending.timer);
-          state.byContext.delete(context);
-          pending.resolve(new Map());
-        }
-      });
-
-    batchPromises.push(
-      Promise.all([sendPromise, batchResultPromise]).then(() => {
-        cleanupKeys();
-      })
-    );
+      );
+      void Promise.resolve(send).then(sent => { if (!sent) fail(); }, fail);
+    } catch {
+      fail();
+    }
   }
 
   const settled = await Promise.all(
     waitPromises.map(async ({ path, promise }) => ({ path, item: await promise }))
   );
-  await Promise.all(batchPromises);
 
   for (const { path, item } of settled) {
     if (item) {
