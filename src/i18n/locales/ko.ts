@@ -475,6 +475,8 @@ export default {
   "ui.status.config_conflict_summary": "확인이 필요한 설정 충돌이 ${count}개 있습니다. 충돌 목록에서 확인하세요.",
   "ui.status.failed": "동기화 실패",
   "ui.status.warning": "동기화 경고",
+  "ui.status.server_update_required": "서버 업데이트 필요",
+  "ui.status.server_update_required_notice": "동기화가 일시 중지되었습니다. 관리자에게 서버 업데이트 및 새 동기화 프로토콜 활성화를 요청한 다음 다시 연결하세요. 로컬 노트와 동기화 대기 중인 변경 사항은 유지됩니다.",
   "ui.status.version_blocked": "플러그인 업데이트 필요",
   "ui.status.version_blocked_notice": "동기화가 일시 중지되었습니다: 서버에서 최신 플러그인 버전(${requirement})을 요구합니다. 플러그인을 업데이트하세요. 로컬 파일은 변경되지 않았습니다.",
   "ui.version_blocked.title": "플러그인 업그레이드 필요",

@@ -16,7 +16,7 @@ const safeReadNoteText = (app: FastSync["app"], file: TFile): Promise<string> =>
   typeof readVaultNoteText === "function" ? readVaultNoteText(app, file) : app.vault.read(file);
 import { SyncLogManager } from "./sync_log_manager";
 import {
-  registerSyncPush, takeSyncPush, noteAcks, noteOpAcks,
+  registerSyncPush, takeSyncPush, matchOperation, noteAcks, noteOpAcks,
   supportsClientOpId,
   useNoteCommit,
   applyOrInvalidateRevision,
@@ -50,7 +50,6 @@ function newNoteClientOpId(): string {
   return `note-op-${Date.now().toString(36)}-${++localNoteClientOpSeq}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-type RetiredAckEntry = { at: number; clientOpId?: string };
 type PendingNoteRename = ReturnType<typeof captureRename> & { clientOpId?: string; movingFile?: TFile };
 const hasClientOpId = (value: unknown): value is string => typeof value === "string" && value.length > 0;
 
@@ -61,126 +60,26 @@ const hasClientOpId = (value: unknown): value is string => typeof value === "str
 type NoteDeleteAckState = {
   owners: Map<string, number>;
   opIds: Map<string, string>;
-  retiredAcks: Map<string, RetiredAckEntry[]>;
 };
 const noteDeleteAckStates = new WeakMap<FastSync, NoteDeleteAckState>();
 const noteModifySlotBusy = new WeakMap<FastSync, Set<string>>();
 let noteDeleteAckOwnerSeq = 0;
-const RETIRED_NOTE_DELETE_ACK_TTL_MS = 30000;
-// Path-only NoteModifyAck cannot identify the upload generation. When an
-// in-flight snapshot is discarded before its ACK (delete/converge/remote
-// replace), remember that a late ACK is still owed so it cannot confirm a new
-// upload that later reuses the same path.
-// 协议 ACK 只有路径没有代次：丢弃未确认上传快照时记录迟到 ACK 墓碑，防止误确认同路径新上传。
-const noteUploadAckStates = new WeakMap<FastSync, Map<string, RetiredAckEntry[]>>();
-const RETIRED_NOTE_UPLOAD_ACK_TTL_MS = 30000;
-
 function noteDeleteAckState(plugin: FastSync): NoteDeleteAckState {
   let state = noteDeleteAckStates.get(plugin);
   if (!state) {
-    state = { owners: new Map<string, number>(), opIds: new Map<string, string>(), retiredAcks: new Map<string, RetiredAckEntry[]>() };
+    state = { owners: new Map<string, number>(), opIds: new Map<string, string>() };
     noteDeleteAckStates.set(plugin, state);
   }
   return state;
 }
 
-function pruneRetiredEntries(entries: RetiredAckEntry[] | undefined, ttl: number): RetiredAckEntry[] {
-  if (!entries) return [];
-  const cutoff = Date.now() - ttl;
-  return entries.filter(entry => entry.at >= cutoff);
-}
-
-function pruneRetiredNoteDeleteAcks(state: NoteDeleteAckState, path: string): RetiredAckEntry[] {
-  const active = pruneRetiredEntries(state.retiredAcks.get(path), RETIRED_NOTE_DELETE_ACK_TTL_MS);
-  if (active.length) state.retiredAcks.set(path, active);
-  else state.retiredAcks.delete(path);
-  return active;
-}
-
-function markNoteDeleteAckRetired(plugin: FastSync, path: string, clientOpId?: string): void {
-  // vNext servers correlate ACKs directly via clientOpId; skip retired-ACK tombstone bookkeeping.
-  if (supportsClientOpId(plugin)) return;
-  const state = noteDeleteAckState(plugin);
-  const entries = pruneRetiredNoteDeleteAcks(state, path);
-  entries.push({ at: Date.now(), ...(clientOpId ? { clientOpId } : {}) });
-  state.retiredAcks.set(path, entries.slice(-8));
-}
-
-function consumeRetiredNoteDeleteAck(plugin: FastSync, path: string): boolean {
-  const state = noteDeleteAckStates.get(plugin);
-  if (!state) return false;
-  const entries = pruneRetiredNoteDeleteAcks(state, path);
-  if (!entries.length) return false;
-  entries.shift();
-  if (entries.length) state.retiredAcks.set(path, entries);
-  else state.retiredAcks.delete(path);
-  return true;
-}
-
-function consumeRetiredNoteDeleteAckByOpId(plugin: FastSync, path: string, clientOpId: string): boolean {
-  const state = noteDeleteAckStates.get(plugin);
-  if (!state) return false;
-  const entries = pruneRetiredNoteDeleteAcks(state, path);
-  const index = entries.findIndex(entry => entry.clientOpId === clientOpId);
-  if (index === -1) return false;
-  entries.splice(index, 1);
-  if (entries.length) state.retiredAcks.set(path, entries);
-  else state.retiredAcks.delete(path);
-  return true;
-}
-
-function pruneRetiredNoteUploadAcks(plugin: FastSync, path: string): RetiredAckEntry[] {
-  let state = noteUploadAckStates.get(plugin);
-  if (!state) {
-    state = new Map<string, RetiredAckEntry[]>();
-    noteUploadAckStates.set(plugin, state);
-  }
-  const active = pruneRetiredEntries(state.get(path), RETIRED_NOTE_UPLOAD_ACK_TTL_MS);
-  if (active.length) state.set(path, active);
-  else state.delete(path);
-  return active;
-}
-
-function markNoteModifyAckRetired(plugin: FastSync, path: string, clientOpId?: string): void {
-  // vNext servers correlate ACKs directly via clientOpId; skip retired-ACK tombstone bookkeeping.
-  if (supportsClientOpId(plugin)) return;
-  const entries = pruneRetiredNoteUploadAcks(plugin, path);
-  entries.push({ at: Date.now(), ...(clientOpId ? { clientOpId } : {}) });
-  noteUploadAckStates.get(plugin)?.set(path, entries.slice(-8));
-}
-
-function consumeRetiredNoteModifyAck(plugin: FastSync, path: string): boolean {
-  const state = noteUploadAckStates.get(plugin);
-  if (!state) return false;
-  const entries = pruneRetiredNoteUploadAcks(plugin, path);
-  if (!entries.length) return false;
-  entries.shift();
-  if (entries.length) state.set(path, entries);
-  else state.delete(path);
-  return true;
-}
-
-function consumeRetiredNoteModifyAckByOpId(plugin: FastSync, path: string, clientOpId: string): boolean {
-  const state = noteUploadAckStates.get(plugin);
-  if (!state) return false;
-  const entries = pruneRetiredNoteUploadAcks(plugin, path);
-  const index = entries.findIndex(entry => entry.clientOpId === clientOpId);
-  if (index === -1) return false;
-  entries.splice(index, 1);
-  if (entries.length) state.set(path, entries);
-  else state.delete(path);
-  return true;
-}
-
-// Retire an in-flight note upload snapshot without waiting for its ACK.
-// Returns true only when a snapshot actually existed (ownership was dropped).
 function retireNoteUploadSnapshot(plugin: FastSync, path: string): boolean {
   const snapshots = plugin.syncState?.pendingNoteSendSnapshots;
   if (!snapshots?.has?.(path)) return false;
   const clientOpId = snapshots.get(path)?.clientOpId;
   snapshots.delete(path);
   noteAcks.cancel(plugin, path, false);
-  markNoteModifyAckRetired(plugin, path, clientOpId);
+  noteAcks.retire(plugin, path, clientOpId);
   return true;
 }
 
@@ -229,7 +128,7 @@ function dropPendingNoteDeleteReservation(
   pendingSet?.delete?.(normalized);
   if (hadPending || hadOwner) {
     noteOpAcks.cancel(plugin, `delete:${normalized}`);
-    if (options.markRetired !== false) markNoteDeleteAckRetired(plugin, normalized, clientOpId);
+    if (options.markRetired !== false) noteOpAcks.retire(plugin, normalized, clientOpId);
     if (options.releaseSlot && canReleaseNoteDeleteSlot(plugin, normalized)) {
       plugin.concurrencyLimiter?.releaseSlot?.(normalized);
     }
@@ -623,7 +522,7 @@ function notePriority(plugin: FastSync, path: string): { priority: number; bulk:
  * 笔记修改事件处理
  */
 export const noteModify = async function (file: TAbstractFile, plugin: FastSync, eventEnter: boolean = false,
-    push?: {baseHash: string; current: (content: string) => boolean},
+    push?: {baseHash: string; clientOpId?: string; current: (content: string, hash: string) => boolean},
     onSkip?: (reason: "unchanged" | "busy" | "excluded") => void) {
   if (!push && plugin.smartSync?.holdRepair?.(normalizePath(file.path))) return;
   if (plugin.settings.syncEnabled == false || plugin.settings.readonlySyncEnabled) return;
@@ -709,7 +608,7 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
       if (!useCommit && probeEmptyNoteInsteadOfUpload(plugin, normalizedPath, content, baseHash)) {
         return;
       }
-      if (push && (!useCommit || !push.current(content))) return;
+      if (push && (!useCommit || !push.current(content, contentHash))) return;
       const commitBase = useCommit
         ? push ?? await resolveCommitBaseHash(plugin, "note", normalizedPath, "modify", baseHash)
         : null;
@@ -722,7 +621,7 @@ export const noteModify = async function (file: TAbstractFile, plugin: FastSync,
         ownedByAck = true;
         return;
       }
-      const clientOpId = newNoteClientOpId();
+      const clientOpId = push?.clientOpId ?? newNoteClientOpId();
       const sendData = useCommit
         ? {
             vault: plugin.settings.vault,
@@ -1887,7 +1786,6 @@ export const receiveNoteSyncEnd = async function (data: unknown, plugin: FastSyn
   plugin.noteSyncTasks.needSyncMtime = syncData.needSyncMtimeCount || 0;
   plugin.noteSyncTasks.needDelete = syncData.needDeleteCount || 0;
 
-  plugin.syncTypeCompleteCount++;
 };
 
 /**
@@ -2154,68 +2052,9 @@ export const receiveNoteSyncRename = async function (data: { path: string, oldPa
 export const receiveNoteModifyAck = function (data: { lastTime?: number; path?: string; clientOpId?: string; revision?: string }, plugin: FastSync) {
   let normalizedPath = data.path ? normalizePath(data.path) : "";
   const clientOpId = hasClientOpId(data.clientOpId) ? data.clientOpId : "";
-  const directOpCorrelation = supportsClientOpId(plugin);
-  if (directOpCorrelation) {
-    // vNext fast path: server guarantees clientOpId echo; correlate directly without retired-ACK tombstones or path-only guessing.
-    if (!clientOpId) {
-      dump(`NoteModifyAck ignored (missing clientOpId on vNext server): ${normalizedPath}`);
-      return;
-    }
-    let snapshot = normalizedPath ? plugin.syncState.pendingNoteSendSnapshots.get(normalizedPath) : undefined;
-    if (!snapshot || snapshot.clientOpId !== clientOpId) {
-      snapshot = undefined;
-      let matchedPath = "";
-      for (const [candidatePath, candidate] of plugin.syncState.pendingNoteSendSnapshots) {
-        if (candidate.clientOpId === clientOpId) {
-          matchedPath = candidatePath;
-          snapshot = candidate;
-          break;
-        }
-      }
-      if (!snapshot) {
-        dump(`NoteModifyAck ignored (unknown/stale clientOpId): ${clientOpId}`);
-        return;
-      }
-      normalizedPath = matchedPath;
-    }
-  } else if (clientOpId) {
-    // Legacy server with partial clientOpId support
-    let snapshot = normalizedPath ? plugin.syncState.pendingNoteSendSnapshots.get(normalizedPath) : undefined;
-    if (!snapshot || snapshot.clientOpId !== clientOpId) {
-      snapshot = undefined;
-      let matchedPath = "";
-      for (const [candidatePath, candidate] of plugin.syncState.pendingNoteSendSnapshots) {
-        if (candidate.clientOpId === clientOpId) {
-          matchedPath = candidatePath;
-          snapshot = candidate;
-          break;
-        }
-      }
-      if (!snapshot) {
-        let retired = normalizedPath ? consumeRetiredNoteModifyAckByOpId(plugin, normalizedPath, clientOpId) : false;
-        if (!retired) {
-          const retiredState = noteUploadAckStates.get(plugin);
-          if (retiredState) {
-            for (const candidatePath of Array.from(retiredState.keys())) {
-              if (candidatePath === normalizedPath) continue;
-              if (consumeRetiredNoteModifyAckByOpId(plugin, candidatePath, clientOpId)) {
-                retired = true;
-                break;
-              }
-            }
-          }
-        }
-        dump(`NoteModifyAck ignored (${retired ? "retired" : "unknown"} clientOpId): ${clientOpId}`);
-        return;
-      }
-      normalizedPath = matchedPath;
-    }
-  } else if (normalizedPath && consumeRetiredNoteModifyAck(plugin, normalizedPath)) {
-    // Legacy path-only ACK consumes one retired upload tombstone without touching
-    // a newer snapshot, watchdog, pending marker or slot.
-    dump(`NoteModifyAck ignored (retired upload): ${normalizedPath}`);
-    return;
-  }
+  normalizedPath = noteAcks.resolve(plugin, plugin.syncState.pendingNoteSendSnapshots, normalizedPath, clientOpId);
+  if (normalizedPath && clientOpId) noteAcks.settle(plugin, normalizedPath, clientOpId, true);
+  if (!normalizedPath) return;
   if (normalizedPath) {
     applyOrInvalidateRevision(plugin, "note", normalizedPath, data.revision);
     noteAcks.cancel(plugin, normalizedPath, true);
@@ -2381,54 +2220,8 @@ export const receiveNoteDeleteAck = function (data: { lastTime?: number; path?: 
   let normalizedPath = data.path ? normalizePath(data.path) : "";
   const clientOpId = hasClientOpId(data.clientOpId) ? data.clientOpId : "";
   const state = noteDeleteAckStates.get(plugin);
-  const directOpCorrelation = supportsClientOpId(plugin);
-  if (directOpCorrelation) {
-    if (!clientOpId) {
-      dump(`NoteDeleteAck ignored (missing clientOpId on vNext server): ${normalizedPath}`);
-      return;
-    }
-    let matchedPath = "";
-    if (state && normalizedPath && state.opIds.get(normalizedPath) === clientOpId) matchedPath = normalizedPath;
-    if (!matchedPath && state) {
-      for (const [candidatePath, candidateOpId] of state.opIds) {
-        if (candidateOpId === clientOpId) {
-          matchedPath = candidatePath;
-          break;
-        }
-      }
-    }
-    if (!matchedPath) {
-      dump(`NoteDeleteAck ignored (unknown/stale clientOpId): ${clientOpId}`);
-      return;
-    }
-    normalizedPath = matchedPath;
-  } else if (clientOpId) {
-    let matchedPath = "";
-    if (state && normalizedPath && state.opIds.get(normalizedPath) === clientOpId) matchedPath = normalizedPath;
-    if (!matchedPath && state) {
-      for (const [candidatePath, candidateOpId] of state.opIds) {
-        if (candidateOpId === clientOpId) {
-          matchedPath = candidatePath;
-          break;
-        }
-      }
-    }
-    if (!matchedPath) {
-      let retired = normalizedPath ? consumeRetiredNoteDeleteAckByOpId(plugin, normalizedPath, clientOpId) : false;
-      if (!retired && state) {
-        for (const candidatePath of Array.from(state.retiredAcks.keys())) {
-          if (candidatePath === normalizedPath) continue;
-          if (consumeRetiredNoteDeleteAckByOpId(plugin, candidatePath, clientOpId)) {
-            retired = true;
-            break;
-          }
-        }
-      }
-      dump(`NoteDeleteAck ignored (${retired ? "retired" : "unknown"} clientOpId): ${clientOpId}`);
-      return;
-    }
-    normalizedPath = matchedPath;
-  }
+  normalizedPath = noteOpAcks.resolve(plugin, state?.opIds, normalizedPath, clientOpId,
+    state?.owners.has(normalizedPath) ? "activeDelete" : undefined);
   if (!normalizedPath) return;
   if (data.revision) {
     applyOrInvalidateRevision(plugin, "note", normalizedPath, data.revision);
@@ -2439,8 +2232,6 @@ export const receiveNoteDeleteAck = function (data: { lastTime?: number; path?: 
   if (hasPending) plugin.syncOutbox?.ackDelete(normalizedPath);
   const owner = state?.owners.get(normalizedPath);
   if (!state || owner === undefined) {
-    // An ACK for a retired delete must be consumed without touching newer state.
-    if (!clientOpId && consumeRetiredNoteDeleteAck(plugin, normalizedPath)) return;
     if (!hasPending) return;
     // Legacy/manual reservation without a token: preserve existing cleanup behavior.
     noteOpAcks.cancel(plugin, `delete:${normalizedPath}`);
@@ -2511,16 +2302,7 @@ export function acceptNoteClientOpError(plugin: FastSync, action: string, path: 
   if (action.includes("Delete")) {
     const state = noteDeleteAckStates.get(plugin);
     if (!state) return false;
-    let matchedPath = "";
-    if (normalizedPath && state.opIds.get(normalizedPath) === clientOpId) matchedPath = normalizedPath;
-    if (!matchedPath) {
-      for (const [candidatePath, candidateOpId] of state.opIds) {
-        if (candidateOpId === clientOpId) {
-          matchedPath = candidatePath;
-          break;
-        }
-      }
-    }
+    const matchedPath = matchOperation(state.opIds, normalizedPath, clientOpId);
     if (!matchedPath) return false;
     state.owners.delete(matchedPath);
     state.opIds.delete(matchedPath);
@@ -2533,17 +2315,9 @@ export function acceptNoteClientOpError(plugin: FastSync, action: string, path: 
   }
   const snapshots = plugin.syncState?.pendingNoteSendSnapshots;
   if (!snapshots) return false;
-  let matchedPath = "";
-  if (normalizedPath && snapshots.get(normalizedPath)?.clientOpId === clientOpId) matchedPath = normalizedPath;
-  if (!matchedPath) {
-    for (const [candidatePath, candidate] of snapshots) {
-      if (candidate.clientOpId === clientOpId) {
-        matchedPath = candidatePath;
-        break;
-      }
-    }
-  }
+  const matchedPath = matchOperation(snapshots, normalizedPath, clientOpId);
   if (!matchedPath) return false;
+  noteAcks.settle(plugin, matchedPath, clientOpId, false);
   noteAcks.cancel(plugin, matchedPath, true);
   if (matchedPath !== normalizedPath) {
     snapshots.delete(matchedPath);

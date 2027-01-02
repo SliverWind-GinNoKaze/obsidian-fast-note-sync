@@ -248,8 +248,6 @@ export default class FastSync extends Plugin {
   set folderSyncTasks(v: SyncState["folderSyncTasks"]) { this.syncState.folderSyncTasks = v }
 
   // SyncState — progress counters
-  get syncTypeCompleteCount() { return this.syncState.syncTypeCompleteCount }
-  set syncTypeCompleteCount(v: number) { this.syncState.syncTypeCompleteCount = v }
   get expectedSyncCount() { return this.syncState.expectedSyncCount }
   set expectedSyncCount(v: number) { this.syncState.expectedSyncCount = v }
   get totalFilesToDownload() { return this.syncState.totalFilesToDownload }

@@ -5,7 +5,7 @@ import { SyncEndData, FolderSyncRenameMessage } from "../utils/types";
 import { hashContent, dump, dumpError, isFolderSyncPathExcluded, waitForFolderEmpty, trashVaultItem, checkAndNotifyCaseConflict, notifySyncFailureOnce, ensureParentFolder, generateClientOpId } from "../utils/helpers";
 import { SyncLogManager } from "./sync_log_manager";
 import {
-    supportsClientOpId,
+    supportsClientOpId, matchOperation, folderAcks,
     useResourceCommit,
     getCachedRevision,
     applyOrInvalidateRevision,
@@ -193,6 +193,7 @@ function getPendingFolderRenames(plugin: FastSync): Map<string, string> {
 export function clearPendingFolderRenames(plugin: FastSync): void {
     pendingFolderRenames.get(plugin)?.clear();
     pendingFolderRenameOpIds.get(plugin)?.clear();
+    folderAcks.clear(plugin);
     pendingFolderModifyOpIds.get(plugin)?.clear();
     pendingFolderDeleteOpIds.get(plugin)?.clear();
     pendingFolderDeletes.get(plugin)?.splice(0);
@@ -273,7 +274,8 @@ function isNotFoundError(error: unknown): boolean {
     return msg.includes("enoent") || msg.includes("no such file") || msg.includes("does not exist") || msg.includes("not found");
 }
 
-async function sendFolderModifyCore(folder: TFolder, plugin: FastSync): Promise<"sent" | "already_exists" | "failed"> {
+export async function sendFolderModifyCore(folder: TFolder, plugin: FastSync,
+    push?: { baseHash: string; clientOpId: string; current: () => boolean }): Promise<"sent" | "already_exists" | "failed"> {
     const normalizedPath = normalizePath(folder.path);
     let outcome: "sent" | "already_exists" | "failed" = "failed";
     await plugin.lockManager.withLock(normalizedPath, async () => {
@@ -283,7 +285,7 @@ async function sendFolderModifyCore(folder: TFolder, plugin: FastSync): Promise<
             const useCommit = useResourceCommit(plugin);
             let commitBaseHash = "";
             if (useCommit) {
-                const resolved = await resolveCommitBaseHash(plugin, "folder", normalizedPath, "folder_create");
+                const resolved = push ? { baseHash: push.baseHash, alreadyExists: false } : await resolveCommitBaseHash(plugin, "folder", normalizedPath, "folder_create");
                 if (resolved.alreadyExists) {
                     plugin.folderSnapshotManager.setFolderMtime(normalizedPath, RECEIVED_FOLDER_MTIME);
                     plugin.smartSync?.ackStructural?.(normalizedPath);
@@ -292,7 +294,8 @@ async function sendFolderModifyCore(folder: TFolder, plugin: FastSync): Promise<
                 }
                 commitBaseHash = resolved.baseHash;
             }
-            const clientOpId = newFolderClientOpId();
+            if (push && (!useCommit || !push.current() || pendingFolderModifyOpIds.get(plugin)?.has(normalizedPath))) return;
+            const clientOpId = push?.clientOpId ?? newFolderClientOpId();
             const now = Date.now();
             const data = useCommit
                 ? {
@@ -1039,20 +1042,12 @@ export const receiveFolderModifyAck = function (data?: { lastTime?: number; path
             return;
         }
         const opIds = pendingFolderModifyOpIds.get(plugin);
-        let matchedPath = "";
-        if (normalizedPath && opIds?.get(normalizedPath) === clientOpId) matchedPath = normalizedPath;
-        if (!matchedPath && opIds) {
-            for (const [candidatePath, candidateOpId] of opIds) {
-                if (candidateOpId === clientOpId) {
-                    matchedPath = candidatePath;
-                    break;
-                }
-            }
-        }
+        const matchedPath = matchOperation(opIds, normalizedPath, clientOpId);
         if (!matchedPath) {
             dump(`FolderModifyAck ignored (unknown/stale clientOpId): ${clientOpId}`);
             return;
         }
+        folderAcks.settle(plugin, matchedPath, clientOpId, true);
         opIds?.delete(matchedPath);
         normalizedPath = matchedPath;
     }
@@ -1079,18 +1074,7 @@ export const receiveFolderRenameAck = function (data?: { lastTime?: number; path
             dump(`FolderRenameAck ignored (missing clientOpId on vNext server): ${normalizedPath}`);
             return;
         }
-        let matchedKey = "";
-        if (normalizedPath && pendingMap?.has(normalizedPath) && renameOpIds?.get(normalizedPath) === clientOpId) {
-            matchedKey = normalizedPath;
-        }
-        if (!matchedKey && pendingMap && renameOpIds) {
-            for (const [candidatePath, candidateOpId] of renameOpIds) {
-                if (candidateOpId === clientOpId && pendingMap.has(candidatePath)) {
-                    matchedKey = candidatePath;
-                    break;
-                }
-            }
-        }
+        const matchedKey = pendingMap ? matchOperation(renameOpIds, normalizedPath, clientOpId, pendingMap) : "";
         if (!matchedKey) {
             dump(`FolderRenameAck ignored (unknown/stale clientOpId): ${clientOpId}`);
             return;
@@ -1133,18 +1117,7 @@ export const receiveFolderDeleteAck = function (data?: { lastTime?: number; path
         }
         const paths = pendingFolderDeletes.get(plugin) ?? [];
         const opIds = pendingFolderDeleteOpIds.get(plugin);
-        let matchedPath = "";
-        if (normalizedPath && paths.includes(normalizedPath) && opIds?.get(normalizedPath) === clientOpId) {
-            matchedPath = normalizedPath;
-        }
-        if (!matchedPath && opIds) {
-            for (const [candidatePath, candidateOpId] of opIds) {
-                if (candidateOpId === clientOpId && paths.includes(candidatePath)) {
-                    matchedPath = candidatePath;
-                    break;
-                }
-            }
-        }
+        const matchedPath = matchOperation(opIds, normalizedPath, clientOpId, { has: path => paths.includes(path) });
         if (!matchedPath) {
             dump(`FolderDeleteAck ignored (unknown/stale clientOpId): ${clientOpId}`);
             return;
@@ -1180,16 +1153,7 @@ export function acceptFolderClientOpError(plugin: FastSync, action: string, path
         const pendingMap = pendingFolderRenames.get(plugin);
         const opIds = pendingFolderRenameOpIds.get(plugin);
         if (!pendingMap || !opIds) return false;
-        let matchedKey = "";
-        if (normalizedPath && pendingMap.has(normalizedPath) && opIds.get(normalizedPath) === clientOpId) matchedKey = normalizedPath;
-        if (!matchedKey) {
-            for (const [candidatePath, candidateOpId] of opIds) {
-                if (candidateOpId === clientOpId && pendingMap.has(candidatePath)) {
-                    matchedKey = candidatePath;
-                    break;
-                }
-            }
-        }
+        const matchedKey = matchOperation(opIds, normalizedPath, clientOpId, pendingMap);
         if (!matchedKey) return false;
         if (matchedKey !== normalizedPath) {
             pendingMap.delete(matchedKey);
@@ -1201,16 +1165,7 @@ export function acceptFolderClientOpError(plugin: FastSync, action: string, path
         const paths = pendingFolderDeletes.get(plugin) ?? [];
         const opIds = pendingFolderDeleteOpIds.get(plugin);
         if (!opIds) return false;
-        let matchedPath = "";
-        if (normalizedPath && paths.includes(normalizedPath) && opIds.get(normalizedPath) === clientOpId) matchedPath = normalizedPath;
-        if (!matchedPath) {
-            for (const [candidatePath, candidateOpId] of opIds) {
-                if (candidateOpId === clientOpId && paths.includes(candidatePath)) {
-                    matchedPath = candidatePath;
-                    break;
-                }
-            }
-        }
+        const matchedPath = matchOperation(opIds, normalizedPath, clientOpId, { has: path => paths.includes(path) });
         if (!matchedPath) return false;
         if (matchedPath !== normalizedPath) {
             opIds.delete(matchedPath);
@@ -1220,17 +1175,9 @@ export function acceptFolderClientOpError(plugin: FastSync, action: string, path
     }
     const opIds = pendingFolderModifyOpIds.get(plugin);
     if (!opIds) return false;
-    let matchedPath = "";
-    if (normalizedPath && opIds.get(normalizedPath) === clientOpId) matchedPath = normalizedPath;
-    if (!matchedPath) {
-        for (const [candidatePath, candidateOpId] of opIds) {
-            if (candidateOpId === clientOpId) {
-                matchedPath = candidatePath;
-                break;
-            }
-        }
-    }
+    const matchedPath = matchOperation(opIds, normalizedPath, clientOpId);
     if (!matchedPath) return false;
+    folderAcks.settle(plugin, matchedPath, clientOpId, false);
     opIds.delete(matchedPath);
     return true;
 };
@@ -1249,5 +1196,4 @@ export const receiveFolderSyncEnd = async function (data: unknown, plugin: FastS
     plugin.folderSyncTasks.needSyncMtime = syncData.needSyncMtimeCount || 0;
     plugin.folderSyncTasks.needDelete = syncData.needDeleteCount || 0;
 
-    plugin.syncTypeCompleteCount++;
 };

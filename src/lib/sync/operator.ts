@@ -1,4 +1,4 @@
-import { prepareMirror } from "./mirror";
+import { prepareMirror, commitLocalChanges } from "./mirror";
 import { TFolder, TFile, normalizePath } from "obsidian";
 
 import { retryAttachment, fileModify, invalidateFileRevision, receiveFileUpload, receiveFileSyncUpdate, receiveFileSyncDelete, receiveFileSyncMtime, receiveFileSyncChunkDownload, receiveFileSyncEnd, checkAndUploadAttachments, receiveFileSyncRename, receiveFileRenameAck, receiveFileUploadAck, receiveFileDeleteAck, isPluginUnloading, resetFileDownloadSessions, failStalledFileDownloadSessions, clearUploadQueue, releasePendingFileOpSlots, hasPendingDownloadCommit, recoverInterruptedDownloads, resetDownloadCommitAttempts } from "./operator_file";
@@ -748,7 +748,6 @@ function releaseInterruptedRound(plugin: FastSync, context: string | null | unde
 // Every round, including an empty inventory or a single pull, starts and
 // ends with the same task, page and transfer accounting.
 function resetRoundAccounting(plugin: FastSync): void {
-  plugin.syncTypeCompleteCount = 0;
   plugin.resetSyncTasks();
   plugin.syncPageStateMap?.clear?.();
   plugin.totalFilesToDownload = plugin.downloadedFilesCount = 0;
@@ -1478,7 +1477,6 @@ async function receiveSyncEndWrapper(data: unknown, plugin: FastSync, type: "not
     } else if (type === "file") {
       plugin.fileSyncEnd = true;
     }
-    plugin.syncTypeCompleteCount++;
     dump(`[OfflineGuard] Skipped ${type} sync round by user cancellation; preserving pending queues and lastSyncTime`);
     return;
   }
@@ -1493,7 +1491,6 @@ async function receiveSyncEndWrapper(data: unknown, plugin: FastSync, type: "not
     else if (type === "file") plugin.fileSyncEnd = true;
     else if (type === "folder") plugin.folderSyncEnd = true;
     else plugin.configSyncEnd = true;
-    plugin.syncTypeCompleteCount++;
   } else {
     // Only checkSyncCompletion can commit a checkpoint, including for empty inventories.
     // 清空广播可能早于本轮 SettingSyncEnd。 / A clear can precede this round's SettingSyncEnd.
@@ -2824,11 +2821,26 @@ export const handleSync = async function (plugin: FastSync, isLoadLastTime: bool
     plugin.isSyncRequesting = true;
 
     try {
-      const [, vaultResult] = await Promise.all([
-        handleRequestSend(plugin, sendMode, noteData, fileData, configData, folderData, configScanFailed),
-        vaultSend
-      ]);
-      if (vaultResult) throw vaultResult.error;
+      const policy = plugin.syncState.serverCommitProtocol;
+      if (direction === "push" && policy?.requireResourceCommit && policy.requireNoteCommit) {
+        const plan = plugin.syncState.mirror;
+        if (!plan) throw Error("Missing mirror plan");
+        await plan.pushChanges();
+        if (plugin.syncState.activeSyncContext !== context) return;
+        // No Sync pages are sent for commit-only push. Final verification
+        // and guarded cleanup still run through checkSyncCompletion.
+        for (const kind of ["note", "file", "folder"] as const) {
+          plugin.progressTracker.setDownloadTotal(kind, 0, plugin.syncState.syncDownChunkNum);
+          plugin.progressTracker.recordUploadComplete(kind);
+        }
+        plugin.noteSyncEnd = plugin.fileSyncEnd = plugin.folderSyncEnd = true;
+      } else {
+        const [, vaultResult] = await Promise.all([
+          handleRequestSend(plugin, sendMode, noteData, fileData, configData, folderData, configScanFailed),
+          vaultSend
+        ]);
+        if (vaultResult) throw vaultResult.error;
+      }
     } finally {
       if (plugin.syncState.activeSyncContext === context) plugin.isSyncRequesting = false;
     }
@@ -3320,6 +3332,11 @@ export const handleRequestSend = async function (
     const sendResourceDeletions = canSendDeletions(plugin) && !strictResourceCommit;
     dump(`[Sync] Starting batch send: ${folderData.folders.length} folders, ${noteData.notes.length} notes, ${fileData.files.length} files`);
     // Ensure parents always precede descendants across single and multi-batch FolderSync uploads.
+    if (!direction && strictNoteCommit && strictResourceCommit && !plugin.settings.readonlySyncEnabled &&
+        noteData.context && !plugin.syncState.singlePull) {
+      await commitLocalChanges(plugin, noteData.context, folderData.folders, noteData.notes, fileData.files);
+      if (plugin.syncState.activeSyncContext !== noteData.context) return;
+    }
     const orderedFolders = plugin.settings.readonlySyncEnabled
       ? []
       : [...folderData.folders].sort(compareFolderPathsTopDown);

@@ -102,7 +102,7 @@ export class StatusBarManager {
     this.statusBarItem.setAttribute("title", $("ui.log.view_log"));
     const activate = () => {
       const blocked = this.plugin.syncState?.versionBlocked;
-      if (blocked) {
+      if (blocked && blocked.reason !== "SERVER_COMMIT_REQUIRED") {
         new VersionBlockedModal(this.plugin.app, this.plugin, blocked).open();
         return;
       }
@@ -162,7 +162,7 @@ export class StatusBarManager {
   }
 
   mobileVisual() {
-    if (this.plugin.syncState?.versionBlocked) return {icon:"circle-alert", label:$("ui.status.version_blocked")};
+    if (this.plugin.syncState?.versionBlocked) return {icon:"circle-alert", label:this.plugin.syncState.versionBlocked.reason === "SERVER_COMMIT_REQUIRED" ? $("ui.status.server_update_required") : $("ui.status.version_blocked")};
     if (!this.connected) return {icon:"wifi-off", label:$("setting.remote.disconnected")};
     if (this.state === "syncing") return {icon:"ring", label:this.progressText(this.lastPct), pct:this.lastPct};
     if (this.state === "completed") return {icon:"circle-check", label:$("ui.status.completed")};
@@ -412,7 +412,7 @@ export class StatusBarManager {
     if (
       trimmed === failed ||
       trimmed.startsWith(failed) ||
-      trimmed === versionBlocked ||
+      trimmed === versionBlocked || trimmed === $("ui.status.server_update_required") ||
       lower === "sync failed" ||
       lower.startsWith("sync failed") ||
       lower === "plugin update required"
@@ -502,7 +502,7 @@ export class StatusBarManager {
     this.statusBarItem.setAttribute(
       "title",
       this.plugin.syncState?.versionBlocked
-        ? $("ui.version_blocked.title")
+        ? this.plugin.syncState.versionBlocked.reason === "SERVER_COMMIT_REQUIRED" ? $("ui.status.server_update_required_notice") : $("ui.version_blocked.title")
         : hasCounts && text
         ? `${text} · ${$("ui.log.view_log")}`
         : $("ui.log.view_log")

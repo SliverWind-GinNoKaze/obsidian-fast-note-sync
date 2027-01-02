@@ -1,3 +1,4 @@
+import { matchOperation } from "./vnext_protocol";
 import { normalizePath, App } from "obsidian";
 
 import { COMPLETE_SAMPLE_LIMIT, fullContentDigest, getPluginDir, latestTimeIsDecisive, conflictScope, getConfigSyncCustomDirs, hashArrayBuffer, hashContent, dump, dumpError, configIsPathExcluded, isPathInConfigSyncDirs, showSyncNotice, isInWhitelist, readFileSnapshot, checkAndNotifyCaseConflict, notifySyncFailureOnce, parseRules, isPathMatch, SyncRule, isSyncRulesFilePath, isSyncRulesAncestor, generateClientOpId, adapterRemove } from "../utils/helpers";
@@ -1904,7 +1905,6 @@ export const receiveConfigSyncEnd = async function (data: unknown, plugin: FastS
     plugin.configSyncTasks.needSyncMtime = syncData.needSyncMtimeCount || 0;
     plugin.configSyncTasks.needDelete = syncData.needDeleteCount || 0;
 
-    plugin.syncTypeCompleteCount++;
 };
 
 export const receiveConfigSyncClear = async function (_data: unknown, plugin: FastSync) {
@@ -1938,26 +1938,7 @@ export const receiveConfigModifyAck = async function (data: { lastTime?: number;
             dump(`SettingModifyAck ignored (missing clientOpId on vNext server): ${normalizedPath}`);
             return;
         }
-        // 带 opId 时只接受与当前 ConfigWrite 匹配的 ACK；其余安全忽略，绝不触碰新写入/槽位/基线。
-        const writes = configWrites.get(plugin);
-        let write = normalizedPath ? writes?.get(normalizedPath) : undefined;
-        if (!write || write.clientOpId !== clientOpId) {
-            let matchedPath = "";
-            if (writes) {
-                for (const [candidatePath, candidate] of writes) {
-                    if (candidate.clientOpId === clientOpId) {
-                        matchedPath = candidatePath;
-                        write = candidate;
-                        break;
-                    }
-                }
-            }
-            if (!write) {
-                dump(`SettingModifyAck ignored (unknown/stale clientOpId): ${clientOpId}`);
-                return;
-            }
-            normalizedPath = matchedPath;
-        }
+        normalizedPath = matchOperation(configWrites.get(plugin), normalizedPath, clientOpId);
     }
     if (!normalizedPath) return;
     if (!directOpCorrelation) {
@@ -2015,25 +1996,8 @@ export const receiveConfigDeleteAck = function (data: { lastTime?: number; path?
             dump(`SettingDeleteAck ignored (missing clientOpId on vNext server): ${normalizedPath}`);
             return;
         }
-        const opIds = configDeleteOpIds.get(plugin);
-        const pending = plugin.pendingConfigDeleteAcks;
-        let matchedPath = "";
-        if (normalizedPath && pending?.has?.(normalizedPath) && opIds?.get(normalizedPath) === clientOpId) {
-            matchedPath = normalizedPath;
-        }
-        if (!matchedPath && opIds) {
-            for (const [candidatePath, candidateOpId] of opIds) {
-                if (candidateOpId === clientOpId && pending?.has?.(candidatePath)) {
-                    matchedPath = candidatePath;
-                    break;
-                }
-            }
-        }
-        if (!matchedPath) {
-            dump(`SettingDeleteAck ignored (unknown/stale clientOpId): ${clientOpId}`);
-            return;
-        }
-        normalizedPath = matchedPath;
+        normalizedPath = matchOperation(configDeleteOpIds.get(plugin), normalizedPath, clientOpId, plugin.pendingConfigDeleteAcks);
+        if (!normalizedPath) return;
     }
     if (normalizedPath) {
         if (data.revision) {
@@ -2066,16 +2030,7 @@ export function acceptConfigClientOpError(plugin: FastSync, action: string, path
         const opIds = configDeleteOpIds.get(plugin);
         const pending = plugin.pendingConfigDeleteAcks;
         if (!opIds || !pending) return false;
-        let matchedPath = "";
-        if (path && pending.has(path) && opIds.get(path) === clientOpId) matchedPath = path;
-        if (!matchedPath) {
-            for (const [candidatePath, candidateOpId] of opIds) {
-                if (candidateOpId === clientOpId && pending.has(candidatePath)) {
-                    matchedPath = candidatePath;
-                    break;
-                }
-            }
-        }
+        const matchedPath = matchOperation(opIds, path, clientOpId, pending);
         if (!matchedPath) return false;
         if (matchedPath !== path) {
             clearConfigDeleteAck(plugin, matchedPath);
@@ -2086,24 +2041,8 @@ export function acceptConfigClientOpError(plugin: FastSync, action: string, path
     }
     const writes = configWrites.get(plugin);
     if (!writes) return false;
-    let matchedPath = "";
-    let matched: ConfigWrite | undefined;
-    if (path) {
-        const candidate = writes.get(path);
-        if (candidate?.clientOpId === clientOpId) {
-            matchedPath = path;
-            matched = candidate;
-        }
-    }
-    if (!matched) {
-        for (const [candidatePath, candidate] of writes) {
-            if (candidate.clientOpId === clientOpId) {
-                matchedPath = candidatePath;
-                matched = candidate;
-                break;
-            }
-        }
-    }
+    const matchedPath = matchOperation(writes, path, clientOpId);
+    const matched = matchedPath && writes.get(matchedPath);
     if (!matched) return false;
     if (matchedPath !== path) {
         cancelConfigWrite(plugin, matchedPath);

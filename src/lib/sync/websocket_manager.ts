@@ -634,17 +634,19 @@ export class WebSocketManager {
     if (disconnect) {
       this.unRegister(true);
     }
-    const statusLabel = $("ui.status.version_blocked") || "Plugin update required";
+    const serverBlocked = blocked.reason === "SERVER_COMMIT_REQUIRED";
+    const statusLabel = serverBlocked ? $("ui.status.server_update_required") : $("ui.status.version_blocked") || "Plugin update required";
     this.plugin.updateStatusBar?.(statusLabel);
     if (!alreadyBlocked) {
       const reqParts: string[] = [];
       if (blocked.minClientVersion) reqParts.push(`>= ${blocked.minClientVersion}`);
       if (blocked.minProtocolVersion) reqParts.push(`pv >= ${blocked.minProtocolVersion}`);
       const requirement = reqParts.join(", ") || blocked.reason;
-      const noticeText = $("ui.status.version_blocked_notice", { requirement }) ||
+      const noticeText = serverBlocked ? $("ui.status.server_update_required_notice") : $("ui.status.version_blocked_notice", { requirement }) ||
         `Sync paused: server requires a newer plugin version (${requirement}). Please update the plugin; local files were not modified.`;
       SyncLogManager.getInstance().addLog("receive", "VersionGateBlocked", noticeText, "error", undefined, this.plugin.settings.vault);
       showSyncNotice(noticeText, 12000, { tone: "error" });
+      if (serverBlocked) return;
       // 强制升级弹窗：每次进入阻塞态只弹一次，提供一键原地升级与发布页链接。
       try {
         new VersionBlockedModal(this.plugin.app, this.plugin, blocked).open();
@@ -720,9 +722,25 @@ export class WebSocketManager {
       }
     }
   }
+  private canSend(action: WSAction.WSSendAction, data: unknown, context?: string) {
+    const state = this.plugin.syncState;
+    if (state.versionBlocked) return false;
+    const policy = state.serverCommitProtocol;
+    if (policy?.requireNoteCommit && /^(NoteModify|NoteDelete|NoteRename)$/.test(action)) return false;
+    if (policy?.requireResourceCommit && /^(FileUploadCheck|FileDelete|FileRename|FolderModify|FolderDelete|FolderRename|SettingModify|SettingDelete|SettingClear)$/.test(action)) return false;
+    if (!LIVE_EDIT_ACTIONS.has(action)) return true;
+    if (state.direction === "pull") return false;
+    if (state.direction === "push" && policy?.requireResourceCommit && policy.requireNoteCommit) {
+      if (action === "ResourceHeads") return !!context;
+      const payload = data as { path?: string; clientOpId?: string } | undefined;
+      return !!payload?.path && !!state.mirror?.permits(action, payload.path, payload.clientOpId);
+    }
+    return !this.temporary || !!context;
+  }
+
   public SendMessage(action: WSAction.WSSendAction, data: unknown, before?: () => boolean, after?: () => void, context?: string): Promise<boolean> {
     if (this.checkIdlePause()) return Promise.resolve(false);
-    if (LIVE_EDIT_ACTIONS.has(action) && (this.plugin.syncState.direction === "pull" || (this.temporary && !context))) return Promise.resolve(false);
+    if (!this.canSend(action, data, context)) return Promise.resolve(false);
     const injectedData = this.injectContext(action, data, context);
     return this.client.SendMessage(action, injectedData, before, () => {
       // Record the send event in sync logs
@@ -733,7 +751,7 @@ export class WebSocketManager {
   }
   public Send(action: WSAction.WSSendAction, data: unknown, after?: () => void, context?: string): boolean {
     if (this.checkIdlePause()) return false;
-    if (LIVE_EDIT_ACTIONS.has(action) && (this.plugin.syncState.direction === "pull" || (this.temporary && !context))) return false;
+    if (!this.canSend(action, data, context)) return false;
     const injectedData = this.injectContext(action, data, context);
     return this.client.Send(action, injectedData, () => {
       // Record the send event in sync logs

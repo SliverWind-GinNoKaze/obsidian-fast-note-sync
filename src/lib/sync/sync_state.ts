@@ -255,7 +255,6 @@ export class SyncState {
   set folderSyncTasks(v: SyncTaskStats) { this._folderSyncTasks = this.createStatsProxy("folder", v); }
 
   // ─── Overall progress counters ────────────────────────────────────────────────
-  syncTypeCompleteCount = 0;  // 已完成同步的类型计数 / Completed sync type count
   expectedSyncCount = 0;      // 预期的同步类型计数 / Expected sync type count
   totalFilesToDownload = 0;   // 待下载文件总数 / Total files to download
   downloadedFilesCount = 0;   // 已下载文件计数 / Downloaded files count

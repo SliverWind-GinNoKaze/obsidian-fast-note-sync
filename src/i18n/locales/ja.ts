@@ -475,6 +475,8 @@ export default {
   "ui.status.config_conflict_summary": "未解決の設定の競合が ${count} 件あります。競合一覧で確認できます。",
   "ui.status.failed": "同期に失敗しました",
   "ui.status.warning": "同期警告",
+  "ui.status.server_update_required": "サーバーの更新が必要です",
+  "ui.status.server_update_required_notice": "同期を一時停止しました。管理者にサーバーの更新と新しい同期プロトコルの有効化を依頼し、再接続してください。端末のノートと未同期の変更は保持されます。",
   "ui.status.version_blocked": "プラグインの更新が必要です",
   "ui.status.version_blocked_notice": "同期を一時停止しました：サーバーは新しいプラグインバージョン（${requirement}）を必要としています。プラグインを更新してください。ローカルファイルは変更されていません。",
   "ui.version_blocked.title": "プラグインの更新が必要",

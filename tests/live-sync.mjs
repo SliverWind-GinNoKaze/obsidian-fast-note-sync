@@ -1,5 +1,7 @@
 // Opt-in integration scenario invoked by download-window.test.mjs.
 import assert from "node:assert/strict";
+import { vnextProtocol } from "./vnext-protocol-loader.mjs";
+import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdir, mkdtemp, writeFile, rm } from "node:fs/promises";
@@ -117,12 +119,18 @@ app:
     assert.equal(issue.code, 1, issue.message);
     const { token } = issue.data;
     const vault = "v";
-    async function open(name, epoch = "", after = 0) {
+    const created = JSON.parse(await localRequest(url.replace("user/", "vault"), {
+      method: "POST",
+      headers: { "x-client": "webgui", "Content-Type": "application/json", Authorization: "Bearer " + login.data.token },
+      body: JSON.stringify({vault}),
+    }));
+    assert.equal(created.code, 2, created.message);
+    async function open(name, epoch = "", after = 0, pv = 3) {
       const ws = new WebSocket(
         url.replace("http:", "ws:") +
           "sync?client=ObsidianPlugin&clientName=" +
           name +
-          "&clientVersion=3.0.255&pv=2&pb=0",
+          "&clientVersion=4.0.0&pv=" + pv + "&pb=0",
       );
       sockets.push(ws);
       ws.binaryType = "arraybuffer";
@@ -144,7 +152,16 @@ app:
         throw Error(k + " timeout " + JSON.stringify(q.map(([key]) => key)));
       };
       ws.onopen = () => ws.send("Authorization|" + token);
-      assert.equal((await get("Authorization")).code, 1);
+      const auth = await get("Authorization");
+      if (pv < 3) {
+        assert.equal(auth.code, 316);
+        ws.close();
+        return;
+      }
+      assert.equal(auth.code, 1, JSON.stringify(auth));
+      assert.equal(auth.data.commitProtocol.requireResourceCommit, true);
+      assert.equal(auth.data.commitProtocol.requireNoteCommit, true);
+      assert.equal(vnextProtocol.checkServerVersionRequirement(auth.data.version, "4.0.0", auth.data), null);
       send("SyncWatch", {
         sequence: true,
         window: true,
@@ -155,6 +172,7 @@ app:
       const head = (await get("SyncHead")).data;
       return { ws, send, get, head };
     }
+    await open("OldClient","",0,2);
     const a = await open("MacA"),
       b = await open("MacB");
     const info = (path) => ({
@@ -164,13 +182,16 @@ app:
       mtime: Date.now(),
     });
     const content = "hello你好";
-    a.send("NoteModify", {
+    a.send("NoteModify", {...info("legacy.md"),content,contentHash:helpers.hashContent(content)});
+    assert.ok((await a.get("NoteModifyAck")).code >= 300);
+    a.send("NoteCommit", {
       ...info("test.md"),
       content,
       contentHash: helpers.hashContent(content),
-      baseHashMissing: true,
+      baseHash: "absent", clientOpId:"peer-a-note",
     });
-    assert.equal((await a.get("NoteModifyAck")).data.path, "test.md");
+    const ack = await a.get("NoteCommitAck");
+    assert.equal(ack.data?.path, "test.md", JSON.stringify(ack));
     const note = await b.get("NoteSyncModify");
     assert.equal(note.data.content, content);
     assert.ok(note.receipt);
@@ -183,7 +204,7 @@ app:
         contentHash: await helpers.hashArrayBuffer(source.buffer),
         size: source.length,
       };
-    a.send("FileUploadCheck", file);
+    a.send("FileCommit", {...file, baseHash:"absent",clientOpId:"peer-a-file",content: source.length+":"+createHash("sha256").update(source).digest("hex")});
     const u = (await a.get("FileUpload")).data;
     assert.ok(u.chunkSize > 0);
     for (let i = 0; i * u.chunkSize < source.length; i++) {
@@ -194,7 +215,7 @@ app:
       bytes.copy(packet, 42);
       a.ws.send(packet);
     }
-    assert.equal((await a.get("FileUploadAck")).data.path, path);
+    assert.equal((await a.get("FileCommitAck")).data.path, path);
     const update = await b.get("FileSyncUpdate");
     assert.equal(update.data.path, path);
     assert.ok((await a.get("SyncUploadPrefix")).data.next > 0);
@@ -243,8 +264,8 @@ app:
       content: "{}",
       contentHash: helpers.hashContent("{}"),
     };
-    a.send("SettingModify", setting);
-    assert.equal((await a.get("SettingModifyAck")).data.path, setting.path);
+    a.send("SettingCommit", {...setting, baseHash:"absent",clientOpId:"peer-a-setting"});
+    assert.equal((await a.get("SettingCommitAck")).data.path, setting.path);
     await new Promise((r) => {
       a.ws.onclose = r;
       a.ws.close();
@@ -290,6 +311,7 @@ app:
     for (const batchIndex of [1, 1, 0, 2]) {
       for (const kind of kinds) {
         e.send(kind + "Sync", {
+          ...(kind === "Setting" ? {} : {direction:"pull"}),
           context, lastTime: 0, totalBatches: 3, batchIndex,
           [kind.toLowerCase() + "s"]: [],
         });

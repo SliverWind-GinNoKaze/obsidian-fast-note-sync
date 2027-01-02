@@ -6252,3 +6252,57 @@ if (process.env.FNS_SYNC_BENCH) test("sync benchmark: empty indexed round and li
   });
   assert.equal(h.retryCalls.length, 0);
 });
+
+test("4.x refuses incomplete or hybrid capabilities and points at the server, not a plugin upgrade", async () => {
+  const caps = makeVNextCapabilities();
+  const check = data => vnextProtocol.checkServerVersionRequirement("4.0.0", "4.0.0", data)?.reason;
+  assert.equal(check({}), "SERVER_COMMIT_REQUIRED");
+  assert.equal(check(caps), "SERVER_COMMIT_REQUIRED");
+  Object.assign(caps.commitProtocol, {requireNoteCommit: true, requireResourceCommit: true});
+  assert.equal(check(caps), undefined);
+  for (const key of ["resourceHeads","clientOpId"]) assert.equal(check({...caps,[key]:false}), "SERVER_COMMIT_REQUIRED");
+  for (const key of ["note","resource","enabled","tombstoneRevision","requireNoteCommit","requireResourceCommit"]) {
+    assert.equal(check({...caps,commitProtocol:{...caps.commitProtocol,[key]:false}}), "SERVER_COMMIT_REQUIRED");
+  }
+  assert.equal(check({...caps,minProtocolVersion:4}), "PROTOCOL_VERSION_TOO_OLD");
+  const h = createFullHarness({manifestVersion:"4.0.0"});
+  await h.wsManager.register();
+  Object.assign(h.wsManager.client, {isOpen:true,isRegister:true});
+  h.wsManager.handleStructuredMessage("Authorization", {code:200, vault:"main", data:makeVNextCapabilities()});
+  assert.equal(h.state.versionBlocked?.reason, "SERVER_COMMIT_REQUIRED");
+  assert.equal(h.openedVersionModals.length, 0);
+  assert.equal(h.getStartHandleCalls(), 0);
+  delete h.wsManager.SendMessage; // Exercise the real send guard instead of the captured transport.
+  assert.equal(await h.wsManager.SendMessage("NoteModify", {path:"x"}), false);
+});
+
+test("only the active operation can release a waiting write, including a synchronous ACK", async () => {
+  const timers = new Map();
+  let clock = 0;
+  const {noteAcks, fileAcks} = loadVNextProtocol({
+    setTimeout: fn => { timers.set(++clock,fn); return clock; },
+    clearTimeout: id => timers.delete(id),
+  });
+  const p = {syncState:{serverSupportsClientOpId:true}};
+  const path = "note.md";
+  const submit = id => noteAcks.confirm(p,path,id,async () => true);
+  assert.equal(await noteAcks.confirm(p,path,"immediate",async () => {
+    noteAcks.settle(p,path,"immediate",true);
+    return true;
+  }),true);
+  const active = submit("new");
+  assert.equal(await submit("overlap"),false);
+  noteAcks.settle(p,path,"old",true);
+  fileAcks.settle(p,path,"new",true);
+  assert.equal(timers.size,1);
+  const oldTimer = [...timers.values()][0];
+  oldTimer();
+  assert.equal(await active,false);
+  const next = submit("next");
+  oldTimer();
+  assert.equal(timers.size,1);
+  noteAcks.clear(p);
+  assert.equal(await next,false);
+  assert.equal(await noteAcks.confirm(p,path,"failed",async () => false),false);
+  assert.equal(timers.size,0);
+});

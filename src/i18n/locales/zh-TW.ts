@@ -506,6 +506,8 @@ export default {
   "ui.status.timeout_partial": "同步逾時，部分檔案未完成，將在下一輪同步繼續",
   "ui.status.failed": "同步失敗",
   "ui.status.warning": "同步告警",
+  "ui.status.server_update_required": "伺服器需要更新",
+  "ui.status.server_update_required_notice": "同步已暫停。請聯絡管理員更新伺服器並啟用新版同步協定，然後重新連線。本機筆記和待同步的變更會保留。",
   "ui.status.version_blocked": "需要升級外掛",
   "ui.status.version_blocked_notice": "同步已暫停：伺服器要求升級外掛版本（${requirement}）。請先更新外掛，本地檔案未做任何修改。",
   "ui.version_blocked.title": "需要升級外掛",

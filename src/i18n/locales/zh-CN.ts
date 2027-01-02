@@ -597,6 +597,8 @@ export default {
   "ui.status.timeout_partial": "同步超时，部分文件未完成，将在下一轮同步继续",
   "ui.status.failed": "同步失败",
   "ui.status.warning": "同步告警",
+  "ui.status.server_update_required": "服务器需要更新",
+  "ui.status.server_update_required_notice": "同步已暂停。请联系管理员更新服务器并开启新版同步协议，然后重新连接。本地笔记和待同步的修改会保留。",
   "ui.status.version_blocked": "需要升级插件",
   "ui.status.version_blocked_notice": "同步已暂停：服务端要求升级插件版本（${requirement}）。请先更新插件，本地文件未做任何修改。",
   "ui.version_blocked.title": "需要升级插件",

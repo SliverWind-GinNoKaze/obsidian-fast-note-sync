@@ -597,6 +597,8 @@ export default {
   "ui.status.timeout_partial": "Sync timed out; some files were not completed and will continue in the next sync cycle",
   "ui.status.failed": "Sync failed",
   "ui.status.warning": "Sync warning",
+  "ui.status.server_update_required": "Server update required",
+  "ui.status.server_update_required_notice": "Sync paused. Ask your administrator to update the server and enable the new sync protocol, then reconnect. Your local notes and pending changes are preserved.",
   "ui.status.version_blocked": "Plugin update required",
   "ui.status.version_blocked_notice": "Sync paused: server requires a newer plugin version (${requirement}). Please update the plugin; local files were not modified.",
   "ui.version_blocked.title": "Plugin upgrade required",

@@ -50,7 +50,7 @@ function round() {
     syncState: state, progressTracker: tracker, settings: { syncEnabled: true, configSyncEnabled: true },
     localStorageManager: { getMetadata: () => 1 },
     websocket: { ws: { readyState: 1, bufferedAmount: 0 }, forceReconnectStalledSync: () => assert.fail("unexpected reconnect") },
-    updateStatusBar: noop, syncTypeCompleteCount: 0,
+    updateStatusBar: noop,
   });
   const start = now;
   const tick = () => op.checkSyncCompletion(p, undefined, start, state.activeSyncContext);
@@ -97,10 +97,10 @@ test("replacing a round dismisses its prompt and invalidates queued and late dec
   await Promise.all(old);
   assert.equal(h.prompts.length, 2);
   assert.equal(h.resets(), 0);
-  assert.equal(h.state.syncTypeCompleteCount, 0);
+  assert.equal(h.state.noteSyncEnd, false);
   assert.ok(h.state.offlineGuard);
   h.prompts[1].cancel();
   await fresh;
   assert.equal(h.resets(), 1);
-  assert.equal(h.state.syncTypeCompleteCount, 1);
+  assert.equal(h.state.noteSyncEnd, true);
 });

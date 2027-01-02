@@ -1,10 +1,13 @@
 import { TFile, TFolder, normalizePath } from "obsidian";
 import type FastSync from "../../main";
-import { hashContentAsync, hashFileAsync, hashQueue, readFileSnapshot, isFolderSyncPathExcluded, isLargeBinarySyncRisk, isPathExcluded } from "../utils/helpers";
+import { generateClientOpId, hashContentAsync, hashFileAsync, hashQueue, readFileSnapshot, isFolderSyncPathExcluded, isLargeBinarySyncRisk, isPathExcluded } from "../utils/helpers";
 import type { SnapFile, SnapFolder } from "../utils/types";
 import { FileCloudPreview } from "../storage/file_cloud_preview";
 import { SyncLogManager } from "./sync_log_manager";
-import { clearRenameConflictSourceByNewPath } from "./operator_note";
+import { clearRenameConflictSourceByNewPath, noteModify } from "./operator_note";
+import { fileModify } from "./operator_file";
+import { sendFolderModifyCore } from "./operator_folder";
+import { hydrateResourceHeads, isLiveRevision, REVISION_ABSENT, noteAcks, fileAcks, folderAcks } from "./vnext_protocol";
 
 export type MirrorKind = "note" | "file" | "folder";
 export interface MirrorItem { path: string; kind: MirrorKind; contentHash?: string; revision: number; size?: number }
@@ -73,6 +76,63 @@ interface MirrorScan {
   missed?: ReadonlySet<string>;
   report?: (path: string, reason: string) => void;
   verifiedZero?: ReadonlyMap<string, { revision: number; digest?: string }>;
+}
+
+// Pull inventories cannot ask the peer to upload a local-only file. Both a
+// manual mirror and a cold two-way scan must confirm their own writes.
+async function commitScanned(p: FastSync, item: MirrorItem, expectedHash: string | undefined,
+    baseHash: string, clientOpId: string, guard: () => void) {
+  const { path, kind } = item;
+  const file = p.app.vault.getAbstractFileByPath(path);
+  const current = () => {
+    guard();
+    return file === p.app.vault.getAbstractFileByPath(path) && !p.syncState.conflictedPaths.has(path) &&
+      !p.syncOutbox?.protected(path) && (kind === "folder" ? file instanceof TFolder :
+        file instanceof TFile && file.stat.mtime === item.revision && file.stat.size === item.size);
+  };
+  if (!file || !current()) throw Error("Local change pending: " + path);
+  const options = { baseHash, clientOpId, current };
+  const ops = kind === "folder" ? folderAcks : kind === "note" ? noteAcks : fileAcks;
+  const ok = await ops.confirm(p, path, clientOpId, async () => {
+    if (file instanceof TFolder) return await sendFolderModifyCore(file, p, options) === "sent";
+    if (!expectedHash) return false;
+    if (kind === "note") return noteModify(file, p, false, { ...options, current: (_, hash) => current() && hash === expectedHash });
+    return fileModify(file, p, false, { ...options, expectedHash });
+  });
+  if (!ok || !current()) throw Error("Write not confirmed: " + path);
+}
+
+export async function commitLocalChanges(p: FastSync, ctx: string, folders: SnapFolder[], notes: SnapFile[], files: SnapFile[]) {
+  const vault = p.settings.vault, api = p.runApi, token = p.settings.apiToken, socket = p.websocket.ws;
+  function guard() {
+    if (p.unloaded || p.syncState.activeSyncContext !== ctx || p.syncState.direction ||
+        !p.settings.syncEnabled || p.settings.readonlySyncEnabled || api !== p.runApi || vault !== p.settings.vault ||
+        token !== p.settings.apiToken || !p.websocket.isAuth || socket !== p.websocket.ws) throw Error("Inventory cancelled");
+  }
+  for (const kind of ["folder", "note", "file"] as const) {
+    const rows = kind === "folder"
+      ? [...folders].sort((a, b) => a.path.length - b.path.length)
+      : (kind === "note" ? notes : files).filter(row => row.baseHash !== row.contentHash);
+    if (!rows.length) continue;
+    guard();
+    const heads = await hydrateResourceHeads(p, kind, rows.map(row => row.path));
+    for (const row of rows) {
+      guard();
+      const {path} = row;
+      const h = heads.get(path);
+      if (!h || (!h.exists && !h.deleted && h.revision !== REVISION_ABSENT) ||
+          (h.exists && !h.deleted && !isLiveRevision(h.revision))) throw Error("Unverified remote path: " + path);
+      const local = kind === "folder" ? undefined : row as SnapFile;
+      // Never turn a missing index entry into a delete or a remote tombstone
+      // into a create. A divergent remote must pass through conflict handling.
+      if (h.deleted || (h.exists && (!local || h.contentHash === local.contentHash))) continue;
+      const base = h.exists && local?.baseHash && local.baseHash === h.contentHash ? h.revision : REVISION_ABSENT;
+      if (!h.exists && local?.baseHash) continue;
+      if (p.syncState.conflictedPaths.has(path) || p.syncOutbox?.protected(path)) continue;
+      const item = {path, kind, revision: local?.mtime ?? 0, size: local?.size};
+      await commitScanned(p, item, local?.contentHash, base, generateClientOpId(), guard);
+    }
+  }
 }
 
 export async function prepareMirror(p: FastSync, ctx: string, direction: "push"|"pull",
@@ -192,7 +252,42 @@ export async function prepareMirror(p: FastSync, ctx: string, direction: "push"|
   }
   const revisions = {note:1, file:1, folder:1};
   for (const item of right.values()) revisions[item.kind] = Math.max(revisions[item.kind], item.revision);
-  return { revisions, changes, allowed, deferred, async finish() {
+  // A one-way push never grants unrelated live edits access to the temporary socket.
+  let write: { action: string; path: string; id: string } | undefined;
+  function permits(action: string, path: string, id?: string) {
+    return !!write && write.action === action && write.path === path && write.id === id &&
+      p.syncState.activeSyncContext === ctx;
+  }
+
+  async function pushChanges() {
+    guard();
+    if (!push || write) throw Error("Invalid mirror push");
+    // Create parents first. Fetch heads in bounded batches and bind each
+    // commit to the inventory the user actually reviewed, never a newer head.
+    for (const kind of ["folder", "note", "file"] as const) {
+      const paths = [...changes].filter(([, k]) => k === kind).map(([path]) => path);
+      if (!paths.length) continue;
+      if (kind === "folder") paths.sort((a, b) => a.length - b.length);
+      const heads = await hydrateResourceHeads(p, kind, paths);
+      for (const path of paths) {
+        guard();
+        const h = heads.get(path), expected = right.get(path);
+        if (!h || h.deleted || (expected
+          ? !h.exists || !isLiveRevision(h.revision) || h.lastTime !== expected.revision || h.contentHash !== expected.contentHash
+          : h.exists || h.revision !== REVISION_ABSENT)) throw Error("Remote changed during mirror: " + path);
+
+        const clientOpId = generateClientOpId();
+        write = { path, id: clientOpId, action: kind === "folder" ? "FolderCommit" : kind === "note" ? "NoteCommit" : "FileCommit" };
+        try {
+          await commitScanned(p, left.get(path)!, hashes.get(path), h.revision, clientOpId, guard);
+        } finally {
+          write = undefined;
+        }
+      }
+    }
+  }
+
+  return { revisions, changes, allowed, deferred, permits, pushChanges, async finish() {
     guard();
     const skipped = new Set<string>();
     const latest = await remote(p, skipped);

@@ -132,10 +132,10 @@ test("manual retry clears every marker for just the requested path", () => {
   h.warm();
   const path = ".obsidian/app.json";
   h.s.retryTransfer(path, true);
-  h.s.announced.add(path);
+  h.s.recovery.announced.add(path);
   h.s.retryTransfer("other.md");
   h.s.resetPathRetry(path);
-  for (const entries of [h.s.budgets, h.s.announced, h.s.retries, h.s.configRetries]) {
+  for (const entries of [h.s.recovery.budgets, h.s.recovery.announced, h.s.recovery.retries, h.s.recovery.configRetries]) {
     assert.equal(entries.has(path), false);
   }
   assert.equal(h.s.recovering("other.md"), true);
@@ -166,7 +166,7 @@ test("Risk #5: held/awaitingRepair path does not burn retry budget, wake idle lo
     assert.deepEqual([...h.s.pausedTransfers()], []);
   }
 
-  const budget = h.s.budgets.get("held.md");
+  const budget = h.s.recovery.budgets.get("held.md");
   assert.equal(budget?.attempts ?? 0, 0, "held path retry attempts must remain 0");
   assert.equal(h.s.recovering("held.md"), true, "retry record must remain preserved until repair completes");
   assert.equal(h.s.heldDomain("note"), true);
@@ -183,7 +183,7 @@ test("Risk #5: awaitingRepair path not yet in held is also shielded from idle wa
     h.s.begin(`pre-${i}`, true, true, false);
     h.s.finish(`pre-${i}`, false);
   }
-  assert.equal(h.s.budgets.get("held.md")?.attempts, 6);
+  assert.equal(h.s.recovery.budgets.get("held.md")?.attempts, 6);
 
   // Now the shard enters awaitingRepair before pausedTransfers() is read.
   h.awaitingSet.add("held.md");
@@ -208,8 +208,8 @@ test("Risk #5: once repair completes, resumeRepaired resets retry budget and pat
 
   // Give held.md a stale exhausted budget + hold it for repair.
   h.s.retryTransfer("held.md");
-  h.s.budgets.set("held.md", { attempts: 6, next: 9_999_999_999 });
-  h.s.announced.add("held.md");
+  h.s.recovery.budgets.set("held.md", { attempts: 6, next: 9_999_999_999 });
+  h.s.recovery.announced.add("held.md");
   h.awaitingSet.add("held.md");
   assert.equal(h.s.holdRepair("held.md"), true);
 
@@ -224,17 +224,17 @@ test("Risk #5: once repair completes, resumeRepaired resets retry budget and pat
   // Idle immediately wakes reconciliation, clears hold, and resets budget + announced.
   assert.deepEqual(h.calls, [false]);
   assert.equal(h.s.heldDomain("note"), false);
-  assert.equal(h.s.budgets.has("held.md"), false, "budget must be reset on resumeRepaired");
-  assert.equal(h.s.announced.has("held.md"), false, "announced flag must be reset on resumeRepaired");
+  assert.equal(h.s.recovery.budgets.has("held.md"), false, "budget must be reset on resumeRepaired");
+  assert.equal(h.s.recovery.announced.has("held.md"), false, "announced flag must be reset on resumeRepaired");
 
   // Next round schedules held.md with a clean fresh retry budget (attempts = 1) and settles on success.
   const candidates = h.s.begin("post-repair", true, true, false);
   assert.deepEqual([...candidates], [h.files.get("held.md")]);
-  assert.equal(h.s.budgets.get("held.md")?.attempts, 1, "post-repair attempt should start fresh at 1");
+  assert.equal(h.s.recovery.budgets.get("held.md")?.attempts, 1, "post-repair attempt should start fresh at 1");
   h.s.finish("post-repair", true);
 
   assert.equal(h.s.recovering("held.md"), false);
-  assert.equal(h.s.budgets.has("held.md"), false);
+  assert.equal(h.s.recovery.budgets.has("held.md"), false);
   assert.deepEqual([...h.s.pausedTransfers()], []);
   assert.equal(h.savedState()?.replayAfterRepair, false);
 });

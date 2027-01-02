@@ -41,6 +41,221 @@ type Round = {
   deferredRenameSources: Set<string>;
 };
 
+// One owner for transfer retries. No timers, disk access, or authority over
+// scan generations. Retry versions are scoped to this queue and never serve
+// as inventory versions or proof that a remote write has committed.
+class TransferRecovery {
+  private version = 0;
+  readonly held = new Set<string>();
+  readonly configRetries = new Set<string>();
+  readonly retries = new Map<string, number>();
+  readonly budgets = new Map<string, { attempts: number; next: number }>();
+  readonly delayed = new Map<string, { at: number; config: boolean }>();
+  rateLimitUntil = 0;
+  readonly announced = new Set<string>();
+
+  key(path: string) {
+    return this.retries.size >= MAX_DIRTY && !this.retries.has(path) ? "" : path;
+  }
+
+  hold(path: string) {
+    if (this.held.has(path)) return false;
+    this.held.add(path);
+    return true;
+  }
+
+  resume(path: string) {
+    this.held.delete(path);
+    this.budgets.delete(path);
+    this.announced.delete(path);
+  }
+
+  announce(path: string) {
+    if (this.budgets.get(path)?.attempts !== 6 || this.announced.has(path)) return false;
+    this.announced.add(path);
+    return true;
+  }
+
+  limit(delayMs: number) {
+    this.rateLimitUntil = Math.max(this.rateLimitUntil, Date.now() + Math.min(900000, delayMs));
+  }
+
+  restore(state: Record<string, unknown>) {
+    if (Array.isArray(state.held)) for (const path of state.held) if (typeof path === "string") this.hold(path);
+    if (Array.isArray(state.downloads)) {
+      for (const path of state.downloads) if (typeof path === "string") this.retries.set(path, ++this.version);
+    }
+    if (Array.isArray(state.configRetries)) {
+      for (const path of state.configRetries) if (typeof path === "string") this.configRetries.add(path);
+    }
+    if (Array.isArray(state.retries)) {
+      for (const path of state.retries) if (typeof path === "string") this.retries.set(path, ++this.version);
+      // Migrate old shared budgets without applying them to future failures.
+      const budgetsObj = state.budgets && typeof state.budgets === "object" && !Array.isArray(state.budgets)
+        ? state.budgets as Record<string, unknown>
+        : undefined;
+      for (const path of this.retries.keys()) {
+        const entryRaw = budgetsObj && Object.prototype.hasOwnProperty.call(budgetsObj, path)
+          ? budgetsObj[path] : undefined;
+        const entry = entryRaw && typeof entryRaw === "object" && !Array.isArray(entryRaw)
+          ? entryRaw as Record<string, unknown>
+          : undefined;
+        const count = entry?.attempts ?? state.attempts;
+        this.budgets.set(path, {
+          attempts: typeof count === "number" && Number.isSafeInteger(count) ? Math.max(0, Math.min(6, count)) : 0,
+          next: Math.min(Date.now() + 900000, Number(entry?.next ?? state.nextAttempt) || 0),
+        });
+      }
+    }
+    if (Array.isArray(state.delayed)) {
+      for (const rawItem of state.delayed) {
+        if (rawItem && typeof rawItem === "object" && !Array.isArray(rawItem)) {
+          const item = rawItem as Record<string, unknown>;
+          if (typeof item.path === "string" && typeof item.at === "number" && Number.isFinite(item.at)) {
+            this.delayed.set(item.path, { at: item.at, config: !!item.config });
+          }
+        }
+      }
+    }
+    if (typeof state.rateLimitUntil === "number" && Number.isFinite(state.rateLimitUntil)) {
+      this.rateLimitUntil = Math.max(0, state.rateLimitUntil);
+    }
+  }
+
+  snapshot() {
+    return {
+      held: [...this.held], configRetries: [...this.configRetries], retries: [...this.retries.keys()], budgets: Object.fromEntries(this.budgets),
+      delayed: [...this.delayed].map(([path, item]) => ({ path, at: item.at, config: item.config })),
+      rateLimitUntil: this.rateLimitUntil
+    };
+  }
+
+  enqueue(key: string, path: string, config: boolean, errorCode: number | undefined, immediate: boolean) {
+    if (errorCode === 303) {
+      const previous = this.budgets.get(key);
+      const attempts = Math.min(5, (previous?.attempts ?? 0) + 1);
+      const base = Math.min(900000, 30000 * 2 ** Math.max(0, attempts - 1));
+      let hash = 0;
+      for (const ch of path) hash = ((hash * 31) + ch.charCodeAt(0)) >>> 0;
+      const at = Date.now() + Math.min(900000, base + (hash % 3000));
+      this.budgets.set(key, { attempts, next: at });
+      this.retries.delete(key);
+      this.configRetries.delete(key);
+      this.delayed.set(path, { at, config });
+      return;
+    }
+    const budget = this.budgets.get(key);
+    if (!budget) this.budgets.set(key, { attempts: 0, next: Date.now() + (immediate ? 0 : 30000) });
+    else if (immediate && budget.attempts === 0) budget.next = Date.now();
+    this.retries.set(key, ++this.version);
+    if (config) this.configRetries.add(key);
+  }
+
+  beginAttempt(path: string) {
+    const budget = this.budgets.get(path);
+    if (budget && (budget.attempts >= 6 || budget.next > Date.now())) return false;
+    const attempts = (budget?.attempts ?? 0) + 1;
+    this.budgets.set(path, { attempts, next: Date.now() + Math.min(900000, 30000 * 2 ** attempts) });
+    return true;
+  }
+
+  settle(path: string, version: number) {
+    if (this.retries.get(path) !== version) return;
+    this.budgets.delete(path);
+    this.announced.delete(path);
+    this.retries.delete(path);
+    this.configRetries.delete(path);
+  }
+
+  reset(path: string) {
+    let touched = false;
+    for (const entries of [this.budgets, this.delayed, this.announced, this.retries, this.configRetries, this.held]) {
+      if (entries.delete(path)) touched = true;
+    }
+    return touched;
+  }
+
+  promoteDelayed(held: (path: string) => boolean): boolean {
+    if (!this.delayed.size) return false;
+    const now = Date.now();
+    let promoted = false;
+    for (const [path, item] of Array.from(this.delayed)) {
+      if (item.at > now || (!item.config && held(path))) continue;
+      this.delayed.delete(path);
+      const key = this.key(path);
+      this.retries.set(key, ++this.version);
+      if (item.config) this.configRetries.add(key);
+      promoted = true;
+    }
+    return promoted;
+  }
+}
+
+// Rotating background verification may request a re-read. It must never
+// upload, infer deletion, or change an operation's completion state.
+class ContentAudit {
+  contentOffset = 0;
+  contentCheckedAt = 0;
+  private contentPaths?: string[];
+
+  async verify(p: FastSync, current: () => boolean, pause: () => Promise<boolean>,
+    skip: (path: string) => boolean, save: () => void, changed: (path: string) => void) {
+    const s = p.settings;
+    if (!s.syncEnabled ||
+        (this.contentCheckedAt && Date.now() - this.contentCheckedAt < 6 * 3600000)) return;
+    const paths = this.contentPaths ??= p.fileHashManager.getAllPaths();
+    const startOffset = this.contentOffset;
+    const startCheckedAt = this.contentCheckedAt;
+    const saveProgress = () => {
+      if (this.contentOffset !== startOffset) save();
+    };
+    let bytes = 0;
+    for (let i = 0; i < 8 && this.contentOffset < paths.length && bytes < 2097152; i++) {
+      if (!current()) { saveProgress(); return; }
+      const path = paths[this.contentOffset];
+      const file = p.app.vault.getFileByPath(path);
+      const base = p.fileHashManager.getPathHash(path);
+      const note = path.toLowerCase().endsWith(".md");
+      if (!file || !base || skip(path) ||
+          p.syncState.conflictedPaths.has(path) || isPendingRenameConflictSource?.(p, path) || isPathExcluded(path, p) || (note ? file.stat.size > s.noteSyncLimit * 1048576 :
+          (s.cloudPreviewEnabled && isCloudPreviewOnly(file.path, p)) || isLargeBinarySyncRisk(file.stat.size, p))) {
+        this.contentOffset++;
+        continue;
+      }
+      const {size, mtime} = file.stat;
+      bytes += size;
+      let hash: string;
+      try {
+        if (note) hash = await hashContentAsync(await p.app.vault.read(file));
+        else if (size > COMPLETE_SAMPLE_LIMIT) {
+          const bytes = await p.app.vault.readBinary(file);
+          hash = await attachmentVersionHash(p, path, bytes, await hashArrayBuffer(bytes, base));
+        } else hash = (await hashFileWithSize(p.app, path, base)).hash;
+      } catch {
+        if (!current()) { saveProgress(); return; }
+        // Let the ordinary per-file retry path diagnose persistent read errors.
+        hash = "";
+      }
+      if (!current()) { saveProgress(); return; }
+      this.contentOffset++;
+      if (file === p.app.vault.getFileByPath(path) && file.stat.mtime === mtime && file.stat.size === size &&
+          base === p.fileHashManager.getPathHash(path) && hash !== base) {
+        changed(path);
+        return;
+      }
+      if (await pause()) return;
+    }
+    let completed = false;
+    if (this.contentOffset >= paths.length) {
+      this.contentOffset = 0;
+      this.contentPaths = undefined;
+      this.contentCheckedAt = Date.now();
+      completed = true;
+    }
+    if (this.contentOffset !== startOffset || this.contentCheckedAt !== startCheckedAt || completed) save();
+  }
+}
+
 // A path is a hint to read local state, never a delete instruction or proof of delivery.
 export class SmartSync {
   private plugin: FastSync;
@@ -66,9 +281,7 @@ export class SmartSync {
   private auditOffset = 0;
   private auditPhase: "files" | "tracked" | "folders" = "files";
   private configOffset = 0;
-  private contentOffset = 0;
-  private contentCheckedAt = 0;
-  private contentPaths?: string[];
+  private audit = new ContentAudit();
   private checking = false;
   private auditFound = false;
 
@@ -81,7 +294,7 @@ export class SmartSync {
   private auditDue = false;
   private configsDue = false;
   private nextRepair = 0;
-  private held = new Set<string>();
+  private recovery = new TransferRecovery();
   private replayAfterRepair = false;
 
   // Keep the affected cursor behind. A page may complete transport while
@@ -90,30 +303,27 @@ export class SmartSync {
     if (!this.plugin.settings.syncEnabled || this.plugin.syncState.direction ||
         !this.plugin.fileHashManager?.awaitingRepair?.(path) || isPathExcluded(path, this.plugin)) return false;
     this.ensureScope();
-    if (!this.held.has(path)) {
-      this.held.add(path);
+    if (this.recovery.hold(path)) {
       if (this.timer === undefined) this.timer = window.setTimeout(() => this.save(), 300);
     }
     return true;
   }
 
   heldDomain(kind: "note" | "file") {
-    for (const path of this.held) if (path.toLowerCase().endsWith(".md") === (kind === "note")) return true;
+    for (const path of this.recovery.held) if (path.toLowerCase().endsWith(".md") === (kind === "note")) return true;
     return false;
   }
 
   private isPathHeldForRepair(path: string): boolean {
     if (!path) return false;
-    return this.held.has(path) || (!this.configRetries.has(path) && !!this.plugin.fileHashManager?.awaitingRepair?.(path));
+    return this.recovery.held.has(path) || (!this.recovery.configRetries.has(path) && !!this.plugin.fileHashManager?.awaitingRepair?.(path));
   }
 
   private resumeRepaired(): boolean {
     let resumed = false;
-    for (const path of Array.from(this.held)) {
+    for (const path of Array.from(this.recovery.held)) {
       if (this.plugin.fileHashManager?.awaitingRepair?.(path)) continue;
-      this.held.delete(path);
-      this.budgets.delete(path);
-      this.announced.delete(path);
+      this.recovery.resume(path);
       this.replayAfterRepair = true;
       if (this.plugin.app.vault.getFileByPath(path)) this.paths.set(path, ++this.version);
       resumed = true;
@@ -163,12 +373,6 @@ export class SmartSync {
   private observed?: Head;
   private rewind?: Replay;
   private inventory = false;
-  private configRetries = new Set<string>();
-  private retries = new Map<string, number>();
-  private budgets = new Map<string, { attempts: number; next: number }>();
-  private delayed = new Map<string, { at: number; config: boolean }>();
-  private rateLimitUntil = 0;
-  private announced = new Set<string>();
   private lastProbeRepair?: Head;
   private applied?: Head;
   private observedKinds?: { epoch: string; seq: number; from: number; kinds: Set<Kind>; known: boolean; complete: boolean };
@@ -198,12 +402,7 @@ export class SmartSync {
     this.invalidate();
     this.paths.clear();
     this.configPaths.clear();
-    this.retries.clear();
-    this.configRetries.clear();
-    this.budgets.clear();
-    this.delayed.clear();
-    this.rateLimitUntil = 0;
-    this.announced.clear();
+    this.recovery = new TransferRecovery();
     this.lastProbeRepair = undefined;
     this.inventory = false;
     this.rewind = undefined;
@@ -211,14 +410,12 @@ export class SmartSync {
     this.observedKinds = undefined;
     this.configDeferred = false;
     this.scope = key;
-    this.contentPaths = undefined;
-    this.contentOffset = this.contentCheckedAt = 0;
+    this.audit = new ContentAudit();
     this.auditFound = false;
     this.configOffset = this.checked = this.nextRepair = this.lastChecked = this.configFailures = 0;
     this.lastAudit = Date.now();
     this.configsDue = this.auditDue = false;
     this.interrupted.clear();
-    this.held.clear();
     this.replayAfterRepair = false;
     this.auditOffset = 0;
     this.auditPhase = "files";
@@ -233,7 +430,6 @@ export class SmartSync {
       const state = parsed as Record<string, unknown>;
       if (state.schema !== STATE_SCHEMA) return;
       const abnormal = !!(state.running || state.interrupted);
-      if (Array.isArray(state.held)) for (const path of state.held) if (typeof path === "string") this.held.add(path);
       this.replayAfterRepair = state.replayAfterRepair === true;
       const policy = this.policy();
       const validPaths = Array.isArray(state.paths) && state.paths.length <= MAX_DIRTY &&
@@ -251,8 +447,8 @@ export class SmartSync {
         this.configPolicy = savedConfigPolicy;
       }
       if (this.baseline) {
-        if (typeof state.contentOffset === "number" && Number.isSafeInteger(state.contentOffset) && state.contentOffset > 0) this.contentOffset = state.contentOffset;
-        if (typeof state.contentCheckedAt === "number" && Number.isFinite(state.contentCheckedAt)) this.contentCheckedAt = Math.min(state.contentCheckedAt, Date.now());
+        if (typeof state.contentOffset === "number" && Number.isSafeInteger(state.contentOffset) && state.contentOffset > 0) this.audit.contentOffset = state.contentOffset;
+        if (typeof state.contentCheckedAt === "number" && Number.isFinite(state.contentCheckedAt)) this.audit.contentCheckedAt = Math.min(state.contentCheckedAt, Date.now());
       }
       if (typeof state.configOffset === "number" && Number.isSafeInteger(state.configOffset) && state.configOffset > 0) this.configOffset = state.configOffset;
       if (typeof state.lastChecked === "number" && Number.isFinite(state.lastChecked)) this.lastChecked = state.lastChecked;
@@ -291,45 +487,8 @@ export class SmartSync {
       if (Array.isArray(state.configs) && state.configs.length <= MAX_DIRTY) {
         for (const path of state.configs) if (typeof path === "string") this.configPaths.set(path, ++this.version);
       }
-      if (Array.isArray(state.downloads)) {
-        for (const path of state.downloads) if (typeof path === "string") this.retries.set(path, ++this.version);
-      }
-      if (Array.isArray(state.configRetries)) {
-        for (const path of state.configRetries) if (typeof path === "string") this.configRetries.add(path);
-      }
-      if (Array.isArray(state.retries)) {
-        for (const path of state.retries) if (typeof path === "string") this.retries.set(path, ++this.version);
-        // Migrate old shared budgets without applying them to future failures.
-        const budgetsObj = state.budgets && typeof state.budgets === "object" && !Array.isArray(state.budgets)
-          ? state.budgets as Record<string, unknown>
-          : undefined;
-        for (const path of this.retries.keys()) {
-          const entryRaw = budgetsObj && Object.prototype.hasOwnProperty.call(budgetsObj, path)
-            ? budgetsObj[path] : undefined;
-          const entry = entryRaw && typeof entryRaw === "object" && !Array.isArray(entryRaw)
-            ? entryRaw as Record<string, unknown>
-            : undefined;
-          const count = entry?.attempts ?? state.attempts;
-          this.budgets.set(path, {
-            attempts: typeof count === "number" && Number.isSafeInteger(count) ? Math.max(0, Math.min(6, count)) : 0,
-            next: Math.min(Date.now() + 900000, Number(entry?.next ?? state.nextAttempt) || 0),
-          });
-        }
-      }
       if (validHead(state.head)) this.applied = state.head;
-      if (Array.isArray(state.delayed)) {
-        for (const rawItem of state.delayed) {
-          if (rawItem && typeof rawItem === "object" && !Array.isArray(rawItem)) {
-            const item = rawItem as Record<string, unknown>;
-            if (typeof item.path === "string" && typeof item.at === "number" && Number.isFinite(item.at)) {
-              this.delayed.set(item.path, { at: item.at, config: !!item.config });
-            }
-          }
-        }
-      }
-      if (typeof state.rateLimitUntil === "number" && Number.isFinite(state.rateLimitUntil)) {
-        this.rateLimitUntil = Math.max(0, state.rateLimitUntil);
-      }
+      this.recovery.restore(state);
     } catch (e) { dumpError("Smart sync: cold inventory required", e); }
   }
 
@@ -339,9 +498,9 @@ export class SmartSync {
     if (!this.scope || this.scope !== this.scopeKey()) return;
     try {
       this.plugin.app.saveLocalStorage(this.scope, JSON.stringify({
-        held: [...this.held], replayAfterRepair: this.replayAfterRepair,
+        replayAfterRepair: this.replayAfterRepair,
         schema: STATE_SCHEMA, baseline: this.baseline, configBaseline: this.configBaseline, configPolicy: this.configPolicy,
-        contentOffset: this.contentOffset, contentCheckedAt: this.contentCheckedAt,
+        contentOffset: this.audit.contentOffset, contentCheckedAt: this.audit.contentCheckedAt,
         configOffset: this.configOffset, lastChecked: this.lastChecked,
         lastAudit: this.lastAudit, configVerifiedAt: this.configVerifiedAt,
         mergeRequested: this.mergeRequested, running: this.started, interrupted: this.interrupted.size > 0,
@@ -350,9 +509,7 @@ export class SmartSync {
         structuralPaths: [...this.structuralPaths.keys()], structuralOverflow: this.structuralOverflow,
         downloads: this.plugin.syncState.direction || this.plugin.websocket?.oneWayPending ? [] :
           Array.from(this.plugin.fileDownloadSessions.values(), session => session.path),
-        configRetries: [...this.configRetries], retries: [...this.retries.keys()], budgets: Object.fromEntries(this.budgets),
-        delayed: [...this.delayed].map(([path, item]) => ({ path, at: item.at, config: item.config })),
-        rateLimitUntil: this.rateLimitUntil }));
+        ...this.recovery.snapshot() }));
     } catch (e) {
       this.invalidate();
       dumpError("Smart sync: index storage unavailable, using inventory", e);
@@ -369,15 +526,15 @@ export class SmartSync {
 
   private enabledRetries() {
     const s = this.plugin.settings;
-    return new Map([...this.retries].filter(([path]) =>
-      this.configRetries.has(path) ? s.configSyncEnabled : s.syncEnabled));
+    return new Map([...this.recovery.retries].filter(([path]) =>
+      this.recovery.configRetries.has(path) ? s.configSyncEnabled : s.syncEnabled));
   }
 
   retryTransfer(path: string, config = false, errorCode?: number, immediate = false) {
     const p = this.plugin;
     if (!path || p.syncState.direction || p.websocket?.oneWayPending || (this.scope && this.scope !== this.scopeKey())) return;
     this.ensureScope();
-    const key = this.retries.size >= MAX_DIRTY && !this.retries.has(path) ? "" : path;
+    const key = this.recovery.key(path);
     if (this.round) {
       if (config) this.round.configRetryAdded = true;
       else this.round.vaultRetryAdded = true;
@@ -393,28 +550,10 @@ export class SmartSync {
         else this.trusted = false;
       }
     };
-    if (errorCode === 303) {
-      const previous = this.budgets.get(key);
-      const attempts = Math.min(5, (previous?.attempts ?? 0) + 1);
-      const base = Math.min(900000, 30000 * 2 ** Math.max(0, attempts - 1));
-      let hash = 0;
-      for (const ch of path) hash = ((hash * 31) + ch.charCodeAt(0)) >>> 0;
-      const at = Date.now() + Math.min(900000, base + (hash % 3000));
-      this.budgets.set(key, { attempts, next: at });
-      this.retries.delete(key);
-      this.configRetries.delete(key);
-      this.delayed.set(path, { at, config });
-      interrupt();
-      this.save();
-      return;
-    }
-    const budget = this.budgets.get(key);
-    if (!budget) this.budgets.set(key, { attempts: 0, next: Date.now() + (immediate ? 0 : 30000) });
-    else if (immediate && budget.attempts === 0) budget.next = Date.now();
-    this.retries.set(key, ++this.version);
-    if (config) this.configRetries.add(key);
+    this.recovery.enqueue(key, path, config, errorCode, immediate);
     interrupt();
-    if (this.retries.size === 1 || !this.started) this.save();
+    if (errorCode === 303) { this.save(); return; }
+    if (this.recovery.retries.size === 1 || !this.started) this.save();
     else if (this.timer === undefined) this.timer = window.setTimeout(() => this.save(), 300);
     if (immediate && this.started && !this.round && this.idleKick === null) {
       this.idleKick = window.setTimeout(() => {
@@ -427,23 +566,13 @@ export class SmartSync {
   /** Apply a global cooldown for an error such as HTTP 303 without a path. */
   noteRateLimit(delayMs = 30000) {
     this.ensureScope();
-    this.rateLimitUntil = Math.max(this.rateLimitUntil, Date.now() + Math.min(900000, delayMs));
+    this.recovery.limit(delayMs);
     this.invalidate();
     this.save();
   }
 
-  private promoteDelayed(): boolean {
-    if (!this.delayed.size) return false;
-    const now = Date.now();
-    let promoted = false;
-    for (const [path, item] of Array.from(this.delayed)) {
-      if (item.at > now || (!item.config && this.isPathHeldForRepair(path))) continue;
-      this.delayed.delete(path);
-      const key = this.retries.size >= MAX_DIRTY && !this.retries.has(path) ? "" : path;
-      this.retries.set(key, ++this.version);
-      if (item.config) this.configRetries.add(key);
-      promoted = true;
-    }
+  private promoteDelayed() {
+    const promoted = this.recovery.promoteDelayed(path => this.isPathHeldForRepair(path));
     if (promoted) this.save();
     return promoted;
   }
@@ -460,14 +589,12 @@ export class SmartSync {
   }
 
   recovering(path: string) {
-    return this.retries.has("") || this.retries.has(path);
+    return this.recovery.retries.has("") || this.recovery.retries.has(path);
   }
 
   pausedTransfers() {
-    const paths = [...this.enabledRetries().keys()].filter(path =>
-      !this.isPathHeldForRepair(path) && this.budgets.get(path)?.attempts === 6 && !this.announced.has(path));
-    for (const path of paths) this.announced.add(path);
-    return paths;
+    return [...this.enabledRetries().keys()].filter(path =>
+      !this.isPathHeldForRepair(path) && this.recovery.announce(path));
   }
 
   /** 清除单个文件的重试退避/暂停/隔离计数，供单文件手动重试立即执行。 */
@@ -476,12 +603,7 @@ export class SmartSync {
   resetPathRetry(path: string) {
     if (!path) return;
     this.ensureScope();
-    // 同一路径可同时存在于多个集合。 / A path may belong to several retry sets.
-    let touched = false;
-    for (const entries of [this.budgets, this.delayed, this.announced, this.retries, this.configRetries, this.held]) {
-      if (entries.delete(path)) touched = true;
-    }
-    if (touched) this.save();
+    if (this.recovery.reset(path)) this.save();
   }
 
   watchCursor() {
@@ -540,7 +662,7 @@ export class SmartSync {
           p.websocket.oneWayPending || p.syncState.direction) return;
       if (p.isSyncing || p.syncState.hasLiveNoteMove?.() || p.pendingFileRenames?.length ||
           p.fileDownloadSessions.size || p.syncState.pendingFileSendSnapshots.size ||
-          p.syncState.pendingNoteSendSnapshots?.size || Date.now() < this.rateLimitUntil) {
+          p.syncState.pendingNoteSendSnapshots?.size || Date.now() < this.recovery.rateLimitUntil) {
         this.catchUpTimer = window.setTimeout(check, 1000);
         return;
       }
@@ -559,8 +681,7 @@ export class SmartSync {
    * inventory without disturbing unrelated `.obsidian` config baseline state.
    */
   invalidateVault() {
-    this.contentPaths = undefined;
-    this.contentCheckedAt = this.contentOffset = 0;
+    this.audit = new ContentAudit();
     this.structuralOverflow = true;
     this.trusted = false;
     this.vaultGeneration++;
@@ -581,8 +702,7 @@ export class SmartSync {
   }
 
   private invalidateBaselines() {
-    this.contentPaths = undefined;
-    this.contentCheckedAt = this.contentOffset = 0;
+    this.audit = new ContentAudit();
     this.baseline = undefined;
     this.auditDue = false;
     this.trusted = false;
@@ -771,7 +891,7 @@ export class SmartSync {
     const s = this.plugin.settings;
     const configResume = this.canResumeConfig();
     const configFresh = this.configVerifiedAt !== undefined && Date.now() - this.configVerifiedAt < AUDIT_MS;
-    if (configResume || configFresh) for (const path of this.configRetries) {
+    if (configResume || configFresh) for (const path of this.recovery.configRetries) {
       if (path && !round.configs.has(path)) round.configs.set(path, -1);
     }
     for (const path of this.missingStoragePaths()) if (!round.configs.has(path)) round.configs.set(path, -1);
@@ -784,7 +904,7 @@ export class SmartSync {
     const indexed = quick && s.smartSync && !s.manualSyncEnabled && this.started &&
       (configResume || configFresh) &&
       !this.plugin.pendingConfigDeleteAcks?.size &&
-      (!this.configRetries.size || ((configResume || configFresh) && !this.configRetries.has(""))) &&
+      (!this.recovery.configRetries.size || ((configResume || configFresh) && !this.recovery.configRetries.has(""))) &&
       round.configs.size <= MAX_DIRTY && !round.rewind?.setting;
     round.configInventory = !indexed;
     return indexed ? [...round.configs.keys()] : null;
@@ -910,7 +1030,7 @@ export class SmartSync {
     this.observed = { epoch: head.epoch, seq: head.seq };
     if (this.idleProbe) {
       this.idleProbe = false;
-      if (!this.auditing && this.available() && !this.held.size && !this.round) this.repairRemote(this.enabledRetries());
+      if (!this.auditing && this.available() && !this.recovery.held.size && !this.round) this.repairRemote(this.enabledRetries());
     }
   }
 
@@ -927,7 +1047,7 @@ export class SmartSync {
   needsInventory() {
     this.ensureScope();
     return [...this.enabledRetries().keys()].some(path =>
-      !this.isPathHeldForRepair(path) && (this.budgets.get(path)?.attempts ?? 0) < 6) ||
+      !this.isPathHeldForRepair(path) && (this.recovery.budgets.get(path)?.attempts ?? 0) < 6) ||
       this.requiresFullScan();
   }
 
@@ -947,7 +1067,7 @@ export class SmartSync {
     const configRetries = new Map<string, number>();
     if (completeScope || configComplete) {
       for (const [path, version] of this.enabledRetries()) {
-        if (this.configRetries.has(path)) {
+        if (this.recovery.configRetries.has(path)) {
           if (!configComplete || this.isPathHeldForRepair(path)) continue;
           configRetries.set(path, version);
           continue;
@@ -1011,11 +1131,7 @@ export class SmartSync {
       let budgetUpdated = false;
       for (const path of [...vaultRetries.keys(), ...configRetries.keys()]) {
         if (this.isPathHeldForRepair(path)) continue;
-        const budget = this.budgets.get(path);
-        if (budget && (budget.attempts >= 6 || budget.next > Date.now())) continue;
-        const attempts = (budget?.attempts ?? 0) + 1;
-        this.budgets.set(path, { attempts, next: Date.now() + Math.min(900000, 30000 * 2 ** attempts) });
-        budgetUpdated = true;
+        if (this.recovery.beginAttempt(path)) budgetUpdated = true;
       }
       if (budgetUpdated) this.save();
     }
@@ -1094,11 +1210,8 @@ export class SmartSync {
         }
       }
       for (const [path, version] of round.configRetries) {
-        if (!this.isPathHeldForRepair(path) && this.retries.get(path) === version && !this.plugin.syncState.conflictedPaths.has(path)) {
-          this.budgets.delete(path);
-          this.announced.delete(path);
-          this.retries.delete(path);
-          this.configRetries.delete(path);
+        if (!this.isPathHeldForRepair(path) &&  !this.plugin.syncState.conflictedPaths.has(path)) {
+          this.recovery.settle(path, version);
         }
       }
       if (round.configInventory || (round.configs?.size ?? 0) > 0 || round.configRetries.size > 0) {
@@ -1113,7 +1226,7 @@ export class SmartSync {
             !round.deferredRenameSources.has(path) &&
             !isPendingRenameConflictSource?.(this.plugin, path)) {
           this.paths.delete(path);
-          if (!this.retries.has(path) && !this.delayed.has(path)) this.interrupted.delete(path);
+          if (!this.recovery.retries.has(path) && !this.recovery.delayed.has(path)) this.interrupted.delete(path);
         }
       }
       let clearedStructural = false;
@@ -1130,22 +1243,20 @@ export class SmartSync {
         }
       }
       for (const [path, version] of round.vaultRetries) {
-        if (!this.isPathHeldForRepair(path) && this.retries.get(path) === version &&
+        if (!this.isPathHeldForRepair(path) &&
             !this.plugin.syncState.conflictedPaths.has(path) &&
             !round.deferredRenameSources.has(path) &&
             !isPendingRenameConflictSource?.(this.plugin, path)) {
-          this.budgets.delete(path);
-          this.announced.delete(path);
-          this.retries.delete(path);
+          this.recovery.settle(path, version);
         }
       }
       const hasUnconflictedPaths = [...this.paths.keys()].some(path =>
         !this.plugin.syncState.conflictedPaths.has(path) && !round.deferredRenameSources.has(path) &&
         !isPendingRenameConflictSource?.(this.plugin, path));
-      const hasVaultRetries = [...this.retries.keys()].some(path =>
-        !this.configRetries.has(path) && !this.plugin.syncState.conflictedPaths.has(path) &&
+      const hasVaultRetries = [...this.recovery.retries.keys()].some(path =>
+        !this.recovery.configRetries.has(path) && !this.plugin.syncState.conflictedPaths.has(path) &&
         !round.deferredRenameSources.has(path) && !isPendingRenameConflictSource?.(this.plugin, path));
-      const hasVaultDelayed = [...this.delayed.values()].some(item => !item.config);
+      const hasVaultDelayed = [...this.recovery.delayed.values()].some(item => !item.config);
       let auditCleared = false;
       // Only a successful complete inventory covers an overdue local audit.
       // Changes arriving mid-scan, failures and sequence gaps stay actionable.
@@ -1163,8 +1274,8 @@ export class SmartSync {
         this.plugin.settings.smartSync && !round.vaultRetryAdded && !this.hasPendingStructural();
       const established = !round.indexed && this.trusted && !this.plugin.settings.manualSyncEnabled && !this.hasPendingStructural();
       if (established) this.baseline = this.policy();
-      if (established || clearedStructural || auditCleared || replayed || this.held.size || round.vaultRetries.size ||
-          round.paths.size || this.delayed.size) {
+      if (established || clearedStructural || auditCleared || replayed || this.recovery.held.size || round.vaultRetries.size ||
+          round.paths.size || this.recovery.delayed.size) {
         shouldSave = true;
       }
     }
@@ -1178,7 +1289,7 @@ export class SmartSync {
     const vaultCovered = round.completeScope && vaultSettled && !round.vaultRetryAdded;
     const configCovered = round.configComplete && configSettled && !round.configRetryAdded;
     let canSettleHead = false;
-    if (round.head && !this.held.size && (vaultEnabled || configEnabled)) {
+    if (round.head && !this.recovery.held.size && (vaultEnabled || configEnabled)) {
       // A participating domain that failed blocks its head commitment.
       // A non-participating enabled domain only blocks changes of its own kinds,
       // so a completed config-only round can settle a config-only head without
@@ -1225,7 +1336,7 @@ export class SmartSync {
       !p.websocket.oneWayPending && !p.syncState.direction && !activeDocument.hidden &&
       !p.fileDownloadSessions.size && !p.syncState.pendingFileSendSnapshots.size &&
       !p.syncState.hasLiveNoteMove?.() && !p.pendingNoteRenames?.size && !p.pendingFileRenames?.length &&
-      Date.now() >= this.rateLimitUntil && Date.now() - this.lastEdit > 15_000;
+      Date.now() >= this.recovery.rateLimitUntil && Date.now() - this.lastEdit > 15_000;
   }
 
   private repairRemote(pending: Map<string, number>) {
@@ -1239,64 +1350,6 @@ export class SmartSync {
 
   // Rotate through previously confirmed content independently of metadata
   // scans. The cursor is only a hint; no disappearance here authorizes removal.
-  private async verifyContent(current: () => boolean, pause: () => Promise<boolean>) {
-    const p = this.plugin, s = p.settings;
-    if (!s.syncEnabled || !this.canResume() ||
-        (this.contentCheckedAt && Date.now() - this.contentCheckedAt < 6 * 3600000)) return;
-    const paths = this.contentPaths ??= p.fileHashManager.getAllPaths();
-    const startOffset = this.contentOffset;
-    const startCheckedAt = this.contentCheckedAt;
-    const saveProgress = () => {
-      if (this.contentOffset !== startOffset && this.canResume() && this.started) this.save();
-    };
-    let bytes = 0;
-    for (let i = 0; i < 8 && this.contentOffset < paths.length && bytes < 2097152; i++) {
-      if (!current()) { saveProgress(); return; }
-      const path = paths[this.contentOffset];
-      const file = p.app.vault.getFileByPath(path);
-      const base = p.fileHashManager.getPathHash(path);
-      const note = path.toLowerCase().endsWith(".md");
-      if (!file || !base || this.paths.has(path) || this.recovering(path) || this.isPathHeldForRepair(path) ||
-          p.syncState.conflictedPaths.has(path) || isPendingRenameConflictSource?.(p, path) || isPathExcluded(path, p) || (note ? file.stat.size > s.noteSyncLimit * 1048576 :
-          (s.cloudPreviewEnabled && isCloudPreviewOnly(file.path, p)) || isLargeBinarySyncRisk(file.stat.size, p))) {
-        this.contentOffset++;
-        continue;
-      }
-      const {size, mtime} = file.stat;
-      bytes += size;
-      let hash: string;
-      try {
-        if (note) hash = await hashContentAsync(await p.app.vault.read(file));
-        else if (size > COMPLETE_SAMPLE_LIMIT) {
-          const bytes = await p.app.vault.readBinary(file);
-          hash = await attachmentVersionHash(p, path, bytes, await hashArrayBuffer(bytes, base));
-        } else hash = (await hashFileWithSize(p.app, path, base)).hash;
-      } catch {
-        if (!current()) { saveProgress(); return; }
-        // Let the ordinary per-file retry path diagnose persistent read errors.
-        hash = "";
-      }
-      if (!current()) { saveProgress(); return; }
-      this.contentOffset++;
-      if (file === p.app.vault.getFileByPath(path) && file.stat.mtime === mtime && file.stat.size === size &&
-          base === p.fileHashManager.getPathHash(path) && hash !== base) {
-        this.paths.set(path, ++this.version);
-        this.save();
-        this.reconcile(false);
-        return;
-      }
-      if (await pause()) return;
-    }
-    let completed = false;
-    if (this.contentOffset >= paths.length) {
-      this.contentOffset = 0;
-      this.contentPaths = undefined;
-      this.contentCheckedAt = Date.now();
-      completed = true;
-    }
-    if (this.contentOffset !== startOffset || this.contentCheckedAt !== startCheckedAt || completed) this.save();
-  }
-
   private missingStoragePaths() {
     const p = this.plugin;
     const missing: string[] = [];
@@ -1324,14 +1377,14 @@ export class SmartSync {
       if (s.changeSequence && this.checkRemote) { this.idleProbe = true; this.checkRemote(); }
       for (const path of pending.keys()) {
         if (this.isPathHeldForRepair(path)) continue;
-        const budget = this.budgets.get(path);
+        const budget = this.recovery.budgets.get(path);
         if (!budget || (budget.attempts < 6 && Date.now() >= budget.next)) {
           this.lastProbeRepair = this.observed;
           this.reconcile(false);
           return;
         }
       }
-      if (s.changeSequence && this.checkRemote && !this.held.size && this.repairRemote(pending)) return;
+      if (s.changeSequence && this.checkRemote && !this.recovery.held.size && this.repairRemote(pending)) return;
       const vaultGen = this.vaultGeneration;
       const configGen = this.configGeneration;
       const vault = p.app.vault;
@@ -1371,12 +1424,12 @@ export class SmartSync {
           return;
         }
       }
-      if (s.syncEnabled && this.held.size && !p.fileHashManager.repairCount?.()) {
+      if (s.syncEnabled && this.recovery.held.size && !p.fileHashManager.repairCount?.()) {
         resumed = this.resumeRepaired() || resumed;
       }
       const hasBackingOffRetry = [...pending.keys()].some(path => {
         if (this.isPathHeldForRepair(path)) return false;
-        const budget = this.budgets.get(path);
+        const budget = this.recovery.budgets.get(path);
         return !!budget && budget.attempts < 6 && Date.now() < budget.next;
       });
       if (s.syncEnabled && (resumed || (this.replayAfterRepair && !hasBackingOffRetry)) && !this.round) {
@@ -1505,7 +1558,19 @@ export class SmartSync {
         this.save();
         if (result.missing || result.changed.length) { this.reconcile(false); return; }
       }
-      if (current()) await this.verifyContent(current, pause);
+      if (current() && this.canResume()) {
+        const audit = this.audit;
+        const active = () => audit === this.audit && current();
+        await audit.verify(p, active, pause,
+          path => this.paths.has(path) || this.recovering(path) || this.isPathHeldForRepair(path),
+          () => { if (audit === this.audit && this.canResume() && this.started) this.save(); },
+          path => {
+            if (!active()) return;
+            this.paths.set(path, ++this.version);
+            this.save();
+            this.reconcile(false);
+          });
+      }
     } catch (e) {
       if (this.configsDue && this.available() && ++this.configFailures === 3) {
         this.configVerifiedAt = undefined;

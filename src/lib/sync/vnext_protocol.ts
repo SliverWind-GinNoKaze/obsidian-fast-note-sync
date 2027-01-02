@@ -29,7 +29,98 @@ export function clearSyncPushes(state: FastSync["syncState"]) {
 
 // Each resource owns separate write and structural deadlines. Replacing or
 // cancelling a deadline also revokes callbacks already queued by the host.
-class AckWatchdogs {
+type AckOwner = string | { clientOpId?: string };
+type Retired = { at: number; id?: string };
+
+// Keep the resource payload in its existing owner map. An ACK can resolve
+// an alias only by exact operation ID, never by guessing a newer operation.
+export function matchOperation(owners: ReadonlyMap<string, AckOwner> | undefined,
+  path: string, id: string, pending?: { has(path: string): boolean }): string {
+  if (!id || !owners) return "";
+  const matches = (key: string, owner?: AckOwner) =>
+    (typeof owner === "string" ? owner : owner?.clientOpId) === id && (!pending || pending.has(key));
+  if (path && matches(path, owners.get(path))) return path;
+  for (const [key, owner] of owners) if (matches(key, owner)) return key;
+  return "";
+}
+
+class ResourceOperations {
+  // Only callers that must verify a write before destructive cleanup wait
+  // here. A streamed file can outlive the initial upload-check watchdog.
+  private confirmations = new WeakMap<FastSync, Map<string, { id: string; finish: (ok: boolean) => void }>>();
+
+  confirm(plugin: FastSync, path: string, id: string, send: () => Promise<boolean | void>): Promise<boolean> {
+    let active = this.confirmations.get(plugin);
+    if (!active) this.confirmations.set(plugin, active = new Map());
+    if (!id || active.has(path)) return Promise.resolve(false);
+    return new Promise<boolean>(resolve => {
+      const finish = (ok: boolean) => {
+        if (active.get(path)?.finish !== finish) return;
+        active.delete(path);
+        window.clearTimeout(timer);
+        resolve(ok);
+      };
+      const timer = window.setTimeout(() => finish(false), 120_000);
+      active.set(path, { id, finish });
+      try {
+        void send().then(sent => { if (!sent) finish(false); }, () => finish(false));
+      } catch { finish(false); }
+    });
+  }
+
+  settle(plugin: FastSync, path: string, id: string, accepted: boolean) {
+    const waiter = this.confirmations.get(plugin)?.get(path);
+    if (waiter && waiter.id === id) waiter.finish(accepted);
+  }
+
+  // Kept for outstanding pre-upgrade attempts. Correlated sessions never
+  // allocate tombstones. A path-only reply must not retire its successor.
+  private removed = new WeakMap<FastSync, Map<string, Retired[]>>();
+
+  retire(plugin: FastSync, path: string, id?: string) {
+    if (id) this.settle(plugin, path, id, false);
+    if (supportsClientOpId(plugin)) return;
+    let paths = this.removed.get(plugin);
+    if (!paths) this.removed.set(plugin, paths = new Map());
+    const now = Date.now();
+    const entries = (paths.get(path) ?? []).filter(item => item.at >= now - 30000);
+    paths.set(path, [...entries.slice(-7), { at: now, id }]);
+  }
+
+  consumeRetired(plugin: FastSync, path: string, id?: string) {
+    const paths = this.removed.get(plugin);
+    if (!paths) return false;
+    const cutoff = Date.now() - 30000;
+    const take = (key: string) => {
+      const entries = paths.get(key)?.filter(item => item.at >= cutoff) ?? [];
+      const index = entries.findIndex(item => !id || item.id === id);
+      if (index >= 0) entries.splice(index, 1);
+      if (entries.length) paths.set(key, entries);
+      else paths.delete(key);
+      return index >= 0;
+    };
+    if (take(path)) return true;
+    if (id) for (const key of paths.keys()) if (key !== path && take(key)) return true;
+    return false;
+  }
+
+  resolve(plugin: FastSync, owners: ReadonlyMap<string, AckOwner> | undefined, path: string, id: string,
+    mode?: "stream" | "activeDelete") {
+    if (id) {
+      const key = matchOperation(owners, path, id);
+      if (!key && !supportsClientOpId(plugin)) this.consumeRetired(plugin, path, id);
+      return key;
+    }
+    if (!supportsClientOpId(plugin)) {
+      // A fresh delete owns a path-only ACK. For an upload the previous
+      // snapshot must consume its stale ACK before a replacement can finish.
+      if (mode === "activeDelete") return path;
+      return this.consumeRetired(plugin, path) ? "" : path;
+    }
+    const owner = owners?.get(path);
+    return mode === "stream" && owner && typeof owner !== "string" && !owner.clientOpId ? path : "";
+  }
+
   private timers = new WeakMap<FastSync, Map<string, { id: number }>>();
   private decays = new WeakMap<FastSync, Map<string, number>>();
 
@@ -58,6 +149,7 @@ class AckWatchdogs {
   }
 
   clear(plugin: FastSync) {
+    for (const waiter of this.confirmations.get(plugin)?.values() ?? []) waiter.finish(false);
     const timers = this.timers.get(plugin);
     if (timers) {
       for (const { id } of timers.values()) window.clearTimeout(id);
@@ -79,9 +171,9 @@ class AckWatchdogs {
   }
 }
 
-export const noteAcks = new AckWatchdogs(), noteOpAcks = new AckWatchdogs();
-export const fileAcks = new AckWatchdogs(), fileOpAcks = new AckWatchdogs();
-export const configAcks = new AckWatchdogs();
+export const noteAcks = new ResourceOperations(), noteOpAcks = new ResourceOperations();
+export const fileAcks = new ResourceOperations(), fileOpAcks = new ResourceOperations();
+export const configAcks = new ResourceOperations(), folderAcks = new ResourceOperations();
 
 export interface ServerCommitProtocol {
   enabled: boolean;
@@ -566,6 +658,18 @@ export function checkServerVersionRequirement(
         serverVersion: cleanServerVer,
         upgradeRequired: true,
       };
+    }
+  }
+
+  // This fork's 4.x transport never downgrades a conditional write.
+  if ((compareSemver(cleanClientVer, "4.0.0") ?? -1) >= 0) {
+    const caps = parseServerCapabilities(authData);
+    const cp = caps.commitProtocol;
+    if (caps.protocolVersion < CLIENT_PROTOCOL_VERSION || !caps.clientOpId || !caps.resourceHeads ||
+        !cp?.enabled || cp.version !== 1 || !cp.note || !cp.resource || !cp.tombstoneRevision ||
+        !cp.requireNoteCommit || !cp.requireResourceCommit) {
+      return { reason: "SERVER_COMMIT_REQUIRED", clientVersion: cleanClientVer, serverVersion: cleanServerVer,
+        clientProtocolVersion: CLIENT_PROTOCOL_VERSION, upgradeRequired: true };
     }
   }
 
