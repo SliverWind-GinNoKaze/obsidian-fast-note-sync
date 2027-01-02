@@ -640,7 +640,11 @@ function createFullHarness(options = {}) {
   });
 
   const operatorMod = loadTs("lib/sync/operator.ts", commonReq({
-    "./mirror": { prepareMirror: async () => true },
+    "./mirror": loadTs("lib/sync/mirror.ts", commonReq({
+      "./operator_note": opNote,
+      "./operator_file": opFile,
+      "./operator_folder": opFolder,
+    }), { window: windowObj }),
     "../../views/confirm-modal": { ConfirmModal: class {} },
     "./sync_progress_tracker": { SyncType: {} },
     "./operator_note": opNote,
